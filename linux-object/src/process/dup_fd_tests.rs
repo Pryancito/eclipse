@@ -85,6 +85,7 @@ pub(super) fn a_process() -> LinuxProcess {
         core: Default::default(),
         exec_claimed: core::sync::atomic::AtomicBool::new(false),
         exe_leaf: Mutex::new(String::new()),
+        exe_node: Mutex::new(None),
         vfork_waits: Mutex::new(Vec::new()),
         own_user_ns: core::sync::atomic::AtomicBool::new(false),
         pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),

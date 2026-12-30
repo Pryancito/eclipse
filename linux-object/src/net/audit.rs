@@ -321,7 +321,7 @@ pub fn log(msgtype: u16, body: &str, origin: Origin) {
 /// `audit_log_untrustedstring`: the string in quotes, or in hex when it
 /// holds a quote, a space or a control character.
 pub fn untrusted(s: &[u8]) -> String {
-    if s.iter().any(|&c| c == b'"' || c < 0x21 || c > 0x7e) {
+    if s.iter().any(|&c| c == b'"' || !(0x21..=0x7e).contains(&c)) {
         hex(s)
     } else {
         let mut out = String::with_capacity(s.len() + 2);
@@ -527,7 +527,7 @@ fn capable(cap: u32) -> bool {
         return true;
     };
     let proc = thread.proc();
-    proc.try_linux().map_or(true, |l| l.capable(cap))
+    proc.try_linux().is_none_or(|l| l.capable(cap))
 }
 
 /// Whether the caller is in the initial user namespace: audit answers

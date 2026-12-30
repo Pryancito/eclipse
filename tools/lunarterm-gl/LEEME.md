@@ -232,13 +232,37 @@ quitarselos a un programa de dentro seria romperlo. Son dos acciones mas de las
 de Alacritty (`ExplicarConIa` y `ProponerConIa`), asi que se pueden cambiar
 desde el fichero de ajustes como cualquier otro atajo suyo.
 
-**Lo que el modelo contesta se enseña, no se ejecuta.** Aceptar una propuesta
-con Enter **escribe la orden en el indicador y nada mas**: los bytes salen de
-`ia::Propuesta::teclear`, que no lleva salto de linea y rechaza cualquier byte
-de control. La ejecuta el Enter de quien esta delante, cuando la ha leido. Y el
-riesgo que se enseña **lo mira el codigo** (`Riesgo::de_la_orden`), no el
+**Lo que el modelo contesta se enseña, y lo que se ejecuta solo lo decide el
+codigo.** El riesgo que se enseña **lo mira `Riesgo::de_la_orden`**, no el
 modelo: medido con gemma4 de verdad, contestaba «borra datos» para un `free -h`,
-y un aviso que salta donde no toca enseña a no mirar los avisos.
+y un aviso que salta donde no toca enseña a no mirar los avisos. Los bytes
+salen de `ia::Propuesta`, que rechaza cualquier byte de control.
+
+### LOS TRES NIVELES DE EJECUCION (`src/permiso.rs`)
+
+Los eligio Moebius asi: **«que ejecute sola lo que unicamente mira, espere tu
+Enter si cambia algo y pida otra confirmacion si borra».** Quien decide el nivel
+es `permiso::de_la_orden`, con **una lista cerrada** de programas que solo miran
+(`ls`, `cat`, `df`, `ps`, `git status`...), y **nunca el modelo**: el nivel no
+se le pregunta ni se lee de su respuesta, igual que el riesgo.
+
+| nivel | que pasa |
+|---|---|
+| `SoloMira` | se ejecuta **sola**, en cuanto contesta el modelo |
+| `Cambia` | se queda enseñada y **la ejecuta el Enter** |
+| `SinVuelta` | el Enter **pide que se escriba «si»**, y solo entonces |
+
+Tres cosas que no son adorno:
+
+- **Una tuberia, una redireccion, un `$(...)` o un `;` sacan del primer nivel**,
+  aunque empiece por `ls`: `ls > /etc/passwd` escribe. Lo mismo con las opciones
+  que escriben (`find -delete`, `-exec`, `--output`...). **Y un byte de control
+  no se ejecuta siquiera**, que es la misma puerta de `Propuesta::sana`.
+- **La tercera confirmacion no es otro Enter**: con Enter se acepta todo lo
+  demas, asi que quien viene dandole a Enter lo daria tambien ahi. Hay que
+  escribir la palabra.
+- **Lo que decide el tercer nivel es `Riesgo::de_la_orden`**, el mismo que pinta
+  el aviso, para que no haya dos listas que puedan decir cosas distintas.
 
 - **El modelo va en otro hilo, y eso no es optativo**: una pregunta cuesta
   quince o veinte segundos. Lo que vuelve son noticias por un canal que se

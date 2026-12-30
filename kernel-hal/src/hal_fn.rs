@@ -322,6 +322,28 @@ hal_fn_def! {
         /// mask is ignored.
         pub fn spawn_with_affinity(future: impl Future<Output = ()> + Send + 'static, affinity: Arc<core::sync::atomic::AtomicU64>);
 
+        /// [`spawn_with_affinity`] of a thread whose scheduling class is the
+        /// shared `rank` (see `executor::rank_of`): real-time ranks run before
+        /// the fair one, which runs before `SCHED_IDLE`'s. Hosted (libos)
+        /// builds ignore both.
+        pub fn spawn_ranked(future: impl Future<Output = ()> + Send + 'static, affinity: Arc<core::sync::atomic::AtomicU64>, rank: Arc<core::sync::atomic::AtomicU8>);
+
+        /// Write a shared scheduling rank: every write of one goes through
+        /// here, so the scheduler knows whether any thread is outside the fair
+        /// class. Hosted builds only store it.
+        pub fn set_sched_rank(cell: &core::sync::atomic::AtomicU8, rank: u8) {
+            cell.store(rank, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Whether a task ranked above `own` was woken onto this CPU and waits
+        /// on the reschedule request pending here. Hosted builds: `false`.
+        pub fn woken_rank_above(_own: u8) -> bool { false }
+
+        /// A scheduler tick of a real-time thread at `now_ns`: charges this
+        /// CPU's real-time budget (950 ms of each second) and answers whether
+        /// it is spent, so the thread must give the CPU up. Hosted: `false`.
+        pub fn rt_tick(_now_ns: u64) -> bool { false }
+
         /// A thread's affinity mask was just rewritten (`sched_setaffinity`).
         ///
         /// Lets the scheduler kick a CPU the new mask allows right away,

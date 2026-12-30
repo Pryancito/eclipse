@@ -21,6 +21,7 @@
 //!
 //! x86_64 only for now, the first `/dev/kvm` port; AMD and Intel.
 
+use super::x86_hyperv as hv;
 use super::x86_irqchip::{Ioapic, Pic, Pit};
 use super::x86_lapic::{self as lapic, Effect, Lapic, Message};
 use super::*;
@@ -28,7 +29,7 @@ use crate::sync::{Event, EventBus};
 use alloc::collections::BTreeMap;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use kernel_hal::vcpu::{CpuidEntry, Exit, GuestDr, Regs, Sregs, Vcpu};
 use kernel_hal::MMUFlags;
@@ -39,6 +40,7 @@ use zircon_object::vm::{VmObject, PAGE_SIZE};
 use zircon_object::ZxError;
 
 mod emulate;
+mod insn;
 pub use super::kvm_common::IoEventFdArgs;
 use super::kvm_common::{self, IoEvent, Slot};
 /// The state-ioctl layouts and the capability and routing tables: declared
@@ -109,6 +111,8 @@ pub mod ioc {
     pub const GET_PIT2: u32 = 0x8070_ae9f;
     pub const SET_PIT2: u32 = 0x4070_aea0;
     pub const REINJECT_CONTROL: u32 = 0xae71;
+    pub const GET_SUPPORTED_HV_CPUID: u32 = 0xc008_aec1;
+    pub const HYPERV_EVENTFD: u32 = 0x4018_aebd;
 }
 
 /// `KVM_API_VERSION`.
@@ -196,13 +200,34 @@ pub fn kvm_dev_ioctl(cmd: u32, arg: usize) -> LxResult<usize> {
         ioc::CHECK_EXTENSION => Ok(tables::check_extension(arg, MAX_SLOTS as usize)),
         ioc::GET_VCPU_MMAP_SIZE => Ok(VCPU_MMAP_SIZE),
         ioc::GET_SUPPORTED_CPUID => write_cpuid2(arg, &supported_cpuid()),
-        ioc::GET_MSR_INDEX_LIST => write_msr_list(arg, SAVED_MSRS),
+        ioc::GET_MSR_INDEX_LIST => {
+            let list: Vec<u32> = SAVED_MSRS.iter().copied().chain(hv::msr_list()).collect();
+            write_msr_list(arg, &list)
+        }
+        ioc::GET_SUPPORTED_HV_CPUID => write_cpuid2(arg, &hv_cpuid()),
         ioc::X86_GET_MCE_CAP_SUPPORTED => {
             UserOutPtr::<u64>::from(arg).write(tables::mce_cap_supported())?;
             Ok(0)
         }
         _ => Err(LxError::ENOTTY),
     }
+}
+
+/// `KVM_GET_SUPPORTED_HV_CPUID`: the Hyper-V leaves.
+fn hv_cpuid() -> Vec<CpuidEntry> {
+    hv::supported_cpuid(MAX_VCPUS as u32)
+        .iter()
+        .map(|&(function, eax, ebx, ecx, edx)| CpuidEntry {
+            function,
+            index: 0,
+            flags: 0,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: [0; 3],
+        })
+        .collect()
 }
 
 /// The MSRs user space saves and restores (`KVM_GET_MSR_INDEX_LIST`).
@@ -302,6 +327,12 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
     for leaf in 0x8000_0000..=max_ext {
         push(leaf, 0, false);
     }
+    // SVM's own leaf, for a nested guest (AMD-V hosts only).
+    if __cpuid_count(0x8000_0000, 0).eax >= 0x8000_000a
+        && __cpuid_count(0x8000_0001, 0).ecx & (1 << 2) != 0
+    {
+        push(0x8000_000a, 0, false);
+    }
     // Only what this kernel virtualizes (no Intel PT, SGX, MPX, AMX, ...):
     // see `x86_cpuid`.
     out.retain_mut(|e| {
@@ -330,7 +361,9 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
         function: KVM_CPUID_FEATURES,
         index: 0,
         flags: 0,
-        eax: (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24),
+        // CLOCKSOURCE, NOP_IO_DELAY, CLOCKSOURCE2, ASYNC_PF, ASYNC_PF_INT,
+        // CLOCKSOURCE_STABLE_BIT.
+        eax: (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 14) | (1 << 24),
         ebx: 0,
         ecx: 0,
         edx: 0,
@@ -355,6 +388,10 @@ pub struct VmFd {
     /// `KVM_SET_CLOCK`: what to add to the host's monotonic clock (ns) for
     /// the guest's `kvmclock`.
     clock_offset: Mutex<i64>,
+    /// The last IA32_TSC user space wrote (value, host TSC then, offset
+    /// given): a vCPU written the same value within a second gets the same
+    /// offset, so the vCPUs' TSCs agree (KVM's `kvm_synchronize_tsc`).
+    tsc_sync: Mutex<Option<(u64, u64, u64)>>,
     /// `KVM_CAP_SPLIT_IRQCHIP` is on: the local APICs are the kernel's.
     split: AtomicBool,
     /// `KVM_CREATE_IRQCHIP`: the PICs and the IOAPIC (and the local APICs)
@@ -372,12 +409,26 @@ pub struct VmFd {
     vcpu_fds: Mutex<Vec<Weak<VcpuFd>>>,
     /// `KVM_SET_GSI_ROUTING`: where each GSI goes.
     routes: Mutex<BTreeMap<u32, Vec<Route>>>,
-    /// `KVM_IRQFD`s: eventfd, GSI, and the hook on the eventfd.
-    irqfds: Mutex<Vec<(Arc<crate::fs::eventfd::EventFd>, u32, u64)>>,
+    /// `KVM_IRQFD`s: eventfd, GSI, the hook on the eventfd, and the
+    /// resample eventfd (`KVM_IRQFD_FLAG_RESAMPLE`).
+    irqfds: Mutex<Vec<Irqfd>>,
+    /// The Hyper-V partition MSRs.
+    hv: Mutex<hv::Partition>,
+    /// `KVM_HYPERV_EVENTFD`: the eventfd of each connection id that
+    /// HvSignalEvent signals in the kernel.
+    hv_events: Mutex<BTreeMap<u32, Arc<crate::fs::eventfd::EventFd>>>,
     me: Weak<VmFd>,
 }
 
 impl_kobject!(VmFd);
+
+/// One `KVM_IRQFD`.
+struct Irqfd {
+    efd: Arc<crate::fs::eventfd::EventFd>,
+    gsi: u32,
+    hook: u64,
+    resample: Option<Arc<crate::fs::eventfd::EventFd>>,
+}
 
 impl Drop for VmFd {
     fn drop(&mut self) {
@@ -421,6 +472,7 @@ impl VmFd {
             vcpus: Mutex::new(Vec::new()),
             ioevents: Mutex::new(Vec::new()),
             clock_offset: Mutex::new(0),
+            tsc_sync: Mutex::new(None),
             split: AtomicBool::new(false),
             chips: Mutex::new(None),
             full: AtomicBool::new(false),
@@ -430,6 +482,8 @@ impl VmFd {
             vcpu_fds: Mutex::new(Vec::new()),
             routes: Mutex::new(BTreeMap::new()),
             irqfds: Mutex::new(Vec::new()),
+            hv: Mutex::new(hv::Partition::new(kernel_hal::cpu::tsc_hz())),
+            hv_events: Mutex::new(BTreeMap::new()),
             me: me.clone(),
         }))
     }
@@ -461,6 +515,8 @@ impl VmFd {
         let kick = Arc::new(AtomicBool::new(false));
         hw.set_kick(kick.clone());
         let tag = hw.tag();
+        let hv_insn = hw.hypercall_insn();
+        let tsc_off = hw.tsc_offset();
         let run = VmObject::new_paged(VCPU_MMAP_SIZE / PAGE_SIZE);
         ids.push(id as u32);
         let v = Arc::new_cyclic(|me| VcpuFd {
@@ -474,6 +530,13 @@ impl VmFd {
                 ext: None,
                 user_window: false,
                 clock_version: 0,
+                emul_log: Vec::new(),
+                mmio_writes: Vec::new(),
+                nested_exit: false,
+                vmcb_buf: Vec::new(),
+                vmcb12: Vec::new(),
+                retry_rip: None,
+                npt02: None,
             })),
             run,
             run_sigmask: Mutex::new(None),
@@ -482,6 +545,11 @@ impl VmFd {
             kick,
             tag,
             timer: Mutex::new(None),
+            hv: Mutex::new(hv::VpHv::new(id as u32)),
+            hv_timer: Mutex::new(None),
+            tsc_off: AtomicU64::new(tsc_off),
+            hv_vp: AtomicU32::new(id as u32),
+            hv_insn,
             me: me.clone(),
         });
         let mut list = self.vcpu_fds.lock();
@@ -538,6 +606,7 @@ impl VmFd {
     fn set_gsi(&self, gsi: u32, source: u32, level: bool) -> usize {
         let routes: Vec<Route> = self.routes.lock().get(&gsi).cloned().unwrap_or_default();
         let mut msgs: Vec<(Option<usize>, Message)> = Vec::new();
+        let mut sints: Vec<(u32, u8)> = Vec::new();
         let mut pic_up = false;
         {
             let mut chips = self.chips.lock();
@@ -554,6 +623,11 @@ impl VmFd {
                             msgs.push((Some(p), m));
                         }
                     }
+                    (Route::HvSint(vp, sint), _) => {
+                        if level {
+                            sints.push((vp, sint));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -561,7 +635,73 @@ impl VmFd {
         if pic_up {
             self.kick_pic();
         }
-        self.send(msgs)
+        let mut n = 0;
+        for (vp, sint) in sints {
+            if let Some(v) = self.vcpu_by_vp(vp) {
+                n += v.hv_sint(sint) as usize;
+            }
+        }
+        n + self.send(msgs)
+    }
+
+    /// The vCPU whose Hyper-V VP index is `vp`.
+    fn vcpu_by_vp(&self, vp: u32) -> Option<Arc<VcpuFd>> {
+        self.vcpu_fds
+            .lock()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .find(|v| v.hv.lock().vp_index == vp)
+    }
+
+    /// SINT `sint` of VP `vp` was acknowledged: the irqfds on GSIs routed
+    /// to it resample (QEMU sends a waiting message then).
+    fn hv_acked(&self, vp: u32, sint: u8) {
+        let gsis: Vec<u32> = self
+            .routes
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.contains(&Route::HvSint(vp, sint)))
+            .map(|(g, _)| *g)
+            .collect();
+        if gsis.is_empty() {
+            return;
+        }
+        let fds: Vec<Arc<crate::fs::eventfd::EventFd>> = self
+            .irqfds
+            .lock()
+            .iter()
+            .filter(|i| gsis.contains(&i.gsi))
+            .filter_map(|i| i.resample.clone())
+            .collect();
+        for f in fds {
+            f.signal(1);
+        }
+    }
+
+    /// `KVM_HYPERV_EVENTFD`: connection `conn`'s HvSignalEvent signals
+    /// `efd` (or no longer, with `KVM_HYPERV_EVENTFD_DEASSIGN`).
+    pub fn hyperv_eventfd(
+        &self,
+        conn: u32,
+        flags: u32,
+        efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+    ) -> LxResult<usize> {
+        if conn as u64 & !hv::CONN_ID_MASK != 0 || flags & !1 != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let mut map = self.hv_events.lock();
+        if flags & 1 != 0 {
+            return match map.remove(&conn) {
+                Some(_) => Ok(0),
+                None => Err(LxError::ENOENT),
+            };
+        }
+        let efd = efd.ok_or(LxError::EBADF)?;
+        if map.contains_key(&conn) {
+            return Err(LxError::EEXIST);
+        }
+        map.insert(conn, efd);
+        Ok(0)
     }
 
     /// Deliver what the chips or MSIs sent; an IOAPIC interrupt no local
@@ -711,31 +851,46 @@ impl VmFd {
     }
 
     /// `KVM_IRQFD`, with the eventfd its `fd` names already looked up.
+    ///
+    /// With `KVM_IRQFD_FLAG_RESAMPLE`, `resample` is signalled when the
+    /// guest acknowledges the interrupt: a Hyper-V SINT's EOM or EOI; any
+    /// other route at once (it is an edge here).
     pub fn irqfd(
         &self,
         gsi: u32,
         flags: u32,
         efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+        resample: Option<Arc<crate::fs::eventfd::EventFd>>,
     ) -> LxResult<usize> {
         const DEASSIGN: u32 = 1;
-        if flags & !DEASSIGN != 0 || !self.lapic_in_kernel() || gsi as usize >= MAX_ROUTES {
+        const RESAMPLE: u32 = 2;
+        if flags & !(DEASSIGN | RESAMPLE) != 0
+            || !self.lapic_in_kernel()
+            || gsi as usize >= MAX_ROUTES
+        {
             return Err(LxError::EINVAL);
         }
         let efd = efd.ok_or(LxError::EBADF)?;
         let mut list = self.irqfds.lock();
         if flags & DEASSIGN != 0 {
-            list.retain(|(e, g, hook)| {
-                let gone = Arc::ptr_eq(e, &efd) && *g == gsi;
+            list.retain(|i| {
+                let gone = Arc::ptr_eq(&i.efd, &efd) && i.gsi == gsi;
                 if gone {
-                    e.remove_hook(*hook);
+                    i.efd.remove_hook(i.hook);
                 }
                 !gone
             });
             return Ok(0);
         }
-        if list.iter().any(|(e, _, _)| Arc::ptr_eq(e, &efd)) {
+        let resample = if flags & RESAMPLE != 0 {
+            Some(resample.ok_or(LxError::EBADF)?)
+        } else {
+            None
+        };
+        if list.iter().any(|i| Arc::ptr_eq(&i.efd, &efd)) {
             return Err(LxError::EBUSY);
         }
+        let weak_resample = resample.as_ref().map(Arc::downgrade);
         let vm = self.me.clone();
         let weak_efd = Arc::downgrade(&efd);
         let hook: crate::fs::eventfd::Hook = Arc::new(move || {
@@ -743,12 +898,27 @@ impl VmFd {
                 if e.take() != 0 {
                     vm.set_gsi(gsi, SRC_IRQFD, true);
                     vm.set_gsi(gsi, SRC_IRQFD, false);
+                    let sint = vm
+                        .routes
+                        .lock()
+                        .get(&gsi)
+                        .map_or(false, |r| r.iter().any(|r| matches!(r, Route::HvSint(..))));
+                    if !sint {
+                        if let Some(r) = weak_resample.as_ref().and_then(|w| w.upgrade()) {
+                            r.signal(1);
+                        }
+                    }
                 }
             }
         });
         // Pushed before the hook can run for a count already there.
         let id = efd.add_hook(hook);
-        list.push((efd, gsi, id));
+        list.push(Irqfd {
+            efd,
+            gsi,
+            hook: id,
+            resample,
+        });
         Ok(0)
     }
 
@@ -983,6 +1153,110 @@ struct VcpuState {
     user_window: bool,
     /// The version of the last kvmclock record written (even).
     clock_version: u32,
+    /// The MMIO accesses the instruction being emulated has done so far
+    /// (see [`Pending::Emul`]).
+    emul_log: Vec<crate::fs::x86_emul::MmioRec>,
+    /// MMIO writes still to go out (gpa, data, length), the last first.
+    mmio_writes: Vec<(u64, u64, u8)>,
+    /// An interrupt or NMI for L1 ends L2 before the next entry (the exit
+    /// is made, the #VMEXIT into L1's VMCB still to do).
+    nested_exit: bool,
+    /// A page for L1's VMCB on its way in or out (kept: one per VMRUN
+    /// and #VMEXIT otherwise).
+    vmcb_buf: Vec<u8>,
+    /// L1's VMCB for the L2 that runs, as VMRUN read it: the #VMEXIT
+    /// writes into it and back only what it changes (L1 must leave it
+    /// alone meanwhile, APM 15.5).
+    vmcb12: Vec<u8>,
+    /// The instruction the emulator did not know, left to the CPU once.
+    retry_rip: Option<u64>,
+    /// The shadow of L1's nested page table that L2 runs on.
+    npt02: Option<Npt02>,
+}
+
+/// The shadow of L1's nested page table (AMD-V NPT) that L2 runs on: L2's
+/// guest-physical pages straight to host frames, filled on L2's #NPFs by
+/// walking L1's table. It is kept from one VMRUN to the next while L1's
+/// table root, its paging bits, every entry it was built from, and our own
+/// table for L1 stay as they were; otherwise it starts again empty.
+struct Npt02 {
+    table: kernel_hal::stage2::GuestPageTable,
+    ncr3: u64,
+    nxe: bool,
+    smep: bool,
+    gbpages: bool,
+    maxphy: u32,
+    /// Our table for L1's generation the shadow follows.
+    gen: u64,
+    /// L1's entries read: guest-physical address -> (host virtual address,
+    /// value).
+    deps: BTreeMap<u64, (usize, u64)>,
+}
+
+impl Npt02 {
+    fn new(ncr3: u64, nxe: bool, smep: bool, gbpages: bool, maxphy: u32, gen: u64) -> Option<Self> {
+        let format = kernel_hal::virt::stage2_format()?;
+        Some(Self {
+            table: kernel_hal::stage2::GuestPageTable::new(format)?,
+            ncr3,
+            nxe,
+            smep,
+            gbpages,
+            maxphy,
+            gen,
+            deps: BTreeMap::new(),
+        })
+    }
+
+    /// Still a shadow of L1's table as it is now.
+    fn valid(&self, ncr3: u64, nxe: bool, smep: bool, gen: u64) -> bool {
+        self.ncr3 == ncr3
+            && self.nxe == nxe
+            && self.smep == smep
+            && self.gen == gen
+            // SAFETY: each address is in the kernel's map of all physical
+            // memory: of a frame of L1's that our table still maps (its
+            // generation is unchanged), at worst one just freed.
+            && self
+                .deps
+                .values()
+                .all(|&(hva, v)| unsafe { (hva as *const u64).read_volatile() } == v)
+    }
+
+    /// L1's guest-physical address for L2's `gpa`, by L1's table.
+    fn l1_addr(&self, guest: &Guest, gpa: u64) -> Option<u64> {
+        use kernel_hal::hwvirt::{npt_walk, NptAccess};
+        let acc = NptAccess {
+            write: false,
+            fetch: false,
+            nxe: self.nxe,
+            smep: self.smep,
+            gbpages: self.gbpages,
+            maxphyaddr: self.maxphy,
+        };
+        let mem = guest.vmar();
+        let w = npt_walk(self.ncr3, gpa, acc, |a| {
+            let mut b = [0u8; 8];
+            mem.read_memory(a as usize, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        })
+        .ok()?;
+        Some(w.page | (gpa & 0xfff))
+    }
+
+    /// Start again empty.
+    fn clear(&mut self, gen: u64) -> bool {
+        let Some(format) = kernel_hal::virt::stage2_format() else {
+            return false;
+        };
+        let Some(t) = kernel_hal::stage2::GuestPageTable::new(format) else {
+            return false;
+        };
+        self.table = t;
+        self.deps.clear();
+        self.gen = gen;
+        true
+    }
 }
 
 /// Let go of a reference a timer callback took, in interrupt context.
@@ -993,6 +1267,15 @@ struct VcpuState {
 /// memory and its page tables -- with interrupts off, inside the timer
 /// interrupt. The last reference is handed to a task instead, which drops
 /// it in task context like any other close.
+/// The low `len` bytes of an MMIO datum.
+fn lenmask(len: u8) -> u64 {
+    if len >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (8 * len as u32)) - 1
+    }
+}
+
 fn release_outside_irq<T: Send + Sync + 'static>(a: Arc<T>) {
     if let Some(last) = Arc::into_inner(a) {
         kernel_hal::thread::spawn(async move { drop(last) });
@@ -1022,6 +1305,18 @@ pub struct VcpuFd {
     tag: u64,
     /// The host timer of the APIC timer.
     timer: Mutex<Option<kernel_hal::deadline::TimerId>>,
+    /// Hyper-V: VP index, SynIC and synthetic timers.
+    hv: Mutex<hv::VpHv>,
+    /// The host timer of the synthetic timers, and the reference time it
+    /// is set for.
+    hv_timer: Mutex<Option<(kernel_hal::deadline::TimerId, u64)>>,
+    /// The guest's TSC offset as of the last entry (for the reference
+    /// counter outside the vCPU's own thread).
+    tsc_off: AtomicU64,
+    /// `hv.vp_index`, readable while `hv` is locked.
+    hv_vp: AtomicU32,
+    /// The vendor's hypercall instruction.
+    hv_insn: [u8; 3],
     me: Weak<VcpuFd>,
 }
 
@@ -1032,6 +1327,58 @@ impl Drop for VcpuFd {
         if let Some(id) = self.timer.get_mut().take() {
             kernel_hal::timer::timer_cancel(id);
         }
+        if let Some((id, _)) = self.hv_timer.get_mut().take() {
+            kernel_hal::timer::timer_cancel(id);
+        }
+    }
+}
+
+/// The Hyper-V code's view of one vCPU ([`hv::Env`]).
+struct HvEnv<'a> {
+    vcpu: &'a VcpuFd,
+    scale: u64,
+    insn: [u8; 3],
+    /// Kick the vCPU when its APIC takes an interrupt (not from its own
+    /// thread before an entry).
+    kick: bool,
+}
+
+impl hv::Env for HvEnv<'_> {
+    fn now(&self) -> u64 {
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() }
+            .wrapping_add(self.vcpu.tsc_off.load(Ordering::Relaxed));
+        ((tsc as u128 * self.scale as u128) >> 64) as u64
+    }
+
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
+        self.vcpu
+            .vm
+            .guest
+            .vmar()
+            .read_memory(gpa as usize, buf)
+            .is_ok()
+    }
+
+    fn write(&mut self, gpa: u64, buf: &[u8]) -> bool {
+        use crate::fs::x86_emul::Bus;
+        insn::GuestBus(&self.vcpu.vm.guest).ram_write(gpa, buf)
+    }
+
+    fn irq(&mut self, vector: u8) -> bool {
+        let ok = self.vcpu.apic.lock().set_irq(vector, false);
+        if ok && self.kick {
+            self.vcpu.kick_me();
+        }
+        ok
+    }
+
+    fn acked(&mut self, sint: u8) {
+        let vp = self.vcpu.hv_vp.load(Ordering::Relaxed);
+        self.vcpu.vm.hv_acked(vp, sint);
+    }
+
+    fn hypercall_insn(&self) -> [u8; 3] {
+        self.insn
     }
 }
 
@@ -1057,6 +1404,9 @@ mod run {
     pub const EXIT_INTR: u32 = 10;
     pub const EXIT_INTERNAL_ERROR: u32 = 17;
     pub const EXIT_IOAPIC_EOI: u32 = 26;
+    pub const EXIT_HYPERV: u32 = 27;
+    pub const HYPERV_SYNIC: u32 = 1;
+    pub const HYPERV_HCALL: u32 = 2;
 
     /// `KVM_INTERNAL_ERROR_EMULATION`.
     pub const INTERNAL_EMULATION: u32 = 1;
@@ -1248,8 +1598,21 @@ impl VcpuFd {
 
     async fn run_loop(&self, st: &mut VcpuState) -> LxResult<usize> {
         let guest = self.vm.guest.clone();
-        if let Some((gpa, data, len)) = self.finish_pending(st, &guest)? {
-            // The write half of a read-modify-write, before going back in.
+        if let Pending::Emul { skip, read } = st.pending {
+            st.pending = Pending::None;
+            if let Some(mut rec) = read {
+                let mut b = [0u8; 8];
+                self.run.read(run::U + 8, &mut b)?;
+                rec.data = u64::from_le_bytes(b) & lenmask(rec.len);
+                st.emul_log.push(rec);
+            }
+            if let Step::Exit = self.emulate_insn(st, &guest, skip)? {
+                self.fill_common(st)?;
+                return Ok(0);
+            }
+        }
+        self.finish_pending(st, &guest)?;
+        if let Some((gpa, data, len)) = st.mmio_writes.pop() {
             self.put_mmio(gpa, data, len, true)?;
             self.fill_common(st)?;
             return Ok(0);
@@ -1257,15 +1620,24 @@ impl VcpuFd {
         st.user_window = self.get8(run::REQUEST_INTERRUPT_WINDOW)? != 0;
         st.hw.set_window_request(st.user_window);
         let split = self.vm.lapic_in_kernel();
+        // Looked at once, on entry, as KVM does: a signal ends the loop
+        // below.
+        if self.get8(run::IMMEDIATE_EXIT)? != 0 {
+            self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
+            return Err(LxError::EINTR);
+        }
+        // Signals are looked at after every host interrupt (a signal's kick
+        // is one) and every 16th entry otherwise: the look is a few hundred
+        // instructions, and nested guests exit a lot.
+        let mut since_check = 0u32;
         loop {
-            if self.get8(run::IMMEDIATE_EXIT)? != 0 {
-                self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
-                return Err(LxError::EINTR);
+            if since_check == 0 {
+                if let Err(e) = crate::process::check_signals() {
+                    self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
+                    return Err(e);
+                }
             }
-            if let Err(e) = crate::process::check_signals() {
-                self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
-                return Err(e);
-            }
+            since_check = (since_check + 1) % 16;
             if split {
                 self.kick.store(false, Ordering::SeqCst);
                 if let Prep::Wait = self.prepare(st) {
@@ -1280,6 +1652,7 @@ impl VcpuFd {
                             return Err(e);
                         }
                     }
+                    since_check = 0;
                     continue;
                 }
             }
@@ -1292,6 +1665,21 @@ impl VcpuFd {
                 // priority check (kvm-unit-tests apic_disable).
                 let tpr = self.apic.lock().read(lapic::reg::TPR, 0);
                 st.hw.set_cr8((tpr >> 4) as u64);
+            }
+            // Our table for L1 changed under the shadow L2 runs on: its
+            // frames may be gone.
+            if let Some(n) = st.npt02.as_mut() {
+                let gen = guest.tlb().generation();
+                if n.gen != gen && st.hw.in_l2() {
+                    use kernel_hal::vm::GenericPageTable;
+                    if n.clear(gen) {
+                        st.hw.nested_set_ncr3(n.table.table_phys());
+                    }
+                }
+            }
+            if core::mem::take(&mut st.nested_exit) {
+                self.nested_vmexit(st, &guest);
+                continue;
             }
             let exit = st.hw.run(guest.root(), guest.tlb());
             if split {
@@ -1307,20 +1695,17 @@ impl VcpuFd {
                     return Ok(0);
                 }
                 Step::Again => {}
-                Step::Yield => kernel_hal::thread::yield_now().await,
+                Step::Yield => {
+                    since_check = 0;
+                    kernel_hal::thread::yield_now().await
+                }
             }
         }
     }
 
-    /// What the previous exit left: the data of an `in`, an MMIO read or
-    /// an INS, now that user space has put it in `kvm_run`. A
-    /// read-modify-write of MMIO returns the write user space must do next
-    /// (address, data, length).
-    fn finish_pending(
-        &self,
-        st: &mut VcpuState,
-        guest: &Guest,
-    ) -> LxResult<Option<(u64, u64, u8)>> {
+    /// What the previous exit left: the data of an `in` or an INS, now
+    /// that user space has put it in `kvm_run`.
+    fn finish_pending(&self, st: &mut VcpuState, guest: &Guest) -> LxResult {
         match core::mem::replace(&mut st.pending, Pending::None) {
             Pending::None => {}
             Pending::IoIn(size) => {
@@ -1328,30 +1713,25 @@ impl VcpuFd {
                 self.run.read(PIO_OFFSET, &mut b[..size as usize])?;
                 st.hw.complete_in(u32::from_le_bytes(b));
             }
-            p @ (Pending::MmioRead { .. } | Pending::MmioAlu { .. }) => {
+            Pending::Emul { .. } => {}
+            Pending::HvHcall { long } => {
                 let mut b = [0u8; 8];
-                self.run.read(run::U + 8, &mut b)?;
-                emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b));
-            }
-            p @ Pending::MmioRmw { gpa, size, .. } => {
-                let mut b = [0u8; 8];
-                self.run.read(run::U + 8, &mut b)?;
-                if let Some(w) = emulate::finish_mmio_read(&mut st.hw, p, u64::from_le_bytes(b)) {
-                    if !self.vm.ioevent(false, gpa, size as u32, w) {
-                        return Ok(Some((gpa, w, size)));
-                    }
-                }
+                self.run.read(run::U + 16, &mut b)?;
+                Self::hv_result(st, long, u64::from_le_bytes(b));
             }
             Pending::StringIn { lin, bytes } => {
                 let mut data = alloc::vec![0u8; bytes];
                 self.run.read(PIO_OFFSET, &mut data)?;
                 let s = st.hw.get_sregs();
-                if !emulate::write_linear(guest, &s, lin, &data) {
-                    warn!("[kvm] vcpu {}: INS to unmapped {:#x}", self.id, lin);
+                // What lands on MMIO (an INS into a device's memory) goes
+                // out as MMIO writes, one exit each, before the guest runs.
+                match emulate::write_linear_split(guest, &s, lin, &data) {
+                    Some(w) => st.mmio_writes = w,
+                    None => warn!("[kvm] vcpu {}: INS to unmapped {:#x}", self.id, lin),
                 }
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// `struct kvm_run.io`: direction, size, port, count, data_offset.
@@ -1380,6 +1760,7 @@ impl VcpuFd {
     /// Split irqchip, before an entry: act on INIT and SIPI, leave HLT when
     /// there is something to take, and put the next interrupt in.
     fn prepare(&self, st: &mut VcpuState) -> Prep {
+        self.hv_prepare(st);
         let mut a = self.apic.lock();
         if let Some(b) = st.hw.get_msr(MSR_APIC_BASE) {
             if a.base != b {
@@ -1394,6 +1775,8 @@ impl VcpuFd {
             a.reset(id);
             a.mp_state = lapic::mp::INIT_RECEIVED;
             st.ext = None;
+            st.pending = Pending::None;
+            st.hw.init_events();
             init_reset(&mut st.hw);
             self.arm_timer(&a);
         }
@@ -1422,7 +1805,7 @@ impl VcpuFd {
         match a.mp_state {
             lapic::mp::UNINITIALIZED | lapic::mp::INIT_RECEIVED => return Prep::Wait,
             lapic::mp::HALTED => {
-                let iflag = st.hw.get_regs().rflags & (1 << 9) != 0;
+                let iflag = st.hw.intr_if();
                 if !(a.nmi > 0 || (iflag && (ext || a.deliverable().is_some()))) {
                     return Prep::Wait;
                 }
@@ -1433,6 +1816,22 @@ impl VcpuFd {
         // While one is being handled only one more can wait.
         if st.hw.nmi_masked() {
             a.nmi = a.nmi.min(1);
+        }
+        // L2 runs: what L1 intercepts ends L2 (a #VMEXIT for L1 to see)
+        // instead of going in.
+        if st.hw.in_l2() {
+            let intr = ext || a.deliverable().is_some();
+            if st.hw.nested_event_exit(intr, a.nmi > 0) {
+                st.nested_exit = true;
+                return Prep::Run;
+            }
+            if st.hw.nested_holds_intr() {
+                if a.nmi > 0 && st.hw.inject_nmi() {
+                    a.nmi -= 1;
+                }
+                st.hw.set_window_request(false);
+                return Prep::Run;
+            }
         }
         if a.nmi > 0 && st.hw.inject_nmi() {
             a.nmi -= 1;
@@ -1472,68 +1871,311 @@ impl VcpuFd {
         Prep::Run
     }
 
-    /// The guest touched its local APIC's page.
-    fn apic_mmio(&self, st: &mut VcpuState, guest: &Guest, gpa: u64) -> LxResult<Step> {
-        let off = (gpa & 0xfff) as usize;
-        let data = match emulate::mmio(guest, &mut st.hw, gpa) {
-            None => {
-                let rip = st.hw.get_regs().rip;
-                warn!(
-                    "[kvm] vcpu {}: cannot emulate the APIC access at {:#x} (rip {:#x})",
-                    self.id, gpa, rip
-                );
-                return self.emulation_failure(gpa, MMUFlags::READ);
-            }
-            Some(emulate::Mmio::Read { pending, .. }) => {
-                let v = {
-                    let a = self.apic.lock();
-                    if a.mmio_hole() {
-                        u64::MAX
-                    } else {
-                        a.read(off & !3, now_ns()) as u64
-                    }
-                };
-                // A read-modify-write goes on to write.
-                match emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8)) {
-                    Some(w) => w,
-                    None => return Ok(Step::Again),
-                }
-            }
-            Some(emulate::Mmio::Write { data, .. }) => data,
+    /// The page of a VMRUN, VMLOAD or VMSAVE (at RAX): `None` after the
+    /// #GP for CPL > 0 or a misaligned address.
+    fn svm_page(&self, st: &mut VcpuState) -> Option<u64> {
+        let (cpl, long) = st.hw.svm_cpl_long()?;
+        let rax = st.hw.get_regs().rax;
+        let rax = if long { rax } else { rax & 0xffff_ffff };
+        if cpl != 0 || rax & 0xfff != 0 {
+            st.hw.queue_exception(13, Some(0));
+            return None;
+        }
+        Some(rax)
+    }
+
+    /// VMRUN: enter L2 as the VMCB at RAX says (the nested part of AMD-V,
+    /// done here: L2 runs on its own VMCB with L1's intercepts and ours).
+    fn vmrun(&self, st: &mut VcpuState, guest: &Guest) {
+        let Some(gpa) = self.svm_page(st) else {
+            return;
         };
-        Ok({
-            let effect = {
-                let mut a = self.apic.lock();
-                if a.mmio_hole() {
-                    return Ok(Step::Again);
-                }
-                let e = a.write(off, data as u32, now_ns());
-                if e == Effect::Timer {
-                    self.arm_timer(&a);
-                }
-                e
-            };
-            match effect {
-                Effect::Ipi(m) => {
-                    self.vm.deliver(m, Some(self.id));
-                    Step::Again
-                }
-                Effect::Eoi {
-                    vector,
-                    level: true,
-                } if self.vm.full() => {
-                    self.vm.ioapic_eoi(vector);
-                    Step::Again
-                }
-                Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
-                    // The IOAPIC in user space re-checks its level pins.
-                    self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
-                    self.run.write(run::U, &[vector])?;
-                    Step::Exit
-                }
-                _ => Step::Again,
+        let mem = guest.vmar();
+        let mut v12 = core::mem::take(&mut st.vmcb_buf);
+        v12.resize(4096, 0);
+        if mem.read_memory(gpa as usize, &mut v12).is_err() {
+            st.hw.queue_exception(13, Some(0));
+            return;
+        }
+        // L2 starts in PAE paging (no nested paging here): its PDPTEs are
+        // loaded, and checked, at VMRUN.
+        let rd = |o: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&v12[o..o + 8]);
+            u64::from_le_bytes(b)
+        };
+        let (cr0, cr3, cr4, efer) = (rd(0x558), rd(0x550), rd(0x548), rd(0x4d0));
+        // Nested paging, when the guest's CPUID offers it (else NP_ENABLE
+        // is ignored, as KVM does): L2 runs on a shadow of L1's table.
+        let (has_npt, gbpages, maxphy) = st.hw.guest_npt_caps();
+        let mut npt_ok = true;
+        let npt_root = if has_npt && rd(0x90) & 1 != 0 {
+            use kernel_hal::vm::GenericPageTable;
+            let ncr3 = rd(0xb0);
+            let (l1_efer, l1_cr4) = st.hw.svm_efer_cr4();
+            let (nxe, smep) = (l1_efer & (1 << 11) != 0, l1_cr4 & (1 << 20) != 0);
+            let gen = guest.tlb().generation();
+            if ncr3 >> maxphy != 0 {
+                npt_ok = false;
+            } else if !st
+                .npt02
+                .as_ref()
+                .is_some_and(|n| n.valid(ncr3, nxe, smep, gen))
+            {
+                st.npt02 = Npt02::new(ncr3, nxe, smep, gbpages, maxphy, gen);
             }
-        })
+            match &st.npt02 {
+                Some(n) => Some(n.table.table_phys()),
+                None => {
+                    npt_ok = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let pdptes = (npt_root.is_none()
+            && cr0 & (1 << 31) != 0
+            && cr4 & (1 << 5) != 0
+            && efer & (1 << 10) == 0)
+            .then(|| {
+                let mut b = [0u8; 32];
+                let _ = mem.read_memory((cr3 & 0xffff_ffe0) as usize, &mut b);
+                let mut p = [0u64; 4];
+                for (i, e) in p.iter_mut().enumerate() {
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&b[i * 8..i * 8 + 8]);
+                    *e = u64::from_le_bytes(w);
+                }
+                p
+            });
+        if npt_ok && st.hw.nested_vmrun(&v12, gpa, pdptes, npt_root) {
+            st.vmcb_buf = core::mem::replace(&mut st.vmcb12, v12);
+            return;
+        }
+        // VMEXIT_INVALID: L1 goes on after its VMRUN.
+        v12[0x70..0x78].copy_from_slice(&u64::MAX.to_le_bytes());
+        v12[0x78..0x90].fill(0);
+        let _ = mem.write_memory(gpa as usize + 0x70, &v12[0x70..0x90]);
+        st.hw.skip_insn(3);
+        st.vmcb_buf = v12;
+    }
+
+    /// L2 faulted on the shadow of L1's nested page table: walk L1's
+    /// table, then map the page into the shadow, or give L1 the #NPF.
+    fn nested_npf(
+        &self,
+        st: &mut VcpuState,
+        guest: &Guest,
+        gpa: u64,
+        info1: u64,
+    ) -> LxResult<Step> {
+        use kernel_hal::hwvirt::{npt_walk, NptAccess};
+        use kernel_hal::vm::{GenericPageTable, Page, PageSize};
+        let Some(n) = st.npt02.as_mut() else {
+            return Ok(Step::Again);
+        };
+        let mem = guest.vmar();
+        let write = info1 & 2 != 0;
+        let acc = NptAccess {
+            write,
+            fetch: info1 & 0x10 != 0,
+            nxe: n.nxe,
+            smep: n.smep,
+            gbpages: n.gbpages,
+            maxphyaddr: n.maxphy,
+        };
+        let read = |a: u64| {
+            let mut b = [0u8; 8];
+            mem.read_memory(a as usize, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let w = match npt_walk(n.ncr3, gpa, acc, read) {
+            Ok(w) => w,
+            Err(code) => {
+                st.hw.nested_npf_exit(code | (info1 & (3 << 32)), gpa);
+                self.nested_vmexit(st, guest);
+                return Ok(Step::Again);
+            }
+        };
+        // Accessed (and dirty) bits into L1's entries, and each entry
+        // remembered as the shadow's ground.
+        for &(a, v) in &w.entries[..w.levels] {
+            if read(a) != Some(v) {
+                let _ = mem.write_memory(a as usize, &v.to_le_bytes());
+            }
+            if let Ok((pa, _, _)) = mem.query_vaddr(a as usize & !0xfff) {
+                let hva = kernel_hal::mem::phys_to_virt(pa) + (a as usize & 0xfff);
+                n.deps.insert(a, (hva, v));
+            }
+        }
+        // L1's page in our table for L1 (committed now if need be).
+        let need = if write {
+            MMUFlags::READ | MMUFlags::WRITE
+        } else {
+            MMUFlags::READ
+        };
+        let page = w.page as usize;
+        let l0 = match mem.query_vaddr(page) {
+            Ok((pa, f, _)) if f.contains(need) => Some((pa, f)),
+            _ => match guest.handle_fault(page, need) {
+                Ok(()) => mem.query_vaddr(page).ok().map(|(pa, f, _)| (pa, f)),
+                Err(_) => None,
+            },
+        };
+        let Some((pa, f0)) = l0 else {
+            // MMIO of L1's (its APIC, say) through L1's table, or a write
+            // to a read-only slot: emulate L2's instruction.
+            st.emul_log.clear();
+            return self.emulate_insn(st, guest, 0);
+        };
+        // A frame of L1's moved meanwhile (our fault above): the shadow
+        // starts again.
+        let gen = guest.tlb().generation();
+        if n.gen != gen {
+            if !n.clear(gen) {
+                return Ok(Step::Again);
+            }
+            st.hw.nested_set_ncr3(n.table.table_phys());
+        }
+        let mut flags = MMUFlags::READ | MMUFlags::USER;
+        // Writable once dirty: the first write faults, and sets it.
+        if w.write && w.dirty && f0.contains(MMUFlags::WRITE) {
+            flags |= MMUFlags::WRITE;
+        }
+        if w.exec && f0.contains(MMUFlags::EXECUTE) {
+            flags |= MMUFlags::EXECUTE;
+        }
+        let l2 = gpa as usize & !0xfff;
+        let done = if n.table.query(l2).is_ok() {
+            n.table.update(l2, Some(pa), Some(flags)).is_ok()
+        } else {
+            n.table
+                .map(Page::new_aligned(l2, PageSize::Size4K), pa, flags)
+                .is_ok()
+        };
+        if !done {
+            warn!("[kvm] no memory for L2's shadow page table");
+        }
+        Ok(Step::Again)
+    }
+
+    /// A #GP with `kvm.enable_vmware_backdoor`: IN / OUT of the backdoor
+    /// ports go through whatever the guest's IOPL and I/O map say, and
+    /// RDPMC of VMware's pseudo counters is answered (KVM's
+    /// `is_vmware_backdoor_opcode`, `kvm_pmu_rdpmc_vmware`). Anything else
+    /// is the guest's #GP.
+    fn vmware_backdoor(&self, st: &mut VcpuState, guest: &Guest, error: u32) -> LxResult<Step> {
+        const PORT: u16 = 0x5658;
+        const PORT_HB: u16 = 0x5659;
+        let gp = |st: &mut VcpuState| {
+            st.hw.queue_exception(13, Some(error));
+            Ok(Step::Again)
+        };
+        if st.hw.in_l2() {
+            return gp(st);
+        }
+        let mut r = st.hw.get_regs();
+        let s = st.hw.get_sregs();
+        let lin = if emulate::long_code(&s) {
+            r.rip
+        } else {
+            s.cs.base.wrapping_add(r.rip) & 0xffff_ffff
+        };
+        let mut b = [0u8; 4];
+        let n = emulate::read_linear(guest, &s, lin, &mut b);
+        let (opsize16, at) = if n > 0 && b[0] == 0x66 {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
+        // 16-bit code: 0x66 means 32-bit operands.
+        let big = if s.cs.db != 0 || emulate::long_code(&s) {
+            !opsize16
+        } else {
+            opsize16
+        };
+        let wide = if big { 4 } else { 2 };
+        let (port, size, out, len) = match b.get(at..n.max(at)).unwrap_or(&[]) {
+            [0xe4, imm, ..] => (*imm as u16, 1, false, 2),
+            [0xe5, imm, ..] => (*imm as u16, wide, false, 2),
+            [0xe6, imm, ..] => (*imm as u16, 1, true, 2),
+            [0xe7, imm, ..] => (*imm as u16, wide, true, 2),
+            [0xec, ..] => (r.rdx as u16, 1, false, 1),
+            [0xed, ..] => (r.rdx as u16, wide, false, 1),
+            [0xee, ..] => (r.rdx as u16, 1, true, 1),
+            [0xef, ..] => (r.rdx as u16, wide, true, 1),
+            [0x0f, 0x33, ..] if at == 0 => {
+                let v = match r.rcx as u32 {
+                    0x10000 => unsafe { core::arch::x86_64::_rdtsc() },
+                    0x10001 => now_ns(),
+                    0x10002 => now_ns(),
+                    _ => return gp(st),
+                };
+                r.rax = v & 0xffff_ffff;
+                r.rdx = v >> 32;
+                st.hw.set_regs(&r);
+                st.hw.skip_insn(2);
+                return Ok(Step::Again);
+            }
+            _ => return gp(st),
+        };
+        if port != PORT && port != PORT_HB {
+            return gp(st);
+        }
+        st.hw.skip_insn(len + at as u64);
+        let value = (r.rax & 0xffff_ffff) as u32;
+        self.step(
+            st,
+            guest,
+            Exit::Io {
+                port,
+                size,
+                out,
+                value,
+            },
+        )
+    }
+
+    /// VMLOAD / VMSAVE of the VMCB at RAX.
+    fn vmloadsave(&self, st: &mut VcpuState, guest: &Guest, save: bool) {
+        let Some(gpa) = self.svm_page(st) else {
+            return;
+        };
+        let mem = guest.vmar();
+        let mut page = core::mem::take(&mut st.vmcb_buf);
+        page.resize(4096, 0);
+        if mem.read_memory(gpa as usize, &mut page).is_err() {
+            st.hw.queue_exception(13, Some(0));
+            return;
+        }
+        if save {
+            st.hw.vmsave(&mut page);
+            let _ = mem.write_memory(gpa as usize, &page);
+        } else {
+            st.hw.vmload(&page);
+        }
+        st.hw.skip_insn(3);
+        st.vmcb_buf = page;
+    }
+
+    /// #VMEXIT from L2: its state and the exit go into L1's VMCB, and L1
+    /// runs on from its VMRUN.
+    fn nested_vmexit(&self, st: &mut VcpuState, guest: &Guest) {
+        let Some(gpa) = st.hw.nested_gpa() else {
+            return;
+        };
+        let mem = guest.vmar();
+        let mut v12 = core::mem::take(&mut st.vmcb12);
+        if v12.len() != 4096 {
+            v12.resize(4096, 0);
+            let _ = mem.read_memory(gpa as usize, &mut v12);
+        }
+        st.hw.nested_vmexit(&mut v12);
+        // From the control fields the exit fills (V_TPR on) to the end of
+        // the save area's registers, in one write.
+        let _ = mem.write_memory(gpa as usize + 0x60, &v12[0x60..0x648]);
+        st.vmcb12 = v12;
     }
 
     /// The guest moved a register into CR4 (AMD-V intercepts it): decode
@@ -1566,6 +2208,195 @@ impl VcpuFd {
         }
     }
 
+    /// The Hyper-V code's access to this vCPU.
+    fn hv_env(&self, scale: u64, kick: bool) -> HvEnv<'_> {
+        HvEnv {
+            vcpu: self,
+            scale,
+            insn: self.hv_insn,
+            kick,
+        }
+    }
+
+    /// A GSI routed to SINT `sint` of this vCPU went up.
+    fn hv_sint(&self, sint: u8) -> bool {
+        let scale = self.vm.hv.lock().scale;
+        let mut env = self.hv_env(scale, true);
+        self.hv.lock().set_irq(sint, &mut env)
+    }
+
+    /// The local APIC ended `vector`: the SINTs on it are acknowledged.
+    fn hv_eoi(&self, vector: u8) {
+        let scale = self.vm.hv.lock().scale;
+        let mut env = self.hv_env(scale, false);
+        let mut h = self.hv.lock();
+        if h.active {
+            h.eoi(vector, &mut env);
+        }
+    }
+
+    /// Before an entry: hypercalls on or off, the APIC's auto-EOI vectors,
+    /// and the synthetic timers that are due.
+    fn hv_prepare(&self, st: &mut VcpuState) {
+        self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+        let part = *self.vm.hv.lock();
+        st.hw.set_hv_hypercalls(part.hypercalls());
+        let mut h = self.hv.lock();
+        if !h.active {
+            return;
+        }
+        self.apic.lock().auto_eoi = h.vectors().1;
+        if !h.timers_on() && self.hv_timer.lock().is_none() {
+            return;
+        }
+        let mut env = self.hv_env(part.scale, false);
+        let next = h.process(&mut env);
+        drop(h);
+        let now = hv::Env::now(&env);
+        self.hv_arm(next, now);
+    }
+
+    /// Set the host timer for the synthetic timer due at reference time
+    /// `next` (`now` is the reference time now).
+    fn hv_arm(&self, next: Option<u64>, now: u64) {
+        let mut t = self.hv_timer.lock();
+        if t.map(|(_, d)| d) == next {
+            return;
+        }
+        if let Some((id, _)) = t.take() {
+            kernel_hal::timer::timer_cancel(id);
+        }
+        let Some(d) = next else {
+            return;
+        };
+        let at = now_ns() + d.saturating_sub(now).saturating_mul(100);
+        let me = self.me.clone();
+        let id = kernel_hal::timer::timer_set_cancellable(
+            core::time::Duration::from_nanos(at),
+            alloc::boxed::Box::new(move |_| {
+                if let Some(v) = me.upgrade() {
+                    v.kick_me();
+                    release_outside_irq(v);
+                }
+            }),
+        );
+        *t = id.map(|id| (id, d));
+    }
+
+    /// The guest's RDMSR / WRMSR of a Hyper-V MSR.
+    fn hv_msr(&self, st: &mut VcpuState, msr: u32, write: Option<u64>) -> LxResult<Step> {
+        self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+        let mut part = self.vm.hv.lock();
+        let mut env = self.hv_env(part.scale, false);
+        let mut h = self.hv.lock();
+        let Some(v) = write else {
+            match h.get_msr(&part, msr, false, &env) {
+                Some(v) => st.hw.finish_msr_read(v),
+                None => st.hw.fail_msr(),
+            }
+            return Ok(Step::Again);
+        };
+        match h.set_msr(&mut part, msr, v, false, &mut env) {
+            None => st.hw.fail_msr(),
+            Some(w) => {
+                st.hw.finish_msr_write();
+                if let hv::Wrote::SynicExit(m) = w {
+                    self.put32(run::EXIT_REASON, run::EXIT_HYPERV)?;
+                    self.put32(run::U, run::HYPERV_SYNIC)?;
+                    self.put32(run::U + 4, 0)?;
+                    self.put32(run::U + 8, m)?;
+                    self.put32(run::U + 12, 0)?;
+                    self.put64(run::U + 16, h.control)?;
+                    self.put64(run::U + 24, h.evt_page)?;
+                    self.put64(run::U + 32, h.msg_page)?;
+                    return Ok(Step::Exit);
+                }
+            }
+        }
+        Ok(Step::Again)
+    }
+
+    /// A Hyper-V hypercall (RIP already past it): done here, or a
+    /// `KVM_EXIT_HYPERV_HCALL` for user space.
+    fn hv_hypercall(&self, st: &mut VcpuState, guest: &Guest) -> LxResult<Step> {
+        let s = st.hw.get_sregs();
+        let mut r = st.hw.get_regs();
+        // Only from ring 0 in protected mode; else a #UD at the instruction.
+        if s.cr0 & 1 == 0 || s.ss.dpl != 0 {
+            r.rip = r.rip.wrapping_sub(3);
+            st.hw.set_regs(&r);
+            st.hw.queue_exception(6, None);
+            return Ok(Step::Again);
+        }
+        let long = emulate::long_code(&s);
+        let lo = |x: u64| x & 0xffff_ffff;
+        let mut h = if long {
+            hv::Hcall {
+                param: r.rcx,
+                ingpa: r.rdx,
+                outgpa: r.r8,
+            }
+        } else {
+            hv::Hcall {
+                param: lo(r.rdx) << 32 | lo(r.rax),
+                ingpa: lo(r.rbx) << 32 | lo(r.rcx),
+                outgpa: lo(r.rdi) << 32 | lo(r.rsi),
+            }
+        };
+        let synic = self.hv.lock().active;
+        let mut read = |gpa: u64| {
+            let mut b = [0u8; 8];
+            guest
+                .vmar()
+                .read_memory(gpa as usize, &mut b)
+                .ok()
+                .map(|_| u64::from_le_bytes(b))
+        };
+        let res = match hv::hypercall(&mut h, synic, &mut read) {
+            hv::HcallDo::Result(v) => v,
+            hv::HcallDo::SignalEvent(conn) => {
+                let e = self.vm.hv_events.lock().get(&conn).cloned();
+                match (e, hv::post(synic)) {
+                    (Some(e), _) => {
+                        e.signal(1);
+                        hv::status::SUCCESS
+                    }
+                    (None, hv::HcallDo::Result(v)) => v,
+                    (None, _) => return self.hv_user_call(st, &h, long),
+                }
+            }
+            hv::HcallDo::User => return self.hv_user_call(st, &h, long),
+        };
+        Self::hv_result(st, long, res);
+        Ok(Step::Again)
+    }
+
+    /// A hypercall's result in RAX (EDX:EAX outside long mode).
+    fn hv_result(st: &mut VcpuState, long: bool, v: u64) {
+        let mut r = st.hw.get_regs();
+        if long {
+            r.rax = v;
+        } else {
+            r.rdx = v >> 32;
+            r.rax = v & 0xffff_ffff;
+        }
+        st.hw.set_regs(&r);
+    }
+
+    /// `KVM_EXIT_HYPERV_HCALL`: user space does it; its result comes back
+    /// at the next `KVM_RUN` ([`Pending::HvHcall`]).
+    fn hv_user_call(&self, st: &mut VcpuState, h: &hv::Hcall, long: bool) -> LxResult<Step> {
+        self.put32(run::EXIT_REASON, run::EXIT_HYPERV)?;
+        self.put32(run::U, run::HYPERV_HCALL)?;
+        self.put32(run::U + 4, 0)?;
+        self.put64(run::U + 8, h.param)?;
+        self.put64(run::U + 16, 0)?;
+        self.put64(run::U + 24, h.ingpa)?;
+        self.put64(run::U + 32, h.outgpa)?;
+        st.pending = Pending::HvHcall { long };
+        Ok(Step::Exit)
+    }
+
     /// The guest's RDMSR / WRMSR of an x2APIC register.
     fn x2apic_msr(&self, st: &mut VcpuState, msr: u32, write: Option<u64>) -> LxResult<Step> {
         let now = now_ns();
@@ -1589,6 +2420,9 @@ impl VcpuFd {
             return Ok(Step::Again);
         };
         st.hw.finish_msr_write();
+        if let Effect::Eoi { vector, .. } = effect {
+            self.hv_eoi(vector);
+        }
         Ok(match effect {
             Effect::Ipi(m) => {
                 self.vm.deliver(m, Some(self.id));
@@ -1610,45 +2444,271 @@ impl VcpuFd {
         })
     }
 
-    /// The guest touched the IOAPIC's window (full irqchip).
-    fn ioapic_mmio(&self, st: &mut VcpuState, guest: &Guest, gpa: u64) -> LxResult<Step> {
-        let base = self.vm.chips.lock().as_ref().map_or(0, |c| c.ioapic.base);
-        let off = gpa.wrapping_sub(base);
-        let data = match emulate::mmio(guest, &mut st.hw, gpa) {
-            None => {
-                let rip = st.hw.get_regs().rip;
-                warn!(
-                    "[kvm] vcpu {}: cannot emulate the IOAPIC access at {:#x} (rip {:#x})",
-                    self.id, gpa, rip
-                );
-                return self.emulation_failure(gpa, MMUFlags::READ);
+    /// Run the instruction at RIP in the emulator (after `skip` bytes of
+    /// force-emulation prefix), doing its MMIO accesses: the kernel's own
+    /// devices answer here, user space's end the trip with
+    /// `KVM_EXIT_MMIO` and [`Pending::Emul`] (the next `KVM_RUN` comes
+    /// back here with the accesses so far in `st.emul_log`). A REP string
+    /// instruction goes on for a while here before the guest runs again.
+    fn emulate_insn(&self, st: &mut VcpuState, guest: &Guest, mut skip: u8) -> LxResult<Step> {
+        use crate::fs::x86_emul::{emulate, Outcome};
+        let mut rounds = 0u32;
+        loop {
+            let cpu = insn::cpu_from(&st.hw);
+            // L2 on L1's nested page table: its addresses go through it.
+            let npt = st.npt02.as_ref().filter(|_| st.hw.nested_npt());
+            let l1 = |gpa: u64| npt.and_then(|n| n.l1_addr(guest, gpa));
+            let out = if npt.is_some() {
+                emulate(
+                    &cpu,
+                    &mut insn::NestedBus { guest, l1: &l1 },
+                    &st.emul_log,
+                    skip as usize,
+                )
+            } else {
+                emulate(
+                    &cpu,
+                    &mut insn::GuestBus(guest),
+                    &st.emul_log,
+                    skip as usize,
+                )
+            };
+            // An MMIO access of L2's is one of L1's address; the log keeps
+            // L2's, as the emulator sees it.
+            let out = match out {
+                Outcome::Mmio(rec) if npt.is_some() => match l1(rec.gpa) {
+                    Some(p) => {
+                        let mut r1 = rec;
+                        r1.gpa = p;
+                        match self.kernel_mmio(&mut r1)? {
+                            Some(exit_now) => {
+                                let mut r = rec;
+                                r.data = r1.data;
+                                st.emul_log.push(r);
+                                if exit_now {
+                                    st.pending = Pending::Emul { skip, read: None };
+                                    return Ok(Step::Exit);
+                                }
+                                continue;
+                            }
+                            None => {
+                                warn!("[kvm] L2's MMIO at L1's {:#x} for user space: not done", p);
+                                st.emul_log.clear();
+                                return self
+                                    .emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
+                            }
+                        }
+                    }
+                    None => {
+                        st.emul_log.clear();
+                        return self.emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
+                    }
+                },
+                o => o,
+            };
+            match out {
+                Outcome::Done(c, eff) => {
+                    // L2's access to a register L1 intercepts: L1's exit,
+                    // the instruction not done.
+                    if let Some((dr, n, write, kind)) = eff.ctl {
+                        if let Some(code) =
+                            st.hw.nested_ctl_exit(dr, n, write, kind, cpu.cr0, c.cr0)
+                        {
+                            st.emul_log.clear();
+                            st.hw.nested_exit_with(code, 0, 0);
+                            self.nested_vmexit(st, guest);
+                            return Ok(Step::Again);
+                        }
+                    }
+                    insn::apply(&mut st.hw, &cpu, &c, &eff);
+                    st.emul_log.clear();
+                    if eff.hlt {
+                        if self.vm.lapic_in_kernel() {
+                            if !st.hw.exception_pending() {
+                                self.apic.lock().mp_state = lapic::mp::HALTED;
+                            }
+                            return Ok(Step::Again);
+                        }
+                        self.put32(run::EXIT_REASON, run::EXIT_HLT)?;
+                        return Ok(Step::Exit);
+                    }
+                    rounds += 1;
+                    if eff.rep_more && rounds < 1024 && !eff.single_step {
+                        skip = 0;
+                        continue;
+                    }
+                    return Ok(Step::Again);
+                }
+                Outcome::Mmio(mut rec) => match self.kernel_mmio(&mut rec)? {
+                    Some(exit_now) => {
+                        st.emul_log.push(rec);
+                        if exit_now {
+                            st.pending = Pending::Emul { skip, read: None };
+                            return Ok(Step::Exit);
+                        }
+                    }
+                    None => {
+                        self.put_mmio(rec.gpa, rec.data, rec.len, rec.write)?;
+                        if rec.write {
+                            st.emul_log.push(rec);
+                            st.pending = Pending::Emul { skip, read: None };
+                        } else {
+                            st.pending = Pending::Emul {
+                                skip,
+                                read: Some(rec),
+                            };
+                        }
+                        return Ok(Step::Exit);
+                    }
+                },
+                Outcome::Exception { vector, error, cr2 } => {
+                    st.emul_log.clear();
+                    if skip > 0 {
+                        // The fault is the instruction's, past the prefix.
+                        let mut r = st.hw.get_regs();
+                        r.rip = emulate::advance(&st.hw.get_sregs(), r.rip, skip as u64);
+                        st.hw.set_regs(&r);
+                    }
+                    if let Some(a) = cr2 {
+                        let mut s = st.hw.get_sregs();
+                        s.cr2 = a;
+                        st.hw.set_sregs(&s);
+                    }
+                    st.hw.queue_exception(vector, error);
+                    return Ok(Step::Again);
+                }
+                Outcome::Debug { dr6, dr7 } => {
+                    st.emul_log.clear();
+                    let mut r = st.hw.get_regs();
+                    if skip > 0 {
+                        r.rip = emulate::advance(&st.hw.get_sregs(), r.rip, skip as u64);
+                        st.hw.set_regs(&r);
+                    }
+                    let (mut d, _) = st.hw.debug_regs();
+                    d.dr6 = dr6;
+                    st.hw.set_debug_regs(d, dr7);
+                    st.hw.queue_exception(1, None);
+                    return Ok(Step::Again);
+                }
+                Outcome::Unhandled => {
+                    st.emul_log.clear();
+                    let mut r = st.hw.get_regs();
+                    if skip > 0 {
+                        // Forced emulation of an instruction the emulator
+                        // does not know: the CPU runs it.
+                        r.rip = emulate::advance(&st.hw.get_sregs(), r.rip, skip as u64);
+                        st.hw.set_regs(&r);
+                        return Ok(Step::Again);
+                    }
+                    let s = st.hw.get_sregs();
+                    let lin = if emulate::long_code(&s) {
+                        r.rip
+                    } else {
+                        s.cs.base.wrapping_add(r.rip) & 0xffff_ffff
+                    };
+                    // The instruction may have changed under the exit (another
+                    // vCPU wrote it, kvm-unit-tests' cr3 intercept bypass):
+                    // let the CPU run it once more, as KVM retries, before
+                    // giving up on it.
+                    if st.retry_rip != Some(lin) {
+                        st.retry_rip = Some(lin);
+                        return Ok(Step::Again);
+                    }
+                    st.retry_rip = None;
+                    let mut b = [0u8; 15];
+                    let n = emulate::read_linear(guest, &s, lin, &mut b);
+                    warn!(
+                        "[kvm] vcpu {}: cannot emulate the instruction at rip {:#x}: {:02x?}",
+                        self.id,
+                        r.rip,
+                        &b[..n]
+                    );
+                    return self.emulation_failure(lin, MMUFlags::EXECUTE);
+                }
             }
-            Some(emulate::Mmio::Read { pending, .. }) => {
+        }
+    }
+
+    /// An emulated MMIO access to a device in the kernel: the local APIC,
+    /// the IOAPIC (full irqchip), an ioeventfd. `None` when it is user
+    /// space's; `Some(true)` when it is done but user space must see an
+    /// exit now (an EOI for its IOAPIC, already in `kvm_run`).
+    fn kernel_mmio(&self, rec: &mut crate::fs::x86_emul::MmioRec) -> LxResult<Option<bool>> {
+        let gpa = rec.gpa;
+        if self.vm.lapic_in_kernel() && self.apic.lock().mmio_base() == gpa & !0xfff {
+            let off = (gpa & 0xfff) as usize;
+            if !rec.write {
+                let a = self.apic.lock();
+                let v = if a.mmio_hole() {
+                    u64::MAX
+                } else {
+                    a.read(off & !3, now_ns()) as u64 >> ((off & 3) * 8)
+                };
+                rec.data = v & lenmask(rec.len);
+                return Ok(Some(false));
+            }
+            let effect = {
+                let mut a = self.apic.lock();
+                if a.mmio_hole() {
+                    return Ok(Some(false));
+                }
+                let e = a.write(off, rec.data as u32, now_ns());
+                if e == Effect::Timer {
+                    self.arm_timer(&a);
+                }
+                e
+            };
+            if let Effect::Eoi { vector, .. } = effect {
+                self.hv_eoi(vector);
+            }
+            return Ok(Some(match effect {
+                Effect::Ipi(m) => {
+                    self.vm.deliver(m, Some(self.id));
+                    false
+                }
+                Effect::Eoi {
+                    vector,
+                    level: true,
+                } if self.vm.full() => {
+                    self.vm.ioapic_eoi(vector);
+                    false
+                }
+                Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
+                    self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
+                    self.run.write(run::U, &[vector])?;
+                    true
+                }
+                _ => false,
+            }));
+        }
+        if self.vm.full() && self.vm.ioapic_at(gpa) {
+            let base = self.vm.chips.lock().as_ref().map_or(0, |c| c.ioapic.base);
+            let off = gpa.wrapping_sub(base);
+            if !rec.write {
                 let v = self
                     .vm
                     .chips
                     .lock()
                     .as_ref()
                     .map_or(0, |c| c.ioapic.read(off & !3)) as u64;
-                match emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8)) {
-                    Some(w) => w,
-                    None => return Ok(Step::Again),
-                }
+                rec.data = (v >> ((off & 3) * 8)) & lenmask(rec.len);
+                return Ok(Some(false));
             }
-            Some(emulate::Mmio::Write { data, .. }) => data,
-        };
-        Ok({
             let sent = self
                 .vm
                 .chips
                 .lock()
                 .as_mut()
-                .and_then(|c| c.ioapic.write(off & !3, data as u32));
+                .and_then(|c| c.ioapic.write(off & !3, rec.data as u32));
             if let Some((p, m)) = sent {
                 self.vm.send(alloc::vec![(Some(p), m)]);
             }
-            Step::Again
-        })
+            return Ok(Some(false));
+        }
+        if rec.write && self.vm.ioevent(false, gpa, rec.len as u32, rec.data) {
+            return Ok(Some(false));
+        }
+        Ok(None)
     }
 
     fn step(&self, st: &mut VcpuState, guest: &Guest, exit: Exit) -> LxResult<Step> {
@@ -1676,11 +2736,9 @@ impl VcpuFd {
                     // it must not fall through to user space, where it is
                     // the MSI window.
                     let page = Some(self.apic.lock().mmio_base());
-                    if page == Some(gpa & !0xfff) {
-                        return self.apic_mmio(st, guest, gpa);
-                    }
-                    if self.vm.full() && self.vm.ioapic_at(gpa) {
-                        return self.ioapic_mmio(st, guest, gpa);
+                    if page == Some(gpa & !0xfff) || (self.vm.full() && self.vm.ioapic_at(gpa)) {
+                        st.emul_log.clear();
+                        return self.emulate_insn(st, guest, 0);
                     }
                 }
                 Exit::Hlt => {
@@ -1720,28 +2778,10 @@ impl VcpuFd {
                 Ok(()) => Step::Again,
                 // Nothing mapped there (MMIO), or a write to a read-only
                 // slot: emulate the access for user space.
-                Err(_) => match emulate::mmio(guest, &mut st.hw, gpa) {
-                    None => {
-                        let rip = st.hw.get_regs().rip;
-                        warn!(
-                            "[kvm] vcpu {}: cannot emulate the MMIO access at {:#x} (rip {:#x})",
-                            self.id, gpa, rip
-                        );
-                        return self.emulation_failure(gpa, access);
-                    }
-                    Some(emulate::Mmio::Write { data, len }) => {
-                        if self.vm.ioevent(false, gpa, len as u32, data) {
-                            return Ok(Step::Again);
-                        }
-                        self.put_mmio(gpa, data, len, true)?;
-                        Step::Exit
-                    }
-                    Some(emulate::Mmio::Read { len, pending }) => {
-                        st.pending = pending;
-                        self.put_mmio(gpa, 0, len, false)?;
-                        Step::Exit
-                    }
-                },
+                Err(_) => {
+                    st.emul_log.clear();
+                    return self.emulate_insn(st, guest, 0);
+                }
             },
             Exit::StringIo {
                 port,
@@ -1804,6 +2844,67 @@ impl VcpuFd {
                 Step::Again
             }
             Exit::Cr4Write => return self.cr4_write(st, guest),
+            Exit::Vmrun => {
+                self.vmrun(st, guest);
+                Step::Again
+            }
+            Exit::VmLoadSave { save } => {
+                self.vmloadsave(st, guest, save);
+                Step::Again
+            }
+            Exit::NestedExit => {
+                self.nested_vmexit(st, guest);
+                Step::Again
+            }
+            Exit::NestedNpf { gpa, info1 } => return self.nested_npf(st, guest, gpa, info1),
+            Exit::GifSet => Step::Again,
+            Exit::NestedMap {
+                map,
+                io,
+                info1,
+                msr,
+            } => {
+                use kernel_hal::hwvirt as hw;
+                let mem = guest.vmar();
+                let byte = |i: usize| {
+                    let mut b = [0u8];
+                    mem.read_memory(map as usize + i, &mut b).ok().map(|_| b[0])
+                };
+                let hit = if io {
+                    hw::svm_iopm_hit_at(byte, info1)
+                } else {
+                    hw::svm_msrpm_hit_at(byte, msr, info1 & 1 != 0)
+                };
+                if hit {
+                    self.nested_vmexit(st, guest);
+                    Step::Again
+                } else {
+                    match st.hw.nested_pass() {
+                        Some(exit) => return self.step(st, guest, exit),
+                        None => Step::Again,
+                    }
+                }
+            }
+            Exit::HvMsr { msr, write } => return self.hv_msr(st, msr, write),
+            Exit::HvHypercall => return self.hv_hypercall(st, guest),
+            Exit::Gp { error } => return self.vmware_backdoor(st, guest, error),
+            Exit::Ud => {
+                let r = st.hw.get_regs();
+                let s = st.hw.get_sregs();
+                let lin = if emulate::long_code(&s) {
+                    r.rip
+                } else {
+                    s.cs.base.wrapping_add(r.rip) & 0xffff_ffff
+                };
+                let mut b = [0u8; 5];
+                let n = emulate::read_linear(guest, &s, lin, &mut b);
+                if crate::fs::x86_emul::is_fep(&b[..n]) {
+                    st.emul_log.clear();
+                    return self.emulate_insn(st, guest, 5);
+                }
+                st.hw.queue_exception(6, None);
+                Step::Again
+            }
             Exit::ClockMsr { msr, value } => {
                 self.kvm_clock(st, guest, msr, value);
                 Step::Again
@@ -1847,7 +2948,12 @@ impl VcpuFd {
         st.clock_version = st.clock_version.wrapping_add(2) & !1;
         let version = st.clock_version;
         match msr {
-            // Wall clock: the wall time when the guest's clock read 0.
+            // Wall clock: the wall time when the guest's clock read 0. At
+            // address 0 nothing is written, as KVM's `kvm_write_wall_clock`
+            // (a guest writing back what it read, 0, would otherwise lose
+            // its real-mode page: kvm-unit-tests msr_intercept_check, then
+            // svm_init_startup_test's SIPI at vector 0).
+            0x11 | 0x4b56_4d00 if value == 0 => {}
             0x11 | 0x4b56_4d00 => {
                 let wall = kernel_hal::timer::wall_clock_now().as_nanos() as u64;
                 let at_zero = wall.saturating_sub(self.guest_clock_ns());
@@ -1857,6 +2963,33 @@ impl VcpuFd {
                     (at_zero % 1_000_000_000) as u32,
                 );
                 let _ = guest.vmar().write_memory(value as usize, &rec);
+            }
+            // Async page faults switched on, delivered as an interrupt
+            // (KVM_ASYNC_PF_ENABLED | KVM_ASYNC_PF_DELIVERY_AS_INT): the
+            // guest is first told to wake up everything waiting (token
+            // ~0), as KVM's `kvm_async_pf_wakeup_all`. Pages are never
+            // "not present" here otherwise: guest memory faults in without
+            // sleeping on I/O.
+            0x4b56_4d02 => {
+                if value & 1 != 0 && value & 8 != 0 {
+                    let vector = st.hw.get_msr(0x4b56_4d06).unwrap_or(0) as u8;
+                    let token_at = (value & !0x3f) as usize + 4;
+                    let _ = guest.vmar().write_memory(token_at, &u32::MAX.to_le_bytes());
+                    if vector >= 32 && self.vm.lapic_in_kernel() {
+                        self.vm.deliver(
+                            Message {
+                                vector,
+                                mode: 0,
+                                logical: false,
+                                level: false,
+                                shorthand: 1,
+                                dest: 0,
+                                deassert: false,
+                            },
+                            Some(self.id),
+                        );
+                    }
+                }
             }
             // System time: enabled by bit 0. One record for the whole run:
             // the guest's TSC is the host's, and the host's TSCs agree.
@@ -1869,7 +3002,7 @@ impl VcpuFd {
                 let _ = guest
                     .vmar()
                     .write_memory(gpa, &version.wrapping_sub(1).to_le_bytes());
-                let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+                let tsc = st.hw.guest_tsc();
                 let now = self.guest_clock_ns();
                 let rec = pv::time_info(
                     version,
@@ -2152,6 +3285,22 @@ impl VcpuFd {
                     })
                 }
             }
+            ioc::ENABLE_CAP => {
+                // `struct kvm_enable_cap { u32 cap; u32 flags; ... }`:
+                // the SynIC (SYNIC2: its pages are not zeroed when the guest
+                // turns them on).
+                let a: [u32; 2] = UserInPtr::<[u32; 2]>::from(arg).read()?;
+                match a[0] {
+                    123 | 148 if a[1] == 0 => {
+                        let mut h = self.hv.lock();
+                        h.active = true;
+                        h.synic2 = a[0] == 148;
+                        Ok(0)
+                    }
+                    _ => Err(LxError::EINVAL),
+                }
+            }
+            ioc::GET_SUPPORTED_HV_CPUID => write_cpuid2(arg, &hv_cpuid()),
             ioc::GET_MSRS => self.msrs(arg, false),
             ioc::SET_MSRS => self.msrs(arg, true),
             ioc::SET_SIGNAL_MASK => {
@@ -2226,8 +3375,34 @@ impl VcpuFd {
             let mut done = 0;
             for e in entries.iter_mut() {
                 let index = e[0] as u32;
-                if set {
-                    if !st.hw.set_msr(index, e[1]) {
+                if hv::hv_msr(index) {
+                    self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+                    let mut part = self.vm.hv.lock();
+                    let mut env = self.hv_env(part.scale, false);
+                    let mut h = self.hv.lock();
+                    if set {
+                        if h.set_msr(&mut part, index, e[1], true, &mut env).is_none() {
+                            break;
+                        }
+                        self.hv_vp.store(h.vp_index, Ordering::Relaxed);
+                    } else {
+                        match h.get_msr(&part, index, true, &env) {
+                            Some(v) => e[1] = v,
+                            None => break,
+                        }
+                    }
+                } else if set {
+                    if index == 0x10 {
+                        let host = unsafe { core::arch::x86_64::_rdtsc() };
+                        let hz = kernel_hal::cpu::tsc_hz().max(1);
+                        let mut sync = self.vm.tsc_sync.lock();
+                        let off = match *sync {
+                            Some((v, at, off)) if v == e[1] && host.wrapping_sub(at) < hz => off,
+                            _ => e[1].wrapping_sub(host),
+                        };
+                        *sync = Some((e[1], host, off));
+                        st.hw.set_tsc_offset(off);
+                    } else if !st.hw.set_msr_from_host(index, e[1]) {
                         break;
                     }
                 } else {

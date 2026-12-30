@@ -2099,6 +2099,7 @@ impl Syscall<'_> {
             }
         });
         proc.set_execute_path(&execute_path);
+        proc.set_exe_node(Some(target.inode.clone()));
         proc.set_cmdline(args);
         proc.set_environ(envs);
         proc.set_arg_area(arg_area);

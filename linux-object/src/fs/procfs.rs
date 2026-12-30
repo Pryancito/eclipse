@@ -93,6 +93,7 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
+mod syscall;
 #[cfg(test)]
 mod sys_tests;
 mod yama_sysctl;
@@ -385,10 +386,13 @@ fn thread_state_char(state: ThreadState) -> char {
 /// makes `T` (`TASK_STOPPED`) while it is not on its way out. A stopped
 /// thread is parked in the run loop, not in a syscall, so it read as `R`,
 /// and `ps` showed a Ctrl-Z'd job as running.
-fn task_state_char(proc: &Process, state: ThreadState) -> char {
-    match thread_state_char(state) {
+/// And `D` while it waits killably for a seccomp supervisor's answer.
+fn task_state_char(proc: &Process, t: &Thread) -> char {
+    use crate::thread::ThreadExt;
+    match thread_state_char(t.state()) {
         'Z' => 'Z',
         _ if proc.try_linux().is_some_and(|lp| lp.is_job_stopped()) => 'T',
+        'S' if t.linux_ext().is_some_and(|e| e.in_killable_wait()) => 'D',
         letter => letter,
     }
 }
@@ -404,8 +408,8 @@ fn proc_state_char(proc: &Process) -> char {
     if let Status::Exited(_) = proc.status() {
         return 'Z';
     }
-    match proc_first_thread(proc).map(|t| t.state()) {
-        Some(state) => task_state_char(proc, state),
+    match proc_first_thread(proc) {
+        Some(t) => task_state_char(proc, &t),
         // No leader thread yet: created, not started.
         None => 'S',
     }
@@ -429,7 +433,7 @@ fn proc_pid_threads(proc: &Process) -> String {
     let mut out = String::from("# tid state (name) syscall\n");
     for thread in proc.threads() {
         let tid = thread.id();
-        let state = task_state_char(proc, thread.state());
+        let state = task_state_char(proc, &thread);
         // try_lock: a thread tearing down may hold its own lock, and a /proc
         // read must never block on it.
         let name = thread
@@ -575,7 +579,7 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
         None => proc_comm(proc),
     };
     let state = match thread {
-        Some(t) => task_state_char(proc, t.state()),
+        Some(t) => task_state_char(proc, t),
         None => proc_state_char(proc),
     };
     let ppid = proc_ppid(proc);
@@ -1175,7 +1179,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 36] {
+    fn entries() -> [&'static str; 37] {
         [
             ".",
             "..",
@@ -1192,6 +1196,7 @@ impl ProcPidDirINode {
             "statm",
             "exe",
             "threads",
+            "syscall",
             "task",
             "cwd",
             "root",
@@ -1331,6 +1336,10 @@ impl INode for ProcPidDirINode {
             "threads" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Threads,
+            })),
+            "syscall" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Syscall,
             })),
             "limits" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -3110,6 +3119,7 @@ enum ProcPidFileKind {
     Environ,
     Statm,
     Threads,
+    Syscall,
     Limits,
     Auxv,
     OomScoreAdj,
@@ -3153,6 +3163,7 @@ impl ProcPidFileKind {
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
             Self::Cgroup => 43,
+            Self::Syscall => syscall::PID_SYSCALL_SLOT,
         }
     }
 
@@ -3173,7 +3184,13 @@ impl ProcPidFileKind {
     fn guarded(self) -> bool {
         matches!(
             self,
-            Self::Maps | Self::Smaps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
+            Self::Maps
+                | Self::Smaps
+                | Self::Environ
+                | Self::Auxv
+                | Self::Perf
+                | Self::Threads
+                | Self::Syscall
         )
     }
 }
@@ -3392,6 +3409,7 @@ impl ProcPidFileINode {
             }),
             ProcPidFileKind::Statm => proc_pid_statm(&proc).into_bytes(),
             ProcPidFileKind::Threads => proc_pid_threads(&proc).into_bytes(),
+            ProcPidFileKind::Syscall => syscall::proc_pid_syscall(&proc).into_bytes(),
             ProcPidFileKind::Limits => proc
                 .try_linux()
                 .map(|lp| limits::proc_pid_limits(lp).into_bytes())

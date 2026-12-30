@@ -1684,7 +1684,7 @@ cfg_if! {
 
         /// The most the heap can reach from here: what it holds now, plus
         /// the RAM a growth ahead of demand may still take (everything but
-        /// the quarter [`HEAP_LEAVE_FREE_PCT`] keeps for user pages), up to
+        /// the [`HEAP_LEAVE_FREE_PCT`] it keeps for user pages), up to
         /// [`heap_max_total`]. Never below what it holds.
         ///
         /// What the per-process kernel memory quota (`linux_object::kmem`)
@@ -1752,7 +1752,8 @@ cfg_if! {
         /// 4 MiB blocks held 1.7 GiB of it). Linux has no ceiling of its own
         /// for slab at all; RAM is the ceiling. An eighth keeps the heap from
         /// eating the RAM user pages need, and the watermarks in
-        /// `grow_heap_once` still keep a quarter free ahead of demand.
+        /// `grow_heap_once` still keep [`HEAP_LEAVE_FREE_PCT`] free ahead of
+        /// demand.
         fn heap_max_total() -> usize {
             heap_max_for_ram(TOTAL_MEMORY.load(Ordering::Relaxed))
         }
@@ -1786,12 +1787,28 @@ cfg_if! {
                 > (HEAP_MAX_CAP - KERNEL_HEAP_SIZE)
                     / HEAP_GROW_CHUNKS[HEAP_GROW_CHUNKS.len() - 1]
         );
-        /// Never take the machine's last quarter of RAM for the kernel heap:
-        /// user pages must still be commitable, or we trade an OOM here for a
-        /// worse one in the page-fault path.
-        const HEAP_LEAVE_FREE_PCT: usize = 25;
+        /// Growth ahead of demand leaves this share of RAM free for user
+        /// pages, and it is the reach the `mmap` gate, the per-process
+        /// kernel memory charges and the OOM killer's heap figures are
+        /// judged on ([`heap_limit`]).
+        ///
+        /// It was a quarter. On the user's 64 GiB desktop that kept 16 GiB
+        /// out of the heap's reach: once programs had three quarters of RAM
+        /// (ollama's model, a browser, claude-desktop starting up) the heap
+        /// could not grow past the size it had, the gate read the heap as
+        /// "into its reserve" with gigabytes of RAM free, every `mmap` and
+        /// socket write that needed heap failed with `ENOMEM`, and the OOM
+        /// killer took the processes holding the most RAM one after another
+        /// (2026-12-30, reproduced in QEMU: a program holding 80 % of RAM
+        /// was killed so that 480 000 small mappings could be made, with
+        /// 1.4 GiB of RAM free). Linux's slab takes pages from free memory
+        /// down to its watermarks, a percent or so of RAM. This keeps more
+        /// than that, so that growth ahead of demand still stops well before
+        /// the page-fault path runs dry, and [`HEAP_EMERGENCY_FREE_PCT`] is
+        /// the `min` line under it.
+        const HEAP_LEAVE_FREE_PCT: usize = 5;
         /// ... except for an allocation the buddy has already refused, which
-        /// may dig into that quarter down to this share. The quarter is for
+        /// may dig into that share down to this one. That share is for
         /// growth ahead of demand. Refusing a 4 MiB coroutine stack to keep
         /// it ends the whole machine (`Alloction Stack Failed`), which is
         /// worse for every user page than the 4 MiB. Linux does the same: its
@@ -2077,8 +2094,8 @@ cfg_if! {
             if HEAP_ALLOCATOR.0.held_by_current_cpu() {
                 return false;
             }
-            // Leave the machine room to commit user pages: a quarter of it
-            // ahead of demand, a sliver once the buddy has said no (see
+            // Leave the machine room to commit user pages: a few percent of
+            // it ahead of demand, a sliver once the buddy has said no (see
             // `HEAP_EMERGENCY_FREE_PCT`).
             let ram = TOTAL_MEMORY.load(Ordering::Relaxed);
             let ram_used = FRAMES_USED.get();

@@ -1452,6 +1452,11 @@ impl VmAddressRegion {
         self.page_table.lock().table_phys()
     }
 
+    /// What the page table maps at `vaddr`: frame, flags, page size.
+    pub fn query_vaddr(&self, vaddr: usize) -> PagingResult<(PhysAddr, MMUFlags, PageSize)> {
+        self.page_table.lock().query(vaddr)
+    }
+
     /// The underlying page table itself, for a CPU that keeps it loaded
     /// and must keep it from being freed meanwhile (see
     /// `kernel_hal::vm::pin_user_root`).

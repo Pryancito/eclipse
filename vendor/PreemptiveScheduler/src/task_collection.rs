@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use bit_iter::BitIter;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard};
 use unicycle::pin_slab::PinSlab;
 use {
@@ -34,6 +34,9 @@ pub struct Task {
     /// change its own affinity at runtime (`sched_setaffinity`) and the
     /// scheduler observes the new value on the next placement/steal decision.
     affinity: Option<Arc<AtomicU64>>,
+    /// The task's scheduling class (see [`crate::rt_rank`]), shared with the
+    /// thread that runs in it. `None`: a fair task with no thread.
+    rank: Option<Arc<AtomicU8>>,
     /// The task's one shared waker, built at insertion. Every poll previously
     /// constructed two fresh `WakerRef`s (four `Arc` refcount RMWs) plus an
     /// `Arc::new` heap allocation; reusing a single allocation removes all of
@@ -117,6 +120,7 @@ impl Task {
             }),
             finish: Arc::new(AtomicBool::new(false)),
             affinity,
+            rank: None,
             waker: spin::Once::new(),
             route: Arc::new(Route::new()),
         }
@@ -144,6 +148,22 @@ impl Task {
     /// The task's affinity mask, or `None` when it may run anywhere.
     pub fn affinity_mask(&self) -> Option<u64> {
         self.affinity.as_ref().map(|m| m.load(Ordering::Relaxed))
+    }
+
+    /// The same task, in the scheduling class `rank` names (see
+    /// [`crate::rt_rank`]).
+    pub fn with_rank(mut self, rank: Option<Arc<AtomicU8>>) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// The task's rank now: [`crate::rt_rank::RANK_NORMAL`] without a class.
+    #[inline]
+    pub fn rank(&self) -> u8 {
+        match &self.rank {
+            Some(r) => r.load(Ordering::Relaxed),
+            None => crate::rt_rank::RANK_NORMAL,
+        }
     }
     pub fn poll(&self, cx: &mut Context) -> Poll<()> {
         // Never poll a task whose future already completed. `finish` is set by
@@ -255,6 +275,7 @@ impl Task {
             }),
             finish: self.finish.clone(),
             affinity: self.affinity.clone(),
+            rank: self.rank.clone(),
             waker: spin::Once::new(),
             route: self.route.clone(),
         })
@@ -328,6 +349,17 @@ impl FutureCollection {
         self.insert_task(Task::new(future, self.priority, affinity))
     }
 
+    /// [`insert`](Self::insert) of a task in the scheduling class `rank`
+    /// names (see [`crate::rt_rank`]).
+    pub fn insert_ranked<F: Future<Output = ()> + 'static + Send>(
+        &mut self,
+        future: F,
+        affinity: Option<Arc<AtomicU64>>,
+        rank: Option<Arc<AtomicU8>>,
+    ) -> Key {
+        self.insert_task(Task::new(future, self.priority, affinity).with_rank(rank))
+    }
+
     /// [`insert`](Self::insert) of a task that is made already: one that
     /// moves here from another CPU's queue. It is runnable, as a new task is.
     fn insert_task(&mut self, task: Task) -> Key {
@@ -355,7 +387,8 @@ impl FutureCollection {
         let task = self.slab.get(key).unwrap();
         let waker = Arc::new(
             page.make_waker_on(subpage_idx, &task.finish, &task.route)
-                .with_affinity(task.affinity.clone()),
+                .with_affinity(task.affinity.clone())
+                .with_rank(task.rank.clone()),
         );
         task.waker.call_once(|| waker);
         // self.vec.push_back(key);
@@ -398,6 +431,10 @@ pub struct TaskCollection {
     generator: Option<Mutex<SchedulingCursor>>,
 }
 
+#[cfg(test)]
+#[path = "task_collection/rank_tests.rs"]
+mod rank_tests;
+
 const URGENT_QUOTA: usize = 8;
 
 /// How many direct hand-offs in a row a CPU takes before it goes back to
@@ -413,6 +450,9 @@ struct SchedulingCursor {
     urgent_turns: usize,
     /// Direct hand-offs taken in a row (see [`HANDOFF_LIMIT`]).
     handoff_streak: usize,
+    /// Picks in a row that passed over a runnable `SCHED_IDLE` task (see
+    /// [`crate::rt_rank::IDLE_QUOTA`]).
+    idle_passes: u32,
 }
 
 /// One line naming a collection whose generator field is gone.
@@ -537,7 +577,17 @@ impl TaskCollection {
         future: F,
         affinity: Option<Arc<AtomicU64>>,
     ) -> usize {
-        self.priority_add_task(DEFAULT_PRIORITY, future, affinity)
+        self.add_task_ranked(future, affinity, None)
+    }
+
+    /// [`add_task`](Self::add_task) in the scheduling class `rank` names.
+    pub fn add_task_ranked<F: Future<Output = ()> + 'static + Send>(
+        &self,
+        future: F,
+        affinity: Option<Arc<AtomicU64>>,
+        rank: Option<Arc<AtomicU8>>,
+    ) -> usize {
+        self.priority_add_task(DEFAULT_PRIORITY, future, affinity, rank)
     }
 
     /// remove the task correponding to the key.
@@ -614,10 +664,11 @@ impl TaskCollection {
         priority: usize,
         future: F,
         affinity: Option<Arc<AtomicU64>>,
+        rank: Option<Arc<AtomicU8>>,
     ) -> Key {
         debug_assert!(priority == DEFAULT_PRIORITY);
         let mut inner = self.lock_queue(priority);
-        let key = inner.insert(future, affinity);
+        let key = inner.insert_ranked(future, affinity, rank);
         debug_assert!(key < TASK_NUM_PER_PRIORITY);
         self.task_num.fetch_add(1, Ordering::Relaxed);
         key | (priority << PRIORITY_SHIFT)
@@ -956,9 +1007,16 @@ impl TaskCollection {
         }
 
         let handoff = self.handoff_candidate(cursor, inner);
+        // Some thread is outside the fair class (`crate::rt_rank`), and only
+        // threads carry a class, and every thread carries a mask: then the
+        // pick walks every runnable slot and serves the highest rank first.
+        // Otherwise nothing below differs from a run queue without ranks.
+        let ranked = inner.affine != 0 && crate::rt_rank::ranked_live();
         // A woken task the quota turn below passes over, if it does.
         let mut passed_urgent = false;
-        let (slot, serve_yielded) = if let Some(slot) = handoff {
+        let mut from_handoff = false;
+        let (slot, serve_yielded) = if let Some(slot) = handoff.filter(|_| !ranked) {
+            from_handoff = true;
             (slot, false)
         } else if inner.affine == 0 {
             crate::runtime::note_not_stranded(self.cpu_id as usize);
@@ -984,6 +1042,13 @@ impl TaskCollection {
             let mut yielded = None;
             let mut stranded = false;
             let mut kick_mask = 0u64;
+            // The ranked pick (`ranked`): `urgent`/`yielded` hold the best of
+            // the highest rank above `RANK_IDLE` seen so far, the idle tier is
+            // kept apart, and a slot ranked lower than `top` is passed over.
+            let throttled = ranked && crate::rt_rank::throttled(self.cpu_id as usize);
+            let mut top = crate::rt_rank::RANK_IDLE;
+            let mut idle_urgent = None;
+            let mut idle_yielded = None;
             for page_idx in 0..inner.pages.len() {
                 let (notified, voluntary, dropped, borrowed) = inner.pages[page_idx].peek_lanes();
                 // Like the masks in `consider_bits`, this one is an economy
@@ -1020,7 +1085,17 @@ impl TaskCollection {
                 // Both lanes are read under this collection's lock, which
                 // `insert` also needs, so the two cannot disagree.
                 let affine = inner.pages[page_idx].affine_bits();
-                let free = runnable & !affine;
+                // Ranked, every slot is walked: a task with no mask has no
+                // class either, and is fair, but it has to be weighed against
+                // the ranked ones one by one.
+                let (free, walked) = if ranked {
+                    (0, runnable)
+                } else {
+                    (runnable & !affine, runnable & affine)
+                };
+                if free != 0 {
+                    top = crate::rt_rank::RANK_NORMAL;
+                }
                 Self::consider_bits(&mut urgent, free & notified, page_idx, cursor.urgent_next);
                 Self::consider_bits(
                     &mut yielded,
@@ -1028,7 +1103,7 @@ impl TaskCollection {
                     page_idx,
                     cursor.yielded_next,
                 );
-                for subpage_idx in BitIter::from(runnable & affine) {
+                for subpage_idx in BitIter::from(walked) {
                     let slot = page_idx * WAKER_PAGE_SIZE + subpage_idx;
                     let Some(task) = inner.slab.get(slot) else {
                         inner.pages[page_idx].clear(subpage_idx);
@@ -1043,6 +1118,25 @@ impl TaskCollection {
                         continue;
                     }
                     let bit = 1u64 << subpage_idx;
+                    if ranked {
+                        let rank = crate::rt_rank::effective(task.rank(), throttled);
+                        if rank == crate::rt_rank::RANK_IDLE {
+                            if notified & bit != 0 {
+                                Self::consider_slot(&mut idle_urgent, slot, cursor.urgent_next);
+                            } else {
+                                Self::consider_slot(&mut idle_yielded, slot, cursor.yielded_next);
+                            }
+                            continue;
+                        }
+                        if rank < top {
+                            continue;
+                        }
+                        if rank > top {
+                            top = rank;
+                            urgent = None;
+                            yielded = None;
+                        }
+                    }
                     // `bit` esta en `runnable`, que es `(notified | voluntary)`
                     // menos lo muerto y lo prestado: o esta en un carril o
                     // esta en el otro, y no hay tercer caso. Escrito como un
@@ -1070,8 +1164,37 @@ impl TaskCollection {
             if kick_mask != 0 {
                 crate::runtime::kick_for_affinity(kick_mask, cpu);
             }
-            let serve_yielded =
-                yielded.is_some() && (urgent.is_none() || cursor.urgent_turns >= URGENT_QUOTA);
+            if ranked {
+                let have_top = urgent.is_some() || yielded.is_some();
+                let have_idle = idle_urgent.is_some() || idle_yielded.is_some();
+                // The hand-off is a hint for speed and never a way past a
+                // higher rank: a supervisor waking a `SCHED_IDLE` tracee on
+                // its own CPU handed it the CPU ahead of a `SCHED_FIFO` task.
+                let handoff_rank = handoff
+                    .and_then(|slot| inner.slab.get(slot))
+                    .map(|task| crate::rt_rank::effective(task.rank(), throttled));
+                if let (Some(h), Some(rank)) = (handoff, handoff_rank) {
+                    if !have_top || rank >= top {
+                        from_handoff = true;
+                    }
+                    if from_handoff {
+                        urgent = Some(h);
+                        yielded = None;
+                    }
+                }
+                if !from_handoff && have_idle {
+                    if !have_top || cursor.idle_passes >= crate::rt_rank::IDLE_QUOTA {
+                        cursor.idle_passes = 0;
+                        urgent = idle_urgent;
+                        yielded = idle_yielded;
+                    } else {
+                        cursor.idle_passes += 1;
+                    }
+                }
+            }
+            let serve_yielded = !from_handoff
+                && yielded.is_some()
+                && (urgent.is_none() || cursor.urgent_turns >= URGENT_QUOTA);
             passed_urgent = serve_yielded && urgent.is_some();
             (
                 (if serve_yielded { yielded } else { urgent })?,
@@ -1106,7 +1229,7 @@ impl TaskCollection {
         if !serve_yielded {
             crate::runtime::note_wake_serviced(stamp);
         }
-        if handoff.is_some() {
+        if from_handoff {
             // A hand-off is taken out of turn: the round-robin cursors stay
             // where they were, so the tasks it jumped are next.
             cursor.handoff_streak += 1;

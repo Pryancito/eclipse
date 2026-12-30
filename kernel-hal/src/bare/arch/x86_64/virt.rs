@@ -83,6 +83,14 @@ pub fn support() -> Result<HwVirt, NoHwVirt> {
 
 /// Read the CPU and print one line saying whether guests can run here.
 pub fn probe_at_boot(cmdline: &str) {
+    let fep = crate::common::cmdline::value(cmdline, "kvm.force_emulation_prefix")
+        .and_then(crate::common::cmdline::parse_bool)
+        .unwrap_or(false);
+    FORCE_EMULATION.store(fep, core::sync::atomic::Ordering::Relaxed);
+    let vmw = crate::common::cmdline::value(cmdline, "kvm.enable_vmware_backdoor")
+        .and_then(crate::common::cmdline::parse_bool)
+        .unwrap_or(false);
+    VMWARE_BACKDOOR.store(vmw, core::sync::atomic::Ordering::Relaxed);
     let r = if crate::common::cmdline::is_off(cmdline, "kvm") {
         Err(NoHwVirt::TurnedOff)
     } else {
@@ -98,6 +106,27 @@ pub fn probe_at_boot(cmdline: &str) {
         }
         Err(e) => info!("[kvm] no hardware virtualization: {}", e.reason()),
     }
+}
+
+/// `kvm.force_emulation_prefix=1` (Linux's KVM test knob): a guest's `ud2;
+/// .ascii "kvm"` in front of an instruction has it run in the kernel's
+/// instruction emulator. Off by default, as in Linux: it costs a #UD
+/// intercept.
+static FORCE_EMULATION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn force_emulation_prefix() -> bool {
+    FORCE_EMULATION.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `kvm.enable_vmware_backdoor=1` (Linux's knob of that name): a guest's
+/// IN / OUT of the VMware backdoor ports (0x5658, 0x5659) works whatever
+/// its IOPL and TSS I/O map say, and RDPMC answers VMware's pseudo
+/// counters (0x10000 host TSC, 0x10001 real time, 0x10002 apparent time).
+/// Off by default, as in Linux: it costs a #GP intercept.
+static VMWARE_BACKDOOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn vmware_backdoor() -> bool {
+    VMWARE_BACKDOOR.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The `/proc/cpuinfo` token (`vmx` / `svm`), only when usable.

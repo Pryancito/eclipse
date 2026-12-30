@@ -545,6 +545,7 @@ impl NewChild for Process {
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
             exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
+            exe_node: Mutex::new(linux_parent.exe_node.lock().clone()),
             vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
@@ -1306,11 +1307,15 @@ pub struct LinuxProcess {
     /// hold the process's own lock (a capability check inside
     /// [`Self::lock_creds`]).
     exe_leaf: Mutex<String>,
+    /// The executable itself (`mm->exe_file`): `umount` of the mount a
+    /// running program came from is `EBUSY`. Held, not a mount id, so that
+    /// an id cannot be reused by a later mount while this names it.
+    exe_node: Mutex<Option<Arc<dyn INode>>>,
     /// The threads of this process asleep in `vfork` (`wait_for_vfork_done`),
     /// each with what wakes it: the child it waits for, and the signals that
     /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
     /// task work it queues on such a sibling only runs once it is back.
-    vfork_waits: Mutex<Vec<(KoID, Arc<dyn KernelObject>, Signal)>>,
+    vfork_waits: Mutex<Vec<VforkSleeper>>,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1377,6 +1382,10 @@ pub struct LinuxProcess {
     /// Where it is in the cgroup hierarchy.
     cgroup: crate::cgroup::Link,
 }
+
+/// A thread asleep in `vfork`: its id, the child it waits for and the
+/// signals that end the wait.
+type VforkSleeper = (KoID, Arc<dyn KernelObject>, Signal);
 
 /// Linux process mut inner data
 #[derive(Default)]
@@ -1804,6 +1813,13 @@ impl LinuxProcess {
         self.exec_claimed.store(false, Ordering::Release);
     }
 
+    /// A thread is in `execve`, waiting for the others to be gone: a
+    /// `PTRACE_ATTACH` then is `EAGAIN`, since the tracer may be the one
+    /// it waits for (a traced thread's death it has to collect).
+    pub fn exec_in_progress(&self) -> bool {
+        self.exec_claimed.load(Ordering::Acquire)
+    }
+
     /// Whether `pid` is a child of this process that has exited and has not
     /// been collected by `wait*` yet -- a zombie. Its `Process` has already
     /// left the job (`ROOT_JOB.find_process` misses it), but `kill(2)` must
@@ -1844,6 +1860,12 @@ impl LinuxProcess {
         }
         drop(inner);
         drop((live, zombie));
+    }
+
+    /// The information of the signals sent to the process that every thread
+    /// has blocked (`signal->shared_pending`): `PTRACE_PEEKSIGINFO`.
+    pub fn shared_pending_infos(&self) -> Vec<crate::signal::SigInfo> {
+        self.inner.lock().shared_queue.infos(None)
     }
 
     /// How many children this process is still carrying the "file no zombie
@@ -1928,6 +1950,7 @@ impl LinuxProcess {
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
             exe_leaf: Mutex::new(String::new()),
+            exe_node: Mutex::new(None),
             vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
@@ -4101,6 +4124,18 @@ impl LinuxProcess {
     /// records, which can be written under the process's own lock.
     pub fn exe_path_leaf(&self) -> String {
         self.exe_leaf.lock().clone()
+    }
+
+    /// Record the file the new image was read from (`execve`).
+    pub fn set_exe_node(&self, node: Option<Arc<dyn INode>>) {
+        *self.exe_node.lock() = node;
+    }
+
+    /// Whether the running image was read through mount `mount`
+    /// ([`crate::fs::mount_id_of`]).
+    pub fn exe_on_mount(&self, mount: usize) -> bool {
+        let node = self.exe_node.lock();
+        node.as_ref().is_some_and(|n| crate::fs::mount_id_of(n) == mount)
     }
 
     /// Note that thread `tid` sleeps in `vfork` until `child` raises one of

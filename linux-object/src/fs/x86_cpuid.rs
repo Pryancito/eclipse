@@ -61,11 +61,11 @@ pub const LEAF7_1_EAX_KEEP: u32 = bits(&[4, 5]);
 
 /// CPUID.8000_0001.ECX offered (Linux's list): LAHF_LM, CMP_LEGACY,
 /// CR8_LEGACY, ABM, SSE4A, MISALIGNSSE, 3DNOWPREFETCH, OSVW, XOP, FMA4,
-/// TBM, TOPOEXT. Not SVM (2: no nested guests), IBS (10), SKINIT (12),
+/// TBM, TOPOEXT, SVM (2: nested guests, emulated VMRUN). Not IBS (10), SKINIT (12),
 /// WDT (13), LWP (15), or PERFCTR_CORE (23): with no virtual PMU its
 /// six counters (`MSR_F15H_PERF_CTL0`...) #GP, and kvm-unit-tests' own
 /// start-up wrote them in every test before running any.
-pub const LEAF8000_0001_ECX_KEEP: u32 = bits(&[0, 1, 4, 5, 6, 7, 8, 9, 11, 16, 21, 22]);
+pub const LEAF8000_0001_ECX_KEEP: u32 = bits(&[0, 1, 2, 4, 5, 6, 7, 8, 9, 11, 16, 21, 22]);
 
 /// XSAVE components (XCR0 bits) a guest may turn on: x87, SSE, AVX, the
 /// three AVX-512 ones and PKRU. Not MPX (3, 4: its CPUID bit is not
@@ -83,7 +83,9 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
         (7, 0) => {
             // Sub-leaves 0 and 1 only.
             regs[0] = regs[0].min(1);
-            regs[1] &= LEAF7_EBX_KEEP;
+            // TSC_ADJUST is the kernel's (an offset per vCPU), whatever the
+            // host has, as in Linux.
+            regs[1] = (regs[1] & LEAF7_EBX_KEEP) | (1 << 1);
             regs[2] &= LEAF7_ECX_KEEP;
             regs[3] &= LEAF7_EDX_KEEP;
         }
@@ -109,6 +111,15 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
             }
         }
         (0x8000_0001, _) => regs[2] &= LEAF8000_0001_ECX_KEEP,
+        // SVM for a nested guest: revision 1, 8 ASIDs, NRIP_SAVE (3) when
+        // the host has it, nested paging (0, L2 on a shadow of L1's table),
+        // TSC_RATIO (4), PAUSE filter (10), vGIF (16) and vNMI (25), done
+        // for L2 by us; the PAUSE filter threshold (12) the host's. No LBR,
+        // VMCB clean bits, AVIC...
+        (0x8000_000a, _) => {
+            let ours = 1 << 4 | 1 << 10 | 1 << 16 | 1 << 25;
+            *regs = [1, 8, 0, (regs[3] & (1 << 12 | 1 << 3 | 1)) | ours]
+        }
         // AMD's PMU v2 (`PerfMonV2`): no virtual PMU either.
         (0x8000_0022, _) => *regs = [0; 4],
         _ => {}
@@ -191,7 +202,14 @@ mod tests {
     fn svm_and_pmu() {
         let mut r = [0, 0, !0, 0];
         assert!(mask_supported(0x8000_0001, 0, &mut r));
-        assert_eq!(r[2] & 4, 0);
+        assert_ne!(r[2] & 4, 0, "SVM, nested");
+        let mut r = [!0; 4];
+        assert!(mask_supported(0x8000_000a, 0, &mut r));
+        assert_eq!(
+            r,
+            [1, 8, 0, 0x201_1419],
+            "NPT, NRIPS, TSC_RATIO, PAUSE filter, vGIF, vNMI"
+        );
         let mut r = [!0; 4];
         assert!(mask_supported(0xa, 0, &mut r));
         assert_eq!(r, [0; 4]);

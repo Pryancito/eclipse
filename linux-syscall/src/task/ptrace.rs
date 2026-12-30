@@ -8,12 +8,19 @@
 //! `PTRACE_KILL` and `PTRACE_INTERRUPT`) -- then the request itself, where
 //! an unknown one is `EIO`.
 //!
-//! The register requests, the single step and `PTRACE_GET_SYSCALL_INFO`
-//! are x86_64's only so far: on aarch64 and riscv64 they are `EIO`, and
-//! the numbers and helpers they use are left unused there.
+//! The register requests are each architecture's: x86_64's here, and
+//! aarch64's and riscv64's (register sets only, as on Linux) in
+//! [`arm64`] and [`riscv`]. The numbers only x86_64 uses are left unused
+//! on the other two.
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 
+#[cfg(target_arch = "aarch64")]
+mod arm64;
+#[cfg(target_arch = "riscv64")]
+mod riscv;
+
 use super::*;
+use core::convert::TryInto;
 use linux_object::process::ptrace::thread_of_tid;
 use linux_object::process::ptrace::{self, opt, regs, Resume, StopKind, Tracee};
 use linux_object::process::LinuxProcess;
@@ -51,9 +58,13 @@ pub(crate) mod req {
     pub const SEIZE: usize = 0x4206;
     pub const INTERRUPT: usize = 0x4207;
     pub const LISTEN: usize = 0x4208;
+    pub const PEEKSIGINFO: usize = 0x4209;
     pub const GETSIGMASK: usize = 0x420a;
     pub const SETSIGMASK: usize = 0x420b;
+    pub const SECCOMP_GET_FILTER: usize = 0x420c;
+    pub const SECCOMP_GET_METADATA: usize = 0x420d;
     pub const GET_SYSCALL_INFO: usize = 0x420e;
+    pub const SET_SYSCALL_INFO: usize = 0x4212;
 }
 
 /// `NT_PRSTATUS` and `NT_PRFPREG`, the register sets `PTRACE_GETREGSET`
@@ -61,8 +72,14 @@ pub(crate) mod req {
 const NT_PRSTATUS: usize = 1;
 const NT_PRFPREG: usize = 2;
 
-/// `AUDIT_ARCH_X86_64`.
-const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+/// `AUDIT_ARCH_X86_64`, `AUDIT_ARCH_AARCH64`, `AUDIT_ARCH_RISCV64`: the
+/// `arch` of `struct ptrace_syscall_info`.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+const AUDIT_ARCH: u32 = 0xc000_003e;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH: u32 = 0xc000_00b7;
+#[cfg(target_arch = "riscv64")]
+const AUDIT_ARCH: u32 = 0xc000_00f3;
 
 /// `ARCH_SET_GS` .. `ARCH_GET_GS`.
 const ARCH_SET_GS: usize = 0x1001;
@@ -91,6 +108,13 @@ impl Syscall<'_> {
             return self.ptrace_traceme();
         }
         let pid = self.vpid(pid as i32 as KoID);
+        if request == req::ATTACH || request == req::SEIZE {
+            let execing = linux_object::process::find_task(pid)
+                .and_then(|p| p.try_linux().map(LinuxProcess::exec_in_progress));
+            if execing == Some(true) {
+                return Err(LxError::EAGAIN);
+            }
+        }
         let thread = thread_of_tid(pid).ok_or(LxError::ESRCH)?;
         if request == req::ATTACH || request == req::SEIZE {
             return self.ptrace_attach(&thread, request == req::SEIZE, addr, data);
@@ -173,7 +197,7 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             false,
             target_linux.dumpable(),
-        ) || !linux_object::landlock::may_ptrace_process(&target)
+        ) || !linux_object::landlock::may_ptrace_process(target)
         {
             return Err(LxError::EPERM);
         }
@@ -187,6 +211,9 @@ impl Syscall<'_> {
         }
         if !hunter::check_process_write(self.zircon_process().id(), target.id()) {
             return Err(LxError::EPERM);
+        }
+        if seize {
+            self.may_suspend_seccomp(data)?;
         }
         let options = if seize { data as u32 } else { 0 };
         let t = ptrace::attach(thread, self.zircon_process().id(), seize, options)?;
@@ -263,6 +290,7 @@ impl Syscall<'_> {
                 if data & !(opt::MASK as usize) != 0 {
                     return Err(LxError::EINVAL);
                 }
+                self.may_suspend_seccomp(data)?;
                 t.state().options = data as u32;
                 Ok(0)
             }
@@ -304,10 +332,77 @@ impl Syscall<'_> {
                 thread.lock_linux().set_signal_mask(mask);
                 Ok(0)
             }
+            req::PEEKSIGINFO => peek_siginfo(thread, addr, data),
+            req::SECCOMP_GET_FILTER | req::SECCOMP_GET_METADATA => {
+                self.ptrace_seccomp(thread, request, addr, data)
+            }
+            req::GET_SYSCALL_INFO => syscall_info_request(thread, t, addr, data),
+            req::SET_SYSCALL_INFO => set_syscall_info(thread, t, addr, data),
             super::sud::PTRACE_GET_CONFIG => super::sud::ptrace_get_config(thread, addr, data),
             super::sud::PTRACE_SET_CONFIG => super::sud::ptrace_set_config(thread, addr, data),
             _ => self.ptrace_regs(thread, t, request, addr, data),
         }
+    }
+
+    /// `check_ptrace_options`: `PTRACE_O_SUSPEND_SECCOMP` turns a tracee's
+    /// filters off, which only an administrator outside seccomp may do.
+    fn may_suspend_seccomp(&self, options: usize) -> LxResult<()> {
+        use linux_object::process::CAP_SYS_ADMIN;
+        if options & opt::SUSPEND_SECCOMP as usize != 0
+            && (!self.linux_process().capable(CAP_SYS_ADMIN)
+                || self.thread.lock_linux().seccomp().is_on())
+        {
+            return Err(LxError::EPERM);
+        }
+        Ok(())
+    }
+
+    /// `PTRACE_SECCOMP_GET_FILTER` (the program of the `addr`-th filter,
+    /// counted from the oldest, to `data`; its length) and
+    /// `PTRACE_SECCOMP_GET_METADATA` (the `struct seccomp_metadata` at
+    /// `data`, `addr` bytes of it, says which filter): for a tracer with
+    /// `CAP_SYS_ADMIN` and no seccomp of its own, as on Linux.
+    fn ptrace_seccomp(
+        &mut self,
+        thread: &Arc<Thread>,
+        request: usize,
+        addr: usize,
+        data: usize,
+    ) -> SysResult {
+        use linux_object::process::CAP_SYS_ADMIN;
+        if !self.linux_process().capable(CAP_SYS_ADMIN)
+            || self.thread.lock_linux().seccomp().is_on()
+        {
+            return Err(LxError::EACCES);
+        }
+        let (size, off) = if request == req::SECCOMP_GET_METADATA {
+            let size = addr.min(16);
+            if size < 8 {
+                return Err(LxError::EINVAL);
+            }
+            (size, UserInPtr::<u64>::from(data).read_unaligned()?)
+        } else {
+            (0, addr as u64)
+        };
+        let seccomp = thread.lock_linux().seccomp().clone();
+        let chain = seccomp.chain().ok_or(LxError::EINVAL)?;
+        let filter = chain.nth_from_oldest(off).ok_or(LxError::ENOENT)?;
+        if request == req::SECCOMP_GET_METADATA {
+            /// `SECCOMP_FILTER_FLAG_LOG`.
+            const FLAG_LOG: u64 = 1 << 1;
+            let flags = if filter.logs() { FLAG_LOG } else { 0 };
+            let mut md = [0u8; 16];
+            md[..8].copy_from_slice(&off.to_le_bytes());
+            md[8..].copy_from_slice(&flags.to_le_bytes());
+            UserOutPtr::<u8>::from(data).write_array(&md[..size])?;
+            return Ok(size);
+        }
+        let prog = filter.program();
+        if data != 0 {
+            let bytes: Vec<u8> = prog.iter().flat_map(|i| i.to_bytes()).collect();
+            UserOutPtr::<u8>::from(data).write_array(&bytes)?;
+        }
+        Ok(prog.len())
     }
 
     /// `PTRACE_CONT` and its kin: the tracee goes on as `mode` says, with
@@ -320,6 +415,12 @@ impl Syscall<'_> {
         data: usize,
     ) -> SysResult {
         let sig = resume_signal(data)?;
+        // No single step on riscv64, and no `PTRACE_SYSEMU` either: both
+        // are requests Linux does not know there.
+        #[cfg(target_arch = "riscv64")]
+        if mode.steps() || mode.emulates_syscall() {
+            return Err(LxError::EIO);
+        }
         set_single_step(thread, t, mode.steps());
         t.state().resume = Some((mode, sig));
         ptrace::wake(t);
@@ -428,27 +529,97 @@ impl Syscall<'_> {
                 }
                 Ok(0)
             }
-            req::GET_SYSCALL_INFO => {
-                let bytes = syscall_info(thread, t)?;
-                let n = addr.min(bytes.len());
-                UserOutPtr::<u8>::from(data).write_array(&bytes[..n])?;
-                Ok(bytes.len())
-            }
             _ => Err(LxError::EIO),
         }
     }
+}
 
-    #[cfg(not(target_arch = "x86_64"))]
-    fn ptrace_regs(
-        &mut self,
-        _thread: &Arc<Thread>,
-        _t: &Arc<Tracee>,
-        _request: usize,
-        _addr: usize,
-        _data: usize,
-    ) -> SysResult {
-        Err(LxError::EIO)
+/// `PTRACE_PEEKSIGINFO` (`ptrace_peek_siginfo`): with the
+/// `struct ptrace_peeksiginfo_args` at `addr`, up to `nr` of the tracee's
+/// pending signals from the `off`-th on, to the `siginfo_t` array at
+/// `data`: the ones sent to the thread, or (`PTRACE_PEEKSIGINFO_SHARED`) to
+/// its process. How many were copied, or `EFAULT` when not even the first
+/// could be.
+fn peek_siginfo(thread: &Arc<Thread>, addr: usize, data: usize) -> SysResult {
+    use linux_object::signal::SigInfo;
+    const SHARED: u32 = 1;
+    let arg = UserInPtr::<[u8; 16]>::from(addr).read()?;
+    let off = u64::from_le_bytes(arg[..8].try_into().unwrap());
+    let flags = u32::from_le_bytes(arg[8..12].try_into().unwrap());
+    let nr = i32::from_le_bytes(arg[12..16].try_into().unwrap());
+    if flags & !SHARED != 0 || nr < 0 {
+        return Err(LxError::EINVAL);
     }
+    let infos = if flags & SHARED != 0 {
+        let mut all = thread
+            .proc()
+            .try_linux()
+            .map(|lp| lp.shared_pending_infos())
+            .unwrap_or_default();
+        all.extend(thread.lock_linux().pending_infos(true));
+        all
+    } else {
+        thread.lock_linux().pending_infos(false)
+    };
+    let size = core::mem::size_of::<SigInfo>();
+    let mut copied = 0;
+    for info in infos
+        .into_iter()
+        .skip(usize::try_from(off).unwrap_or(usize::MAX))
+        .take(nr as usize)
+    {
+        if UserOutPtr::<SigInfo>::from(data + copied * size)
+            .write(info)
+            .is_err()
+        {
+            if copied == 0 {
+                return Err(LxError::EFAULT);
+            }
+            break;
+        }
+        copied += 1;
+    }
+    Ok(copied)
+}
+
+/// `PTRACE_GET_SYSCALL_INFO`: `addr` bytes of it to `data`, and its size.
+fn syscall_info_request(thread: &Arc<Thread>, t: &Tracee, addr: usize, data: usize) -> SysResult {
+    let bytes = syscall_info(thread, t)?;
+    let n = addr.min(bytes.len());
+    UserOutPtr::<u8>::from(data).write_array(&bytes[..n])?;
+    Ok(bytes.len())
+}
+
+/// `PTRACE_GETREGSET` or `PTRACE_SETREGSET` (`request`) of a register set
+/// whose bytes are `now` now, made of `elem`-byte registers, with the
+/// `struct iovec` at `data` (`ptrace_regset`). A get copies out as much
+/// as the vector holds; a set writes the registers it holds over `now`
+/// and hands the result to `apply`. Either way the vector is left with
+/// the length used. A length that is not a whole number of registers is
+/// `EINVAL`.
+#[cfg(not(target_arch = "x86_64"))]
+fn regset(
+    request: usize,
+    data: usize,
+    elem: usize,
+    mut now: Vec<u8>,
+    apply: impl FnOnce(&[u8]) -> LxResult<()>,
+) -> SysResult {
+    let iov = UserInPtr::<[usize; 2]>::from(data).read()?;
+    let (base, len) = (iov[0], iov[1]);
+    if len % elem != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let n = len.min(now.len());
+    if request == req::GETREGSET {
+        UserOutPtr::<u8>::from(base).write_array(&now[..n])?;
+    } else {
+        let new = UserInPtr::<u8>::from(base).read_array(n)?;
+        now[..n].copy_from_slice(&new);
+        apply(&now)?;
+    }
+    UserOutPtr::<[usize; 2]>::from(data).write([base, n])?;
+    Ok(0)
 }
 
 /// `ptrace_access_vm`: the memory of a tracee that is no longer dumpable
@@ -490,7 +661,9 @@ fn set_single_step(thread: &Arc<Thread>, t: &Tracee, on: bool) {
             }
         });
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    arm64::set_single_step(thread, t, on);
+    #[cfg(target_arch = "riscv64")]
     let _ = (thread, t, on);
 }
 
@@ -596,31 +769,175 @@ fn set_fpregs(thread: &Arc<Thread>, fp: &[u8]) -> LxResult<()> {
         .map_err(|_| LxError::ESRCH)
 }
 
-/// `struct ptrace_syscall_info` of the stop `t` is in, as long as Linux
-/// says it is (`ptrace_get_syscall_info`).
-#[cfg(target_arch = "x86_64")]
-fn syscall_info(thread: &Arc<Thread>, t: &Tracee) -> LxResult<Vec<u8>> {
-    let (stop, info) = {
-        let s = t.state();
-        (s.stop, s.syscall)
-    };
-    let (ip, sp) = thread
-        .with_context(|ctx| (ctx.general().rip as u64, ctx.general().rsp as u64))
-        .map_err(|_| LxError::ESRCH)?;
-    let op = match stop {
+/// The registers a call takes its arguments in, in order.
+fn arg_regs(ctx: &UserContext) -> [usize; 6] {
+    let g = ctx.general();
+    #[cfg(target_arch = "x86_64")]
+    return [g.rdi, g.rsi, g.rdx, g.r10, g.r8, g.r9];
+    #[cfg(target_arch = "aarch64")]
+    return [g.x0, g.x1, g.x2, g.x3, g.x4, g.x5];
+    #[cfg(target_arch = "riscv64")]
+    return [g.a0, g.a1, g.a2, g.a3, g.a4, g.a5];
+}
+
+fn set_arg_regs(ctx: &mut UserContext, a: [usize; 6]) {
+    let g = ctx.general_mut();
+    #[cfg(target_arch = "x86_64")]
+    {
+        [g.rdi, g.rsi, g.rdx, g.r10, g.r8, g.r9] = a;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        [g.x0, g.x1, g.x2, g.x3, g.x4, g.x5] = a;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        [g.a0, g.a1, g.a2, g.a3, g.a4, g.a5] = a;
+    }
+}
+
+/// The kind of syscall stop `t` is in (`ptrace_get_syscall_info_op`).
+fn syscall_info_op(t: &Tracee) -> u8 {
+    match t.state().stop {
         Some(StopKind::SyscallEntry) => OP_ENTRY,
         Some(StopKind::SyscallExit) => OP_EXIT,
+        Some(StopKind::Event(ptrace::event::SECCOMP)) => OP_SECCOMP,
         _ => OP_NONE,
+    }
+}
+
+/// `struct ptrace_syscall_info` of the stop `t` is in, as long as Linux
+/// says it is (`ptrace_get_syscall_info`), from the registers as they are
+/// now: a tracer that changed them sees the call it will make.
+fn syscall_info(thread: &Arc<Thread>, t: &Tracee) -> LxResult<Vec<u8>> {
+    let op = syscall_info_op(t);
+    #[cfg_attr(target_arch = "riscv64", allow(unused_variables))]
+    let (orig, arg0, ret_data) = {
+        let s = t.state();
+        (s.orig_syscall, s.orig_arg0, s.event_msg as u32)
     };
-    Ok(syscall_info_bytes(op, ip, sp, &info))
+    let (ip, sp, info) = thread
+        .with_context(|ctx| {
+            #[cfg_attr(target_arch = "x86_64", allow(unused_mut))]
+            let mut args = arg_regs(ctx).map(|a| a as u64);
+            // aarch64 and riscv64 tell the first argument as `orig_x0`
+            // (`orig_a0`), the one the call came with or a
+            // `PTRACE_SET_SYSCALL_INFO` gave it: `x0` is the answer's
+            // register too, `-ENOSYS` once the call is skipped.
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                args[0] = arg0;
+            }
+            // riscv64: the number is `a7` itself, and the first argument
+            // `orig_a0`, since `a0` reads `-ENOSYS` (`syscall_get_nr`,
+            // `syscall_get_arguments`).
+            #[cfg(target_arch = "riscv64")]
+            let nr = ctx.general().a7 as isize as i64;
+            #[cfg(not(target_arch = "riscv64"))]
+            let nr = orig;
+            #[cfg(target_arch = "x86_64")]
+            let _ = arg0;
+            let info = linux_object::process::ptrace::SyscallInfo {
+                nr: nr as u64,
+                args,
+                rval: ctx.get_field(UserContextField::ReturnValue) as isize as i64,
+            };
+            (
+                ctx.get_field(UserContextField::InstrPointer) as u64,
+                ctx.get_field(UserContextField::StackPointer) as u64,
+                info,
+            )
+        })
+        .map_err(|_| LxError::ESRCH)?;
+    Ok(syscall_info_bytes(op, ip, sp, &info, ret_data))
+}
+
+/// `sizeof(struct ptrace_syscall_info)`.
+const SYSCALL_INFO_SIZE: usize = 88;
+
+/// `MAX_ERRNO`: an error return is in `-MAX_ERRNO..=-1`.
+const MAX_ERRNO: i64 = 4095;
+
+/// `PTRACE_SET_SYSCALL_INFO` (`ptrace_set_syscall_info`): the call of the
+/// syscall stop `t` is in, as the `size`-byte `struct ptrace_syscall_info`
+/// at `data` says. The kind of stop (`op`) is not one a tracer changes,
+/// and the reserved fields must be zero.
+fn set_syscall_info(thread: &Arc<Thread>, t: &Tracee, size: usize, data: usize) -> SysResult {
+    if size < SYSCALL_INFO_SIZE {
+        return Err(LxError::EINVAL);
+    }
+    let b = UserInPtr::<u8>::from(data).read_array(SYSCALL_INFO_SIZE)?;
+    let word = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let (op, reserved, flags) = (b[0], b[1], u16::from_le_bytes([b[2], b[3]]));
+    if reserved != 0 || flags != 0 || op != syscall_info_op(t) {
+        return Err(LxError::EINVAL);
+    }
+    match op {
+        OP_ENTRY | OP_SECCOMP => {
+            if op == OP_SECCOMP && b[84..88] != [0; 4] {
+                return Err(LxError::EINVAL);
+            }
+            let nr = word(24);
+            if nr as i32 as i64 as u64 != nr {
+                return Err(LxError::ERANGE);
+            }
+            let nr = nr as i32;
+            let args: [usize; 6] = core::array::from_fn(|i| word(32 + 8 * i) as usize);
+            set_syscall_nr(thread, t, nr)?;
+            // A call set to -1 is skipped, and its arguments are not
+            // written: on the architectures that answer in the register of
+            // the first one, they would clobber the answer.
+            if nr != -1 {
+                t.state().orig_arg0 = args[0] as u64;
+                thread
+                    .with_context(|ctx| set_arg_regs(ctx, args))
+                    .map_err(|_| LxError::ESRCH)?;
+            }
+            Ok(0)
+        }
+        OP_EXIT => {
+            let rval = word(24) as i64;
+            if b[32] != 0 && !(-MAX_ERRNO..0).contains(&rval) {
+                return Err(LxError::ERANGE);
+            }
+            thread
+                .with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, rval as usize))
+                .map_err(|_| LxError::ESRCH)?;
+            Ok(0)
+        }
+        _ => Err(LxError::EINVAL),
+    }
+}
+
+/// `syscall_set_nr`: x86_64's `orig_rax`, aarch64's `syscallno` (with
+/// `x0` set to `-ENOSYS` for a skipped call, whose answer it is),
+/// riscv64's `a7`.
+fn set_syscall_nr(thread: &Arc<Thread>, t: &Tracee, nr: i32) -> LxResult<()> {
+    t.state().orig_syscall = nr as i64;
+    #[cfg(target_arch = "aarch64")]
+    if nr == -1 {
+        const ENOSYS: isize = 38;
+        thread
+            .with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, -ENOSYS as usize))
+            .map_err(|_| LxError::ESRCH)?;
+    }
+    #[cfg(target_arch = "riscv64")]
+    thread
+        .with_context(|ctx| ctx.general_mut().a7 = nr as isize as usize)
+        .map_err(|_| LxError::ESRCH)?;
+    #[cfg(target_arch = "x86_64")]
+    let _ = thread;
+    Ok(())
 }
 
 const OP_NONE: u8 = 0;
 const OP_ENTRY: u8 = 1;
 const OP_EXIT: u8 = 2;
+const OP_SECCOMP: u8 = 3;
 
 /// The bytes of `struct ptrace_syscall_info` for a stop of kind `op`,
-/// as long as Linux makes them: 80 at an entry, 33 at an exit, the
+/// as long as Linux makes them: 80 at an entry, 84 at a seccomp stop
+/// (`ret_data` too), 33 at an exit, the
 /// 24-byte header (`op`, `arch`, `instruction_pointer`, `stack_pointer`)
 /// at any other stop.
 fn syscall_info_bytes(
@@ -628,18 +945,22 @@ fn syscall_info_bytes(
     ip: u64,
     sp: u64,
     info: &linux_object::process::ptrace::SyscallInfo,
+    ret_data: u32,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(88);
     out.push(op);
     out.extend_from_slice(&[0; 3]);
-    out.extend_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+    out.extend_from_slice(&AUDIT_ARCH.to_le_bytes());
     out.extend_from_slice(&ip.to_le_bytes());
     out.extend_from_slice(&sp.to_le_bytes());
     match op {
-        OP_ENTRY => {
+        OP_ENTRY | OP_SECCOMP => {
             out.extend_from_slice(&info.nr.to_le_bytes());
             for a in info.args {
                 out.extend_from_slice(&a.to_le_bytes());
+            }
+            if op == OP_SECCOMP {
+                out.extend_from_slice(&ret_data.to_le_bytes());
             }
         }
         OP_EXIT => {
@@ -664,18 +985,21 @@ mod tests {
             args: [1, 2, 3, 4, 5, 6],
             rval: -2,
         };
-        let entry = syscall_info_bytes(OP_ENTRY, 0x401000, 0x7ff0, &info);
+        let entry = syscall_info_bytes(OP_ENTRY, 0x401000, 0x7ff0, &info, 0);
         assert_eq!(entry.len(), 80);
         assert_eq!(entry[0], OP_ENTRY);
-        assert_eq!(&entry[4..8], &0xc000_003eu32.to_le_bytes());
+        assert_eq!(&entry[4..8], &AUDIT_ARCH.to_le_bytes());
         assert_eq!(&entry[8..16], &0x401000u64.to_le_bytes());
         assert_eq!(&entry[24..32], &39u64.to_le_bytes());
         assert_eq!(&entry[72..80], &6u64.to_le_bytes());
-        let exit = syscall_info_bytes(OP_EXIT, 0, 0, &info);
+        let exit = syscall_info_bytes(OP_EXIT, 0, 0, &info, 0);
         assert_eq!(exit.len(), 33);
         assert_eq!(&exit[24..32], &(-2i64).to_le_bytes());
         assert_eq!(exit[32], 1, "-ENOENT is an error");
-        assert_eq!(syscall_info_bytes(OP_NONE, 0, 0, &info).len(), 24);
+        assert_eq!(syscall_info_bytes(OP_NONE, 0, 0, &info, 0).len(), 24);
+        let seccomp = syscall_info_bytes(OP_SECCOMP, 0, 0, &info, 0xabcd);
+        assert_eq!(seccomp.len(), 84);
+        assert_eq!(&seccomp[80..84], &0xabcdu32.to_le_bytes());
     }
 
     #[test]

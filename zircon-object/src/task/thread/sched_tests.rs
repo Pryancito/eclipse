@@ -993,7 +993,8 @@ fn a_park_is_remembered_until_the_thread_is_polled_again() {
 }
 
 /// `SCHED_IDLE` gives way to anything that wakes; `SCHED_FIFO` has no
-/// slice for the floor to measure, so a wake is never held back by it.
+/// slice for the floor to measure, and gives way only to a higher rank woken
+/// on its CPU (none, on the hosted HAL), so neither arms a floor timer.
 #[test]
 fn idle_and_fifo_threads_are_outside_the_wake_floor() {
     let t = a_thread();
@@ -1001,7 +1002,7 @@ fn idle_and_fifo_threads_are_outside_the_wake_floor() {
     assert!(t.sched_may_preempt_on_wake());
     assert_eq!(t.sched_wake_preempt_floor_end(), None);
     t.set_sched(SCHED_FIFO, 0, 10);
-    assert!(t.sched_may_preempt_on_wake());
+    assert!(!t.sched_may_preempt_on_wake());
     assert_eq!(t.sched_wake_preempt_floor_end(), None);
 }
 

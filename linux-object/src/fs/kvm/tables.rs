@@ -79,6 +79,18 @@ pub fn check_extension(cap: usize, max_slots: usize) -> usize {
         81 => 1,                  // READONLY_MEM
         121 => 1,                 // SPLIT_IRQCHIP
         122 => 1,                 // IOEVENTFD_ANY_LENGTH
+        // Hyper-V: the SynIC (SYNIC2: pages not zeroed when enabled) and
+        // its timers, the reference TSC page, VP index set by user space,
+        // HvSignalEvent through eventfds, and the CPUID leaves of it all
+        // (from the vCPU and from /dev/kvm).
+        44 => 1,  // HYPERV
+        96 => 1,  // HYPERV_TIME
+        123 => 1, // HYPERV_SYNIC
+        148 => 1, // HYPERV_SYNIC2
+        149 => 1, // HYPERV_VP_INDEX
+        154 => 1, // HYPERV_EVENTFD
+        167 => 1, // HYPERV_CPUID
+        191 => 1, // SYS_HYPERV_CPUID
         _ => 0,
     }
 }
@@ -92,6 +104,8 @@ pub enum Route {
     Pic(u8),
     /// `KVM_IRQ_ROUTING_IRQCHIP` to an IOAPIC pin.
     Ioapic(u8),
+    /// `KVM_IRQ_ROUTING_HV_SINT`: a SynIC's SINT (VP index, SINT).
+    HvSint(u32, u8),
 }
 
 /// KVM's routing after `KVM_CREATE_IRQCHIP`: GSI n to PIC pin n (below 16)
@@ -138,6 +152,8 @@ pub fn parse_routes(words: &[u32], full: bool) -> LxResult<BTreeMap<u32, Vec<Rou
             },
             // KVM_IRQ_ROUTING_MSI: address_lo, address_hi, data.
             2 => Route::Msi(e[4] as u64 | (e[5] as u64) << 32, e[6]),
+            // KVM_IRQ_ROUTING_HV_SINT: vcpu (its VP index), sint.
+            4 if e[5] < 16 => Route::HvSint(e[4], e[5] as u8),
             _ => return Err(LxError::EINVAL),
         };
         routes.entry(gsi).or_default().push(route);
@@ -317,6 +333,14 @@ mod tests {
             full[&5],
             alloc::vec![Route::Pic(5), Route::Msi(0xfee0_0000, 0x21)]
         );
+    }
+
+    #[test]
+    fn parse_routes_reads_a_hyperv_sint_route() {
+        let got = parse_routes(&words(&[entry(30, 4, [1, 9, 0])]), true).unwrap();
+        assert_eq!(got[&30], alloc::vec![Route::HvSint(1, 9)]);
+        // There are 16 SINTs.
+        assert!(parse_routes(&words(&[entry(30, 4, [1, 16, 0])]), true).is_err());
     }
 
     #[test]

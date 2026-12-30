@@ -10,29 +10,119 @@
 //! tracer reads and writes them; the hooks that run with the context in
 //! hand park it first and take it back after.
 //!
-//! The system-call stops (and seccomp's turn after them) are made on x86_64
-//! only so far ([`super::handle_user_trap`] calls them there): on aarch64
-//! and riscv64 their hooks are left unused.
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+//! The system-call stops are each architecture's in what the tracer finds
+//! in the registers: see [`show_enosys`], [`args_after_stop`] and
+//! [`StopMark`].
 
 use super::*;
 use core::convert::TryFrom;
-use linux_object::process::ptrace::{self, event, opt, Resume, StopKind, SyscallInfo, Tracee};
+use linux_object::process::ptrace::{self, event, opt, Resume, StopKind, Tracee};
 
-/// `ENOSYS`, the `rax` a tracer sees at a syscall-entry stop.
+/// `ENOSYS`, the `rax` (`a0`) a tracer sees at a syscall-entry stop.
+#[cfg(not(target_arch = "aarch64"))]
 const ENOSYS: isize = 38;
+
+/// `PTRACE_EVENTMSG_SYSCALL_ENTRY` and `_EXIT`: what `PTRACE_GETEVENTMSG`
+/// says at a syscall stop (`ptrace_report_syscall`).
+const EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+const EVENTMSG_SYSCALL_EXIT: u64 = 2;
 
 /// `TRAP_BRKPT` and `TRAP_TRACE`, the `si_code` of a breakpoint and of a
 /// single step.
 const TRAP_BRKPT: SignalCode = SignalCode(1);
 const TRAP_TRACE: SignalCode = SignalCode(2);
 
-/// The x86_64 numbers the hooks care about.
+/// The numbers the hooks care about: x86_64's, and the generic table of
+/// aarch64 and riscv64.
+#[cfg(target_arch = "x86_64")]
 mod nr {
     pub const EXECVE: usize = 59;
     pub const EXIT: usize = 60;
     pub const EXIT_GROUP: usize = 231;
     pub const EXECVEAT: usize = 322;
+}
+#[cfg(not(target_arch = "x86_64"))]
+mod nr {
+    pub const EXECVE: usize = 221;
+    pub const EXIT: usize = 93;
+    pub const EXIT_GROUP: usize = 94;
+    pub const EXECVEAT: usize = 281;
+}
+
+/// The answer of a call nobody has made yet, where a tracer looks at a
+/// syscall-entry (or seccomp) stop: `-ENOSYS` in `rax` on x86_64 and in
+/// `a0` on riscv64, whose first argument is then `orig_a0` only. aarch64
+/// leaves `x0`, its first argument, as it is.
+fn show_enosys(thread: &CurrentThread) {
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ =
+        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, -ENOSYS as usize));
+    #[cfg(target_arch = "aarch64")]
+    let _ = thread;
+}
+
+/// Before a syscall stop, what [`args_after_stop`] needs: riscv64's
+/// `orig_a0`.
+fn note_args(t: &Tracee, args: &[usize; 6]) {
+    t.state().orig_arg0 = args[0] as u64;
+}
+
+/// The arguments of the call after a stop, as the tracer left them: the
+/// registers, but for riscv64's first, which is `orig_a0`.
+fn args_after_stop(thread: &CurrentThread, t: &Tracee) -> Option<[usize; 6]> {
+    #[cfg_attr(not(target_arch = "riscv64"), allow(unused_mut))]
+    let mut args = thread.with_context(|ctx| syscall_args(ctx)).ok()?;
+    #[cfg(target_arch = "riscv64")]
+    {
+        args[0] = t.state().orig_arg0 as usize;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = t;
+    Some(args)
+}
+
+/// The number of the call after a stop, as the tracer left it: what it
+/// set as `orig_rax` (x86_64) or through `NT_ARM_SYSTEM_CALL` (aarch64),
+/// and on riscv64 `a7` itself, which Linux reads again after the stop
+/// (`syscall_get_nr`). Negative for a call the tracer skipped.
+fn num_after_stop(thread: &CurrentThread, t: &Tracee) -> i64 {
+    #[cfg(target_arch = "riscv64")]
+    if let Ok(a7) = thread.with_context(|ctx| ctx.general().a7) {
+        t.state().orig_syscall = a7 as isize as i64;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = thread;
+    t.state().orig_syscall
+}
+
+/// aarch64 tells its tracer which syscall stop it is in through `x7`: 0 at
+/// the entry, 1 at the exit, put back as it was after the stop
+/// (`report_syscall`). Nothing on the other two.
+struct StopMark(#[allow(dead_code)] Option<usize>);
+
+impl StopMark {
+    fn set(thread: &CurrentThread, exit: bool) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        return StopMark(
+            thread
+                .with_context(|ctx| core::mem::replace(&mut ctx.general_mut().x7, exit as usize))
+                .ok(),
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = (thread, exit);
+            StopMark(None)
+        }
+    }
+
+    fn clear(self, thread: &CurrentThread) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(x7) = self.0 {
+            let _ = thread.with_context(|ctx| ctx.general_mut().x7 = x7);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = thread;
+    }
 }
 
 /// The tracee record of `thread`, when it is traced.
@@ -265,33 +355,34 @@ pub(super) async fn seccomp(
     let (Verdict::Trace(msg), Some(t)) =
         (verdict, tracer.filter(|_| options & opt::TRACESECCOMP != 0))
     else {
-        return Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)));
+        return Ok((!seccomp_act(thread, verdict, &data, num, ip).await?).then_some((num, args)));
     };
     {
         let mut s = t.state();
         s.event_msg = msg as u64;
         s.orig_syscall = num as i64;
     }
-    let _ =
-        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, -ENOSYS as usize));
+    note_args(&t, &args);
+    show_enosys(thread);
     let resumed = ptrace::stop(&thread.inner(), &t, StopKind::Event(event::SECCOMP)).await;
     queue_resume_signal(thread, resumed);
     if thread_should_stop(thread) {
         return Ok(None);
     }
-    let orig = core::mem::replace(&mut t.state().orig_syscall, -1);
+    let orig = num_after_stop(thread, &t);
+    t.state().orig_syscall = -1;
     if orig < 0 {
         return Ok(None);
     }
     let num = orig as usize;
-    let args = thread.with_context(|ctx| syscall_args(ctx))?;
+    let args = args_after_stop(thread, &t).ok_or(ZxError::BAD_STATE)?;
     let (data, verdict) = seccomp_judge(thread, num, &args, ip);
     let verdict = if let Verdict::Trace(_) = verdict {
         Verdict::Allow
     } else {
         verdict
     };
-    Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)))
+    Ok((!seccomp_act(thread, verdict, &data, num, ip).await?).then_some((num, args)))
 }
 
 /// A syscall is about to run, its context parked: the syscall-entry stop
@@ -313,27 +404,26 @@ pub(super) async fn syscall_entry(
     let (mut num, mut args) = (num, args);
     t.state().orig_syscall = num as i64;
     if mode.stops_at_syscall() {
-        t.state().syscall = SyscallInfo {
-            nr: num as u64,
-            args: args.map(|a| a as u64),
-            rval: 0,
-        };
-        let _ = thread
-            .with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, -ENOSYS as usize));
+        note_args(&t, &args);
+        show_enosys(thread);
+        let mark = StopMark::set(thread, false);
+        t.state().event_msg = EVENTMSG_SYSCALL_ENTRY;
         let resumed = ptrace::stop(&thread.inner(), &t, StopKind::SyscallEntry).await;
+        t.state().event_msg = 0;
+        mark.clear(thread);
         queue_resume_signal(thread, resumed);
         if mode.emulates_syscall() {
             t.state().orig_syscall = -1;
             return None;
         }
-        let orig = t.state().orig_syscall;
+        let orig = num_after_stop(thread, &t);
         if orig < 0 {
             // Seccomp still judges it, as the number it is.
             t.state().orig_syscall = -1;
             return Some((SKIPPED, args));
         }
         num = orig as usize;
-        if let Ok(now) = thread.with_context(|ctx| syscall_args(ctx)) {
+        if let Some(now) = args_after_stop(thread, &t) {
             args = now;
         }
     }
@@ -389,9 +479,12 @@ pub(super) async fn syscall_exit(
     let mode = t.state().mode;
     if mode.stops_at_syscall() && !mode.emulates_syscall() {
         let shown = restart.map_or(ret, |code| -code as usize);
-        t.state().syscall.rval = shown as isize as i64;
         let _ = thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, shown));
+        let mark = StopMark::set(thread, true);
+        t.state().event_msg = EVENTMSG_SYSCALL_EXIT;
         let resumed = ptrace::stop(&thread.inner(), &t, StopKind::SyscallExit).await;
+        t.state().event_msg = 0;
+        mark.clear(thread);
         queue_resume_signal(thread, resumed);
         if restart.is_some() {
             // Left as it was shown: the `EINTR` again, for the restart (or
@@ -416,7 +509,7 @@ pub(super) async fn syscall_exit(
     made_again
 }
 
-/// A breakpoint (`int3`) or debug trap (a single step) of a traced thread:
+/// A breakpoint (`int3`, `brk`, `ebreak`) or debug trap (a single step) of a traced thread:
 /// its `SIGTRAP`, with the code a debugger tells them apart by. `false`
 /// when the thread is not traced.
 pub(super) fn breakpoint(thread: &CurrentThread, reason: TrapReason) -> bool {
@@ -429,7 +522,12 @@ pub(super) fn breakpoint(thread: &CurrentThread, reason: TrapReason) -> bool {
     let info = match reason {
         TrapReason::HardwareBreakpoint => SigInfo::fault(Signal::SIGTRAP, TRAP_TRACE, pc),
         // `do_int3_user`: `SI_KERNEL`, with no address.
+        #[cfg(target_arch = "x86_64")]
         _ => SigInfo::fault(Signal::SIGTRAP, SignalCode::KERNEL, 0),
+        // `brk` and `ebreak`: `TRAP_BRKPT` at the instruction, which the
+        // trap did not step over.
+        #[cfg(not(target_arch = "x86_64"))]
+        _ => SigInfo::fault(Signal::SIGTRAP, TRAP_BRKPT, pc),
     };
     force_trap(thread, info);
     true
