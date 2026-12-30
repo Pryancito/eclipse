@@ -590,26 +590,27 @@ fn kernel_card(index: usize) -> Option<Arc<dyn NetScheme>> {
 pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<String> {
     let (index, window, rx_slots, tx_slots) = (args[0], args[1], args[2], args[3]);
     let mut out = UserOutPtr::<u64>::from(args[4]);
+    let card = kernel_card(index);
+    // A card a program made (TUN, TAP) is lent whenever it is up, and
+    // counts for none of what the boot lends.
+    let made = card.as_ref().is_some_and(|c| c.is_virtual());
+    // Only the cards the boot lends (`user_stack::boot::lends_cards`,
+    // counted below): a boot that lends none keeps its cards for the
+    // kernel's stack whoever asks, whatever card is named (there being
+    // one or not).
+    if !made && !linux_object::net::user_stack::boot::lends_some() {
+        return Err(ZxError::ACCESS_DENIED);
+    }
     // Look before taking anything: a bad pointer must not cost the card.
     out.write_array(&[0; 2])
         .map_err(|_| ZxError::INVALID_ARGS)?;
-    let card = kernel_card(index).ok_or(ZxError::NOT_FOUND)?;
+    let card = card.ok_or(ZxError::NOT_FOUND)?;
     if !(1..=MAX_RX_SLOTS).contains(&rx_slots) || !(1..=MAX_TX_SLOTS).contains(&tx_slots) {
         return Err(ZxError::OUT_OF_RANGE);
     }
     // One of the cards the boot lends, and no more of them than it lends:
     // counted before it is taken, so that two borrowers cannot both have
     // the last.
-    // A card a program made (TUN, TAP) is lent whenever it is up, and
-    // counts for none of what the boot lends.
-    let made = card.is_virtual();
-    // Only the cards the boot lends (`user_stack::boot::lends_cards`,
-    // counted below): a boot that lends none keeps its cards for the
-    // kernel's stack whoever asks. A card a program made (TUN, TAP) is
-    // lent whenever it is up, and counts for none of what the boot lends.
-    if !made && !linux_object::net::user_stack::boot::lends_some() {
-        return Err(ZxError::ACCESS_DENIED);
-    }
     if made && !card.is_up() {
         return Err(ZxError::ACCESS_DENIED);
     }
