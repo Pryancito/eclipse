@@ -329,6 +329,7 @@ impl Syscall<'_> {
             }
             IORING_REGISTER_QUERY => query(arg, nr),
             30 => self.clone_buffers(&ring, arg, nr),
+            34 => register_mem_region(&ring, arg, nr),
             33 => {
                 // `IORING_REGISTER_RESIZE_RINGS`: `arg` is a `struct
                 // io_uring_params` with the new sizes (`CQSIZE`, `CLAMP`),
@@ -1047,6 +1048,62 @@ pub(super) fn register_restrictions(ring: &Arc<Ring>, arg: usize, nr: u32) -> Sy
     let mut r = slot.clone().unwrap_or_default();
     parse_restrictions(&mut r, arg, nr)?;
     *slot = Some(r);
+    Ok(0)
+}
+
+/// `IORING_REGISTER_MEM_REGION` (`io_register_mem_region`): a region of
+/// the process's own memory (`IORING_MEM_REGION_TYPE_USER`), the registered
+/// wait arguments with `IORING_MEM_REGION_REG_WAIT_ARG`, which only a ring
+/// still disabled takes. One per ring.
+fn register_mem_region(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
+    let _ = nr;
+    let mut slot = ring.param_region.lock();
+    if slot.is_some() {
+        return Err(LxError::EBUSY);
+    }
+    // `struct io_uring_mem_region_reg`: region_uptr, flags, __resv[2].
+    let reg = UserInPtr::<[u64; 4]>::from(arg).read()?;
+    // `struct io_uring_region_desc`: user_addr, size, flags | id << 32,
+    // mmap_offset, __resv[4].
+    let rd = UserInPtr::<[u64; 8]>::from(reg[0] as usize).read()?;
+    if reg[2] != 0 || reg[3] != 0 || reg[1] & !1 != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let wait = reg[1] & 1 != 0;
+    if wait && ring.enabled.load(Ordering::Acquire) {
+        return Err(LxError::EINVAL);
+    }
+    // `io_create_region`.
+    let (addr, size, rflags) = (rd[0], rd[1], rd[2] as u32);
+    if rd[4..].iter().any(|&w| w != 0) || rflags & !1 != 0 {
+        return Err(LxError::EINVAL);
+    }
+    // Memory the kernel allocates and the process maps is not offered:
+    // only the process's own.
+    if rflags & 1 == 0 {
+        return Err(if addr != 0 { LxError::EFAULT } else { LxError::EINVAL });
+    }
+    if addr == 0 {
+        return Err(LxError::EFAULT);
+    }
+    if size == 0 || rd[3] != 0 || rd[2] >> 32 != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let page = kernel_hal::PAGE_SIZE as u64 - 1;
+    if (addr | size) & page != 0 {
+        return Err(LxError::EINVAL);
+    }
+    addr.checked_add(size).ok_or(LxError::EOVERFLOW)?;
+    // Pinned (and written to) in Linux: here it is read from the process at
+    // each wait, and has to be there, writable, now.
+    let mut at = addr as usize;
+    while at < (addr + size) as usize {
+        UserInPtr::<u8>::from(at)
+            .check_for(kernel_hal::MMUFlags::READ | kernel_hal::MMUFlags::WRITE)
+            .map_err(|_| LxError::EFAULT)?;
+        at += kernel_hal::PAGE_SIZE;
+    }
+    *slot = Some((addr as usize, size as usize, wait));
     Ok(0)
 }
 

@@ -963,6 +963,10 @@ pub struct Ring {
     pub buf_rings: Mutex<BTreeMap<u16, BufRing>>,
     pub personalities: Mutex<BTreeMap<u16, crate::process::SavedCreds>>,
     pub restrictions: Mutex<Option<Restrictions>>,
+    /// The parameter region (`IORING_REGISTER_MEM_REGION`), in the process's
+    /// memory: its address and size, and whether it holds the registered
+    /// wait arguments (`IORING_MEM_REGION_REG_WAIT_ARG`).
+    pub param_region: Mutex<Option<(usize, usize, bool)>>,
     pub enabled: AtomicBool,
     /// `IORING_SETUP_SINGLE_ISSUER`: the one thread that may submit
     /// (`submitter_task`), 0 until it is known.
@@ -1049,6 +1053,7 @@ impl Ring {
             buf_rings: Mutex::new(BTreeMap::new()),
             personalities: Mutex::new(BTreeMap::new()),
             restrictions: Mutex::new(None),
+            param_region: Mutex::new(None),
             enabled: AtomicBool::new(flags & IORING_SETUP_R_DISABLED == 0),
             submitter: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),

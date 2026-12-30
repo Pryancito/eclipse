@@ -243,7 +243,11 @@ const IORING_ENTER_SQ_WAIT: u32 = 1 << 2;
 const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 const IORING_ENTER_REGISTERED_RING: u32 = 1 << 4;
 const IORING_ENTER_ABS_TIMER: u32 = 1 << 5;
+/// The wait arguments are an entry of the ring's wait region, `arg` its
+/// offset there.
+const IORING_ENTER_EXT_ARG_REG: u32 = 1 << 6;
 const ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS
+    | IORING_ENTER_EXT_ARG_REG
     | IORING_ENTER_SQ_WAKEUP
     | IORING_ENTER_SQ_WAIT
     | IORING_ENTER_EXT_ARG
@@ -1021,7 +1025,7 @@ impl Syscall<'_> {
         }
         // The wait's arguments are checked before anything is submitted.
         let wait = if flags & IORING_ENTER_GETEVENTS != 0 {
-            Some(self.wait_args(flags, arg, argsz)?)
+            Some(self.wait_args(&ring, flags, arg, argsz)?)
         } else {
             None
         };
@@ -1084,6 +1088,7 @@ impl Syscall<'_> {
     /// mask to wait with and that mask's size.
     fn wait_args(
         &self,
+        ring: &Ring,
         flags: u32,
         arg: usize,
         argsz: usize,
@@ -1091,6 +1096,9 @@ impl Syscall<'_> {
         if flags & IORING_ENTER_EXT_ARG == 0 {
             // `arg` is a signal mask of `argsz` bytes.
             return Ok((None, None, arg, argsz));
+        }
+        if flags & IORING_ENTER_EXT_ARG_REG != 0 {
+            return self.wait_args_reg(ring, flags, arg, argsz);
         }
         if arg == 0 {
             return Ok((None, None, 0, 0));
@@ -1100,31 +1108,81 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let words = UserInPtr::<[u64; 3]>::from(arg).read()?;
-        let sigmask = words[0] as usize;
-        let sigsz = (words[1] & 0xffff_ffff) as usize;
+        let ts = match words[2] {
+            0 => None,
+            t => Some(read_timespec(t)?),
+        };
+        Ok(Self::wait_of(flags, words[0] as usize, words[1], ts))
+    }
+
+    /// `io_get_ext_arg_reg`: the wait arguments at offset `off` of the
+    /// ring's wait region, a `struct io_uring_reg_wait` (64 bytes). An
+    /// IOPOLL ring takes none (`io_validate_ext_arg`).
+    fn wait_args_reg(
+        &self,
+        ring: &Ring,
+        flags: u32,
+        off: usize,
+        argsz: usize,
+    ) -> LxResult<(Option<Duration>, Option<Duration>, usize, usize)> {
+        if ring.flags & IORING_SETUP_IOPOLL != 0 || argsz != 64 {
+            return Err(LxError::EINVAL);
+        }
+        let (base, size) = match *ring.param_region.lock() {
+            Some((b, s, true)) => (b, s),
+            _ => (0, 0),
+        };
+        if !off.is_multiple_of(8) || off.checked_add(64).is_none_or(|e| e > size) {
+            return Err(LxError::EFAULT);
+        }
+        // ts (16), min_wait_usec, flags, sigmask, sigmask_sz.
+        let w = UserInPtr::<[u64; 5]>::from(base + off).read()?;
+        let wflags = (w[2] >> 32) as u32;
+        if wflags & !1 != 0 {
+            return Err(LxError::EINVAL);
+        }
+        // `IORING_REG_WAIT_TS`: the timespec holds.
+        let ts = if wflags & 1 != 0 {
+            let (sec, nsec) = (w[0] as i64, w[1] as i64);
+            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                return Err(LxError::EINVAL);
+            }
+            Some(Duration::new(sec as u64, nsec as u32))
+        } else {
+            None
+        };
+        let words1 = (w[2] & 0xffff_ffff) << 32 | (w[4] & 0xffff_ffff);
+        Ok(Self::wait_of(flags, w[3] as usize, words1, ts))
+    }
+
+    /// The wait from its parts: the signal mask and, in `words1`, its size
+    /// (low half) and `min_wait_usec` (high half); the timeout.
+    fn wait_of(
+        flags: u32,
+        sigmask: usize,
+        words1: u64,
+        ts: Option<Duration>,
+    ) -> (Option<Duration>, Option<Duration>, usize, usize) {
+        let sigsz = (words1 & 0xffff_ffff) as usize;
         // `min_wait_usec` (`IORING_FEAT_MIN_TIMEOUT`).
-        let min_wait = match words[1] >> 32 {
+        let min_wait = match words1 >> 32 {
             0 => None,
             us => Some(kernel_hal::timer::timer_now() + Duration::from_micros(us)),
         };
-        let ts = words[2] as usize;
-        let deadline = if ts == 0 {
-            None
-        } else {
-            let d = read_timespec(ts as u64)?;
-            Some(if flags & IORING_ENTER_ABS_TIMER != 0 {
+        let deadline = ts.map(|d| {
+            if flags & IORING_ENTER_ABS_TIMER != 0 {
                 d
             } else {
                 kernel_hal::timer::timer_now() + d
-            })
-        };
+            }
+        });
         // The min-wait is waited in full even past a shorter timeout
         // (`io_cqring_min_timer_wakeup` arms the timeout after it).
         let deadline = match (deadline, min_wait) {
             (Some(d), Some(m)) => Some(d.max(m)),
             (d, _) => d,
         };
-        Ok((deadline, min_wait, sigmask, sigsz))
+        (deadline, min_wait, sigmask, sigsz)
     }
 
     /// Wait for `min` completions in the CQ: `ETIME` at the deadline,
