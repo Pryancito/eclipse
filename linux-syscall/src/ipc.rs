@@ -1124,7 +1124,16 @@ impl Syscall<'_> {
             IpcSubject::Id(id) => (
                 id,
                 linux_object::ipc::shm_lookup(id)
-                    .or_else(|| self.linux_process().shm_get(id).map(|i| i.guard))
+                    // One this process still has attached. A segment that
+                    // `IPC_RMID` destroyed with nobody attached is gone,
+                    // and its id `EINVAL`, though `shmget` left it in the
+                    // process's own list (LTP shmctl02).
+                    .or_else(|| {
+                        self.linux_process()
+                            .shm_get(id)
+                            .map(|i| i.guard)
+                            .filter(|g| g.lock().shmid_ds.lock().nattch > 0)
+                    })
                     .ok_or(LxError::EINVAL)?,
             ),
         };
@@ -1196,9 +1205,11 @@ impl Syscall<'_> {
             // like an unknown cmd to anything that probes them (busybox
             // `ipcrm`, postgres startup). Ownership still gates them.
             ShmctlCmds::SHM_LOCK | ShmctlCmds::SHM_UNLOCK => {
-                if !guard.lock().may_control(self.linux_process().euid()) {
+                let shm_guard = guard.lock();
+                if !shm_guard.may_control(self.linux_process().euid()) {
                     return Err(LxError::EPERM);
                 }
+                shm_guard.set_locked(cmd == ShmctlCmds::SHM_LOCK);
                 Ok(0)
             }
             _ => {

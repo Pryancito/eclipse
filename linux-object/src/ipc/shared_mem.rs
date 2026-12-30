@@ -149,6 +149,8 @@ pub fn shm_unregister(id: ShmId) -> bool {
 /// numeric value as `IPC_CREAT`, but that flag lives in `shmget`'s argument,
 /// not in the stored mode.
 pub const SHM_DEST: u32 = 0o1000;
+/// `shm_perm.mode` of a segment `SHM_LOCK` has locked into RAM.
+pub const SHM_LOCKED: u32 = 0o2000;
 
 /// Take `guard` out of the key table, and only when the key still names
 /// **this** segment.
@@ -543,6 +545,17 @@ impl ShmGuard {
         // come from userspace.
         lock.perm.mode = (lock.perm.mode & !0x1ff) | (new.perm.mode & 0x1ff);
         Ok(())
+    }
+
+    /// `SHM_LOCK` (`locked`) or `SHM_UNLOCK`: the [`SHM_LOCKED`] bit that
+    /// `IPC_STAT` shows. There is no swap, so the pages already stay in RAM.
+    pub fn set_locked(&self, locked: bool) {
+        let mut ds = self.shmid_ds.lock();
+        if locked {
+            ds.perm.mode |= SHM_LOCKED;
+        } else {
+            ds.perm.mode &= !SHM_LOCKED;
+        }
     }
 
     /// Whether `euid` may `IPC_SET` or `IPC_RMID` this segment.
