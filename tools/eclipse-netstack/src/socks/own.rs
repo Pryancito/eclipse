@@ -21,6 +21,7 @@ use smoltcp::wire::Ipv6Address;
 use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Address};
 
 use tcp::conn::{rst_for, Config, Conn, Event, Out, State};
+use tcp::fastopen;
 use tcp::seq::Seq;
 use tcp::time::Instant as When;
 use tcp::wire::{Pseudo, Segment};
@@ -29,7 +30,7 @@ use super::tcp::{push_event, start_events};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
 use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
-use super::{Arrived, Refused, Stack, EV_INFO, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
+use super::{Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
 
 /// What a connection holds that the program wrote and the peer has not
 /// acknowledged: the credit the kernel starts with.
@@ -61,6 +62,22 @@ pub fn on() -> bool {
 /// as the settings of a new connection.
 static KNOBS: RwLock<Option<Config>> = RwLock::new(None);
 
+/// `net.ipv4.tcp_fastopen` and `tcp_fastopen_key`, as last said.
+struct FoKnobs {
+    flags: u32,
+    keys: Vec<fastopen::Key>,
+}
+
+static FO_KNOBS: RwLock<FoKnobs> = RwLock::new(FoKnobs {
+    flags: fastopen::CLIENT_ENABLE,
+    keys: Vec::new(),
+});
+
+/// `net.ipv4.tcp_fastopen` now.
+fn fo_flags() -> u32 {
+    FO_KNOBS.read().unwrap_or_else(|e| e.into_inner()).flags
+}
+
 /// Take the kernel's `dir/name=value` lines of the TCP's knobs: the
 /// connections made from now on follow them.
 pub fn set_knobs(text: &[u8]) {
@@ -87,6 +104,14 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_rmem", _) => {
                 if let [a, b, c] = ints(value)[..] {
                     cfg.rmem = [a, b, c];
+                }
+            }
+            ("ipv4/tcp_fastopen", Some(n)) => {
+                FO_KNOBS.write().unwrap_or_else(|e| e.into_inner()).flags = n;
+            }
+            ("ipv4/tcp_fastopen_key", _) => {
+                if let Some(keys) = fastopen::parse_keys(value) {
+                    FO_KNOBS.write().unwrap_or_else(|e| e.into_inner()).keys = keys;
                 }
             }
             _ => {}
@@ -135,9 +160,27 @@ struct Opts {
     nodelay: Option<bool>,
     /// `SO_RCVBUF`, as Linux keeps it (doubled).
     rcvbuf: Option<u32>,
+    /// `TCP_MAXSEG` (`user_mss`): what the SYN offers and what is sent,
+    /// at most.
+    maxseg: Option<u16>,
 }
 
 impl Opts {
+    /// `merge` of `self` over `into`.
+    fn over(&self, into: &mut Opts) {
+        into.nodelay = self.nodelay.or(into.nodelay);
+        into.rcvbuf = self.rcvbuf.or(into.rcvbuf);
+        into.maxseg = self.maxseg.or(into.maxseg);
+    }
+
+    /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
+    fn config(&self, mut cfg: Config) -> Config {
+        if let Some(mss) = self.maxseg {
+            cfg.mss = cfg.mss.min(mss.max(88));
+        }
+        cfg
+    }
+
     fn apply(&self, conn: &mut Conn) {
         if let Some(on) = self.nodelay {
             conn.set_nodelay(on);
@@ -172,6 +215,12 @@ struct Link {
     over: bool,
     /// When a connection the program closed is reset at the latest.
     until: Option<Instant>,
+    /// The listener of a Fast Open child, while it is one: what its
+    /// queue of them counts (`fastopenq.qlen`).
+    fo_of: Option<u64>,
+    /// Its close resets it (`SO_LINGER` of no time, or bytes the program
+    /// left unread in the kernel).
+    resets: bool,
 }
 
 impl Link {
@@ -193,6 +242,8 @@ impl Link {
             acked: 0,
             over: false,
             until: None,
+            fo_of: None,
+            resets: false,
         }
     }
 
@@ -230,6 +281,65 @@ struct Listener {
     /// Its connections that are not accepted yet: in the middle of the
     /// handshake, or made and not said.
     pending: Vec<Link>,
+    /// How many Fast Open children it may have in the middle of the
+    /// handshake (`fastopenq.max_qlen`): 0 takes no data in a SYN.
+    fo_qlen: usize,
+    /// `TCP_FASTOPEN_NO_COOKIE`, and the keys of `TCP_FASTOPEN_KEY`
+    /// (the machine's when none were said).
+    fo_no_cookie: bool,
+    fo_keys: Option<Vec<fastopen::Key>>,
+}
+
+/// `somaxconn`: the most a Fast Open queue is.
+const SOMAXCONN: usize = 4096;
+
+/// `tcp_try_fastopen` of `syn` from `src` to `dst` on `listener`, which
+/// has `children` in the middle of the handshake: whether it is a child
+/// that takes the SYN's data at once, and the cookie its SYN-ACK says.
+fn try_fastopen(
+    listener: &Listener,
+    children: usize,
+    syn: &Segment,
+    (src, dst): (&[u8], &[u8]),
+) -> (bool, Option<(Vec<u8>, bool)>) {
+    let flags = fo_flags();
+    let said = syn.options.fastopen.as_ref();
+    let exp = syn.options.fastopen_exp;
+    let queue_ok = listener.fo_qlen > 0 && children < listener.fo_qlen;
+    if flags & fastopen::SERVER_ENABLE == 0
+        || (syn.payload.is_empty() && said.is_none())
+        || !queue_ok
+    {
+        return (false, None);
+    }
+    if flags & fastopen::SERVER_COOKIE_NOT_REQD != 0 || listener.fo_no_cookie {
+        return (true, None);
+    }
+    let knobs = FO_KNOBS.read().unwrap_or_else(|e| e.into_inner());
+    let keys = listener.fo_keys.as_deref().unwrap_or(&knobs.keys);
+    let Some(primary) = keys.first() else {
+        return (false, None);
+    };
+    let fresh = || Some((fastopen::cookie(primary, src, dst).to_vec(), exp));
+    match said {
+        Some(cookie) if !cookie.is_empty() => match fastopen::check(keys, src, dst, cookie) {
+            0 => (false, fresh()),
+            1 => (true, None),
+            // The backup key's: taken, and the primary's given.
+            _ => (true, fresh()),
+        },
+        Some(_) => (false, fresh()),
+        None => (false, None),
+    }
+}
+
+/// The bytes of an address, as a cookie is made of them.
+fn addr_bytes(addr: &IpAddress) -> &[u8] {
+    match addr {
+        IpAddress::Ipv4(a) => &a.0,
+        IpAddress::Ipv6(a) => &a.0,
+        _ => &[],
+    }
 }
 
 /// The own TCP of one stack.
@@ -243,6 +353,12 @@ pub(super) struct Own {
     closing: Vec<Link>,
     /// What is left to say that no connection holds.
     owed: Vec<(u64, u16, u32, Vec<u8>)>,
+    /// The connections whose `tcp_info` was asked for: answered once the
+    /// segments that came before the question are taken.
+    info_asked: Vec<u64>,
+    /// What sockets that have not connected yet were told: the connect
+    /// takes it.
+    early: BTreeMap<u64, Opts>,
     /// RSTs to segments that belong to nobody.
     rsts: Vec<(IpEndpoint, IpEndpoint, Out)>,
     accepted: u64,
@@ -355,12 +471,22 @@ impl Own {
                 return Touched::None;
             }
             let iss = Seq(super::isn::initial_seq(local, remote));
-            let cfg = config(mss);
+            let cfg = listener.opts.config(config(mss));
             let mut conn = Conn::accept(cfg, iss, &seg, now);
             listener.opts.apply(&mut conn);
-            listener
-                .pending
-                .push(Link::new(conn, local, remote, listener.window));
+            let children =
+                |l: &Link| l.fo_of == Some(lsock) && l.conn.state() == State::SynReceived;
+            let count = listener.pending.iter().filter(|l| children(l)).count()
+                + own.conns.values().filter(|l| children(l)).count();
+            let (child, cookie) =
+                try_fastopen(listener, count, &seg, (addr_bytes(&src), addr_bytes(&dst)));
+            conn.set_synack_cookie(cookie);
+            if child {
+                conn.take_syn_data(&seg);
+            }
+            let mut link = Link::new(conn, local, remote, listener.window);
+            link.fo_of = child.then_some(lsock);
+            listener.pending.push(link);
             return Touched::Pending(lsock, listener.pending.len() - 1);
         }
         // Nobody: a RST, unless it is one.
@@ -490,6 +616,8 @@ impl Own {
             listeners: BTreeMap::new(),
             closing: Vec::new(),
             owed: Vec::new(),
+            info_asked: Vec::new(),
+            early: BTreeMap::new(),
             rsts: Vec::new(),
             accepted: 0,
             hint: None,
@@ -507,6 +635,7 @@ impl Own {
             && self.listeners.is_empty()
             && self.closing.is_empty()
             && self.owed.is_empty()
+            && self.info_asked.is_empty()
     }
 
     fn count(&self) -> usize {
@@ -714,6 +843,14 @@ fn pseudo(src: IpAddress, dst: IpAddress) -> Option<Pseudo> {
     }
 }
 
+/// The Fast Open the kernel said `sock`'s connect opens with, if it did.
+fn own_fastopen(
+    kept: &mut Option<(u64, super::tcp::FastOpen)>,
+    sock: u64,
+) -> Option<super::tcp::FastOpen> {
+    kept.take().filter(|(s, _)| *s == sock).map(|(_, fo)| fo)
+}
+
 fn fits(m: &[u8], bytes: usize) -> bool {
     m.len() + RECORD_LEN + bytes <= MESSAGE_MAX
 }
@@ -760,13 +897,21 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let iss = Seq(super::isn::initial_seq(local, remote));
         let now = when(self.now);
         let own = self.own();
-        let cfg = config(own.mss_for(addr));
+        let early = own.early.remove(&sock).unwrap_or_default();
+        let cfg = early.config(config(own.mss_for(addr)));
         // A connection between the same two ends that waits out its
         // TIME-WAIT gives way to the new one (`tcp_twsk_unique`).
         own.closing.retain(|l| {
             !(l.local == local && l.remote == remote && l.conn.state() == State::TimeWait)
         });
-        let mut link = Link::new(Conn::connect(cfg, iss, now), local, remote, window);
+        let fo = own_fastopen(&mut self.streams.fastopen, sock);
+        let own = self.own();
+        let conn = match fo {
+            Some(fo) => Conn::connect_fastopen(cfg, iss, now, fo.option, &fo.data),
+            None => Conn::connect(cfg, iss, now),
+        };
+        let mut link = Link::new(conn, local, remote, window);
+        early.apply(&mut link.conn);
         link.connecting = true;
         own.conns.insert(sock, link);
         Ok(true)
@@ -780,6 +925,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         backlog: usize,
         window: usize,
     ) {
+        // `inet_listen`: every listener takes Fast Open, its backlog of
+        // children, when the machine says so.
+        let flags = fo_flags();
+        let wo = fastopen::SERVER_WO_SOCKOPT1 | fastopen::SERVER_ENABLE;
+        let fo_qlen = if flags & wo == wo {
+            backlog.min(SOMAXCONN)
+        } else {
+            0
+        };
         self.own().listeners.insert(
             sock,
             Listener {
@@ -789,34 +943,68 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 window,
                 opts: Opts::default(),
                 pending: Vec::new(),
+                fo_qlen,
+                fo_no_cookie: false,
+                fo_keys: None,
             },
         );
     }
 
     /// `SOCKOPT`: an option of a connection or of a listener.
     pub(super) fn own_sockopt(&mut self, sock: u64, m: &[u8]) -> Result<bool, Refused> {
-        if m.len() != HEADER_LEN + 12 {
+        if m.len() < HEADER_LEN + 12 {
             return Err(Refused::Malformed);
         }
         let word = |at: usize| u32::from_le_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]]);
         let (level, opt, value) = (word(16), word(20), word(24) as i32);
+        let bytes = &m[HEADER_LEN + 12..];
         let own = self.own();
+        // A listener's Fast Open.
+        if let Some(listener) = own.listeners.get_mut(&sock) {
+            match (level, opt) {
+                // `TCP_FASTOPEN`: its queue (`fastopen_queue_tune`).
+                (6, 23) => listener.fo_qlen = (value.max(0) as usize).min(SOMAXCONN),
+                (6, 34) => listener.fo_no_cookie = value != 0,
+                (6, 33) => {
+                    let keys: Vec<fastopen::Key> = bytes
+                        .chunks_exact(16)
+                        .filter_map(|k| k.try_into().ok())
+                        .collect();
+                    if !keys.is_empty() {
+                        listener.fo_keys = Some(keys);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // `SO_LINGER` of no time: the close that comes resets.
+        if (level, opt) == (1, 13) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                link.resets = value == 0;
+            }
+            return Ok(false);
+        }
         let mut opts = Opts::default();
         match (level, opt) {
             (6, 1) => opts.nodelay = Some(value != 0),
             (1, 8) => opts.rcvbuf = Some(value.max(0) as u32),
+            (6, 2) => opts.maxseg = (value > 0).then(|| value.min(u16::MAX as i32) as u16),
             // What it does not follow yet.
             _ => return Ok(false),
         }
-        let merge = |into: &mut Opts| {
-            into.nodelay = opts.nodelay.or(into.nodelay);
-            into.rcvbuf = opts.rcvbuf.or(into.rcvbuf);
-        };
         if let Some(listener) = own.listeners.get_mut(&sock) {
-            merge(&mut listener.opts);
+            opts.over(&mut listener.opts);
             return Ok(false);
         }
-        let link = own.conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
+        let Some(link) = own.conns.get_mut(&sock) else {
+            // Before its connect: the connect takes it. A stack holds a
+            // few of them at most.
+            if own.early.len() >= STREAMS_MAX && !own.early.contains_key(&sock) {
+                return Err(Refused::NoSocket);
+            }
+            opts.over(own.early.entry(sock).or_default());
+            return Ok(false);
+        };
         opts.apply(&mut link.conn);
         // Something may go now that waited for Nagle.
         Ok(true)
@@ -824,11 +1012,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     /// `OP_INFO`: the connection's `struct tcp_info`, as an `INFO` record.
     pub(super) fn own_info(&mut self, sock: u64) -> Result<bool, Refused> {
-        let now = when(self.now);
+        // Not now: a segment the program sent before it asked (packetdrill's
+        // injected SYN-ACK) may be waiting to be taken in this turn.
         let own = self.own();
-        let link = own.conns.get(&sock).ok_or(Refused::NoSocket)?;
-        let bytes = link.conn.info(now).bytes();
-        own.owed.push((sock, EV_INFO, 0, bytes.to_vec()));
+        own.conns.get(&sock).ok_or(Refused::NoSocket)?;
+        own.info_asked.push(sock);
         Ok(true)
     }
 
@@ -865,6 +1053,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             }
             return Some(resets);
         }
+        own.early.remove(&sock);
         let mut link = own.conns.remove(&sock)?;
         match link.conn.state() {
             State::Closed => return Some(false),
@@ -877,7 +1066,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             _ => {}
         }
         // `tcp_close`: bytes the program did not read reset it.
-        if link.conn.recv_queue() > 0 {
+        if link.conn.recv_queue() > 0 || link.resets {
             link.conn.abort(when(now));
         } else {
             link.conn.close();
@@ -989,6 +1178,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let own = self.own.as_mut().expect("on");
         // What the connect said before it got here (no way, no room).
         own.owed.append(&mut self.streams.owed);
+        if !own.info_asked.is_empty() {
+            let now = when(self.now);
+            for sock in core::mem::take(&mut own.info_asked) {
+                if let Some(link) = own.conns.get(&sock) {
+                    let bytes = link.conn.info(now).bytes().to_vec();
+                    own.owed.push((sock, EV_INFO, 0, bytes));
+                }
+            }
+        }
         while let Some((sock, what, number, bytes)) = own.owed.first() {
             if !fits(m, bytes.len()) {
                 return true;
@@ -1066,15 +1264,26 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     more = true;
                     break;
                 }
+                // What its SYN-ACK said of Fast Open, for the kernel's
+                // cache of cookies, ahead of the news.
+                if let Some(said) = link.conn.take_fastopen_said() {
+                    let (cookie, exp) = said.cookie.unwrap_or_default();
+                    let flags = exp as u8 | (said.syn_drop as u8) << 1;
+                    let mut bytes = vec![flags, said.try_exp];
+                    bytes.extend_from_slice(&cookie);
+                    push_event(m, sock, EV_FASTOPEN, said.mss as u32, &bytes);
+                }
                 link.connecting = false;
                 link.connected = false;
-                link.credit = TX_BYTES;
+                // What the SYN carried and is not acknowledged yet is
+                // still held.
+                link.credit = TX_BYTES - link.conn.send_queue().min(TX_BYTES);
                 link.acked = 0;
                 let from = match link.local.addr {
                     IpAddress::Ipv6(from) => from.0.to_vec(),
                     _ => Vec::new(),
                 };
-                push_event(m, sock, EV_CONNECTED, TX_BYTES as u32, &from);
+                push_event(m, sock, EV_CONNECTED, link.credit as u32, &from);
             }
             // What arrived, as far as the kernel has room.
             while link.window > 0 && link.conn.recv_queue() > 0 {

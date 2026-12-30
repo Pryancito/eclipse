@@ -136,6 +136,10 @@ pub static KNOBS: &[Knob] = &[
     k("ipv4", "tcp_fack", "0", BOOL),
     k("ipv4", "tcp_fastopen", "1", INT),
     k("ipv4", "tcp_fastopen_blackhole_timeout_sec", "0", INT),
+    // The most servers whose Fast Open cookies are kept; writing it
+    // forgets them all, as `ip tcp_metrics flush` does (what packetdrill's
+    // scripts write to start afresh).
+    k("ipv4", "tcp_fastopen_cookies", "1024", Kind::Int(0, U32)),
     k(
         "ipv4",
         "tcp_fastopen_key",
@@ -322,6 +326,11 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
                 });
             }
             word.to_string()
+        }
+        // `proc_tcp_fastopen_key`: four words of hex, and a backup.
+        Kind::Text if knob.name == "tcp_fastopen_key" => {
+            let key = crate::net::user_stack::fastopen_key_bytes(text).ok_or(Refused::Invalid)?;
+            crate::net::user_stack::fastopen_key_text(&key)
         }
         Kind::Text => text.trim().to_string(),
     };

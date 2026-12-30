@@ -137,6 +137,9 @@ pub(super) struct Conn {
     /// The state the turn before left it in: a connection that is closed
     /// and was not on its way there was reset.
     seen: TcpState,
+    /// What a Fast Open said to send in the SYN: smoltcp sends it once
+    /// the connection is made.
+    early: Vec<u8>,
 }
 
 /// A socket that takes connections.
@@ -176,6 +179,16 @@ pub(super) struct Streams {
     pub(super) owed: Vec<(u64, u16, u32, Vec<u8>)>,
     /// The number of the last connection that arrived.
     accepted: u64,
+    /// What the next `CONNECT` of a socket opens with (`FASTOPEN`).
+    pub(super) fastopen: Option<(u64, FastOpen)>,
+}
+
+/// A connect with Fast Open: the option its SYN says (a cookie, empty
+/// to ask for one, and whether in the old form; none for a SYN with data
+/// and no cookie), and the bytes the SYN carries.
+pub(super) struct FastOpen {
+    pub(super) option: Option<(Vec<u8>, bool)>,
+    pub(super) data: Vec<u8>,
 }
 
 impl Streams {
@@ -371,6 +384,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         socket.set_timeout(Some(CONNECT_TIMEOUT));
         let seen = socket.state();
         let handle = self.set.add(socket);
+        let early = self
+            .streams
+            .fastopen
+            .take()
+            .filter(|(s, _)| *s == sock)
+            .map(|(_, fo)| fo.data)
+            .unwrap_or_default();
         self.streams.conns.insert(
             sock,
             Conn {
@@ -380,9 +400,26 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 connecting: Some(None),
                 eof: false,
                 seen,
+                early,
             },
         );
         Ok(true)
+    }
+
+    /// `FASTOPEN`: kept for the socket's `CONNECT`, which comes next.
+    pub(super) fn fastopen(&mut self, sock: u64, m: &[u8]) -> Result<bool, Refused> {
+        let head = m
+            .get(HEADER_LEN..HEADER_LEN + 4)
+            .ok_or(Refused::Malformed)?;
+        let (with, exp, len) = (head[0] != 0, head[1] != 0, head[2] as usize);
+        let at = HEADER_LEN + 4;
+        let cookie = m.get(at..at + len).ok_or(Refused::Malformed)?;
+        let fo = FastOpen {
+            option: with.then(|| (cookie.to_vec(), exp)),
+            data: m[at + len..].to_vec(),
+        };
+        self.streams.fastopen = Some((sock, fo));
+        Ok(false)
     }
 
     /// `LISTEN` (`only` IPv4), `LISTEN6` (both) or `LISTEN6ONLY`.
@@ -701,6 +738,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                                 connecting: None,
                                 eof: false,
                                 seen: state,
+                                early: Vec::new(),
                             },
                         );
                         continue;
@@ -742,7 +780,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                         // peer answers, as a connection does.
                         socket.set_timeout(None);
                         conn.connecting = None;
-                        conn.credit = TX_BYTES;
+                        // What the SYN would have carried goes now.
+                        let early = core::mem::take(&mut conn.early);
+                        let sent = socket.send_slice(&early).unwrap_or(0);
+                        conn.credit = TX_BYTES - sent;
                         // The kernel knows the one IPv4 address the card
                         // has, and is told which of the IPv6 ones it was.
                         let from = match socket.local_endpoint().addr {
@@ -753,7 +794,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                             IpAddress::Ipv6(_) => &from[..],
                             _ => &[],
                         };
-                        push_event(m, sock, EV_CONNECTED, TX_BYTES as u32, from);
+                        push_event(m, sock, EV_CONNECTED, conn.credit as u32, from);
                     }
                 }
             }

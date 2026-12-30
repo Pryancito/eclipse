@@ -1,0 +1,177 @@
+//! Fast Open as the stream socket says it to the stack: what a
+//! `sendto(MSG_FASTOPEN)` and a deferred connect send before their
+//! connect, and what the stack's word of a SYN-ACK leaves for the next.
+
+extern crate std;
+
+use super::super::tests::{at, stack, Stack, HOST};
+use super::fastopen::*;
+use super::*;
+use crate::net::NET_TEST_LOCK as LOCK;
+
+fn stream(stack: &Stack) -> ServedTcpSocket {
+    let s = ServedTcpSocket::new(stack.link.clone(), false).unwrap();
+    FileLike::set_flags(&s, OpenFlags::NON_BLOCK).unwrap();
+    s
+}
+
+fn send_fastopen(s: &ServedTcpSocket, data: &[u8]) -> Option<SysResult> {
+    let to = Some(Endpoint::Ip(at(HOST, 80)));
+    async_std::task::block_on(Socket::fastopen_send(s, data, to, true, true))
+}
+
+fn int(v: i32) -> [u8; 4] {
+    v.to_ne_bytes()
+}
+
+/// The stack's word that the SYN-ACK of `sock` came with `cookie`, then
+/// that the connection is made.
+fn synack(stack: &Stack, sock: u64, mss: u32, cookie: &[u8]) {
+    let mut bytes = alloc::vec![0u8, 0];
+    bytes.extend_from_slice(cookie);
+    let mut m = events_message();
+    push_event(&mut m, sock, EV_FASTOPEN, mss, &bytes);
+    push_event(&mut m, sock, EV_CONNECTED, 1000, &[]);
+    stack.say(m);
+}
+
+#[test]
+fn the_first_sendto_asks_for_a_cookie_and_the_next_carries_its_data() {
+    let _lock = LOCK.lock();
+    reset_for_tests();
+    let stack = stack();
+
+    // No cookie for this server yet: the SYN asks for one, with no data.
+    let s = stream(&stack);
+    assert_eq!(send_fastopen(&s, b"hola"), Some(Err(LxError::EINPROGRESS)));
+    let told = stack.told().unwrap();
+    let (op, sock) = parse_header(&told).unwrap();
+    assert_eq!(op, OP_FASTOPEN);
+    assert_eq!(told, fastopen_message(sock, Some((&[], false)), b""));
+    assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
+    // One under way, not waited for: EALREADY.
+    assert_eq!(send_fastopen(&s, b"hola"), Some(Err(LxError::EALREADY)));
+    synack(&stack, sock, 1460, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    // Made, by no connect: this send finds it so and goes as any.
+    assert_eq!(send_fastopen(&s, b"hola"), None);
+    assert_eq!(send_fastopen(&s, b"hola"), Some(Err(LxError::EISCONN)));
+    drop(s);
+    while stack.told().is_some() {}
+
+    // The cookie it gave goes in the next SYN, with the data.
+    let s = stream(&stack);
+    assert_eq!(send_fastopen(&s, b"hola"), Some(Ok(4)));
+    let told = stack.told().unwrap();
+    let (_, sock) = parse_header(&told).unwrap();
+    assert_eq!(
+        told,
+        fastopen_message(sock, Some((&[1, 2, 3, 4, 5, 6, 7, 8], false)), b"hola")
+    );
+    assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
+    reset_for_tests();
+}
+
+#[test]
+fn a_deferred_connect_sends_its_syn_with_the_first_write() {
+    let _lock = LOCK.lock();
+    reset_for_tests();
+    let stack = stack();
+    let s = stream(&stack);
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(1)),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, TCP_FASTOPEN_CONNECT),
+        Some(Ok(int(1).to_vec()))
+    );
+
+    // No cookie: the connect is no different from any.
+    let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(c, Err(LxError::EINPROGRESS));
+    let told = stack.told().unwrap();
+    let (op, sock) = parse_header(&told).unwrap();
+    assert_eq!(op, OP_FASTOPEN);
+    assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
+    synack(&stack, sock, 1460, &[9; 8]);
+    drop(s);
+    while stack.told().is_some() {}
+
+    // A cookie: connect says it is made, and nothing goes until a write.
+    let s = stream(&stack);
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(1)),
+        Ok(0)
+    );
+    let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(c, Ok(0));
+    assert_eq!(stack.told(), None);
+    assert!(FileLike::poll(&s, PollEvents::OUT).unwrap().write);
+    let again = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(again, Err(LxError::EISCONN));
+    assert_eq!(Socket::write(&s, b"hola", None), Ok(4));
+    let told = stack.told().unwrap();
+    let (_, sock) = parse_header(&told).unwrap();
+    assert_eq!(
+        told,
+        fastopen_message(sock, Some((&[9; 8], false)), b"hola")
+    );
+    assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
+    reset_for_tests();
+}
+
+#[test]
+fn the_options_of_fast_open_are_checked_as_linux_checks_them() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let s = stream(&stack);
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN, &int(-1)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(Socket::setsockopt(&s, 6, TCP_FASTOPEN, &int(5)), Ok(0));
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, TCP_FASTOPEN),
+        Some(Ok(int(5).to_vec()))
+    );
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(2)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN_NO_COOKIE, &int(2)),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(
+        Socket::setsockopt(&s, 6, TCP_FASTOPEN_KEY, &[0; 15]),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(Socket::setsockopt(&s, 6, TCP_FASTOPEN_KEY, &[7; 32]), Ok(0));
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, TCP_FASTOPEN_KEY),
+        Some(Ok([7; 32].to_vec()))
+    );
+}
+
+#[test]
+fn tcp_maxseg_goes_before_the_syn_and_unread_bytes_reset_at_close() {
+    let _lock = LOCK.lock();
+    reset_for_tests();
+    let stack = stack();
+    let s = stream(&stack);
+    assert_eq!(Socket::setsockopt(&s, 6, 2, &int(1040)), Ok(0));
+    let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(c, Err(LxError::EINPROGRESS));
+    let told = stack.told().unwrap();
+    let (op, sock) = parse_header(&told).unwrap();
+    assert_eq!(told, sockopt_message(sock, 6, 2, 1040), "{op}");
+    assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
+    while stack.told().is_some() {}
+    let mut m = events_message();
+    push_event(&mut m, sock, EV_CONNECTED, 1000, &[]);
+    push_event(&mut m, sock, EV_BYTES, 0, b"unread");
+    stack.say(m);
+    drop(s);
+    assert_eq!(stack.told(), Some(sockopt_message(sock, 1, 13, 0)));
+    assert_eq!(stack.told(), Some(close_message(sock)));
+}
