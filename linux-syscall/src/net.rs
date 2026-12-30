@@ -600,6 +600,35 @@ pub(crate) fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
 }
 
 /// [`message_io_cap`] for a read (`writing` false) or a write.
+/// A read from a socket into `len` bytes at `addr`: `Ok` when they can
+/// be written (or there are none), else the read's error. Linux copies out
+/// of the queue and faults on the copy, so the bytes stay there for the
+/// next read: `EFAULT` once something can be read, and until then what any
+/// read waits for (`EAGAIN` when it does not wait;
+/// `syscall-invalid-buf-ptr.pkt`). Consumed first, they were lost, and the
+/// next read waited for bytes that had come.
+pub(crate) async fn recv_buf_ok(
+    file_like: &Arc<dyn FileLike>,
+    addr: usize,
+    len: usize,
+    dontwait: bool,
+) -> LxResult<()> {
+    if len == 0 || file_like.as_socket().is_err() {
+        return Ok(());
+    }
+    if kernel_hal::user::user_range_ok_to_write(addr, len) {
+        return Ok(());
+    }
+    let status = file_like.poll(PollEvents::IN)?;
+    if !(status.read || status.error || status.hangup) {
+        if dontwait || file_like.flags().contains(OpenFlags::NON_BLOCK) {
+            return Err(LxError::EAGAIN);
+        }
+        file_like.async_poll(PollEvents::IN).await?;
+    }
+    Err(LxError::EFAULT)
+}
+
 pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -> usize {
     // A TUN or TAP packet is one write and one read, whole: the largest
     // with its headers is under 128 KiB.
@@ -1983,6 +2012,8 @@ impl Syscall<'_> {
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
+        let dontwait = flags & MSG_DONTWAIT != 0;
+        recv_buf_ok(&file_like, buf.as_addr(), len, dontwait).await?;
         // The same cap as `recvmsg`: a datagram or seqpacket message up to
         // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
         // got its first 64 KiB and the rest came out as a second message.

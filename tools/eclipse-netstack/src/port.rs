@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 
 use smoltcp::phy::{self, DeviceCapabilities};
 use smoltcp::time::Instant;
-use udrivers::net::{Msg, BUF_SIZE, FRAME_MAX, OP_RX, OP_TX, TX_HEADROOM};
+use udrivers::net::{Msg, BUF_SIZE, FRAME_MAX, OP_RX, OP_RX_PART, OP_TX, TX_HEADROOM};
 
 use crate::counts::Counts;
 
@@ -41,10 +41,22 @@ pub fn rx_place(m: &Msg, rx_slots: usize) -> Option<usize> {
     Some(slot * BUF_SIZE + off)
 }
 
+/// Where a frame, or a part of one, is: the place in the window, its
+/// length, and its slot.
+type Piece = (usize, usize, u32);
+
+/// A frame the card delivered.
+enum Rx {
+    One(Piece),
+    /// One longer than a slot, in parts.
+    Long(Vec<Piece>),
+}
+
 struct State {
-    /// Frames the card delivered that the stack has not read: where each
-    /// is in the window, its length, and its slot.
-    incoming: VecDeque<(usize, usize, u32)>,
+    /// Frames the card delivered that the stack has not read.
+    incoming: VecDeque<Rx>,
+    /// The parts of a long frame whose last part has not come yet.
+    parts: Vec<Piece>,
     /// What to tell the driver on the next turn: receive slots it can have
     /// back and frames to send.
     outgoing: Vec<Msg>,
@@ -58,12 +70,33 @@ struct State {
     heard: VecDeque<Vec<u8>>,
 }
 
+impl State {
+    /// A receive slot the stack is done with, back with this turn.
+    fn give_back(&mut self, slot: u32) {
+        self.outgoing.push(Msg {
+            op: OP_RX,
+            slot,
+            len: 0,
+            off: 0,
+        });
+    }
+
+    /// The parts of a long frame that will not be whole: their slots back.
+    fn drop_parts(&mut self) {
+        for (_, _, slot) in core::mem::take(&mut self.parts) {
+            self.give_back(slot);
+        }
+    }
+}
+
 /// A served card, from the stack's side.
 pub struct Port {
     window: *mut u8,
     rx_slots: usize,
     tx_slots: usize,
     state: RefCell<State>,
+    /// A long frame, whole, while the stack reads it.
+    joined: core::cell::UnsafeCell<Vec<u8>>,
 }
 
 impl Port {
@@ -84,12 +117,14 @@ impl Port {
             tx_slots,
             state: RefCell::new(State {
                 incoming: VecDeque::new(),
+                parts: Vec::new(),
                 outgoing: Vec::new(),
                 tx_free: ((1u64 << tx_slots) - 1) as u32,
                 counts: Counts::default(),
                 listening: false,
                 heard: VecDeque::new(),
             }),
+            joined: core::cell::UnsafeCell::new(Vec::new()),
         })
     }
 
@@ -132,17 +167,30 @@ impl Port {
             // no more and the card's ring one buffer shorter for good.
             OP_RX if m.len == 0 && (m.slot as usize) < self.rx_slots => {
                 state.counts.rx_errors += 1;
-                state.outgoing.push(Msg {
-                    op: OP_RX,
-                    slot: m.slot,
-                    len: 0,
-                    off: 0,
-                });
+                state.give_back(m.slot);
+                state.drop_parts();
             }
+            OP_RX_PART => match rx_place(m, self.rx_slots) {
+                Some(at) => state.parts.push((at, m.len as usize, m.slot)),
+                None => {
+                    state.counts.rx_errors += 1;
+                    state.drop_parts();
+                    return false;
+                }
+            },
             OP_RX => match rx_place(m, self.rx_slots) {
                 Some(at) => {
-                    state.incoming.push_back((at, m.len as usize, m.slot));
-                    state.counts.received(m.len as usize);
+                    let piece = (at, m.len as usize, m.slot);
+                    if state.parts.is_empty() {
+                        state.incoming.push_back(Rx::One(piece));
+                        state.counts.received(m.len as usize);
+                    } else {
+                        let mut parts = core::mem::take(&mut state.parts);
+                        parts.push(piece);
+                        let len = parts.iter().map(|p| p.1).sum();
+                        state.incoming.push_back(Rx::Long(parts));
+                        state.counts.received(len);
+                    }
                 }
                 // A frame of one of the slots that the stack does not take
                 // (longer than [`FRAME_MAX`]: one with a VLAN tag, say, which
@@ -151,6 +199,7 @@ impl Port {
                 // leave the card's ring a buffer shorter for good.
                 None if (m.slot as usize) < self.rx_slots => {
                     state.counts.rx_errors += 1;
+                    state.drop_parts();
                     state.outgoing.push(Msg {
                         op: OP_RX,
                         slot: m.slot,
@@ -160,6 +209,7 @@ impl Port {
                 }
                 None => {
                     state.counts.rx_errors += 1;
+                    state.drop_parts();
                     return false;
                 }
             },
@@ -278,19 +328,32 @@ impl<'a> phy::Device<'a> for Port {
         if state.tx_free == 0 {
             return None;
         }
-        let (at, len, slot) = state.incoming.pop_front()?;
-        // The slot goes back with this turn's messages, which leave when
-        // the stack has finished with every frame of the turn.
-        state.outgoing.push(Msg {
-            op: OP_RX,
-            slot,
-            len: 0,
-            off: 0,
-        });
-        // SAFETY: `rx_place` put `at..at + len` inside one receive slot of
-        // the window, and a slot is in `incoming` once, so no other
-        // reference to these bytes exists.
-        let frame = unsafe { core::slice::from_raw_parts_mut(port.window.add(at), len) };
+        let frame: &'a mut [u8] = match state.incoming.pop_front()? {
+            Rx::One((at, len, slot)) => {
+                // The slot goes back with this turn's messages, which leave
+                // when the stack has finished with every frame of the turn.
+                state.give_back(slot);
+                // SAFETY: `rx_place` put `at..at + len` inside one receive
+                // slot of the window, and a slot is in `incoming` once, so
+                // no other reference to these bytes exists.
+                unsafe { core::slice::from_raw_parts_mut(port.window.add(at), len) }
+            }
+            Rx::Long(parts) => {
+                // SAFETY: only the frame `receive` last gave refers to
+                // `joined`, and that one is gone: the token borrowed the
+                // port mutably.
+                let joined = unsafe { &mut *port.joined.get() };
+                joined.clear();
+                for (at, len, slot) in parts {
+                    state.give_back(slot);
+                    // SAFETY: as for `Rx::One`.
+                    joined.extend_from_slice(unsafe {
+                        core::slice::from_raw_parts(port.window.add(at), len)
+                    });
+                }
+                joined.as_mut_slice()
+            }
+        };
         // Whoever listens hears every frame the card brought, understood
         // here or not: smoltcp sees them all through this one door.
         if state.listening {
@@ -411,11 +474,16 @@ pub(crate) mod testing {
         /// The card delivers `frame` in receive slot `slot`, ten bytes in,
         /// as behind a legacy virtio header.
         pub fn deliver(&self, port: &Port, slot: u32, frame: &[u8]) {
+            self.deliver_as(port, OP_RX, slot, frame);
+        }
+
+        /// [`deliver`](Self::deliver), told as `op`.
+        pub fn deliver_as(&self, port: &Port, op: u32, slot: u32, frame: &[u8]) {
             let at = slot as usize * BUF_SIZE + 10;
             // SAFETY: inside receive slot `slot` of the window.
             unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), self.0.add(at), frame.len()) };
             assert!(port.take(&Msg {
-                op: OP_RX,
+                op,
                 slot,
                 len: frame.len() as u32,
                 off: 10,
@@ -1020,6 +1088,43 @@ mod tests {
         }
         assert_eq!(port.waiting(), 0, "no frame");
         assert_eq!(port.counts().rx_errors, before + 3);
+    }
+
+    #[test]
+    fn a_frame_in_parts_is_read_whole_and_gives_every_slot_back() {
+        use smoltcp::phy::{Device, RxToken as _};
+        let mut bench = Bench::new();
+        let frame: Vec<u8> = (0..2 * FRAME_MAX + 7).map(|i| i as u8).collect();
+        let pieces: Vec<&[u8]> = frame.chunks(FRAME_MAX).collect();
+        let port = bench.iface.device();
+        bench.window.deliver_as(port, OP_RX_PART, 3, pieces[0]);
+        bench.window.deliver_as(port, OP_RX_PART, 2, pieces[1]);
+        assert_eq!(port.waiting(), 0, "not whole yet");
+        bench.window.deliver_as(port, OP_RX, 0, pieces[2]);
+        assert_eq!(port.waiting(), 1);
+        let (rx, _) = bench.iface.device_mut().receive().unwrap();
+        let got = rx
+            .consume(Instant::from_millis(1), |f| Ok(f.to_vec()))
+            .unwrap();
+        assert_eq!(got, frame);
+        let back: Vec<u32> = bench.turn().iter().map(|m| m.slot).collect();
+        assert_eq!(back, [3, 2, 0]);
+    }
+
+    #[test]
+    fn the_parts_of_a_frame_whose_end_is_wrong_go_back() {
+        let bench = Bench::new();
+        let port = bench.iface.device();
+        bench.window.deliver_as(port, OP_RX_PART, 1, &[1; 100]);
+        assert!(port.take(&Msg {
+            op: OP_RX,
+            slot: 3,
+            len: 0,
+            off: 0,
+        }));
+        assert_eq!(port.waiting(), 0);
+        let back: Vec<u32> = turn(port).iter().map(|m| m.slot).collect();
+        assert_eq!(back, [3, 1]);
     }
 
     #[test]

@@ -1517,8 +1517,10 @@ mod tests {
     fn a_reset_is_told_and_the_connection_forgotten() {
         let mut wire = Wire::new();
         let mut peer = connected(&mut wire, 5, 1000);
-        let (sent, events) = wire.hears(&peer.segment(TcpControl::Rst, &[]));
+        let (sent, mut events) = wire.hears(&peer.segment(TcpControl::Rst, &[]));
         assert_eq!(sent, []);
+        // Our own TCP says its last `tcp_info` first.
+        events.retain(|e| e.1 != crate::socks::EV_INFO);
         assert_eq!(events, [told(5, EV_FAILED, WHY_RESET, &[])]);
         assert_eq!(wire.turn(), (vec![], vec![]));
         assert_eq!(wire.stack.request(&write(5, b"x")), Err(Refused::NoSocket));

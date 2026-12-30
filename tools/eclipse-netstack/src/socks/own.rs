@@ -1376,11 +1376,16 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 link.eof_said = true;
             }
             if let Some(why) = link.failed.take() {
-                if !fits(m, 0) {
+                let info = link.conn.info(when(self.now)).bytes();
+                // Two records: the `INFO` and the failure.
+                if !fits(m, info.len() + RECORD_LEN) {
                     link.failed = Some(why);
                     more = true;
                     break;
                 }
+                // What `TCP_INFO` says of the socket from now on: the
+                // connection's last, as Linux keeps it in the socket.
+                push_event(m, sock, EV_INFO, 0, &info);
                 push_event(m, sock, EV_FAILED, why, &[]);
                 gone.push(sock);
                 continue;

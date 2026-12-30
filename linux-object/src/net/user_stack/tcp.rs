@@ -970,6 +970,8 @@ struct TcpOpts {
     more_said: bool,
     /// `TCP_SYNCNT`.
     syncnt: Option<u32>,
+    /// `TCP_INQ`: a `recvmsg` says how much is left to read.
+    inq: bool,
 }
 
 impl TcpOpts {
@@ -1073,11 +1075,13 @@ impl TcpOpts {
         const TCP_NOTSENT_LOWAT: usize = 25;
         const TCP_CORK: usize = 3;
         const TCP_SYNCNT: usize = 7;
+        const TCP_INQ: usize = 36;
         if !matches!(
             opt,
             TCP_NODELAY
                 | TCP_CORK
                 | TCP_SYNCNT
+                | TCP_INQ
                 | TCP_KEEPIDLE
                 | TCP_KEEPINTVL
                 | TCP_KEEPCNT
@@ -1122,6 +1126,12 @@ impl TcpOpts {
             }
             TCP_CORK => {
                 self.cork = val != 0;
+                Ok(())
+            }
+            // `do_tcp_setsockopt`: 0 or 1.
+            TCP_INQ if !(0..=1).contains(&val) => Err(LxError::EINVAL),
+            TCP_INQ => {
+                self.inq = val != 0;
                 Ok(())
             }
             // `MAX_TCP_SYNCNT`.
@@ -2196,6 +2206,10 @@ impl Socket for ServedTcpSocket {
         const TCP_CC_INFO: usize = 26;
         const TCP_CORK: usize = 3;
         const TCP_SYNCNT: usize = 7;
+        const TCP_INQ: usize = 36;
+        if opt == TCP_INQ {
+            return Some(Ok((self.opts.lock().inq as i32).to_ne_bytes().to_vec()));
+        }
         if opt == TCP_CORK {
             return Some(Ok((self.opts.lock().cork as i32).to_ne_bytes().to_vec()));
         }
@@ -2314,6 +2328,23 @@ impl Socket for ServedTcpSocket {
             let m = sockopt_message(self.sock, SOL_TCP_LEVEL, SOCKOPT_MORE, more as i32);
             let _ = self.link.tell(m, true);
         }
+    }
+
+    /// `TCP_CM_INQ` for a socket with `TCP_INQ` on: `tcp_inq_hint`, what is
+    /// left to read, or 1 for none once the peer has said its end.
+    fn recv_cmsgs(&self) -> Vec<(i32, i32, i32)> {
+        const SOL_TCP: i32 = 6;
+        const TCP_CM_INQ: i32 = 36;
+        if !self.opts.lock().inq {
+            return Vec::new();
+        }
+        let inner = self.stream.inner.lock();
+        let mut inq = inner.queued.min(i32::MAX as usize) as i32;
+        let done = matches!(inner.phase, Phase::Over) || (inner.phase == Phase::Open && inner.eof);
+        if inq == 0 && done {
+            inq = 1;
+        }
+        alloc::vec![(SOL_TCP, TCP_CM_INQ, inq)]
     }
 
     fn send_eor(&self) {

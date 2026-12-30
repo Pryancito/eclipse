@@ -254,6 +254,7 @@ impl Syscall<'_> {
         info!("read: fd={:?}, base={:?}, len={:#x}", fd, base, len);
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
+        crate::net::recv_buf_ok(&file_like, base.as_addr(), len, false).await?;
 
         let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, false));
         // `is_seekable` only changes the outcome for a multi-chunk request: it
