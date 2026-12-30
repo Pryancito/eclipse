@@ -38,6 +38,7 @@ pub mod fs;
 // layer 2
 pub mod ipc;
 pub mod kmem;
+pub mod kprobe;
 mod kmem_zircon;
 pub mod landlock;
 pub mod loadavg;

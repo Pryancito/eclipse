@@ -365,9 +365,14 @@ pub fn mount_fs(
     // `/proc` does not have, is a mount of its own too.
     let new_proc =
         fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    // tracefs is always at `/sys/kernel/tracing`; anywhere else (outside
+    // the kernel's own trees) a mount shows it there too.
+    let new_tracefs =
+        fstype.eq_ignore_ascii_case("tracefs") && super::virtual_fs_top(&target_norm).is_none();
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
-        || new_proc)
+        || new_proc
+        || new_tracefs)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
@@ -1112,6 +1117,9 @@ fn mount_pseudo_in(
         }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
+        // The one tracefs (`trace_get_tree` gives every mount the same
+        // superblock).
+        "tracefs" => Some(super::tracefs::for_mount()),
         _ => None,
     };
     let opts = build_options_string(flags, data);

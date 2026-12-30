@@ -573,7 +573,24 @@ fn select_and_kill(reason: &str, need: Need) -> Kill {
         Some(victim) => victim,
         None => return Kill::Nobody,
     };
+    oom_kill_process(reason, need, &live, &victim, now, ram_used, total);
+    Kill::Killed(victim)
+}
 
+/// `oom_kill_process()`: report and kill the chosen `victim` and its job.
+/// Kept apart, under Linux's name, because it is where a kprobe on
+/// `oom_kill_process` fires ([`crate::kprobe::OOM_KILL_PROCESS`]).
+#[inline(never)]
+fn oom_kill_process(
+    reason: &str,
+    need: Need,
+    live: &[Arc<Process>],
+    victim: &Victim,
+    now: u64,
+    ram_used: Option<usize>,
+    total: usize,
+) {
+    crate::kprobe::OOM_KILL_PROCESS.hit();
     // The report goes out BEFORE the signal: the kill frees memory, and the
     // first thing that happens with freed memory is that something else
     // allocates. A line written after that can be a line that never gets
@@ -629,7 +646,6 @@ fn select_and_kill(reason: &str, need: Need) -> Kill {
     for pid in job {
         let _ = send_signal_to_process(pid as usize, LinuxSignal::SIGKILL);
     }
-    Kill::Killed(victim)
 }
 
 /// Every pid one kill signals: the victim first, then its job.
