@@ -519,6 +519,11 @@ impl BtrfsMountFs {
             if self.live.lock().contains_key(&ino) {
                 continue;
             }
+            // A shut-down filesystem writes nothing more: the orphan item
+            // stays, and the next mount frees the inode.
+            if self.is_shut_down() {
+                continue;
+            }
             if let Err(e) = fs.set_open(ino, false) {
                 warn!("btrfs: freeing unlinked inode {} failed: {:?}", ino, e);
             }
@@ -1118,7 +1123,8 @@ impl INode for BtrfsMountINode {
     fn metadata(&self) -> Result<Metadata> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
-        self.fs.up()?;
+        // Not refused on a shut-down filesystem: what is in memory still
+        // answers `stat`, and `umount` walks to the mount through it.
         let mut st = fs.stat(self.ino).map_err(map_err)?;
         // Reflect not-yet-flushed buffered writes in the reported size without
         // forcing a flush (keeps buffering effective when callers `fstat`).
