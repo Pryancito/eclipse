@@ -437,16 +437,8 @@ pub fn sockopt_bytes_message(sock: u64, level: u32, opt: u32, bytes: &[u8]) -> V
     m
 }
 
-/// `SOCKOPT` of the stack's own, at `SOL_TCP`: the bytes written so far
-/// end a record (`MSG_EOR`), which no later write joins in a segment.
-pub const SOCKOPT_EOR: u32 = 0x7e01;
-/// `SOCKOPT` of the stack's own, at `SOL_TCP`: `MSG_MORE` of the sends
-/// that follow, until one says otherwise.
-pub const SOCKOPT_MORE: u32 = 0x7e02;
-/// `SOCKOPT` of the stack's own, at `SOL_TCP`: the bytes written so far
-/// end the `MSG_ZEROCOPY` send whose number is the value, which the stack
-/// says (`EV_ZEROCOPY`) once the peer has them all.
-pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
+mod own_opts;
+pub use own_opts::*;
 /// `SOL_TCP`.
 pub const SOL_TCP_LEVEL: u32 = 6;
 
@@ -479,8 +471,6 @@ pub const EV_INFO: u16 = 10;
 /// `number` the MSS, `0 u8 bit 0 the old option, bit 1 the SYN with data
 /// was lost  1 u8 try_exp`, then the cookie.
 pub const EV_FASTOPEN: u16 = 11;
-/// The peer has every byte of the `MSG_ZEROCOPY` send `number`.
-pub const EV_ZEROCOPY: u16 = 12;
 
 /// Why a connection `FAILED`.
 pub const WHY_REFUSED: u32 = 1;
