@@ -2468,7 +2468,7 @@ impl Syscall<'_> {
         // The `SIOC*` requests that change the network are the
         // administrator's of its namespace (`dev_ioctl`, `ip_rt_ioctl`,
         // `arp_ioctl`: `ns_capable(net->user_ns, CAP_NET_ADMIN)`).
-        if linux_object::net::net_ioctl_changes(request)
+        if linux_object::net::ioctl_changes(request, arg1)
             && file_like.as_socket().is_ok()
             && !self.net_capable(linux_object::process::CAP_NET_ADMIN)
         {

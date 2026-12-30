@@ -146,6 +146,10 @@ pub fn run_init_if_present(
     if args.is_empty() || args[0].is_empty() {
         return None;
     }
+    // A network namespace with a card of its own gets a stack, forked
+    // from init.
+    #[cfg(feature = "zircon-gateway")]
+    linux_object::net::netns::set_stack_starter(netns_stack::start);
     if !program_exists(&args[0], &shared_root, &rootfs) {
         warn!(
             "INIT {:?} not present on root or initramfs; booting WITHOUT a PID 1 init (only the per-terminal shells run). Expected /sbin/init (default INIT=/sbin/init -> eclipse-init, busybox init fallback); rebuild the rootfs or set INIT= in rboot.conf.",
@@ -709,9 +713,17 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         proc.get_object_with_rights::<Channel>(args[0] as u32, Rights::READ | Rights::WRITE)?;
     let _ = proc.remove_handle(args[0] as u32);
     let address = (args[2] as u32).to_be_bytes();
-    let serving = linux_object::net::user_stack::serve(channel, args[1], address)?;
+    // The sockets of the network namespace it was started for, or of the
+    // caller's: the machine's for the stack init starts.
+    let ns = linux_object::net::netns::served_by(proc.id() as usize)
+        .unwrap_or_else(linux_object::net::netns::current);
+    let serving = ns.link().attach(channel, args[1], address)?;
     let link = serving.link();
-    let card = show_stack_card(address, args, link.carried(), link.sixes(), link.more());
+    let card = if ns.is_initial() {
+        show_stack_card(address, args, link.carried(), link.sixes(), link.more())
+    } else {
+        netns_stack::card(address, args, link)
+    };
     // What the stack says of its first card from here on is that one's.
     let mac = (args[5] as u64).to_be_bytes();
     let said = linux_object::net::user_stack::cards::Said::first(
@@ -721,6 +733,16 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         args[4],
     );
     link.first_card(said, card.clone());
+    // A namespace's first card is one a program made, which shows itself:
+    // given the stack's word once the stack has its first card, so that
+    // the addresses it was given before reach the stack.
+    if !ns.is_initial() {
+        let mac = (args[5] as u64).to_be_bytes();
+        let mac = [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]];
+        if let Some(card) = &card {
+            linux_object::net::user_stack::cards::adopt_virtual(mac, card);
+        }
+    }
     // The stack's interrupt, in effect: sleep on the channel and put what
     // arrives on its sockets, which wake whoever reads them. Until this
     // process is gone: the next one's channel has its own task.
@@ -733,6 +755,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // sockets wait for it as when a stack dies. Not what is unread alone: a
     // stack frozen in its read takes the one message it was reading.
     let pid = proc.id() as usize;
+    let initial = ns.is_initial();
     kernel_hal::thread::spawn(async move {
         use core::future::Future;
         use core::task::Poll;
@@ -794,7 +817,8 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             link.give_up_redials(turn);
         });
         // No stack, no card: the next one says its own.
-        if let Some(card) = card {
+        // A namespace's card is not among the machine's: it shows itself.
+        if let Some(card) = card.filter(|_| initial) {
             let gone = kernel_hal::drivers::prelude::Device::Net(card);
             if !kernel_hal::drivers::hotplug::remove(&gone) {
                 warn!("stack card: its interface was not registered any more");
@@ -3832,6 +3856,8 @@ mod mount_help;
 mod net_lend;
 #[cfg(feature = "zircon-gateway")]
 mod net_wire;
+#[cfg(feature = "zircon-gateway")]
+mod netns_stack;
 #[cfg(feature = "zircon-gateway")]
 mod syncobj_serve;
 #[cfg(feature = "zircon-gateway")]

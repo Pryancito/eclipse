@@ -575,12 +575,13 @@ impl FrameTaker for Taker {
     }
 }
 
-/// The `index`th card the kernel drives, the loopback not counted.
-fn kernel_card(index: usize) -> Option<Arc<dyn NetScheme>> {
+/// The `index`th card the kernel drives in the network namespace `ns`
+/// (`NetScheme::netns`), the loopback not counted.
+fn kernel_card(index: usize, ns: u64) -> Option<Arc<dyn NetScheme>> {
     kernel_hal::drivers::all_net()
         .as_vec()
         .iter()
-        .filter(|card| !card.is_loopback())
+        .filter(|card| !card.is_loopback() && card.netns() == ns)
         .nth(index)
         .cloned()
 }
@@ -590,7 +591,12 @@ fn kernel_card(index: usize) -> Option<Arc<dyn NetScheme>> {
 pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<String> {
     let (index, window, rx_slots, tx_slots) = (args[0], args[1], args[2], args[3]);
     let mut out = UserOutPtr::<u64>::from(args[4]);
-    let card = kernel_card(index);
+    // The cards of the namespace whose stack it is: the one it was
+    // started for, or the caller's.
+    let ns = linux_object::net::netns::served_by(proc.id() as usize)
+        .unwrap_or_else(linux_object::net::netns::current)
+        .card_id();
+    let card = kernel_card(index, ns);
     // A card a program made (TUN, TAP) is lent whenever it is up, and
     // counts for none of what the boot lends.
     let made = card.as_ref().is_some_and(|c| c.is_virtual());

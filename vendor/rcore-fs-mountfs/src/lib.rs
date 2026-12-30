@@ -351,6 +351,19 @@ impl MountFS {
         }
     }
 
+    /// Take every mount inside this one off its mount point, all the way
+    /// down, and this one off its own (`umount_tree` of a namespace that is
+    /// put). A mount and the ones mounted in it hold each other (its map of
+    /// them, their mount point in it), so a tree no process uses any more
+    /// is only freed once it is taken apart. What is open in it stays open.
+    pub fn dismantle(&self) {
+        *self.self_mountpoint.write() = None;
+        let children = core::mem::take(&mut *self.mountpoints.write());
+        for child in children.into_values() {
+            child.dismantle();
+        }
+    }
+
     /// Whether this mount is mounted on another one.
     pub fn is_attached(&self) -> bool {
         self.self_mountpoint.read().is_some()
