@@ -2460,8 +2460,13 @@ impl E<'_> {
                     }
                     7 => {
                         self.sys_check()?;
-                        let lin = self.mem_lin(rm, 1, false)?;
-                        self.eff.invlpg = Some(lin);
+                        // A non-canonical address is a no-op in 64-bit
+                        // mode, not a fault (SDM INVLPG; kvm-unit-tests lam).
+                        match self.mem_lin(rm, 1, false) {
+                            Ok(lin) => self.eff.invlpg = Some(lin),
+                            Err(Stop::Exc(..)) if self.long => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     _ => return Err(Stop::Unhandled),
                 }
@@ -3412,6 +3417,21 @@ mod tests {
         m.put(0x1000, &[0x0f, 0x45, 0x03]);
         let (c2, _) = done(run(&c, &mut m));
         assert_eq!(c2.gpr[0], 0x1234_5678);
+    }
+
+    #[test]
+    fn invlpg_of_a_noncanonical_address_does_nothing() {
+        let mut m = Mem::new();
+        let mut c = cpu64(&mut m);
+        c.gpr[0] = 0xaaaa_0000_0000_1000;
+        // invlpg [rax]
+        m.put(0x1000, &[0x0f, 0x01, 0x38]);
+        let (c2, e) = done(run(&c, &mut m));
+        assert_eq!(e.invlpg, None);
+        assert_eq!(c2.rip, 0x1003);
+        c.gpr[0] = 0x2000;
+        let (_, e) = done(run(&c, &mut m));
+        assert_eq!(e.invlpg, Some(0x2000));
     }
 
     #[test]
