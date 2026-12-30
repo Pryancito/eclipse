@@ -17,6 +17,7 @@ use crate::error::{LxError, LxResult};
 mod append;
 mod atime;
 mod dirlist;
+mod errseq;
 mod fsize;
 pub mod setid;
 mod watch;
@@ -324,6 +325,8 @@ pub struct File {
     /// for the log of a later refusal (`landlock_file_security::deny_masks`
     /// and the opener's credentials).
     landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
+    /// The file's write-back errors it has been told of (`f_wb_err`).
+    wb_err: core::sync::atomic::AtomicU32,
 }
 
 impl_kobject!(File);
@@ -1476,10 +1479,32 @@ fn write_to_inode(
         setid::remove_privs_on_write(inode);
     }
     // The write and its copy into the page cache, apart from a writeback.
-    writeback::write_mirrored(inode, offset as usize, buf, |buf| {
+    let written = writeback::write_mirrored(inode, offset as usize, buf, |buf| {
         inode.write_at_dense(offset as usize, buf)
     })
-    .map_err(|e| fs_grow_error(inode, e))
+    .map_err(|e| fs_grow_error(inode, e));
+    match inode.downcast_ref::<super::devfs::BlockDev>() {
+        Some(_) => deferred_disk_error(inode, flags, buf.len(), written),
+        None => written,
+    }
+}
+
+/// A buffered write to a disk's node goes to the page cache on Linux and
+/// cannot fail for the disk: the disk's `EIO` is the file's write-back
+/// error, which the next `fsync` reports (generic/442). `O_DIRECT` sees it.
+fn deferred_disk_error(
+    inode: &Arc<dyn INode>,
+    flags: OpenFlags,
+    len: usize,
+    written: LxResult<usize>,
+) -> LxResult<usize> {
+    match written {
+        Err(LxError::EIO) if !flags.contains(OpenFlags::DIRECT) => {
+            errseq::set(inode);
+            Ok(len)
+        }
+        w => w,
+    }
 }
 
 /// Errno for a failed write/resize. A regular file that cannot grow is
@@ -1596,6 +1621,7 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        let wb_err = core::sync::atomic::AtomicU32::new(errseq::sample(&inode));
         Arc::new(File {
             base: KObjectBase::new(),
             path,
@@ -1611,6 +1637,7 @@ impl File {
             watch: lock::Mutex::new(None),
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
+            wb_err,
         })
     }
 
@@ -1764,17 +1791,28 @@ impl File {
         let inode = self.inner.read().inode.clone();
         // The stores made through `MAP_SHARED` mappings first: they are in
         // the page cache only.
-        writeback::flush_inode(&inode)?;
-        inode.sync_all()?;
-        Ok(())
+        let synced = writeback::flush_inode(&inode).and_then(|()| Ok(inode.sync_all()?));
+        self.after_sync(synced)
+    }
+
+    /// What an `fsync` of this open file answers, given what its sync did:
+    /// a failure is the file's write-back error, told to this description
+    /// now and to each other one at its own next `fsync`; with none, an
+    /// error an earlier write left that this one was not told of.
+    pub fn after_sync(&self, synced: LxResult) -> LxResult {
+        let inode = self.inner.read().inode.clone();
+        if let Err(LxError::EIO) = synced {
+            errseq::set(&inode);
+        }
+        let told = errseq::check_and_advance(&inode, &self.wb_err);
+        synced.and(told)
     }
 
     /// Sync data (not include metadata)
     pub fn sync_data(&self) -> LxResult {
         let inode = self.inner.read().inode.clone();
-        writeback::flush_inode(&inode)?;
-        inode.sync_data()?;
-        Ok(())
+        let synced = writeback::flush_inode(&inode).and_then(|()| Ok(inode.sync_data()?));
+        self.after_sync(synced)
     }
 
     /// Write `buf` at `offset` past the caller's `RLIMIT_FSIZE`: for what
@@ -1985,7 +2023,7 @@ impl File {
             }
             write.await
         };
-        let written = written.map_err(LxError::from);
+        let written = deferred_disk_error(&inode, flags, buf.len(), written.map_err(LxError::from));
         if let Ok(n) = written {
             // As after `write_at`: the mappings of the node see the write.
             cache_overlay_write(&inode, offset as usize, &buf[..n]);

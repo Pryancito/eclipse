@@ -2,7 +2,9 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_fiemap;
 mod btrfs_mount;
+pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
@@ -25,6 +27,7 @@ pub mod exec_content;
 mod file;
 mod flagged_fs;
 pub mod flock;
+pub mod freeze;
 mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
@@ -1003,7 +1006,11 @@ fn has_locked_below(mounts: &[MountEntry], path: &str) -> bool {
 }
 
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
-    remount_entry(&mut mnt_ns::current().table().lock(), target, flags, data)
+    let ns = mnt_ns::current();
+    mount_ops::reopen_writable(&ns, target, flags, data)?;
+    let table = ns.table();
+    let mut mounts = table.lock();
+    remount_entry(&mut mounts, target, flags, data)
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -1739,6 +1746,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    devfs_mknod(&devfs_root, "btrfs-control", devfs::btrfs_control::BtrfsControl::new());
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

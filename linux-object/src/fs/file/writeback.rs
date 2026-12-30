@@ -658,10 +658,13 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     // a btrfs fsstress filled). What does not fit is lost, as the write that
     // Linux would have refused; an I/O error still keeps the mount.
     let full = matches!(flushed, Err(LxError::ENOSPC));
+    // A filesystem shut down (`FS_IOC_SHUTDOWN`) takes no more writes:
+    // they are lost, as on Linux, and its unmount goes on.
+    let down = fss.iter().any(|fs| fs.is_shut_down());
     if full {
         warn!("umount: writeback found the filesystem full; dropping what did not fit");
     }
-    if flushed.is_err() && !force && !tmpfs && !full {
+    if flushed.is_err() && !force && !tmpfs && !full && !down {
         return flushed;
     }
     // The caches of its files that nothing maps, by key: asking each
