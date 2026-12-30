@@ -88,6 +88,15 @@ pub fn set_process_exit_hook(f: ProcessExitHook) {
 /// [`Process::create()`]: Process::create
 /// [`Process::start()`]: Process::start
 /// [`Process::exit()`]: Process::exit
+static EXIT_RECORDER: spin::Once<fn(&Process, i64)> = spin::Once::new();
+
+/// Have `record` called once for each process that exits, with its exit
+/// code, before its threads are killed and before its parent can be woken:
+/// with no lock of the process held. The first call wins.
+pub fn set_exit_recorder(record: fn(&Process, i64)) {
+    EXIT_RECORDER.call_once(|| record);
+}
+
 /// What a process runs when it terminates ([`Process::add_termination_work`]).
 pub type TerminationWork = Box<dyn FnOnce() + Send + Sync>;
 
@@ -967,7 +976,7 @@ impl Process {
         // own `Drop` -- `SuspendToken` resumes its task, `EventPair` signals
         // its peer, and a `Drop` that comes back to this table asks for the
         // very lock it is being run under.
-        let (threads, handles) = {
+        let (threads, handles, first) = {
             let mut inner = self.inner.lock();
             let already_exited = matches!(inner.status, Status::Exited(_));
             if !already_exited {
@@ -985,8 +994,17 @@ impl Process {
                 } else {
                     core::mem::take(&mut inner.handles)
                 },
+                !already_exited,
             )
         };
+        // The exit is on file and nobody has been told yet: the moment the
+        // layer above records it (`acct`), so that a parent woken by the
+        // death finds the record already written.
+        if first && self.has_ext() {
+            if let Some(record) = EXIT_RECORDER.get() {
+                record(self, retcode);
+            }
+        }
         if threads.is_empty() {
             drop(handles);
             self.terminate();

@@ -575,7 +575,8 @@ impl Syscall<'_> {
             || file_like
                 .downcast_ref::<linux_object::fs::EventFd>()
                 .is_some()
-            || is_served(file_like))
+            || is_served(file_like)
+            || linux_object::fs::pty::master_inode(&**file_like).is_some())
             && !file_like.flags().non_block()
     }
 

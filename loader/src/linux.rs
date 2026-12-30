@@ -3277,6 +3277,12 @@ async fn handle_user_trap(
             );
             let vmar = thread.proc().vmar();
             let mut fault_result = vmar.handle_page_fault(vaddr, flags);
+            // Below a `MAP_GROWSDOWN` mapping: grow it and take the fault again.
+            if fault_result == Err(ZxError::NOT_FOUND)
+                && linux_object::process::grow_down_to(&thread.proc(), vaddr)
+            {
+                fault_result = vmar.handle_page_fault(vaddr, flags);
+            }
             // Under test frame fault injection (`FAILPAGE`), a refused frame is
             // not a shortage: retry it before the OOM killer is asked, or the
             // test measures whom the killer picks instead of the kernel's own
