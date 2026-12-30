@@ -1475,8 +1475,9 @@ mod tests {
     fn an_ioctl_this_device_does_not_know_is_refused() {
         let dev = BlockDev::new(0, RecordingDisk::new(8), String::from("rec"));
         assert_eq!(dev.io_control(0x0000_1299, 0), Err(FsError::NotSupported));
-        // The number one below the re-read-partition-table ioctl is not it.
-        assert_eq!(dev.io_control(0x0000_125e, 0), Err(FsError::NotSupported));
+        // The number one below the re-read-partition-table ioctl is not it:
+        // it is BLKROGET, which wants somewhere to put its answer.
+        assert_eq!(dev.io_control(0x0000_125e, 0), Err(FsError::InvalidParam));
     }
 
     /// The major is the one Linux gives the node's family

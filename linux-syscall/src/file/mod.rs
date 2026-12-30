@@ -6,6 +6,7 @@ use linux_object::fs::vfs::{FileType, FsError};
 use linux_object::fs::*;
 
 mod aio;
+mod copy_checks;
 mod ctty;
 mod dir;
 mod drm_prime;
