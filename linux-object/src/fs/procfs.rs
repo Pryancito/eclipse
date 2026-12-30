@@ -70,6 +70,7 @@ mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
+mod verity_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -109,7 +110,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 68] = [
+const PROC_ROOT_STATIC: [&str; 69] = [
     "net",
     "devices",
     "hung",
@@ -132,6 +133,7 @@ const PROC_ROOT_STATIC: [&str; 68] = [
     "stat",
     "loadavg",
     "locks",
+    "keys",
     "diskstats",
     "partitions",
     "interrupts",
@@ -1017,6 +1019,10 @@ impl INode for ProcRootINode {
             "locks" => Ok(Arc::new(ProcSeqINode {
                 inode: 186,
                 generate: locks::content,
+            })),
+            "keys" => Ok(Arc::new(ProcSeqINode {
+                inode: 188,
+                generate: verity_sysctl::proc_keys_content,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "partitions" => Ok(Arc::new(ProcSeqINode {
@@ -2316,6 +2322,7 @@ impl INode for ProcSysFsDirINode {
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
+            "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2329,6 +2336,7 @@ impl INode for ProcSysFsDirINode {
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
+            8 => Ok("verity".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }

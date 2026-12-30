@@ -1,8 +1,11 @@
-//! Keyrings (`security/keys`): what `keyctl(2)` asks about the session
-//! keyring of a thread.
+//! Keys (`security/keys`): what `keyctl(2)`, `add_key(2)` and
+//! `/proc/keys` see.
 //!
-//! A key here is a keyring: a serial, a description, an owner and a
-//! permission word. A thread's session keyring is its own
+//! A key is a serial, a type, a description, an owner, a permission word
+//! and what its type keeps: a keyring holds keys (links), an `asymmetric`
+//! key an X.509 certificate's public key ([`fsverity::sig::Cert`]). The
+//! kernel's own `.fs-verity` keyring ([`fs_verity_keyring`]) is the one
+//! fs-verity's built-in signatures are checked against. A thread's session keyring is its own
 //! ([`crate::thread::LinuxThread::session_keyring`]): a new thread and a
 //! forked child start with their creator's, `KEYCTL_JOIN_SESSION_KEYRING`
 //! gives the calling thread a new or a named one, and a thread that never
@@ -16,6 +19,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use lock::Mutex;
 
@@ -50,7 +54,23 @@ pub enum KeyNeed {
     SetAttr = 0x20,
 }
 
-/// A keyring.
+/// `KEY_POS_SEARCH`.
+pub const KEY_POS_SEARCH: u32 = 0x0800_0000;
+/// `KEY_USR_WRITE`.
+pub const KEY_USR_WRITE: u32 = 0x0004_0000;
+/// `KEY_USR_SETATTR`.
+pub const KEY_USR_SETATTR: u32 = 0x0020_0000;
+
+/// What a key's type keeps.
+#[derive(Debug)]
+pub enum Payload {
+    /// A keyring: the keys linked into it, in link order.
+    Keyring(Mutex<Vec<Arc<Key>>>),
+    /// An `asymmetric` key: an X.509 certificate's public key.
+    Asymmetric(Arc<fsverity::sig::Cert>),
+}
+
+/// A key.
 #[derive(Debug)]
 pub struct Key {
     serial: i32,
@@ -58,6 +78,7 @@ pub struct Key {
     uid: u32,
     gid: u32,
     perm: AtomicU32,
+    payload: Payload,
 }
 
 impl Key {
@@ -69,11 +90,95 @@ impl Key {
         self.perm.load(Ordering::Relaxed)
     }
 
+    /// Its type's name.
+    pub fn type_name(&self) -> &'static str {
+        match self.payload {
+            Payload::Keyring(_) => "keyring",
+            Payload::Asymmetric(_) => "asymmetric",
+        }
+    }
+
+    /// Its description.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The keys linked into it, when it is a keyring.
+    pub fn keys(&self) -> Option<Vec<Arc<Key>>> {
+        match &self.payload {
+            Payload::Keyring(keys) => Some(keys.lock().clone()),
+            _ => None,
+        }
+    }
+
+    /// The certificates of the `asymmetric` keys linked into this keyring.
+    pub fn certificates(&self) -> Vec<Arc<fsverity::sig::Cert>> {
+        self.keys()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| match &k.payload {
+                Payload::Asymmetric(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `key_link`: link `key` into this keyring, in place of a key of the
+    /// same type and description it held (`ENOTDIR` if it is no keyring).
+    pub fn link(&self, key: Arc<Key>) -> LxResult<()> {
+        let Payload::Keyring(keys) = &self.payload else {
+            return Err(LxError::ENOTDIR);
+        };
+        let mut keys = keys.lock();
+        keys.retain(|k| {
+            k.serial != key.serial
+                && !(k.type_name() == key.type_name() && k.description == key.description)
+        });
+        keys.push(key);
+        Ok(())
+    }
+
+    /// `keyring_clear`: unlink every key (`ENOTDIR` if it is no keyring).
+    pub fn clear(&self) -> LxResult<()> {
+        match &self.payload {
+            Payload::Keyring(keys) => {
+                keys.lock().clear();
+                Ok(())
+            }
+            _ => Err(LxError::ENOTDIR),
+        }
+    }
+
+    /// `/proc/keys`' line for it (`proc_keys_show`), without the newline:
+    /// serial, flags, usage, expiry, permissions, owner, type, and the
+    /// type's description of it.
+    pub fn proc_line(&self, usage: usize) -> String {
+        let tail = match &self.payload {
+            Payload::Keyring(keys) => match keys.lock().len() {
+                0 => String::from(": empty"),
+                n => alloc::format!(": {}", n),
+            },
+            Payload::Asymmetric(c) => alloc::format!(": X509.rsa{} []", c.bits()),
+        };
+        alloc::format!(
+            "{:08x} I------ {:>5} perm {:08x} {:>5} {:>5} {:<9.9} {}{}",
+            self.serial,
+            usage,
+            self.perm(),
+            self.uid,
+            self.gid,
+            self.type_name(),
+            self.description,
+            tail
+        )
+    }
+
     /// `KEYCTL_DESCRIBE`'s text, without its final NUL:
-    /// `keyring;<uid>;<gid>;<perm>;<description>`.
+    /// `<type>;<uid>;<gid>;<perm>;<description>`.
     pub fn describe(&self) -> String {
         alloc::format!(
-            "keyring;{};{};{:08x};{}",
+            "{};{};{};{:08x};{}",
+            self.type_name(),
             self.uid,
             self.gid,
             self.perm(),
@@ -125,19 +230,109 @@ static USER_SESSION: Mutex<BTreeMap<u32, Arc<Key>>> = Mutex::new(BTreeMap::new()
 /// The users' user keyrings, the same way.
 static USER_KEYRING: Mutex<BTreeMap<u32, Arc<Key>>> = Mutex::new(BTreeMap::new());
 
-/// A new keyring owned by `creds`.
-fn new_keyring(creds: &Credentials, description: &str, perm: u32) -> Arc<Key> {
+/// A new key owned by `uid`/`gid`.
+fn new_key(uid: u32, gid: u32, description: &str, perm: u32, payload: Payload) -> Arc<Key> {
     let key = Arc::new(Key {
         serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
         description: String::from(description),
-        uid: creds.fsuid,
-        gid: creds.fsgid,
+        uid,
+        gid,
         perm: AtomicU32::new(perm),
+        payload,
     });
     let mut keys = KEYS.lock();
     keys.retain(|_, k| k.strong_count() > 0);
     keys.insert(key.serial, Arc::downgrade(&key));
     key
+}
+
+/// A new keyring owned by `creds`.
+fn new_keyring(creds: &Credentials, description: &str, perm: u32) -> Arc<Key> {
+    new_key(
+        creds.fsuid,
+        creds.fsgid,
+        description,
+        perm,
+        Payload::Keyring(Mutex::new(Vec::new())),
+    )
+}
+
+/// The kernel's `.fs-verity` keyring (`fsverity_init_signature`): root's,
+/// searchable by its possessor, viewed, read, written, searched and set by
+/// root.
+pub fn fs_verity_keyring() -> Arc<Key> {
+    static RING: Mutex<Option<Arc<Key>>> = Mutex::new(None);
+    RING.lock()
+        .get_or_insert_with(|| {
+            new_key(
+                0,
+                0,
+                ".fs-verity",
+                KEY_POS_SEARCH
+                    | KEY_USR_VIEW
+                    | KEY_USR_READ
+                    | KEY_USR_WRITE
+                    | KEY_USR_SEARCH
+                    | KEY_USR_SETATTR,
+                Payload::Keyring(Mutex::new(Vec::new())),
+            )
+        })
+        .clone()
+}
+
+/// `add_key(type, description, payload)` into `keyring` (which the caller
+/// may write): an `asymmetric` key from a DER X.509 certificate (`EBADMSG`
+/// if it is none; its own description when `description` is empty), or a
+/// keyring. Any other type is `ENODEV`, as a type the kernel lacks.
+pub fn add_key(
+    creds: &Credentials,
+    key_type: &str,
+    description: &str,
+    payload: &[u8],
+    keyring: &Arc<Key>,
+) -> LxResult<Arc<Key>> {
+    // `key_create_or_update`'s default: possessor view, search, link and
+    // setattr, user view; read for a type that can be read, write for one
+    // that can be updated.
+    const POS_BASE: u32 = 0x0100_0000 | KEY_POS_SEARCH | 0x1000_0000 | 0x2000_0000;
+    let key = match key_type {
+        "asymmetric" => {
+            let cert = fsverity::sig::Cert::from_der(payload).map_err(|e| match e {
+                fsverity::sig::SigError::NotSupported => LxError::ENOPKG,
+                _ => LxError::EBADMSG,
+            })?;
+            let desc = if description.is_empty() {
+                cert.description.clone()
+            } else {
+                String::from(description)
+            };
+            new_key(
+                creds.fsuid,
+                creds.fsgid,
+                &desc,
+                POS_BASE | KEY_USR_VIEW,
+                Payload::Asymmetric(Arc::new(cert)),
+            )
+        }
+        "keyring" => {
+            if description.is_empty() {
+                return Err(LxError::EINVAL);
+            }
+            if !payload.is_empty() {
+                return Err(LxError::EINVAL);
+            }
+            new_keyring(creds, description, KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ)
+        }
+        _ => return Err(LxError::ENODEV),
+    };
+    keyring.link(key.clone())?;
+    Ok(key)
+}
+
+/// Every key alive, in serial order (`/proc/keys`).
+pub fn all_keys() -> Vec<Arc<Key>> {
+    fs_verity_keyring();
+    KEYS.lock().values().filter_map(Weak::upgrade).collect()
 }
 
 /// The key `serial`, if it is alive.
@@ -249,5 +444,37 @@ mod tests {
         );
         assert_eq!(key.set_perm(&creds(7, 51), 0), Err(LxError::EACCES));
         assert_eq!(key.set_perm(&owner, 0x4000_0000), Err(LxError::EINVAL));
+    }
+
+    /// What `keyctl padd asymmetric '' %keyring:.fs-verity < cert.der`
+    /// and `keyctl clear %keyring:.fs-verity` do (xfstests' common/verity).
+    #[test]
+    fn a_certificate_goes_into_the_fs_verity_keyring_and_out() {
+        let root = creds(0, 0);
+        let ring = fs_verity_keyring();
+        assert_eq!(ring.describe(), "keyring;0;0;082f0000;.fs-verity");
+        assert!(ring.permits(&root, false, KeyNeed::Write));
+        assert!(!ring.permits(&creds(1000, 1000), false, KeyNeed::View));
+        let der = include_bytes!("../../../fsverity/tests/data/ca.der");
+        assert_eq!(
+            add_key(&root, "asymmetric", "", b"foobarbaz", &ring).unwrap_err(),
+            LxError::EBADMSG
+        );
+        let key = add_key(&root, "asymmetric", "", der, &ring).unwrap();
+        assert!(key.description().starts_with("Internet Widgits Pty Ltd: "));
+        assert!(key.describe().starts_with("asymmetric;0;0;39010000;"));
+        assert_eq!(ring.certificates().len(), 1);
+        assert!(ring.proc_line(1).ends_with(".fs-verity: 1"), "{}", ring.proc_line(1));
+        // The same certificate again replaces it.
+        add_key(&root, "asymmetric", "", der, &ring).unwrap();
+        assert_eq!(ring.certificates().len(), 1);
+        assert!(all_keys().iter().any(|k| k.serial() == ring.serial()));
+        assert_eq!(
+            add_key(&root, "user", "x", b"1", &ring).unwrap_err(),
+            LxError::ENODEV
+        );
+        ring.clear().unwrap();
+        assert!(ring.certificates().is_empty());
+        assert!(ring.proc_line(1).ends_with(".fs-verity: empty"));
     }
 }

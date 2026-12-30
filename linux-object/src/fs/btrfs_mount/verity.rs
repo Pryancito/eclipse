@@ -37,6 +37,9 @@ const VERIFIED_KEPT: usize = 1 << 20;
 pub struct VerityFile {
     pub info: Info,
     verified: Mutex<VerifiedBlocks>,
+    /// What its signature check said when it was loaded
+    /// (`fsverity_verify_signature`): an open fails with it.
+    pub signature: LxResult<()>,
 }
 
 /// The verity state of one mount.
@@ -69,14 +72,16 @@ impl VerityFiles {
             warn!("btrfs: verity descriptor of inode {} refused: {:?}", ino, e);
             FsError::DeviceError
         })?;
-        self.insert(ino, info);
+        let signature = crate::fs::verity_sig::check(&info);
+        self.insert(ino, info, signature);
         Ok(())
     }
 
-    fn insert(&self, ino: u64, info: Info) {
+    fn insert(&self, ino: u64, info: Info, signature: LxResult<()>) {
         let file = Arc::new(VerityFile {
             info,
             verified: Mutex::new(VerifiedBlocks::new(VERIFIED_KEPT)),
+            signature,
         });
         self.files.lock().insert(ino, file);
         self.any.store(true, Ordering::Release);
@@ -288,7 +293,7 @@ impl BtrfsVerity {
         };
         match res {
             Ok(()) => {
-                self.fs.verity.insert(self.ino, info);
+                self.fs.verity.insert(self.ino, info, Ok(()));
                 self.fs.verity.enabling.lock().remove(&self.ino);
                 Ok(())
             }

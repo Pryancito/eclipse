@@ -781,6 +781,8 @@ impl Syscall<'_> {
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
             Sys::MSEAL => self.sys_mseal(a0, a1, a2),
             Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3),
+            Sys::ADD_KEY => self.sys_add_key(a0, a1, a2, a3, a4 as i32),
+            Sys::REQUEST_KEY => self.sys_request_key(a0, a1),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),

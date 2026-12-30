@@ -125,12 +125,6 @@ async fn enable(
         target.page_shift(),
     )
     .map_err(errno)?;
-    if !sig.is_empty() {
-        // Built-in signatures need the `.fs-verity` keyring, which this
-        // kernel does not have: Linux without
-        // CONFIG_FS_VERITY_BUILTIN_SIGNATURES answers the same.
-        return Err(LxError::EINVAL);
-    }
     target.begin(inode)?;
     match build(thread, target, &params).await {
         Ok(root) => {
@@ -143,6 +137,11 @@ async fn enable(
                     return Err(errno(e));
                 }
             };
+            // `fsverity_create_info` checks the signature.
+            if let Err(e) = linux_object::fs::verity_sig::check(&info) {
+                target.rollback();
+                return Err(e);
+            }
             target.finish(&desc, info)?;
             Ok(0)
         }

@@ -1,10 +1,12 @@
-//! `keyctl(2)` over the keyrings of `linux_object::process::keys`: the
-//! session keyring a thread has, joins and describes, and the permission
-//! word of a keyring. `add_key` and `request_key`, and keys that are not
-//! keyrings, are not here.
+//! `keyctl(2)`, `add_key(2)` and `request_key(2)` over the keys of
+//! `linux_object::process::keys`: the session keyring a thread has, joins
+//! and describes, the permission word of a key, and keyrings' links
+//! (`asymmetric` keys and keyrings added, linked, cleared, read).
+//! `request_key` finds nothing: no key type here has an upcall.
 
 use super::*;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use linux_object::process::keys::{self, Key, KeyNeed};
 use linux_object::thread::ThreadExt;
 
@@ -12,6 +14,9 @@ const KEYCTL_GET_KEYRING_ID: usize = 0;
 const KEYCTL_JOIN_SESSION_KEYRING: usize = 1;
 const KEYCTL_SETPERM: usize = 5;
 const KEYCTL_DESCRIBE: usize = 6;
+const KEYCTL_CLEAR: usize = 7;
+const KEYCTL_LINK: usize = 8;
+const KEYCTL_READ: usize = 11;
 const KEYCTL_SESSION_TO_PARENT: usize = 18;
 
 const KEY_SPEC_THREAD_KEYRING: i32 = -1;
@@ -43,6 +48,30 @@ impl Syscall<'_> {
                 let (key, _) = self.key_for(a2 as i32, KeyNeed::SetAttr)?;
                 key.set_perm(&self.linux_process().credentials(), a3 as u32)?;
                 Ok(0)
+            }
+            KEYCTL_CLEAR => {
+                let (key, _) = self.key_for(a2 as i32, KeyNeed::Write)?;
+                key.clear()?;
+                Ok(0)
+            }
+            KEYCTL_LINK => {
+                let (key, _) = self.key_for(a2 as i32, KeyNeed::Link)?;
+                let (ring, _) = self.key_for(a3 as i32, KeyNeed::Write)?;
+                ring.link(key)?;
+                Ok(0)
+            }
+            // A keyring reads as the serials it holds (`keyring_read`).
+            KEYCTL_READ => {
+                let (key, _) = self.key_for(a2 as i32, KeyNeed::Read)?;
+                let keys = key.keys().ok_or(LxError::EOPNOTSUPP)?;
+                let mut text = Vec::with_capacity(keys.len() * 4);
+                for k in keys {
+                    text.extend_from_slice(&k.serial().to_ne_bytes());
+                }
+                if a3 != 0 && a4 >= text.len() {
+                    UserOutPtr::<u8>::from(a3).write_array(&text)?;
+                }
+                Ok(text.len())
             }
             KEYCTL_DESCRIBE => {
                 let (key, _) = self.key_for(a2 as i32, KeyNeed::View)?;
@@ -82,6 +111,43 @@ impl Syscall<'_> {
             }
             _ => Err(LxError::EOPNOTSUPP),
         }
+    }
+
+    /// `add_key(type, description, payload, plen, keyring)`.
+    pub fn sys_add_key(&self, ty: usize, desc: usize, payload: usize, plen: usize, ring: i32) -> SysResult {
+        let ty = UserInPtr::<u8>::from(ty).as_c_str()?;
+        if ty.starts_with('.') {
+            return Err(LxError::EPERM);
+        }
+        let desc = if desc == 0 {
+            alloc::string::String::new()
+        } else {
+            UserInPtr::<u8>::from(desc).as_c_str()?.into()
+        };
+        if plen > 1 << 20 {
+            return Err(LxError::E2BIG);
+        }
+        let data = if plen == 0 {
+            Vec::new()
+        } else {
+            UserInPtr::<u8>::from(payload).read_array(plen)?
+        };
+        let (ring, _) = self.key_for(ring, KeyNeed::Write)?;
+        let creds = self.linux_process().credentials();
+        let key = keys::add_key(&creds, &ty, &desc, &data, &ring)?;
+        Ok(key.serial() as usize)
+    }
+
+    /// `request_key(type, description, ...)`: no key type here can make a
+    /// key on request, and a keyring is never made so (`EPERM` on Linux
+    /// too, which keyutils takes as "not found" and goes to `/proc/keys`).
+    pub fn sys_request_key(&self, ty: usize, desc: usize) -> SysResult {
+        let ty = UserInPtr::<u8>::from(ty).as_c_str()?;
+        let _ = UserInPtr::<u8>::from(desc).as_c_str()?;
+        if ty == "keyring" {
+            return Err(LxError::EPERM);
+        }
+        Err(LxError::ENOKEY)
     }
 
     /// The key `id` names for this thread and whether the thread possesses

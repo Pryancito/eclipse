@@ -216,3 +216,73 @@ fn measure_answers_the_digest_or_eoverflow() {
     assert_eq!(&m[4..], &info.file_digest[..32]);
     assert_eq!(info.measure(31), Err(Error::Overflow));
 }
+
+/// Built-in signatures, against what `fsverity sign` (fsverity-utils 1.5,
+/// OpenSSL) and `openssl cms -sign` made for a file of 100000 zero bytes
+/// (`tests/data`): two self-signed RSA-2048 certificates, `ca` and `cb`.
+mod signatures {
+    use crate::sig::{verify_pkcs7, Cert, SigError};
+
+    const CA: &[u8] = include_bytes!("../tests/data/ca.der");
+    const CB: &[u8] = include_bytes!("../tests/data/cb.der");
+    /// `fsverity sign f` with `ca`.
+    const F_SIG: &[u8] = include_bytes!("../tests/data/f.sig");
+    /// The same with `cb`.
+    const FB_SIG: &[u8] = include_bytes!("../tests/data/fb.sig");
+    /// `fsverity sign g` (100000 'X') with `ca`.
+    const G_SIG: &[u8] = include_bytes!("../tests/data/g.sig");
+    /// `fsverity sign --hash-alg=sha512 f` with `ca`.
+    const F512_SIG: &[u8] = include_bytes!("../tests/data/f512.sig");
+    /// `openssl cms -sign` of f's formatted digest: with signed attributes.
+    const FATTR_SIG: &[u8] = include_bytes!("../tests/data/fattr.sig");
+
+    fn formatted(alg: u16, hex: &str) -> Vec<u8> {
+        let d: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let mut v = b"FSVerity".to_vec();
+        v.extend_from_slice(&alg.to_le_bytes());
+        v.extend_from_slice(&(d.len() as u16).to_le_bytes());
+        v.extend_from_slice(&d);
+        v
+    }
+
+    fn f256() -> Vec<u8> {
+        formatted(1, "ecabbfca4efd69a721be824965da10d27900b109549f96687b35a4d91d810dac")
+    }
+
+    #[test]
+    fn a_certificate_loads_with_linux_s_description() {
+        let a = Cert::from_der(CA).unwrap();
+        assert_eq!(a.bits(), 2048);
+        assert!(a.description.starts_with("Internet Widgits Pty Ltd: "), "{}", a.description);
+        assert_eq!(Cert::from_der(b"foobarbaz\n").unwrap_err(), SigError::BadMessage);
+    }
+
+    #[test]
+    fn signatures_verify_as_generic_577_expects() {
+        let a = Cert::from_der(CA).unwrap();
+        let b = Cert::from_der(CB).unwrap();
+        let data = f256();
+        // A valid signature.
+        assert_eq!(verify_pkcs7(&data, F_SIG, [&a]), Ok(()));
+        assert_eq!(verify_pkcs7(&data, F_SIG, [&b, &a]), Ok(()));
+        // Untrusted: ENOKEY.
+        assert_eq!(verify_pkcs7(&data, FB_SIG, [&a]), Err(SigError::NoKey));
+        // Another file's: EKEYREJECTED.
+        assert_eq!(verify_pkcs7(&data, G_SIG, [&a]), Err(SigError::Rejected));
+        // Malformed: EBADMSG.
+        assert_eq!(verify_pkcs7(&data, b"foobarbaz\n", [&a]), Err(SigError::BadMessage));
+        // The SHA-512 file digest.
+        let d512 = formatted(
+            2,
+            "4671e8c5b20a5077e47a165880d60e57984022f694a8648fd6d3a68c4838d9e1\
+             2664e0920e7a48f23e1b742451e3411f54cc7ee25bd7339c36ef9098bfcce071",
+        );
+        assert_eq!(verify_pkcs7(&d512, F512_SIG, [&a]), Ok(()));
+        assert_eq!(verify_pkcs7(&data, F512_SIG, [&a]), Err(SigError::Rejected));
+        // Signed attributes carry the digest.
+        assert_eq!(verify_pkcs7(&data, FATTR_SIG, [&a]), Ok(()));
+        assert_eq!(verify_pkcs7(&d512, FATTR_SIG, [&a]), Err(SigError::Rejected));
+    }
+}

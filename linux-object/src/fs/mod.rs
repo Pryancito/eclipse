@@ -5,6 +5,7 @@ mod block_mount;
 mod btrfs_fiemap;
 mod btrfs_mount;
 pub use fsverity::FS_VERITY_FL;
+pub mod verity_sig;
 
 /// Write down what of `inode` is only in the page cache.
 pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {

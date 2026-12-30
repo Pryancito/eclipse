@@ -999,8 +999,17 @@ impl Syscall<'_> {
                     // `fsverity_file_open`: a verity file opens for
                     // reading only (and `O_TRUNC` is a size change,
                     // `fsverity_prepare_setattr`).
-                    if fl & linux_object::fs::FS_VERITY_FL != 0 && (writes || trunc) {
-                        return Err(LxError::EPERM);
+                    if fl & linux_object::fs::FS_VERITY_FL != 0 {
+                        if writes || trunc {
+                            return Err(LxError::EPERM);
+                        }
+                        // `ensure_verity_info`: its signature, as checked
+                        // when it was loaded.
+                        if let Some(t) = linux_object::fs::btrfs_verity_target(&inode) {
+                            if let Some(file) = t.info()? {
+                                file.signature.clone()?;
+                            }
+                        }
                     }
                 }
             }

@@ -30,6 +30,8 @@ use sha2::{Digest, Sha256, Sha512};
 #[cfg(test)]
 mod tests;
 
+pub mod sig;
+
 /// `FS_IOC_ENABLE_VERITY`, `_IOW('f', 133, struct fsverity_enable_arg)`.
 pub const FS_IOC_ENABLE_VERITY: u32 = 0x4080_6685;
 /// `FS_IOC_MEASURE_VERITY`, `_IOWR('f', 134, struct fsverity_digest)`.
