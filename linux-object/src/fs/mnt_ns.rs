@@ -203,18 +203,16 @@ impl MountNamespace {
         let (top, map) = from
             .vfs()
             .top()
-            .copy_tree_with(
-                &mut |fs: &Arc<dyn FileSystem>| {
-                    super::mount_ops::note_mounted_again(fs);
-                    match flagged_fs::copy_with_own_state(fs) {
-                        Some((copy, old, new)) => {
-                            states.push((old, new));
-                            copy
-                        }
-                        None => fs.clone(),
+            .copy_tree_with(&mut |fs: &Arc<dyn FileSystem>| {
+                super::mount_ops::note_mounted_again(fs);
+                match flagged_fs::copy_with_own_state(fs) {
+                    Some((copy, old, new)) => {
+                        states.push((old, new));
+                        copy
                     }
-                },
-            );
+                    None => fs.clone(),
+                }
+            });
         // The namespace's root in the copy; the copy's top where the
         // namespace's root is in another tree than `from` (only a test's
         // processes, each with a tree of its own, are like that).
