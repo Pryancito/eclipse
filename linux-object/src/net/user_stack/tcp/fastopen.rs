@@ -396,7 +396,7 @@ impl ServedTcpSocket {
                         Ok(_) => None,
                         Err(e) => Some(Err(e)),
                     },
-                    Ok(Start::Deferred | Start::Waits) => None,
+                    Ok(Start::Deferred | Start::Waits | Start::Made) => None,
                 }
             }
             // `__inet_stream_connect` of one under way.

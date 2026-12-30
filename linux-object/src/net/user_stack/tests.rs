@@ -549,14 +549,11 @@ fn an_ipv6_datagram_socket_carries_ipv4() {
         Err(LxError::EAFNOSUPPORT)
     );
     // Bound to `::1` it is this machine's alone, like one bound to
-    // 127.0.0.1.
+    // 127.0.0.1, and says `::1`, as Linux does.
     while stack.told().is_some() {}
     assert_eq!(Socket::bind(&other, Endpoint::Ip(at6("::1", 5354))), Ok(0));
     assert_eq!(stack.told(), None);
-    assert_eq!(
-        ip(Socket::endpoint(&other).unwrap()),
-        at6("::ffff:127.0.0.1", 5354)
-    );
+    assert_eq!(ip(Socket::endpoint(&other).unwrap()), at6("::1", 5354));
 }
 
 #[test]
