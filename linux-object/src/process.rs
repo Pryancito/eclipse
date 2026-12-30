@@ -51,6 +51,7 @@ mod child_usage;
 /// Who may chown what, and the set-ID bits it takes away.
 mod chown;
 mod cwd;
+mod group_hold;
 mod mnt_ns;
 mod ns_ids;
 mod pid_ns;
@@ -78,12 +79,12 @@ pub use thread_creds::SavedCreds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
 pub mod acct;
+pub mod core_state;
 mod grows_down;
 pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
-pub mod core_state;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -585,6 +586,7 @@ impl NewChild for Process {
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
             cgroup: Default::default(),
+            groups: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -696,6 +698,9 @@ impl NewChild for Process {
                 _ => ZxError::NO_MEMORY,
             });
         }
+        // Its group's and session's numbers are not given to anybody else
+        // while it is in them (`attach_pid(PIDTYPE_PGID/SID)`).
+        new_proc.linux().groups.set(parent_pgid, parent_sid);
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());
         // `create_with_ext` publishes the child into ROOT_JOB before its address
@@ -1028,7 +1033,11 @@ pub struct VforkWait(Arc<Process>, KoID);
 impl Drop for VforkWait {
     fn drop(&mut self) {
         let tid = self.1;
-        self.0.linux().vfork_waits.lock().retain(|(t, _, _)| *t != tid);
+        self.0
+            .linux()
+            .vfork_waits
+            .lock()
+            .retain(|(t, _, _)| *t != tid);
     }
 }
 
@@ -1040,6 +1049,20 @@ impl Drop for VforkWait {
 /// did, a reaped child has left its job and the answer was 0, root, for a
 /// child of any user (or, after pid reuse, a stranger's uid).
 pub async fn wait_child_reporting(
+    proc: &Arc<Process>,
+    pid: KoID,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+) -> LxResult<(ExitCode, ChildCpu, u32)> {
+    let got = wait_child_reporting_now(proc, pid, nonblock, reap, interest).await;
+    if reap && got.is_ok() {
+        exit_handover::settle_reaped(pid).await;
+    }
+    got
+}
+
+async fn wait_child_reporting_now(
     proc: &Arc<Process>,
     pid: KoID,
     nonblock: bool,
@@ -1140,6 +1163,20 @@ pub async fn wait_child_any_interest(
 /// [`wait_child_any_interest`], with the real uid of the child it found as
 /// the last member. See [`wait_child_reporting`].
 pub async fn wait_child_any_reporting(
+    proc: &Arc<Process>,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+    pgid: Option<KoID>,
+) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
+    let got = wait_child_any_reporting_now(proc, nonblock, reap, interest, pgid).await;
+    if let (true, Ok((pid, ..))) = (reap, &got) {
+        exit_handover::settle_reaped(*pid).await;
+    }
+    got
+}
+
+async fn wait_child_any_reporting_now(
     proc: &Arc<Process>,
     nonblock: bool,
     reap: bool,
@@ -1406,6 +1443,9 @@ pub struct LinuxProcess {
     child_events: child_event::ChildEvents,
     /// Where it is in the cgroup hierarchy.
     cgroup: crate::cgroup::Link,
+    /// The numbers of its process group and session, kept out of the pid
+    /// pool while it is in them ([`group_hold`]).
+    groups: group_hold::GroupHold,
 }
 
 /// A thread asleep in `vfork`: its id, the child it waits for and the
@@ -2002,6 +2042,7 @@ impl LinuxProcess {
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
             cgroup: Default::default(),
+            groups: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
                 fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
                     files,
@@ -2060,7 +2101,9 @@ impl LinuxProcess {
     /// Set this process's group id (`setpgid`). A `0` argument is stored as-is
     /// and resolves to the own pid; callers normally pass a concrete pgid.
     pub fn set_pgid_raw(&self, pgid: u64) {
-        self.inner.lock().pgid = pgid;
+        let mut inner = self.inner.lock();
+        inner.pgid = pgid;
+        self.groups.set(pgid, inner.sid);
     }
 
     /// Whether this process has `execve`'d since the fork that created it
@@ -2081,6 +2124,7 @@ impl LinuxProcess {
         inner.sid = pid;
         inner.pgid = pid;
         inner.ctty = Default::default();
+        self.groups.set(pid, pid);
     }
 
     /// Run `f` on the controlling-terminal record, under this process's lock:

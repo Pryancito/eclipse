@@ -100,6 +100,14 @@ pub fn set_exit_recorder(record: fn(&Process, i64)) {
 /// What a process runs when it terminates ([`Process::add_termination_work`]).
 pub type TerminationWork = Box<dyn FnOnce() + Send + Sync>;
 
+/// The next [`Process::birth`].
+static NEXT_BIRTH: AtomicU64 = AtomicU64::new(1);
+
+/// [`Process::pid_release`]: Linux has reaped the process.
+const PID_REAPED: u8 = 1;
+/// [`Process::pid_release`]: the process has left its job.
+const PID_LEFT_JOB: u8 = 2;
+
 #[allow(dead_code)]
 pub struct Process {
     base: KObjectBase,
@@ -110,6 +118,14 @@ pub struct Process {
     cache_prog: core::sync::atomic::AtomicU16,
     job: Arc<Job>,
     policy: JobPolicy,
+    /// Which of the two things that let its pid go have happened: Linux has
+    /// reaped it ([`PID_REAPED`]), and it has left its job ([`PID_LEFT_JOB`]).
+    /// See [`Process::release_pid_once_reaped`].
+    pid_release: core::sync::atomic::AtomicU8,
+    /// Which process this is among all ever made ([`Process::birth`]).
+    birth: u64,
+    /// [`Process::leave_job`] has run (or is running).
+    left_job: AtomicBool,
     /// The address space, and this process's hold on it. See [`Space`].
     space: Mutex<Space>,
     /// Guard word immediately BEFORE `ext`. See [`EXT_CANARY`].
@@ -661,6 +677,9 @@ impl Process {
             cache_prog: core::sync::atomic::AtomicU16::new(0),
             job: job.clone(),
             policy: job.policy(),
+            pid_release: core::sync::atomic::AtomicU8::new(0),
+            birth: NEXT_BIRTH.fetch_add(1, Ordering::Relaxed),
+            left_job: AtomicBool::new(false),
             space: Mutex::new(space),
             canary_lo: EXT_CANARY,
             ext: Box::new(ext),
@@ -702,6 +721,9 @@ impl Process {
             cache_prog: core::sync::atomic::AtomicU16::new(0),
             job: job.clone(),
             policy: job.policy(),
+            pid_release: core::sync::atomic::AtomicU8::new(0),
+            birth: NEXT_BIRTH.fetch_add(1, Ordering::Relaxed),
+            left_job: AtomicBool::new(false),
             space: Mutex::new(Space::own(VmAddressRegion::try_new_root()?)),
             canary_lo: EXT_CANARY,
             ext: Box::new(ext),
@@ -800,6 +822,9 @@ impl Process {
             cache_prog: core::sync::atomic::AtomicU16::new(0),
             job: job.clone(),
             policy: job.policy(),
+            pid_release: core::sync::atomic::AtomicU8::new(0),
+            birth: NEXT_BIRTH.fetch_add(1, Ordering::Relaxed),
+            left_job: AtomicBool::new(false),
             space: Mutex::new(space),
             canary_lo: EXT_CANARY,
             ext: Box::new(ext),
@@ -1186,6 +1211,35 @@ impl Process {
         self.exceptionate.shutdown();
         self.debug_exceptionate.shutdown();
 
+        // Out of the job, and past what is kept by pid.
+        self.leave_job();
+        // If we are critical to a job, we need to take action.
+        //
+        // Copied out and the lock DROPPED before the kill, for the same reason
+        // as the hook just above. `Job::kill` walks the whole job tree and
+        // tears down every process in it, each one doing its own
+        // `vmar.clear()` and teardown hook -- tens or hundreds of milliseconds
+        // apiece. Holding this lock means holding an IRQ-off spin lock for all
+        // of it, and a CPU with interrupts off cannot ack a TLB shootdown, so a
+        // peer in `vmar.clear` spins until the 8 s deadlock detector kills the
+        // machine. That is the glxgears-window-close panic the comment above
+        // describes, and the shape is the same one.
+        let critical = self.inner.lock().critical_to_job.clone();
+        if let Some((job, retcode_nonzero)) = critical {
+            if !retcode_nonzero || retcode != 0 {
+                job.kill();
+            }
+        }
+    }
+
+    /// Leave the job and let go of everything kept by this pid (the
+    /// security state, the buffers of the layers above), once, with every
+    /// thread gone: from here the pid a reap gives back
+    /// ([`Self::release_pid_once_reaped`]) names nothing any more.
+    fn leave_job(&self) {
+        if self.left_job.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.job.remove_process(self.base.id);
         // hunter: central teardown hook — releases this process's security
         // state (syscall whitelist, anomaly counters, W^X region history) on
@@ -1211,22 +1265,31 @@ impl Process {
         if let Some(hook) = hook {
             hook(self.base.id);
         }
-        // If we are critical to a job, we need to take action.
-        //
-        // Copied out and the lock DROPPED before the kill, for the same reason
-        // as the hook just above. `Job::kill` walks the whole job tree and
-        // tears down every process in it, each one doing its own
-        // `vmar.clear()` and teardown hook -- tens or hundreds of milliseconds
-        // apiece. Holding this lock means holding an IRQ-off spin lock for all
-        // of it, and a CPU with interrupts off cannot ack a TLB shootdown, so a
-        // peer in `vmar.clear` spins until the 8 s deadlock detector kills the
-        // machine. That is the glxgears-window-close panic the comment above
-        // describes, and the shape is the same one.
-        let critical = self.inner.lock().critical_to_job.clone();
-        if let Some((job, retcode_nonzero)) = critical {
-            if !retcode_nonzero || retcode != 0 {
-                job.kill();
-            }
+        // Out of the job and past every teardown keyed by pid: if Linux has
+        // already reaped it, the number may be somebody else's from here.
+        self.pid_release_step(PID_LEFT_JOB);
+    }
+
+    /// A number no other process has had since boot: what tells this one
+    /// from a later one given the same pid (a `/proc/<pid>` inode number).
+    pub fn birth(&self) -> u64 {
+        self.birth
+    }
+
+    /// Linux has reaped this process (`release_task()`): its pid goes back
+    /// to the pool, even while pidfds, open `/proc/<pid>` directories or
+    /// anything else still keep the object. Not before it has also left its
+    /// job, whose table is keyed by KoID and whose teardown hooks speak of
+    /// the pid: a process collected by a `wait*` while its last thread is
+    /// still dying gives the number back when it is out.
+    pub fn release_pid_once_reaped(&self) {
+        self.pid_release_step(PID_REAPED);
+    }
+
+    fn pid_release_step(&self, step: u8) {
+        let before = self.pid_release.fetch_or(step, Ordering::AcqRel);
+        if before & step == 0 && (before | step) == PID_REAPED | PID_LEFT_JOB {
+            self.base.release_pooled_id();
         }
     }
 

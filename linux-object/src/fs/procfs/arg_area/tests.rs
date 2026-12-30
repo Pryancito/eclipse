@@ -162,7 +162,7 @@ fn a_process(pid: u64) -> Arc<Process> {
 }
 
 fn read_file(pid: u64, name: &str, pos: usize) -> Vec<u8> {
-    let inode = ProcPidDirINode { pid }.find(name).unwrap();
+    let inode = ProcPidDirINode::new(pid).find(name).unwrap();
     let mut buf = vec![0u8; 8192];
     let n = inode.read_at(pos, &mut buf).unwrap();
     buf.truncate(n);
@@ -180,11 +180,11 @@ fn cmdline_and_environ_are_the_process_s_memory_not_the_copy() {
     assert_eq!(read_file(pid, "cmdline", 0), b"ZZ\0-c\0echo hola\0");
     let kind = ProcPidFileKind::Cmdline;
     assert_eq!(
-        ProcPidFileINode { pid, kind }.bytes().unwrap(),
+        ProcPidFileINode::new(pid, kind).bytes().unwrap(),
         b"ZZ\0-c\0echo hola\0"
     );
     let kind = ProcPidFileKind::Environ;
-    assert_eq!(ProcPidFileINode { pid, kind }.bytes().unwrap(), ENVS);
+    assert_eq!(ProcPidFileINode::new(pid, kind).bytes().unwrap(), ENVS);
 
     // No area recorded: the copy kept at `execve` stands in.
     proc.linux().set_arg_area(None);
@@ -273,7 +273,7 @@ fn cmdline_and_environ_read_in_pieces_are_the_whole_area() {
     let proc = a_process(45_453);
     let pid = proc.id();
     for (name, whole) in [("cmdline", ARGS), ("environ", ENVS)] {
-        let inode = ProcPidDirINode { pid }.find(name).unwrap();
+        let inode = ProcPidDirINode::new(pid).find(name).unwrap();
         let mut out = Vec::new();
         let mut piece = [0u8; 3];
         loop {

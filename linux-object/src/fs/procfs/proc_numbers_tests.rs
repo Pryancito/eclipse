@@ -81,10 +81,7 @@ fn a_pid_file_read_from_the_middle_carries_on_from_there() {
         LinuxProcess::new(RamFS::new(), 0),
     )
     .unwrap();
-    let inode = ProcPidFileINode {
-        pid: 9_000_019,
-        kind: ProcPidFileKind::Stat,
-    };
+    let inode = ProcPidFileINode::new(9_000_019, ProcPidFileKind::Stat);
     // "9000019 (pager) ..." -- the head of the line is the pid and the
     // name, which do not move between two reads; the counters further
     // along do.
