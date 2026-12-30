@@ -337,7 +337,8 @@ impl Syscall<'_> {
                         | IORING_SETUP_SQE128
                         | IORING_SETUP_CQE32
                         | IORING_SETUP_NO_MMAP
-                        | IORING_SETUP_CQE_MIXED);
+                        | IORING_SETUP_CQE_MIXED
+                        | IORING_SETUP_SQE_MIXED);
                 let (sq, cq) = ring_sizes(p.sq_entries, &p)?;
                 let layout = Layout::new(sq, cq, ring.flags);
                 // The process is to map the new rings next to the old ones

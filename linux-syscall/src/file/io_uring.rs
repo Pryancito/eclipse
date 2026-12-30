@@ -107,7 +107,11 @@ mod op {
     pub const BIND: u8 = 56;
     pub const LISTEN: u8 = 57;
     pub const EPOLL_WAIT: u8 = 59;
+    pub const READV_FIXED: u8 = 60;
+    pub const WRITEV_FIXED: u8 = 61;
     pub const PIPE: u8 = 62;
+    pub const NOP128: u8 = 63;
+    pub const URING_CMD128: u8 = 64;
     pub const COPY_FILE_RANGE: u8 = 65;
     /// The highest opcode `IORING_REGISTER_PROBE` describes.
     pub const LAST: u8 = COPY_FILE_RANGE;
@@ -125,7 +129,11 @@ fn supported(opcode: u8) -> bool {
             | op::FUTEX_WAITV
             | 54..=57
             | op::EPOLL_WAIT
+            | op::READV_FIXED
+            | op::WRITEV_FIXED
             | op::PIPE
+            | op::NOP128
+            | op::URING_CMD128
             | op::COPY_FILE_RANGE
     )
 }
@@ -136,6 +144,9 @@ fn needs_file(opcode: u8) -> bool {
     matches!(
         opcode,
         READV
+            | URING_CMD128
+            | READV_FIXED
+            | WRITEV_FIXED
             | URING_CMD
             | READ_MULTISHOT
             | EPOLL_WAIT
@@ -877,6 +888,14 @@ impl Syscall<'_> {
         if flags & IORING_SETUP_CQE32 != 0 && flags & IORING_SETUP_CQE_MIXED != 0 {
             return Err(LxError::EINVAL);
         }
+        if flags & IORING_SETUP_SQE128 != 0 && flags & IORING_SETUP_SQE_MIXED != 0 {
+            return Err(LxError::EINVAL);
+        }
+        if flags & IORING_SETUP_SQ_REWIND != 0
+            && (flags & IORING_SETUP_SQPOLL != 0 || flags & IORING_SETUP_NO_SQARRAY == 0)
+        {
+            return Err(LxError::EINVAL);
+        }
         if flags & IORING_SETUP_SQ_AFF != 0 && flags & IORING_SETUP_SQPOLL == 0 {
             return Err(LxError::EINVAL);
         }
@@ -904,6 +923,12 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let (sq, cq) = ring_sizes(entries, &p)?;
+        // `rings_size`: a mixed ring needs room for a two-slot entry.
+        if (flags & IORING_SETUP_SQE_MIXED != 0 && sq < 2)
+            || (flags & IORING_SETUP_CQE_MIXED != 0 && cq < 2)
+        {
+            return Err(LxError::EOVERFLOW);
+        }
         let layout = Layout::new(sq, cq, flags);
         let idle = if p.sq_thread_idle == 0 {
             1000
@@ -1337,6 +1362,8 @@ impl Syscall<'_> {
                 | op::WRITEV
                 | op::READ_FIXED
                 | op::WRITE_FIXED
+                | op::READV_FIXED
+                | op::WRITEV_FIXED
                 | op::READ_MULTISHOT
         ) {
             // `io_prep_rw`: `ioprio_check_cap`.
@@ -1370,19 +1397,23 @@ impl Syscall<'_> {
         if p != 0 && !ring.personalities.lock().contains_key(&p) {
             return Err(LxError::EINVAL);
         }
-        let nop_file = opcode == op::NOP && sqe.op_flags() & IORING_NOP_FILE != 0;
+        let nop_file =
+            matches!(opcode, op::NOP | op::NOP128) && sqe.op_flags() & IORING_NOP_FILE != 0;
         if needs_file(opcode) || nop_file {
             let fixed = sqe.flags() & IOSQE_FIXED_FILE != 0
                 || (nop_file && sqe.op_flags() & IORING_NOP_FIXED_FILE != 0);
             req.lazy = Some((sqe.fd(), fixed));
         } else if sqe.flags() & IOSQE_FIXED_FILE != 0
-            && !matches!(opcode, op::CLOSE | op::NOP)
+            && !matches!(opcode, op::CLOSE | op::NOP | op::NOP128)
             && sqe.fd() >= 0
         {
             // `needs_file` is false: the flag is refused for such an op only
             // where Linux refuses it.
         }
-        if matches!(opcode, op::READ_FIXED | op::WRITE_FIXED) {
+        if matches!(
+            opcode,
+            op::READ_FIXED | op::WRITE_FIXED | op::READV_FIXED | op::WRITEV_FIXED
+        ) {
             if let Some(t) = ring.hold_tag(&ring.buf_tags, sqe.buf_index() as usize) {
                 req.holds.push(t);
             }
@@ -1657,11 +1688,16 @@ impl Syscall<'_> {
             op::SEND | op::RECV | op::SENDMSG | op::RECVMSG | op::SEND_ZC | op::SENDMSG_ZC
         ) && sqe.op_flags() as usize & MSG_DONTWAIT != 0;
         let dir = match opcode {
-            op::READ | op::READV | op::READ_FIXED | op::RECV | op::RECVMSG | op::ACCEPT => {
-                PollEvents::IN
-            }
+            op::READ
+            | op::READV
+            | op::READ_FIXED
+            | op::READV_FIXED
+            | op::RECV
+            | op::RECVMSG
+            | op::ACCEPT => PollEvents::IN,
             op::WRITE
             | op::WRITEV
+            | op::WRITEV_FIXED
             | op::WRITE_FIXED
             | op::SEND
             | op::SENDMSG
@@ -1908,7 +1944,7 @@ impl Syscall<'_> {
         let opf = sqe.op_flags();
         let done = |r: SysResult| Issued::Done(res_of(r), 0);
         match sqe.opcode() {
-            op::NOP => {
+            op::NOP | op::NOP128 => {
                 if opf
                     & !(IORING_NOP_INJECT_RESULT
                         | IORING_NOP_FILE
@@ -2002,6 +2038,28 @@ impl Syscall<'_> {
                     }
                     return done(r);
                 }
+            }
+            op::READV_FIXED | op::WRITEV_FIXED => {
+                // `io_import_reg_vec`: every segment inside the registered
+                // buffer, which `IOSQE_BUFFER_SELECT` has no part in.
+                if sqe.flags() & IOSQE_BUFFER_SELECT != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                let v = match req.iovs.lock().clone() {
+                    Some(v) => v,
+                    None => match read_iovs(addr, len) {
+                        Ok(v) => v,
+                        Err(e) => return Issued::Done(neg(e), 0),
+                    },
+                };
+                if let Err(e) = fixed_iovs(ring, sqe.buf_index(), &v) {
+                    return Issued::Done(neg(e), 0);
+                }
+                let write = sqe.opcode() == op::WRITEV_FIXED;
+                done(
+                    self.rw_iovs_kernel(fdn(), &v, off, opf as usize, write)
+                        .await,
+                )
             }
             op::READV | op::WRITEV if req.iovs.lock().is_some() => {
                 let v = req.iovs.lock().clone().unwrap();
@@ -2105,6 +2163,13 @@ impl Syscall<'_> {
                 if rflags & IORING_RECVSEND_FIXED_BUF != 0 {
                     let r = if sqe.opcode() == op::SEND_ZC && rflags & IORING_SEND_VECTORIZED == 0 {
                         fixed_range(ring, sqe.buf_index(), addr, len)
+                    } else if sqe.opcode() == op::SENDMSG_ZC {
+                        // The `msghdr`'s iov, each segment in the buffer.
+                        UserInPtr::<[u64; 2]>::from(addr + 16)
+                            .read()
+                            .map_err(LxError::from)
+                            .and_then(|h| read_iovs(h[0] as usize, h[1] as usize))
+                            .and_then(|v| fixed_iovs(ring, sqe.buf_index(), &v))
                     } else if (sqe.buf_index() as usize) < ring.buffers.lock().len() {
                         Ok(())
                     } else {
@@ -2220,7 +2285,7 @@ impl Syscall<'_> {
                     other => other,
                 }
             }
-            op::URING_CMD => self.socket_cmd(req, fdu()),
+            op::URING_CMD | op::URING_CMD128 => self.socket_cmd(req, fdu()),
             op::CONNECT => {
                 // Started in the submitter: what is left is to wait for it.
                 let started = req.done_io.load(Ordering::Acquire) == 1;
@@ -3442,6 +3507,28 @@ fn timeout_remove(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
     Ok(0)
 }
 
+/// The `struct iovec` array of a vectored request (`UIO_MAXIOV` at most).
+fn read_iovs(addr: usize, n: usize) -> LxResult<Vec<[u64; 2]>> {
+    if n > 1024 {
+        return Err(LxError::EINVAL);
+    }
+    Ok(UserInPtr::<[u64; 2]>::from(addr).read_array(n)?)
+}
+
+/// Each segment of `iovs` inside registered buffer `idx`: `-EFAULT` for one
+/// that is not, or for a buffer that is not there.
+fn fixed_iovs(ring: &Arc<Ring>, idx: u16, iovs: &[[u64; 2]]) -> LxResult<()> {
+    if (idx as usize) >= ring.buffers.lock().len() {
+        return Err(LxError::EFAULT);
+    }
+    for v in iovs {
+        if v[1] != 0 {
+            fixed_range(ring, idx, v[0] as usize, v[1] as usize)?;
+        }
+    }
+    Ok(())
+}
+
 /// Holds a worker's queue for one submission ([`Worker::hold`]).
 struct HoldWorker(Arc<Worker>);
 
@@ -3603,7 +3690,7 @@ fn link_ok(req: &Req, res: i32) -> bool {
             }
             res >= 0 && res as u32 == sqe.len()
         }
-        op::READV | op::WRITEV => {
+        op::READV | op::WRITEV | op::READV_FIXED | op::WRITEV_FIXED => {
             if res < 0 {
                 return false;
             }
@@ -3768,8 +3855,10 @@ fn register_chain(ring: &Arc<Ring>, mut chain: Chain, owner: u64) -> Chain {
             let sqe = r.sqe;
             // What a vectored request reads its buffers from is the
             // caller's to reuse once it is submitted.
-            if matches!(sqe.opcode(), op::READV | op::WRITEV)
-                && sqe.flags() & IOSQE_BUFFER_SELECT == 0
+            if matches!(
+                sqe.opcode(),
+                op::READV | op::WRITEV | op::READV_FIXED | op::WRITEV_FIXED
+            ) && sqe.flags() & IOSQE_BUFFER_SELECT == 0
                 && (1..=1024).contains(&sqe.len())
             {
                 if let Ok(v) =

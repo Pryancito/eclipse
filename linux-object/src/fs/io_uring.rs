@@ -47,6 +47,12 @@ pub mod uapi {
     /// 16-byte CQEs, with 32-byte ones (`IORING_CQE_F_32`) where a request
     /// has more to say.
     pub const IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
+    /// 64-byte SQEs, with 128-byte ops (`NOP128`, `URING_CMD128`) taking
+    /// two slots.
+    pub const IORING_SETUP_SQE_MIXED: u32 = 1 << 19;
+    /// Each submission takes its SQEs from slot 0, head and tail unused
+    /// (`NO_SQARRAY` only, not with SQPOLL).
+    pub const IORING_SETUP_SQ_REWIND: u32 = 1 << 20;
     /// The setup flags this kernel takes. `NO_MMAP` (rings in the caller's
     /// memory) and the hybrid/mixed-size ones are refused with `EINVAL`, as
     /// a kernel older than them refuses them.
@@ -67,7 +73,9 @@ pub mod uapi {
         | IORING_SETUP_REGISTERED_FD_ONLY
         | IORING_SETUP_NO_SQARRAY
         | IORING_SETUP_NO_MMAP
-        | IORING_SETUP_CQE_MIXED;
+        | IORING_SETUP_CQE_MIXED
+        | IORING_SETUP_SQE_MIXED
+        | IORING_SETUP_SQ_REWIND;
 
     pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     pub const IORING_FEAT_NODROP: u32 = 1 << 1;
@@ -490,6 +498,12 @@ pub struct Cqe {
 /// `struct io_uring_sqe` by the offsets they live at.
 #[derive(Clone, Copy)]
 pub struct Sqe(pub [u8; 128]);
+
+/// The 128-byte ops (`io_issue_def.is_128`): `IORING_OP_NOP128` and
+/// `IORING_OP_URING_CMD128`.
+pub fn is_128_op(opcode: u8) -> bool {
+    matches!(opcode, 63 | 64)
+}
 
 impl core::fmt::Debug for Sqe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1168,11 +1182,21 @@ impl Ring {
     pub fn take_sqes_at(&self, max: u32) -> Vec<(u32, Sqe)> {
         let mut head = self.sq_head.lock();
         let g = self.regs();
-        let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
-        let n = tail.wrapping_sub(*head).min(max).min(g.layout.sq_entries);
+        let rewind = self.flags & IORING_SETUP_SQ_REWIND != 0;
+        if rewind {
+            *head = 0;
+        }
+        let n = if rewind {
+            max.min(g.layout.sq_entries)
+        } else {
+            let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
+            tail.wrapping_sub(*head).min(max).min(g.layout.sq_entries)
+        };
         let mut out = Vec::with_capacity(n as usize);
         let mask = g.layout.sq_entries - 1;
-        for _ in 0..n {
+        let mut taken = 0;
+        while taken < n {
+            taken += 1;
             let slot = *head & mask;
             let idx = match g.layout.sq_array {
                 Some(arr) => g
@@ -1189,9 +1213,28 @@ impl Ring {
             let mut sqe = Sqe([0; 128]);
             let size = g.layout.sqe_size;
             g.sqes.read(idx as usize * size, &mut sqe.0[..size]);
+            if size == 64 && is_128_op(sqe.opcode()) {
+                // `io_init_req`: two slots in a row, and two entries of the
+                // submission. One that cannot have them fails with
+                // `-EINVAL` (an opcode no kernel has) and takes one entry.
+                if self.flags & IORING_SETUP_SQE_MIXED == 0
+                    || idx >= g.layout.sq_entries - 1
+                    || taken >= n
+                {
+                    sqe.0[0] = u8::MAX;
+                } else {
+                    g.sqes.read((idx as usize + 1) * size, &mut sqe.0[64..]);
+                    *head = head.wrapping_add(1);
+                    taken += 1;
+                }
+            }
             out.push((*head, sqe));
         }
-        self.word(SQ_HEAD).store(*head, Ordering::Release);
+        if rewind {
+            *head = 0;
+        } else {
+            self.word(SQ_HEAD).store(*head, Ordering::Release);
+        }
         drop(head);
         if n > 0 {
             self.sq_moved.notify();
