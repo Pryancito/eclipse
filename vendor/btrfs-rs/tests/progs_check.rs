@@ -293,3 +293,94 @@ fn a_punched_hole_reads_zeros_and_is_a_hole() {
     }
     check(&img.0);
 }
+
+#[test]
+fn extended_attributes_are_kept_as_linux_keeps_them() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("xattr", 256 << 20, &[]);
+    let a;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.set_xattr(a, b"user.one", b"1", 0).unwrap();
+        fs.set_xattr(a, b"user.two", &[2u8; 3000], 0).unwrap();
+        assert_eq!(
+            fs.set_xattr(a, b"user.one", b"x", btrfs::fs::XATTR_CREATE),
+            Err(btrfs::Error::Exists)
+        );
+        assert_eq!(
+            fs.set_xattr(a, b"user.nope", b"x", btrfs::fs::XATTR_REPLACE),
+            Err(btrfs::Error::NotFound)
+        );
+        fs.set_xattr(a, b"user.one", b"uno", btrfs::fs::XATTR_REPLACE).unwrap();
+        assert!(fs.set_xattr(a, b"user.big", &vec![0u8; 20000], 0).is_err());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    {
+        let mut fs = mount(&img.0);
+        assert_eq!(fs.get_xattr(a, b"user.one").unwrap(), Some(b"uno".to_vec()));
+        let mut names = fs.list_xattrs(a).unwrap();
+        names.sort();
+        assert_eq!(names, vec![b"user.one".to_vec(), b"user.two".to_vec()]);
+        fs.remove_xattr(a, b"user.two").unwrap();
+        assert_eq!(fs.get_xattr(a, b"user.two").unwrap(), None);
+        assert_eq!(fs.remove_xattr(a, b"user.two"), Err(btrfs::Error::NotFound));
+        let root = fs.root_ino();
+        fs.unlink(root, "a").unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}
+
+#[test]
+fn an_exchange_trades_two_names() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("xchg", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+        let d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
+        let g = fs.create(d, "g", FileKind::Regular, 0o644, 0).unwrap();
+        fs.exchange(root, "f", d, "g").unwrap();
+        assert_eq!(fs.lookup(root, "f").unwrap(), g);
+        assert_eq!(fs.lookup(d, "g").unwrap(), f);
+        // A directory with a file, across directories.
+        let e = fs.create(root, "e", FileKind::Dir, 0o755, 0).unwrap();
+        fs.exchange(root, "e", d, "g").unwrap();
+        assert_eq!(fs.lookup(d, "g").unwrap(), e);
+        assert_eq!(fs.lookup(root, "e").unwrap(), f);
+        assert!(fs.exchange(root, "nope", d, "g").is_err());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}
+
+#[test]
+fn file_extents_map_the_data_and_skip_the_holes() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("fiemap", 256 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(a, 0, &[1u8; 8192]).unwrap();
+    fs.write(a, 65536, &[1u8; 4096]).unwrap();
+    let m = fs.file_extents(a, 0, u64::MAX).unwrap();
+    assert_eq!(m.len(), 2, "{:?}", m);
+    assert_eq!((m[0].logical, m[0].length), (0, 8192));
+    assert_eq!((m[1].logical, m[1].length), (65536, 4096));
+    assert!(m.iter().all(|e| e.physical != 0 && !e.inline));
+    // Past the asked range: nothing.
+    assert!(fs.file_extents(a, 16384, 65536).unwrap().is_empty());
+}

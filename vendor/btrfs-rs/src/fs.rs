@@ -13,6 +13,20 @@ use crate::{Error, Result};
 
 mod reflink;
 pub use reflink::hash_extent_data_ref;
+mod xattr;
+pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
+
+/// One mapping of a file as [`Btrfs::file_extents`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedExtent {
+    pub logical: u64,
+    pub length: u64,
+    pub physical: u64,
+    pub inline: bool,
+    pub compressed: bool,
+    /// Another mapping also points at these bytes (`FIEMAP_EXTENT_SHARED`).
+    pub shared: bool,
+}
 
 /// Reserved physical area at the start of the device (contains the primary
 /// superblock at 64 KiB).
@@ -1533,6 +1547,34 @@ impl Btrfs {
         self.apply_pending()
     }
 
+    /// `renameat2(RENAME_EXCHANGE)`: `dir_a/name_a` and `dir_b/name_b`,
+    /// both there, trade what they name. Three renames under the one lock
+    /// the caller holds, through a name nothing else can see in between.
+    pub fn exchange(
+        &mut self,
+        dir_a: u64,
+        name_a: &(impl AsRef<[u8]> + ?Sized),
+        dir_b: u64,
+        name_b: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<()> {
+        let (name_a, name_b) = (name_a.as_ref(), name_b.as_ref());
+        let a = self.lookup(dir_a, name_a)?;
+        self.lookup(dir_b, name_b)?;
+        if dir_a == dir_b && name_a == name_b {
+            return Ok(());
+        }
+        let tmp = alloc::format!(".~exchange~{}", a);
+        if self.lookup(dir_b, tmp.as_bytes()).is_ok() {
+            return Err(Error::Exists);
+        }
+        self.rename(dir_a, name_a, dir_b, tmp.as_bytes())?;
+        if let Err(e) = self.rename(dir_b, name_b, dir_a, name_a) {
+            let _ = self.rename(dir_b, tmp.as_bytes(), dir_a, name_a);
+            return Err(e);
+        }
+        self.rename(dir_b, tmp.as_bytes(), dir_b, name_b)
+    }
+
     pub fn rename(
         &mut self,
         old_dir: u64,
@@ -1654,6 +1696,71 @@ impl Btrfs {
         inode.ctime = now;
         self.write_inode(ino, &inode)?;
         self.commit(false)
+    }
+
+    /// The extents of `ino` that map `[start, end)`, for `FS_IOC_FIEMAP`,
+    /// neighbours that follow each other on the volume merged. The address
+    /// is the volume's logical one, as Linux btrfs reports it; an inline
+    /// extent has none (0). Holes are not reported.
+    pub fn file_extents(&mut self, ino: u64, start: u64, end: u64) -> Result<Vec<MappedExtent>> {
+        let size = self.read_inode(ino)?.size;
+        let mut out = Vec::new();
+        for (file_off, ext, _) in self.extents_in_range(ino, start, end)? {
+            let (len, physical, inline, compressed, shared) = match ext {
+                FileExtent::Inline {
+                    ram_bytes,
+                    compression,
+                    ..
+                } => (ram_bytes, 0, true, compression != COMPRESS_NONE, false),
+                FileExtent::Regular {
+                    disk_bytenr,
+                    offset,
+                    num_bytes,
+                    compression,
+                    ..
+                } if disk_bytenr != 0 => (
+                    num_bytes,
+                    disk_bytenr + offset,
+                    false,
+                    compression != COMPRESS_NONE,
+                    self.is_shared(disk_bytenr),
+                ),
+                _ => continue,
+            };
+            if file_off + len <= start || file_off >= end {
+                continue;
+            }
+            // Speculative room past the end is not the file's.
+            if file_off >= size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64 {
+                continue;
+            }
+            match out.last_mut() {
+                Some(MappedExtent {
+                    logical,
+                    length,
+                    physical: p,
+                    inline: false,
+                    compressed: false,
+                    shared: s,
+                }) if !inline
+                    && !compressed
+                    && *s == shared
+                    && *logical + *length == file_off
+                    && *p + *length == physical =>
+                {
+                    *length += len
+                }
+                _ => out.push(MappedExtent {
+                    logical: file_off,
+                    length: len,
+                    physical,
+                    inline,
+                    compressed,
+                    shared,
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`:
