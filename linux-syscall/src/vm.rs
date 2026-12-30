@@ -277,6 +277,9 @@ impl Syscall<'_> {
         let end = at + roundup_pages(len);
         let lock = self.linux_process().with_mm_attrs(|a| {
             a.mapped(at, end, map_locked);
+            if flags & (MAP_GROWSDOWN | MMAP_ANONYMOUS) == MAP_GROWSDOWN | MMAP_ANONYMOUS {
+                a.grows_down.set(at, end, Some(()));
+            }
             a.locked.get(at)
         });
         // `mm_populate`: a locked mapping (not `MCL_ONFAULT`) and a
@@ -315,6 +318,11 @@ impl Syscall<'_> {
         // then dropped the bit and handed back a normal mapping — probes
         // that asked for huge pages thought they got them.
         mmap_no_hugetlb(flags)?;
+        // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
+        #[cfg(target_arch = "x86_64")]
+        let map_32bit = flags & MAP_32BIT != 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let map_32bit = false;
         let flags = MmapFlags::from_bits_truncate(flags);
         info!(
             "mmap: addr={:#x}, size={:#x}, prot={:?}, flags={:?}, fd={:?}, offset={:#x}",
@@ -417,6 +425,10 @@ impl Syscall<'_> {
             return Err(LxError::EPERM);
         }
         let want_write = prot.contains(MmapProt::WRITE);
+        // `MAP_32BIT` (x86_64): a placement the kernel chooses, or a hint it
+        // takes, lies in the first 2 GiB (`find_start_end`). A fixed one is
+        // where it was asked for.
+        let task_max = map_32bit_ceiling(map_32bit && placement == Placement::Hint, task_max);
 
         // mmap_lock (see `LinuxProcess::aspace_lock`): every layout mutation
         // below runs under it, so a concurrent `fork` can never clone a
@@ -448,6 +460,7 @@ impl Syscall<'_> {
         }
         let overwrite = placement == Placement::Fixed;
         if overwrite {
+            self.refuse_sealed(addr, len)?;
             // hunter: the range is about to be replaced, so drop its W^X
             // writable-history. (The unmap itself now happens INSIDE
             // map_ext_min -- see `overwrite` below.)
@@ -1158,6 +1171,7 @@ impl Syscall<'_> {
             return Ok(0);
         };
         let prot = mprotect_prot(prot)?;
+        self.refuse_sealed(addr, len)?;
         // hunter W^X: reject (or audit) transitions to writable+executable,
         // including the two-step mmap(W)-then-mprotect(X) bypass (it tracks the
         // ever-writable history of this exact range).
@@ -1221,6 +1235,7 @@ impl Syscall<'_> {
         info!("munmap: addr={:#x}, size={:#x}", addr, len);
         // Linux UAPI: addr must be page-aligned; len is rounded up to pages.
         let len = munmap_args(addr, len)?;
+        self.refuse_sealed(addr, len)?;
         let proc = self.thread.proc();
         // hunter P3: the range is gone, so drop its W^X writable-history.
         hunter::check_munmap(proc.id(), addr, len);
@@ -1361,6 +1376,10 @@ impl Syscall<'_> {
         // BELOW the address space; now that it is the address space, the two
         // refuse exactly the same lengths and the second one can never fire.
         let (old_len, new_len) = mremap_args(old_addr, old_len, new_len, at_new_addr)?;
+        self.refuse_sealed(old_addr, old_len)?;
+        if at_new_addr {
+            self.refuse_sealed(new_addr, new_len)?;
+        }
 
         let proc = self.zircon_process();
         let pid = proc.id();
@@ -1708,6 +1727,7 @@ impl Syscall<'_> {
         // `madvise_dontneed_free_valid_vma` and `madvise_remove`: a locked
         // page is not thrown away, `EINVAL` (`MADV_DONTNEED_LOCKED` is the
         // one meant for them).
+        self.refuse_sealed_discard(addr, len, advice)?;
         if matches!(advice, 4 | 8 | 9)
             && self
                 .linux_process()
@@ -2260,6 +2280,15 @@ fn mmap_offset(
     Some(at - vmar.addr())
 }
 
+/// The ceiling a `MAP_32BIT` mapping is placed under: 2 GiB, as Linux's
+/// `find_start_end` keeps it, or `max` when lower or not asked for.
+fn map_32bit_ceiling(map_32bit: bool, max: usize) -> usize {
+    if map_32bit { max.min(MAP_32BIT_END) } else { max }
+}
+
+/// The end of the window `MAP_32BIT` places in.
+const MAP_32BIT_END: usize = 0x8000_0000;
+
 /// The address an `mmap` hint names, or `None` for no hint at all (0).
 ///
 /// `round_hint_to_min`: the hint is rounded down to its page, and one below
@@ -2742,6 +2771,7 @@ fn mincore_residency(vmar: &Arc<VmAddressRegion>, addr: usize, pages: usize) -> 
 }
 
 mod mempolicy;
+mod mseal;
 
 #[cfg(test)]
 mod as_rlimit_tests;

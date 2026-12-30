@@ -68,7 +68,7 @@ impl ITimerSpec {
 }
 
 /// `owner` is the fsuid of whoever opens: a new pty pair is theirs.
-fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INode>> {
+fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult<Arc<dyn INode>> {
     // A socket or an anonymous object reached through `/proc/<pid>/fd/N`
     // has no open to call again: `sock_no_open` and the anonymous inodes
     // answer `ENXIO`.
@@ -97,6 +97,10 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INo
             .is_some()
         {
             linux_object::fs::pty::alloc_ptmx(owner)
+        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>()
+        {
+            // The `ptmx` of a `newinstance` devpts mount: a pair of its own.
+            ptmx.open_master(owner, group)
         } else if let Some(pts) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtsNode>() {
             // `/dev/pts/N`, by whatever name it was reached: its slave; or,
             // reached through a descriptor of the name once its master is
@@ -1117,7 +1121,7 @@ impl Syscall<'_> {
                 // take, told how it is opened (`O_ACCMODE`).
                 served.open_client(flags.bits() & 3)?
             } else {
-                prepare_open_inode(inode, proc.fsuid())?
+                prepare_open_inode(inode, proc.fsuid(), proc.fsgid())?
             };
             // A pipe reopened through `/proc/<pid>/fd/N` (or `/dev/stdin`) is
             // the same pipe, under the same name; so is the object an
@@ -2026,14 +2030,14 @@ mod open_inode_tests {
     #[test]
     fn pcm_inode_open_and_close_enforce_exclusivity() {
         let inode: Arc<dyn INode> = Arc::new(PcmDev::new(Arc::new(FakeAudio::new(4096)), 0));
-        let first = prepare_open_inode(inode.clone(), 0).unwrap();
+        let first = prepare_open_inode(inode.clone(), 0, 0).unwrap();
         let file = File::new(first, OpenFlags::RDONLY, String::from("/dev/snd/pcmC0D0p"));
         assert!(matches!(
-            prepare_open_inode(inode.clone(), 0),
+            prepare_open_inode(inode.clone(), 0, 0),
             Err(LxError::EBUSY)
         ));
         drop(file);
-        assert!(prepare_open_inode(inode, 0).is_ok());
+        assert!(prepare_open_inode(inode, 0, 0).is_ok());
     }
 }
 

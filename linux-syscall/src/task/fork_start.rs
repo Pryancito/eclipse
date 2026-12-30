@@ -63,6 +63,14 @@ impl Syscall<'_> {
         words: &mut ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
     ) -> LxResult<Arc<Process>> {
+        if !words.set_tid.is_empty() {
+            let ns = match &words.pid_ns {
+                Some(ns) => ns.clone(),
+                None => self.linux_process().pid_ns_for_children(),
+            };
+            super::set_tid::check(self.linux_process(), &ns, &words.set_tid)?;
+            reserved.set_tid = core::mem::take(&mut words.set_tid);
+        }
         let new_proc = Process::fork_reserved(
             self.zircon_process(),
             shares_memory,

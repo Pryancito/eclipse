@@ -107,6 +107,13 @@ pub fn groups_this_death_could_orphan(dying: &Arc<Process>) -> Vec<KoID> {
     groups
 }
 
+/// Whether the live group `pgid` is orphaned now (`is_current_pgrp_orphaned`
+/// asked of any group): no member has a parent in another group of the
+/// same session.
+pub fn pgrp_is_orphaned(pgid: KoID) -> bool {
+    group_is_orphaned(&members_of(&all_live_processes(), pgid))
+}
+
 /// Whether a parent in `parent` (its group and session) is the kind of
 /// relative that keeps a child in `child` from being orphaned: in another
 /// group of the same session.

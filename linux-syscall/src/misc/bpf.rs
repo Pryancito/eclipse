@@ -249,15 +249,14 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         // `bpf_verifier_log_attr_valid`.
-        if log_level != 0 || log_buf != 0 || log_size != 0 {
-            if log_size < 128
+        if (log_level != 0 || log_buf != 0 || log_size != 0)
+            && (log_size < 128
                 || log_size > (u32::MAX >> 2) as usize
                 || log_level == 0
                 || log_buf == 0
-                || log_level & !0x7 != 0
-            {
-                return Err(LxError::EINVAL);
-            }
+                || log_level & !0x7 != 0)
+        {
+            return Err(LxError::EINVAL);
         }
         // `BPF_F_STRICT_ALIGNMENT` and `BPF_F_ANY_ALIGNMENT` change nothing
         // here (the stack and the context are aligned-only, map values may
@@ -348,7 +347,7 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         // `bpf_prog_test_run_skb`: at least an Ethernet header, at most a page.
-        if size_in < 14 || size_in > 4096 - 320 {
+        if !(14..=4096 - 320).contains(&size_in) {
             return Err(LxError::EINVAL);
         }
         let data = copy_in(u64_at(a, 16), size_in)?;

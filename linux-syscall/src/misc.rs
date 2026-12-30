@@ -3831,6 +3831,7 @@ mod bpf;
 mod reboot_ns;
 mod swap;
 mod keyctl;
+mod acct;
 /// The machine a program asks about: the two names it can set and the
 /// `utsname` it reads them back from, its execution domain, which CPU it is
 /// on, and the numbers `uptime` and `top` print.

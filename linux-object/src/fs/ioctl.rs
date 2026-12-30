@@ -120,6 +120,16 @@ impl From<Termios2> for Termios {
 
 impl Termios {
     /// Defaults aligned with Linux `n_tty` cooked TTY settings.
+    /// A new pty's (`pty_unix98_ops` `init_termios`): `tty_std_termios`
+    /// with no `HUPCL`, and none of what [`Self::default_tty`] adds for the
+    /// console. A terminal emulator sets `IUTF8` itself.
+    pub const fn default_pty() -> Self {
+        let mut t = Self::default_tty();
+        t.c_iflag = 0x0500; // ICRNL | IXON
+        t.c_cflag = 0x00bf; // B38400 | CS8 | CREAD
+        t
+    }
+
     pub const fn default_tty() -> Self {
         Self {
             // ICRNL | IXON | IMAXBEL | IUTF8.
@@ -259,6 +269,9 @@ pub enum TtySignal {
 /// all, and `fs/devfs/pty.rs` had 16 KiB. It is one question, so it is answered
 /// here.
 pub const N_TTY_BUF_SIZE: usize = 4096;
+/// What the input queue holds at most: one byte short of its buffer
+/// (`n_tty_receive_buf_common`'s `room--`).
+pub const N_TTY_HELD: usize = N_TTY_BUF_SIZE - 1;
 
 /// How much output may wait for a terminal to read it.
 ///
@@ -303,7 +316,16 @@ pub enum InputRoom {
 /// line as characters has to spell it out first, because the bound Linux uses
 /// is a buffer size and not a keystroke count.
 pub fn input_room(committed: usize, editing: usize, canonical: bool) -> InputRoom {
-    if committed + editing < N_TTY_BUF_SIZE {
+    // `n_tty_receive_buf_common`'s `room--`: one byte of the buffer is
+    // never filled, so it holds 4095. Its overflow case gives that byte back
+    // to a canonical line with nothing committed ahead of it, so one line
+    // holds 4096: 4095 characters and its newline.
+    let held = if canonical && committed == 0 {
+        N_TTY_BUF_SIZE
+    } else {
+        N_TTY_HELD
+    };
+    if committed + editing < held {
         InputRoom::Store
     } else if canonical && committed == 0 {
         InputRoom::Process
@@ -340,18 +362,19 @@ pub fn utf8_continuation(b: u8) -> bool {
 /// `0xc3` behind: half a character, which is not a character at all, and which
 /// the program then reads as a byte that cannot be decoded.
 ///
-/// Malformed input still moves: a run of continuation bytes with nothing
-/// starting it is capped at the four bytes a character can be, so an erase
-/// always takes at least one byte and never walks off the line.
+/// Malformed input is left alone, as `n_tty`'s `eraser` does ("do not
+/// partially erase"): a run of continuation bytes with nothing starting it
+/// back to the start of the line is not a character, and an erase takes
+/// none of it (gVisor `CanonInputBackspaceMultibyteCharacterPartialWithIUTF8`).
 pub fn utf8_erase_len(line: &[u8]) -> usize {
-    if line.is_empty() {
-        return 0;
-    }
-    let mut n = 1;
-    while n < line.len() && n < 4 && utf8_continuation(line[line.len() - n]) {
+    let mut n = 0;
+    while n < line.len() {
         n += 1;
+        if !utf8_continuation(line[line.len() - n]) {
+            return n;
+        }
     }
-    n
+    0
 }
 
 /// What a `read` on a terminal in non-canonical mode may do right now.
@@ -1107,11 +1130,13 @@ mod termios_tests {
         // `read_tail` are indices into it. A budget each would double the
         // bound, and a discipline that reports `TIOCOUTQ` already adds them.
         assert_eq!(input_room(0, 0, true), InputRoom::Store);
-        assert_eq!(input_room(N_TTY_BUF_SIZE - 1, 0, false), InputRoom::Store);
-        assert_eq!(input_room(0, N_TTY_BUF_SIZE - 1, true), InputRoom::Store);
+        assert_eq!(input_room(N_TTY_HELD - 1, 0, false), InputRoom::Store);
+        assert_eq!(input_room(N_TTY_HELD, 0, false), InputRoom::Full);
+        assert_eq!(input_room(0, N_TTY_HELD, true), InputRoom::Store);
+        assert_eq!(input_room(0, N_TTY_BUF_SIZE, true), InputRoom::Process);
         let half = N_TTY_BUF_SIZE / 2;
-        assert_eq!(input_room(half, half - 1, true), InputRoom::Store);
-        assert_eq!(input_room(half, half, true), InputRoom::Full);
+        assert_eq!(input_room(half, half - 2, true), InputRoom::Store);
+        assert_eq!(input_room(half, half - 1, true), InputRoom::Full);
     }
 
     #[test]
@@ -1145,7 +1170,9 @@ mod termios_tests {
             (N_TTY_BUF_SIZE, 0),
             (1, N_TTY_BUF_SIZE),
         ] {
-            for canonical in [false, true] {
+            // A canonical line with nothing ahead of it gets the byte
+            // back (`input_room`), which the shortcut does not ask about.
+            for canonical in [false] {
                 assert_eq!(
                     has_input_room(committed, editing),
                     input_room(committed, editing, canonical) == InputRoom::Store,
@@ -1314,13 +1341,13 @@ mod termios_tests {
     }
 
     #[test]
-    fn malformed_input_still_erases_and_never_walks_off_the_line() {
+    fn malformed_input_is_not_partially_erased() {
         // A run of continuation bytes with nothing starting them cannot be a
-        // character. An erase that kept walking would empty the whole line on
-        // one Backspace; one that refused to move would wedge it.
-        assert_eq!(utf8_erase_len(&[0x80]), 1);
-        assert_eq!(utf8_erase_len(&[0x80, 0x80, 0x80, 0x80, 0x80]), 4);
+        // character, and Linux's `eraser` leaves it where it is.
+        assert_eq!(utf8_erase_len(&[0x80]), 0);
+        assert_eq!(utf8_erase_len(&[0x80, 0x80, 0x80, 0x80, 0x80]), 0);
         assert_eq!(utf8_erase_len(&[b'a', 0x80]), 2);
+        assert_eq!(utf8_erase_len(&[b'a', 0x80, 0x80, 0x80, 0x80]), 5);
     }
 
     #[test]

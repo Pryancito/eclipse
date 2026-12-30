@@ -16,6 +16,11 @@ use super::*;
 pub(super) fn proc_pid_maps(proc: &Arc<Process>) -> Result<String> {
     use zircon_object::vm::MMUFlags;
     let mut s = String::new();
+    // A zombie has no `mm` (`exit_mm` runs before the exit is reported), even
+    // while its address space is still being torn down here.
+    if let zircon_object::task::Status::Exited(_) = proc.status() {
+        return Ok(s);
+    }
     let mm = layout::Mm::of(proc);
     let mut last = None;
     for m in proc.vmar().try_mappings_dump().ok_or(FsError::NoMemory)? {

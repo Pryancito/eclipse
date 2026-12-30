@@ -99,6 +99,9 @@ pub struct NetlinkSocketState {
     /// Whether whoever opened it held `CAP_NET_ADMIN`: without it the
     /// socket asks and is told, and changes nothing (`EPERM`).
     admin: bool,
+    /// `NETLINK_GENERIC` and not `NETLINK_ROUTE`: its messages go to
+    /// [`genl`].
+    generic: bool,
 }
 
 impl Default for NetlinkSocketState {
@@ -117,12 +120,21 @@ impl NetlinkSocketState {
     pub fn new_of(sock_type: SocketType, admin: bool) -> Self {
         Self {
             admin,
+            generic: false,
             base: zircon_object::object::KObjectBase::new(),
             data: Arc::new(Mutex::new(Vec::new())),
             local_endpoint: Arc::new(Mutex::new(None)),
             flags: Arc::new(Mutex::new(OpenFlags::RDWR)),
             sock_type,
             last_msg_flags: Mutex::new(0),
+        }
+    }
+
+    /// A `NETLINK_GENERIC` socket ([`genl`]).
+    pub fn new_generic(sock_type: SocketType) -> Self {
+        Self {
+            generic: true,
+            ..Self::new_of(sock_type, false)
         }
     }
 
@@ -316,6 +328,10 @@ impl Socket for NetlinkSocketState {
             let local_port = self.local_port_id();
             let reply_pid = reply_nl_pid(header, local_port);
             let mut buffer = self.data.lock();
+            if self.generic {
+                genl::handle(header, data, reply_pid, &mut buffer);
+                continue;
+            }
             // `rtnetlink_rcv_msg`: everything that is not a `GET` is for
             // `CAP_NET_ADMIN`.
             let changes = matches!(
@@ -1134,9 +1150,8 @@ impl Socket for NetlinkSocketState {
     }
 
     fn so_protocol(&self) -> Option<u32> {
-        // Netlink family/protocol is chosen at socket(); we do not track the
-        // NETLINK_* number yet — report 0 (generic), same default as unbound.
-        Some(0)
+        // `NETLINK_GENERIC` (16) or `NETLINK_ROUTE` (0), as `socket` asked.
+        Some(if self.generic { 16 } else { 0 })
     }
 
     fn take_msg_flags(&self) -> i32 {
@@ -3065,3 +3080,4 @@ mod connect_tests {
 /// The dumps and the changes, asked of a machine with cards in it.
 #[cfg(test)]
 mod dump_tests;
+mod genl;

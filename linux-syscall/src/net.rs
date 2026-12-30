@@ -45,6 +45,9 @@ mod unix_oob_tests;
 use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
+/// `MSG_FASTOPEN`: a TCP send that opens the connection, with its data in
+/// the SYN.
+const MSG_FASTOPEN: usize = 0x2000_0000;
 /// `MSG_OOB`: out-of-band data.
 const MSG_OOB: usize = 0x1;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
@@ -801,6 +804,8 @@ fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> 
 
 /// `NETLINK_AUDIT` (`include/uapi/linux/netlink.h`).
 const NETLINK_AUDIT: usize = 9;
+/// `NETLINK_GENERIC`.
+const NETLINK_GENERIC: usize = 16;
 
 impl Syscall<'_> {
     /// creates an endpoint for communication and returns a file descriptor that refers to that endpoint.
@@ -953,6 +958,12 @@ impl Syscall<'_> {
                 if protocol_num == NETLINK_AUDIT =>
             {
                 Arc::new(linux_object::net::audit::AuditSocket::new(socket_type))
+            }
+            // Generic netlink: the controller and `TASKSTATS`.
+            (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
+                if protocol_num == NETLINK_GENERIC =>
+            {
+                Arc::new(NetlinkSocketState::new_generic(socket_type))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
@@ -1595,6 +1606,43 @@ impl Syscall<'_> {
         }
     }
 
+    /// [`send_all`](Self::send_all), after what a send that opens a TCP
+    /// connection does first ([`Socket::fastopen_send`]): a blocking one
+    /// sends what its SYN did not carry as any send.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_opening(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        data: &[u8],
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        let socket = file_like.as_socket()?;
+        let fastopen = flags & MSG_FASTOPEN != 0;
+        if let Some(first) = socket
+            .fastopen_send(data, endpoint.clone(), fastopen, !mode.wait)
+            .await
+        {
+            let n = first?;
+            if !mode.wait || n >= data.len() {
+                return Ok(n);
+            }
+            return match self
+                .send_all(file_like, &data[n..], endpoint, mode, fds, creds)
+                .await
+            {
+                Ok(m) => Ok(n + m),
+                Err(_) if n > 0 => Ok(n),
+                Err(e) => Err(e),
+            };
+        }
+        self.send_all(file_like, data, endpoint, mode, fds, creds)
+            .await
+    }
+
     /// Wait until `need` more bytes may go into `socket` without blocking:
     /// its own wait if it has one, `POLLOUT` otherwise.
     async fn wait_room(
@@ -1634,39 +1682,6 @@ impl Syscall<'_> {
         Ok(())
     }
 
-    /// `MSG_FASTOPEN` on an IP stream (`tcp_sendmsg_fastopen`): the send
-    /// connects to its name first, and then goes on it. No name is `EINVAL`
-    /// (`tcp_v4_connect` given none), `AF_UNSPEC` `EOPNOTSUPP`. Here the
-    /// connection is made before the bytes go rather than with them in the
-    /// SYN, which no caller can tell from the outside.
-    async fn fast_open(
-        &self,
-        file_like: &Arc<dyn FileLike>,
-        endpoint: Option<Endpoint>,
-        flags: usize,
-    ) -> LxResult<Option<Endpoint>> {
-        const MSG_FASTOPEN: usize = 0x2000_0000;
-        if flags & MSG_FASTOPEN == 0 {
-            return Ok(endpoint);
-        }
-        let Ok(socket) = file_like.as_socket() else { return Ok(endpoint) };
-        let ip_stream = matches!(socket.so_domain(), Some(2) | Some(10))
-            && socket.socket_type() == Some(SocketType::SOCK_STREAM);
-        if !ip_stream {
-            return Ok(endpoint);
-        }
-        match endpoint {
-            None => Err(LxError::EINVAL),
-            Some(Endpoint::Ip(ip)) if ip.addr.is_unspecified() && ip.port == 0 => {
-                Err(LxError::EOPNOTSUPP)
-            }
-            Some(endpoint) => {
-                socket.connect(endpoint).await?;
-                Ok(None)
-            }
-        }
-    }
-
     /// transmit a message to another socket
     pub async fn sys_sendto(
         &mut self,
@@ -1683,6 +1698,15 @@ impl Syscall<'_> {
         );
         // `__sys_sendto`: the fd before the address.
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
+        if flags & MSG_FASTOPEN != 0 && !dest_addr.is_null() && addrlen >= size_of::<u16>() {
+            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
+            #[allow(unsafe_code)]
+            let family = unsafe { sa.family };
+            if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
+                return Err(LxError::EOPNOTSUPP);
+            }
+        }
         let endpoint = if dest_addr.is_null() {
             landlock_send(&file_like, None, flags)?;
             None
@@ -1699,7 +1723,6 @@ impl Syscall<'_> {
                 None => None,
             }
         };
-        let endpoint = self.fast_open(&file_like, endpoint, flags).await?;
         // Return the socket's ACTUAL queued byte count, not the full requested
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
         // space)); reporting `len` regardless makes the caller believe bytes it
@@ -1713,7 +1736,15 @@ impl Syscall<'_> {
         // it). Fallible: `len` is the caller's.
         let data = buf.read_array(len)?;
         let written = self
-            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new(), None)
+            .send_opening(
+                &file_like,
+                &data,
+                endpoint,
+                mode,
+                flags,
+                &mut Vec::new(),
+                None,
+            )
             .await?;
         Ok(written)
     }
@@ -1934,7 +1965,6 @@ impl Syscall<'_> {
             None
         };
 
-        let endpoint = self.fast_open(&file_like, endpoint, flags).await?;
         // Return the actual queued byte count (a TCP short write can queue less
         // than `data.len()`); reporting the full length silently drops the tail.
         //
@@ -1958,11 +1988,12 @@ impl Syscall<'_> {
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
         let mut sent = self
-            .send_all(
+            .send_opening(
                 &file_like,
                 &data,
                 endpoint.clone(),
                 mode,
+                flags,
                 &mut passed_fds,
                 creds,
             )

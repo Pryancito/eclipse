@@ -842,6 +842,10 @@ impl INode for MNode {
         self.inode.preallocate(offset, len)
     }
 
+    fn grow(&self, len: usize) -> Option<Result<()>> {
+        self.inode.grow(len)
+    }
+
     fn birth_time(&self) -> Option<Timespec> {
         self.inode.birth_time()
     }

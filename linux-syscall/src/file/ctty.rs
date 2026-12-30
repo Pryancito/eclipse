@@ -57,6 +57,7 @@ pub(super) fn ioctl(
         tty: &tty,
         master,
         readable: file_like.flags().readable(),
+        ttou_blocked: cmd == TIOCSPGRP && caller_blocks_sigttou(),
         arg,
     };
     if ctty::strict() {
@@ -64,6 +65,16 @@ pub(super) fn ioctl(
     } else {
         call.lenient(cmd)
     }
+}
+
+/// Whether the calling thread blocks `SIGTTOU`.
+fn caller_blocks_sigttou() -> bool {
+    use linux_object::signal::Signal;
+    use linux_object::thread::ThreadExt;
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .map(|t| t.lock_linux().signal_mask().contains(Signal::SIGTTOU))
+        .unwrap_or(false)
 }
 
 fn read_pgid(arg: usize) -> LxResult<i32> {
@@ -83,6 +94,9 @@ struct Call<'a> {
     master: bool,
     /// The fd was opened for reading, which `tiocsctty` asks.
     readable: bool,
+    /// The calling thread blocks `SIGTTOU`, which lets a background
+    /// group change the terminal ([`ctty::tty_check_change`]).
+    ttou_blocked: bool,
     arg: usize,
 }
 
@@ -102,7 +116,8 @@ impl Call<'_> {
             TIOCSPGRP => self.on_the_vt(
                 cmd,
                 read_pgid(self.arg)
-                    .and_then(|pgid| ctty::tiocspgrp_verdict(self.proc, self.tty, pgid)),
+                    .and_then(|pgid| ctty::tiocspgrp_verdict(self.proc, self.tty, pgid))
+                    .and_then(|()| ctty::tty_check_change(self.proc, self.tty, self.ttou_blocked)),
             ),
             _ => None,
         }

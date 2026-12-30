@@ -77,14 +77,14 @@ impl Acl {
             return Err(AclError::Version);
         }
         let body = &value[4..];
-        if body.len() % 8 != 0 {
+        if !body.len().is_multiple_of(8) {
             return Err(AclError::Invalid);
         }
         if body.is_empty() {
             return Ok(None);
         }
         let mut entries = Vec::with_capacity(body.len() / 8);
-        for e in body.chunks_exact(8) {
+        for e in body.as_chunks::<8>().0 {
             let tag = u16::from_le_bytes([e[0], e[1]]);
             let perm = u16::from_le_bytes([e[2], e[3]]);
             let id = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
@@ -114,7 +114,7 @@ impl Acl {
             match e.tag {
                 USER_OBJ if state == USER_OBJ => state = USER,
                 USER if state == USER => {
-                    if last_id.map_or(false, |l| e.id <= l) {
+                    if last_id.is_some_and(|l| e.id <= l) {
                         return Err(AclError::Invalid);
                     }
                     last_id = Some(e.id);
@@ -125,7 +125,7 @@ impl Acl {
                     last_id = None;
                 }
                 GROUP if state == GROUP => {
-                    if last_id.map_or(false, |l| e.id <= l) {
+                    if last_id.is_some_and(|l| e.id <= l) {
                         return Err(AclError::Invalid);
                     }
                     last_id = Some(e.id);

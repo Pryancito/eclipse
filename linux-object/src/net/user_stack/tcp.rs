@@ -8,6 +8,10 @@
 
 use super::*;
 
+mod fastopen;
+pub use fastopen::key_text as fastopen_key_text;
+pub use fastopen::{forget_all as forget_fastopen_cookies, key_bytes as fastopen_key_bytes};
+
 /// `setsockopt`'s level of the options of every socket, and the one
 /// that lets a port be taken again.
 const SOL_SOCKET: usize = 1;
@@ -115,6 +119,17 @@ struct Inner {
     /// the next, which is told `redial` ([`Stream::redial_now`]), or is
     /// given up when none comes ([`Stream::give_up_redial`]).
     stranded: bool,
+    /// A connect of `TCP_FASTOPEN_CONNECT` that waits for the first write
+    /// to send its SYN, with the data (`DEFER_CONNECT`): the `CONNECT` to
+    /// send then.
+    deferred: Option<Vec<u8>>,
+    /// `SS_CONNECTED`: a connect waited for it, or it was accepted. A
+    /// `sendto(MSG_FASTOPEN)` of a connection that was not, is a send
+    /// like any (the first; `EISCONN` from then on).
+    ss_connected: bool,
+    /// `SOCK_BINDPORT_LOCK`: `bind` was asked for this port by number,
+    /// which a disconnect leaves it.
+    port_asked: bool,
 }
 
 impl Inner {
@@ -149,6 +164,9 @@ impl Inner {
             patience: Patience::default(),
             redial: None,
             stranded: false,
+            deferred: None,
+            ss_connected: false,
+            port_asked: false,
         }
     }
 
@@ -236,6 +254,9 @@ fn readable(inner: &Inner) -> bool {
 fn writable(inner: &Inner) -> bool {
     match inner.phase {
         Phase::Open => inner.credit > 0 || inner.write_closed,
+        // `tcp_poll`: a connect that waits for the write that sends its
+        // SYN says it may be written.
+        Phase::Connecting if inner.deferred.is_some() => true,
         Phase::Connecting | Phase::Listening => false,
         Phase::Fresh | Phase::Over => true,
     }
@@ -574,6 +595,7 @@ impl StackLink {
                     } else {
                         let mut child = Inner::new(Phase::Open);
                         child.credit = (number as usize).min(CREDIT_MAX);
+                        child.ss_connected = true;
                         child.port = inner.port;
                         child.only6 = inner.only6;
                         // What a listener bound to an address takes
@@ -617,6 +639,11 @@ impl StackLink {
                 (EV_INFO, _) => {
                     inner.info = Some(bytes.to_vec());
                     inner.infos += 1;
+                }
+                (EV_FASTOPEN, Phase::Connecting) => {
+                    if let Some(remote) = inner.remote {
+                        fastopen::heard(remote.addr, number, bytes);
+                    }
                 }
                 (EV_EOF, Phase::Open) => {
                     inner.eof = true;
@@ -777,6 +804,15 @@ impl StackLink {
         }
     }
 
+    /// Tell the stack that the close of `sock` that follows resets the
+    /// connection (`tcp_close` of one with bytes left unread), as an
+    /// `SO_LINGER` of no time.
+    fn reset_at_close(&self, sock: u64) {
+        if self.joined(sock).is_none() {
+            let _ = self.tell(sockopt_message(sock, 1, 13, 0), true);
+        }
+    }
+
     /// `CLOSE`: the socket is gone. The other end of a connection within
     /// this machine reads what it has and then the end, and what it
     /// writes from then on is answered with a reset.
@@ -835,6 +871,13 @@ struct TcpOpts {
     /// `None` for `tcp_wmem[1]` and `tcp_rmem[1]`.
     sndbuf: Option<usize>,
     rcvbuf: Option<usize>,
+    /// `TCP_FASTOPEN` (the queue of a listener's children),
+    /// `TCP_FASTOPEN_CONNECT`, `TCP_FASTOPEN_NO_COOKIE` and
+    /// `TCP_FASTOPEN_KEY`.
+    fastopen: Option<u32>,
+    fo_connect: bool,
+    fo_no_cookie: bool,
+    fo_key: Option<Vec<u8>>,
 }
 
 impl TcpOpts {
@@ -879,6 +922,22 @@ impl TcpOpts {
         }
         if let Some(snd) = self.sndbuf {
             said.push((1, 7, snd.min(i32::MAX as usize) as i32));
+        }
+        if let Some(qlen) = self.fastopen {
+            said.push((6, 23, qlen.min(i32::MAX as u32) as i32));
+        }
+        if self.fo_no_cookie {
+            said.push((6, 34, 1));
+        }
+        said
+    }
+
+    /// [`for_stack`](Self::for_stack) of a listener: with `TCP_MAXSEG`,
+    /// which its connections offer.
+    fn for_listener(&self) -> Vec<(u32, u32, i32)> {
+        let mut said = self.for_stack();
+        if let Some(mss) = self.maxseg {
+            said.push((6, 2, mss.min(i32::MAX as u32) as i32));
         }
         said
     }
@@ -957,6 +1016,239 @@ impl TcpOpts {
             _ => within(MAX_TCP_KEEPCNT).map(|v| self.keepcnt = Some(v)),
         };
         Some(kept.map(|()| 0))
+    }
+}
+
+/// What a connect does of Fast Open.
+#[derive(Clone, Copy)]
+enum Fo<'a> {
+    None,
+    /// `TCP_FASTOPEN_CONNECT`: the SYN waits for the first write, when
+    /// there is a cookie to send with it; else it asks for one.
+    Connect,
+    /// `sendto(MSG_FASTOPEN)` of these bytes.
+    Data(&'a [u8]),
+}
+
+/// How the first half of a connect ended.
+enum Start {
+    /// The `CONNECT` went, with this many bytes in its SYN.
+    Sent { took: usize },
+    /// To another program of this machine: made or refused already.
+    Joined,
+    /// Deferred to the first write (`TCP_FASTOPEN_CONNECT`).
+    Deferred,
+    /// One was under way already.
+    Waits,
+}
+
+impl ServedTcpSocket {
+    /// The first half of a connect: what is checked, and the `CONNECT`
+    /// sent (after the `FASTOPEN` a connect of Fast Open says first).
+    fn connect_start(&self, endpoint: Endpoint, fo: Fo<'_>) -> LxResult<Start> {
+        let Endpoint::Ip(mut peer) = endpoint else {
+            return Err(LxError::EAFNOSUPPORT);
+        };
+        let six = said_as_six(peer.addr);
+        // `tcp_v6_connect`: a socket that is for IPv6 only has no way to
+        // an address of IPv4.
+        if self.stream.inner.lock().only6 && disguised(peer.addr) {
+            return Err(LxError::ENETUNREACH);
+        }
+        peer.addr = either(self.v6, peer.addr, LxError::ENETUNREACH)?;
+        // Another program of this machine: the kernel joins the two. An
+        // address of the card's own is this machine in IPv6 too.
+        let here = match peer.addr {
+            IpAddress::Ipv4(addr) => self.link.is_here(addr),
+            IpAddress::Ipv6(addr) => self.link.sixes().has(&addr),
+            _ => return Err(LxError::EAFNOSUPPORT),
+        };
+        // `tcp_v6_connect`: nobody to connect to at a group's address, and
+        // nowhere to send it where the card has no way to.
+        if let IpAddress::Ipv6(addr) = peer.addr {
+            if !here && (addr.is_multicast() || !self.link.reaches6(&addr)) {
+                return Err(LxError::ENETUNREACH);
+            }
+        }
+        let started = {
+            let mut inner = self.stream.inner.lock();
+            match inner.phase {
+                Phase::Fresh => {
+                    // Port 0 is nobody's.
+                    if peer.port == 0 {
+                        return Err(LxError::ECONNREFUSED);
+                    }
+                    // `ip_route_connect`: nothing leaves the machine from
+                    // an address that is only the machine's.
+                    if inner.here.is_some() && !here {
+                        return Err(LxError::EINVAL);
+                    }
+                    // Nor from an address of one version of IP to one
+                    // of the other.
+                    if matches!(
+                        (inner.bound, peer.addr),
+                        (Some(IpAddress::Ipv4(_)), IpAddress::Ipv6(_))
+                            | (Some(IpAddress::Ipv6(_)), IpAddress::Ipv4(_))
+                    ) {
+                        return Err(LxError::ENETUNREACH);
+                    }
+                    let local = self.autobind(&mut inner)?;
+                    inner.phase = Phase::Connecting;
+                    inner.error = None;
+                    inner.remote = Some(peer);
+                    if here {
+                        inner.local = Some(match peer.addr {
+                            IpAddress::Ipv4(addr) => inner
+                                .here
+                                .map(IpAddress::Ipv4)
+                                .or(inner.bound)
+                                .unwrap_or_else(|| IpAddress::Ipv4(self.link.here_for(addr))),
+                            own => inner.bound.unwrap_or(own),
+                        });
+                    }
+                    self.stream.sync(&inner, Event::empty());
+                    Some((local, inner.local, inner.bound))
+                }
+                // `__inet_stream_connect`: a connect that waits for the
+                // first write to send its SYN was already made.
+                Phase::Connecting if inner.deferred.is_some() => return Err(LxError::EISCONN),
+                // A second connect on a socket that does not wait is
+                // told the first is under way; one that waits, waits for
+                // it.
+                Phase::Connecting if inner.flags.contains(OpenFlags::NON_BLOCK) => {
+                    return Err(LxError::EALREADY)
+                }
+                Phase::Connecting => None,
+                Phase::Open | Phase::Listening | Phase::Over => return Err(LxError::EISCONN),
+            }
+        };
+        if let Some((local, Some(from), _)) = started.filter(|_| here) {
+            // Made or refused by the time this returns: there is nothing
+            // to be in progress, and the wait below does not wait.
+            let from = IpEndpoint::new(from, local);
+            self.link.join(self.sock, peer.addr, peer.port, from, six);
+            return Ok(Start::Joined);
+        } else if let Some((local, _, bound)) = started {
+            let window = STREAM_WINDOW as u32;
+            let mut connect = match peer.addr {
+                IpAddress::Ipv6(addr) => {
+                    connect6_message(self.sock, addr.0, peer.port, local, window)
+                }
+                IpAddress::Ipv4(addr) => {
+                    connect_message(self.sock, addr.0, peer.port, local, window)
+                }
+                _ => return Err(LxError::EAFNOSUPPORT),
+            };
+            // From the address the socket was bound to, said after the
+            // rest: a connect with none is as it always was.
+            match bound {
+                Some(IpAddress::Ipv4(from)) => connect.extend_from_slice(&from.0),
+                Some(IpAddress::Ipv6(from)) => connect.extend_from_slice(&from.0),
+                _ => {}
+            }
+            // Fast Open: what the SYN says and carries.
+            let (no_cookie, user_mss) = {
+                let opts = self.opts.lock();
+                (opts.fo_no_cookie, opts.maxseg)
+            };
+            let (first, took) = match fo {
+                Fo::None => (None, 0),
+                Fo::Connect if fastopen::defers(peer.addr, no_cookie) => {
+                    // `tcp_fastopen_defer_connect`: the SYN goes with the
+                    // first write, which has the data.
+                    let mut inner = self.stream.inner.lock();
+                    inner.deferred = Some(connect);
+                    self.stream.sync(&inner, Event::WRITABLE);
+                    return Ok(Start::Deferred);
+                }
+                Fo::Connect | Fo::Data(_) => {
+                    let data = match fo {
+                        Fo::Data(data) => data,
+                        _ => &[],
+                    };
+                    let plan = fastopen::plan(peer.addr, data.len(), no_cookie, user_mss);
+                    let option = plan.option.as_ref().map(|(c, exp)| (&c[..], *exp));
+                    let m = fastopen_message(self.sock, option, &data[..plan.take]);
+                    (Some(m), plan.take)
+                }
+            };
+            self.send_connect(first, connect)?;
+            return Ok(Start::Sent { took });
+        }
+        Ok(Start::Waits)
+    }
+
+    /// Send the `CONNECT` (after the `FASTOPEN` that goes with it),
+    /// keeping it for the next stack should this one die before it
+    /// answers. No stack, no way out of the machine: `ENETDOWN`, here and
+    /// not once more on what the socket does next.
+    fn send_connect(&self, first: Option<Vec<u8>>, connect: Vec<u8>) -> LxResult<()> {
+        self.stream.inner.lock().redial = Some(connect.clone());
+        let (opts, maxseg) = {
+            let opts = self.opts.lock();
+            (opts.for_stack(), opts.maxseg)
+        };
+        // `TCP_MAXSEG` goes in the SYN: it is told first.
+        if let Some(mss) = maxseg {
+            let _ = self.link.tell(
+                sockopt_message(self.sock, 6, 2, mss.min(i32::MAX as u32) as i32),
+                true,
+            );
+        }
+        let sent = match first {
+            Some(m) => self.link.admit(m),
+            None => Ok(()),
+        }
+        .and_then(|()| self.link.admit(connect));
+        if let Err(e) = sent {
+            let mut inner = self.stream.inner.lock();
+            inner.phase = Phase::Fresh;
+            inner.remote = None;
+            inner.error = None;
+            inner.redial = None;
+            inner.deferred = None;
+            self.stream.sync(&inner, Event::empty());
+            return Err(e);
+        }
+        self.tell_opts(opts);
+        self.tell_key();
+        Ok(())
+    }
+
+    /// Wait for the connect under way (`started`: by this call) to end.
+    async fn connect_wait(&self, started: bool) -> SysResult {
+        let mut until = Until::default();
+        loop {
+            let until = {
+                let mut inner = self.stream.inner.lock();
+                match inner.phase {
+                    Phase::Open => {
+                        inner.ss_connected = true;
+                        return Ok(0);
+                    }
+                    Phase::Connecting => {}
+                    _ => {
+                        let e = inner.error.take().unwrap_or(LxError::ECONNREFUSED);
+                        inner.local = None;
+                        self.stream.sync(&inner, Event::empty());
+                        return Err(e);
+                    }
+                }
+                until.of(&inner.patience.send)
+            };
+            // A signal ends the wait and leaves the connection being made,
+            // as Linux does: the next connect waits for it again. So does
+            // `SO_SNDTIMEO`, and what it answers is that the connection is
+            // under way, or was already (`__inet_stream_connect`).
+            let bus = self.stream.bus.clone();
+            match crate::sync::wait_for_event_until(bus, Event::WRITABLE | Event::ERROR, until)
+                .await
+            {
+                Err(LxError::EAGAIN) if started => return Err(LxError::EINPROGRESS),
+                Err(LxError::EAGAIN) => return Err(LxError::EALREADY),
+                other => other?,
+            };
+        }
     }
 }
 
@@ -1093,6 +1385,8 @@ impl ServedTcpSocket {
             }
             self.link.forget(sock, &stream);
             if open {
+                // `inet_csk_listen_stop`: one nobody took is reset.
+                self.link.reset_at_close(sock);
                 self.link.stream_close(sock);
             }
         }
@@ -1119,7 +1413,11 @@ impl Drop for ServedTcpSocket {
         // close, or of neither: never the close first, which left it
         // listening or connecting for nobody.
         let _telling = self.link.telling.lock();
-        let (port, waiting, lingers, known) = {
+        let (linger_on, linger_sec) = {
+            let opts = self.opts.lock();
+            (opts.inet.linger_on, opts.inet.linger_sec)
+        };
+        let (port, waiting, lingers, known, resets) = {
             let mut inner = self.stream.inner.lock();
             // `tcp_close`: one that closes with something left to read
             // resets the connection, and a reset one leaves nothing. One
@@ -1140,6 +1438,8 @@ impl Drop for ServedTcpSocket {
                     Phase::Listening => inner.here.is_none(),
                     Phase::Fresh | Phase::Over => false,
                 },
+                // Left unread, or `SO_LINGER` of none: a reset.
+                inner.phase == Phase::Open && (inner.queued > 0 || (linger_on && linger_sec == 0)),
             )
         };
         self.stop_listening(port);
@@ -1157,6 +1457,9 @@ impl Drop for ServedTcpSocket {
         // A connection within this machine that was reset is known to
         // nobody but the table.
         if known || self.link.joined(self.sock).is_some() {
+            if resets {
+                self.link.reset_at_close(self.sock);
+            }
             self.link.stream_close(self.sock);
         }
     }
@@ -1176,6 +1479,14 @@ impl Socket for ServedTcpSocket {
     /// none, and the socket is not writable until it does: the system
     /// call waits for that, for a socket that blocks.
     fn write(&self, data: &[u8], _sendto_endpoint: Option<Endpoint>) -> SysResult {
+        // The first write of a `TCP_FASTOPEN_CONNECT` connect sends its
+        // SYN, with as much of `data` as that takes.
+        if self.stream.inner.lock().deferred.is_some() {
+            return match self.deferred_go(data)? {
+                0 => Err(LxError::EINPROGRESS),
+                n => Ok(n),
+            };
+        }
         let n = {
             let mut inner = self.stream.inner.lock();
             match inner.phase {
@@ -1210,156 +1521,22 @@ impl Socket for ServedTcpSocket {
     }
 
     async fn connect(&self, endpoint: Endpoint) -> SysResult {
-        let Endpoint::Ip(mut peer) = endpoint else {
-            return Err(LxError::EAFNOSUPPORT);
+        let nonblock = self
+            .stream
+            .inner
+            .lock()
+            .flags
+            .contains(OpenFlags::NON_BLOCK);
+        let fo = if self.opts.lock().fo_connect {
+            Fo::Connect
+        } else {
+            Fo::None
         };
-        let six = said_as_six(peer.addr);
-        // `tcp_v6_connect`: a socket that is for IPv6 only has no way to
-        // an address of IPv4.
-        if self.stream.inner.lock().only6 && disguised(peer.addr) {
-            return Err(LxError::ENETUNREACH);
-        }
-        peer.addr = either(self.v6, peer.addr, LxError::ENETUNREACH)?;
-        // Another program of this machine: the kernel joins the two. An
-        // address of the card's own is this machine in IPv6 too.
-        let here = match peer.addr {
-            IpAddress::Ipv4(addr) => self.link.is_here(addr),
-            IpAddress::Ipv6(addr) => self.link.sixes().has(&addr),
-            _ => return Err(LxError::EAFNOSUPPORT),
-        };
-        // `tcp_v6_connect`: nobody to connect to at a group's address, and
-        // nowhere to send it where the card has no way to.
-        if let IpAddress::Ipv6(addr) = peer.addr {
-            if !here && (addr.is_multicast() || !self.link.reaches6(&addr)) {
-                return Err(LxError::ENETUNREACH);
-            }
-        }
-        let started = {
-            let mut inner = self.stream.inner.lock();
-            match inner.phase {
-                Phase::Fresh => {
-                    // Port 0 is nobody's.
-                    if peer.port == 0 {
-                        return Err(LxError::ECONNREFUSED);
-                    }
-                    // `ip_route_connect`: nothing leaves the machine from
-                    // an address that is only the machine's.
-                    if inner.here.is_some() && !here {
-                        return Err(LxError::EINVAL);
-                    }
-                    // Nor from an address of one version of IP to one
-                    // of the other.
-                    if matches!(
-                        (inner.bound, peer.addr),
-                        (Some(IpAddress::Ipv4(_)), IpAddress::Ipv6(_))
-                            | (Some(IpAddress::Ipv6(_)), IpAddress::Ipv4(_))
-                    ) {
-                        return Err(LxError::ENETUNREACH);
-                    }
-                    let local = self.autobind(&mut inner)?;
-                    inner.phase = Phase::Connecting;
-                    inner.error = None;
-                    inner.remote = Some(peer);
-                    if here {
-                        inner.local = Some(match peer.addr {
-                            IpAddress::Ipv4(addr) => inner
-                                .here
-                                .map(IpAddress::Ipv4)
-                                .or(inner.bound)
-                                .unwrap_or_else(|| IpAddress::Ipv4(self.link.here_for(addr))),
-                            own => inner.bound.unwrap_or(own),
-                        });
-                    }
-                    self.stream.sync(&inner, Event::empty());
-                    Some((local, inner.local, inner.bound))
-                }
-                // `__inet_stream_connect`: a second connect on a socket
-                // that does not wait is told the first is under way; one
-                // that waits, waits for it.
-                Phase::Connecting if inner.flags.contains(OpenFlags::NON_BLOCK) => {
-                    return Err(LxError::EALREADY)
-                }
-                Phase::Connecting => None,
-                Phase::Open | Phase::Listening | Phase::Over => return Err(LxError::EISCONN),
-            }
-        };
-        if let Some((local, Some(from), _)) = started.filter(|_| here) {
-            // Made or refused by the time this returns: there is nothing
-            // to be in progress, and the wait below does not wait.
-            let from = IpEndpoint::new(from, local);
-            self.link.join(self.sock, peer.addr, peer.port, from, six);
-        } else if let Some((local, _, bound)) = started {
-            let window = STREAM_WINDOW as u32;
-            let mut connect = match peer.addr {
-                IpAddress::Ipv6(addr) => {
-                    connect6_message(self.sock, addr.0, peer.port, local, window)
-                }
-                IpAddress::Ipv4(addr) => {
-                    connect_message(self.sock, addr.0, peer.port, local, window)
-                }
-                _ => return Err(LxError::EAFNOSUPPORT),
-            };
-            // From the address the socket was bound to, said after the
-            // rest: a connect with none is as it always was.
-            match bound {
-                Some(IpAddress::Ipv4(from)) => connect.extend_from_slice(&from.0),
-                Some(IpAddress::Ipv6(from)) => connect.extend_from_slice(&from.0),
-                _ => {}
-            }
-            // Kept for the next stack, should this one die before it
-            // answers.
-            self.stream.inner.lock().redial = Some(connect.clone());
-            let opts = self.opts.lock().for_stack();
-            // No stack, no way out of the machine: `ENETDOWN`, here and
-            // not once more on what the socket does next.
-            if let Err(e) = self.link.admit(connect) {
-                let mut inner = self.stream.inner.lock();
-                inner.phase = Phase::Fresh;
-                inner.remote = None;
-                inner.error = None;
-                inner.redial = None;
-                self.stream.sync(&inner, Event::empty());
-                return Err(e);
-            }
-            self.tell_opts(opts);
-            if self
-                .stream
-                .inner
-                .lock()
-                .flags
-                .contains(OpenFlags::NON_BLOCK)
-            {
-                return Err(LxError::EINPROGRESS);
-            }
-        }
-        let mut until = Until::default();
-        loop {
-            let until = {
-                let mut inner = self.stream.inner.lock();
-                match inner.phase {
-                    Phase::Open => return Ok(0),
-                    Phase::Connecting => {}
-                    _ => {
-                        let e = inner.error.take().unwrap_or(LxError::ECONNREFUSED);
-                        inner.local = None;
-                        self.stream.sync(&inner, Event::empty());
-                        return Err(e);
-                    }
-                }
-                until.of(&inner.patience.send)
-            };
-            // A signal ends the wait and leaves the connection being made,
-            // as Linux does: the next connect waits for it again. So does
-            // `SO_SNDTIMEO`, and what it answers is that the connection is
-            // under way, or was already (`__inet_stream_connect`).
-            let bus = self.stream.bus.clone();
-            match crate::sync::wait_for_event_until(bus, Event::WRITABLE | Event::ERROR, until)
-                .await
-            {
-                Err(LxError::EAGAIN) if started.is_some() => return Err(LxError::EINPROGRESS),
-                Err(LxError::EAGAIN) => return Err(LxError::EALREADY),
-                other => other?,
-            };
+        match self.connect_start(endpoint, fo)? {
+            Start::Deferred => Ok(0),
+            Start::Sent { .. } if nonblock => Err(LxError::EINPROGRESS),
+            Start::Sent { .. } | Start::Joined => self.connect_wait(true).await,
+            Start::Waits => self.connect_wait(false).await,
         }
     }
 
@@ -1414,6 +1591,7 @@ impl Socket for ServedTcpSocket {
         )?;
         inner.port = Some(port);
         inner.holds_port = true;
+        inner.port_asked = local.port != 0;
         inner.here = here;
         inner.bound = bound;
         Ok(0)
@@ -1488,13 +1666,65 @@ impl Socket for ServedTcpSocket {
             self.unlisten(waiting);
             return Err(LxError::ENOBUFS);
         }
-        let opts = self.opts.lock().for_stack();
+        let opts = self.opts.lock().for_listener();
         self.tell_opts(opts);
+        self.tell_key();
         Ok(0)
     }
 
     fn is_listening(&self) -> bool {
         self.stream.inner.lock().phase == Phase::Listening
+    }
+
+    /// `tcp_disconnect`, a `connect` of `AF_UNSPEC`: the connection is
+    /// reset, a listener stops, and the socket is a new one again, with
+    /// its port only if `bind` asked for it by number.
+    fn disconnect(&self) -> SysResult {
+        let _telling = self.link.telling.lock();
+        let (phase, port, freed, waiting, told) = {
+            let mut inner = self.stream.inner.lock();
+            let phase = inner.phase;
+            if phase == Phase::Fresh {
+                return Ok(0);
+            }
+            let port = inner.port.filter(|_| inner.holds_port);
+            let freed = port.filter(|_| !inner.port_asked);
+            let told = inner.here.is_none();
+            let waiting = core::mem::take(&mut inner.waiting);
+            let mut fresh = Inner::new(Phase::Fresh);
+            fresh.flags = inner.flags;
+            fresh.reuse = inner.reuse;
+            fresh.only6 = inner.only6;
+            fresh.infos = inner.infos;
+            if freed.is_none() && port.is_some() {
+                fresh.port = inner.port;
+                fresh.holds_port = true;
+                fresh.port_asked = true;
+                fresh.here = inner.here;
+                fresh.bound = inner.bound;
+            }
+            *inner = fresh;
+            self.stream.sync(&inner, Event::READABLE | Event::WRITABLE);
+            (phase, port, freed, waiting, told)
+        };
+        match phase {
+            Phase::Listening => {
+                self.stop_listening(port);
+                self.unlisten(waiting);
+                if told {
+                    let _ = self.link.tell(close_message(self.sock), true);
+                }
+            }
+            Phase::Connecting | Phase::Open => {
+                self.link.reset_at_close(self.sock);
+                self.link.stream_close(self.sock);
+            }
+            Phase::Fresh | Phase::Over => {}
+        }
+        if let Some(port) = freed {
+            self.link.table.lock().stream_ports.free(port, self.sock);
+        }
+        Ok(0)
     }
 
     fn shutdown(&self, howto: usize) -> SysResult {
@@ -1658,6 +1888,9 @@ impl Socket for ServedTcpSocket {
         if let Some(kept) = self.stream.inner.lock().patience.set(level, opt, data) {
             return kept;
         }
+        if let Some(kept) = self.fastopen_setsockopt(level, opt, data) {
+            return kept;
+        }
         const IPPROTO_TCP: usize = 6;
         let mut opts = self.opts.lock();
         let kept = if level == IPPROTO_TCP {
@@ -1710,6 +1943,13 @@ impl Socket for ServedTcpSocket {
         };
         let opts = self.opts.lock();
         Some(Ok(match opt {
+            // Of one over: `tcp_done` left it `TCP_CLOSE`, whatever the
+            // stack said last.
+            TCP_INFO if phase == Phase::Over && info.is_some() => {
+                let mut over = info.clone().unwrap_or_default();
+                over[0] = 7;
+                over
+            }
             TCP_INFO => info.clone().unwrap_or_else(|| {
                 // Of a socket with no connection: its state alone
                 // (`TCP_LISTEN` 10, `TCP_CLOSE` 7).
@@ -1734,8 +1974,21 @@ impl Socket for ServedTcpSocket {
             }
             // reno and cubic have nothing to say.
             TCP_CC_INFO => Vec::new(),
-            _ => return None,
+            _ => {
+                drop(opts);
+                return self.fastopen_getsockopt(opt);
+            }
         }))
+    }
+
+    async fn fastopen_send(
+        &self,
+        data: &[u8],
+        to: Option<Endpoint>,
+        fastopen: bool,
+        nonblock: bool,
+    ) -> Option<SysResult> {
+        self.fastopen_send_of(data, to, fastopen, nonblock).await
     }
 
     async fn tcp_refresh(&self) {
@@ -1961,6 +2214,8 @@ impl FileLike for ServedTcpSocket {
     }
 }
 
+#[cfg(test)]
+mod fastopen_tests;
 #[cfg(test)]
 mod listen_tests;
 #[cfg(test)]
