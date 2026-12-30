@@ -161,3 +161,78 @@ fn compression_property_is_validated_inherited_and_compresses() {
     let props = Command::new("btrfs").args(["property", "get", "-t", "f"]).output();
     let _ = props;
 }
+
+/// btrfs/037: a forced compressed write, a preallocation over it and a
+/// truncate inside the preallocated range.
+#[test]
+fn forced_write_then_falloc_then_truncate_checks() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("falloc");
+    {
+        let mut fs = mount(&img.0);
+        fs.set_compression(Some(Compression {
+            kind: btrfs::structs::COMPRESS_ZLIB,
+            level: 0,
+            force: true,
+        }));
+        let top = fs.root_ino();
+        let f = fs.create(top, "foobar", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(f, 266978, &vec![6u8; 18670]).unwrap();
+        if std::env::var("STEP").map_or(true, |v| v != "1") {
+            fs.fallocate(f, 26450, 665194, false).unwrap();
+        }
+        if std::env::var("STEP").map_or(true, |v| v != "1" && v != "2") {
+            fs.truncate(f, 542872).unwrap();
+        }
+        fs.sync().unwrap();
+    }
+    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// btrfs/041: forced compression, two extents, then small writes inside
+/// the first one; the data reads back, mounted and through `btrfs restore`.
+#[test]
+fn forced_writes_split_extents_read_back() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("split");
+    let mut want = vec![0xffu8; 100_000];
+    want.extend(vec![0xaau8; 100_000]);
+    want[10_000..10_002].fill(0x1e);
+    want[33_000..33_011].fill(0xd0);
+    want[99_000..99_100].fill(0xbc);
+    {
+        let mut fs = mount(&img.0);
+        fs.set_compression(Some(Compression {
+            kind: btrfs::structs::COMPRESS_ZLIB,
+            level: 0,
+            force: true,
+        }));
+        let top = fs.root_ino();
+        let f = fs.create(top, "foo", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(f, 0, &vec![0xffu8; 100_000]).unwrap();
+        fs.sync().unwrap();
+        fs.write(f, 100_000, &vec![0xaau8; 100_000]).unwrap();
+        fs.sync().unwrap();
+        fs.write(f, 10_000, &[0x1e; 2]).unwrap();
+        fs.write(f, 33_000, &[0xd0; 11]).unwrap();
+        fs.write(f, 99_000, &[0xbc; 100]).unwrap();
+        assert!(read_all(&mut fs, f) == want, "mounted read differs");
+        fs.sync().unwrap();
+    }
+    progs(&["check", "--readonly", "--check-data-csum"], &img.0);
+    let out = tmp("split-restore");
+    fs::create_dir_all(&out.0).unwrap();
+    let r = Command::new("btrfs").args(["restore"]).arg(&img.0).arg(&out.0).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(fs::read(out.0.join("foo")).unwrap() == want, "restored data differs");
+}

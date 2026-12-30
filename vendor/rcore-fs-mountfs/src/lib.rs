@@ -586,6 +586,13 @@ impl MNode {
     /// cannot be shown to be the root, and answering `false` sends the caller
     /// down `self.inode.find("..")`, which reports the read error properly.
     fn is_mountpoint_root(&self) -> bool {
+        // An inode number need not tell inodes apart (a btrfs's subvolumes
+        // each have a top directory 256): what the inode says it is does.
+        if let (Some(root), Some(here)) =
+            (self.inode.fs().root_inode().node_identity(), self.inode.node_identity())
+        {
+            return root == here;
+        }
         match (
             self.inode.fs().root_inode().metadata(),
             self.inode.metadata(),

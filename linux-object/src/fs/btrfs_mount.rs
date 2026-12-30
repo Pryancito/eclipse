@@ -1057,6 +1057,15 @@ fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
 }
 
 impl INode for BtrfsMountINode {
+    /// Which inode this is, subvolume included: every subvolume's top
+    /// directory says inode 256, as Linux's do, but they are not the
+    /// volume's top directory (`sv1/..` is the directory holding `sv1`, not
+    /// what the volume is mounted on: btrfs/048).
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let fs = self.fs();
+        Some((Arc::as_ptr(&fs) as *const () as usize, self.ino as usize))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);

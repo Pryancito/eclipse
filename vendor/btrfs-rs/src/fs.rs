@@ -2624,6 +2624,19 @@ impl Btrfs {
 
     /// Set NODATASUM/NODATACOW on the inode, dropping any stale checksums.
     fn set_nodatasum(&mut self, ino: u64, inode: &mut InodeItem) -> Result<()> {
+        // A file written with checksums (it compresses, or has compressed
+        // extents) keeps them: its writes go through `csummed_write`, and a
+        // preallocation, a shift or a shared extent needs none dropped
+        // (btrfs/037).
+        if inode.flags & INODE_NODATASUM != 0 || self.writes_csummed(ino, inode)? {
+            return Ok(());
+        }
+        self.drop_datasum(ino, inode)
+    }
+
+    /// [`Btrfs::set_nodatasum`] even for a file written with checksums: the
+    /// data is about to be written in place.
+    fn drop_datasum(&mut self, ino: u64, inode: &mut InodeItem) -> Result<()> {
         if inode.flags & INODE_NODATASUM != 0 {
             return Ok(());
         }
@@ -2764,7 +2777,7 @@ impl Btrfs {
         }
         if csummed {
             // No room in one piece: written in place after all.
-            self.set_nodatasum(ino, &mut inode)?;
+            self.drop_datasum(ino, &mut inode)?;
         }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,
