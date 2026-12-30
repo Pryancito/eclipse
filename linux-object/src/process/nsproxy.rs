@@ -79,7 +79,7 @@ pub fn current_nsproxy() -> Option<NsProxy> {
     let thread = kernel_hal::thread::get_current_thread()?
         .downcast::<Thread>()
         .ok()?;
-    Some(thread_nsproxy(&thread)?)
+    thread_nsproxy(&thread)
 }
 
 /// The namespaces `thread` is in: its own, if it unshared them alone, or

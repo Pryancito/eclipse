@@ -202,14 +202,14 @@ impl Syscall<'_> {
         let conflicts = |l: &Lease| {
             l.key == key
                 && l.file.strong_count() > 0
-                && opener.map_or(true, |o| !same(&l.file, o))
+                && opener.is_none_or(|o| !same(&l.file, o))
                 && (l.write || writes)
         };
         let mut tell = Vec::new();
         {
             let mut leases = LEASES.lock();
             leases.retain(|l| l.file.strong_count() > 0);
-            if !leases.iter().any(|l| conflicts(l)) {
+            if !leases.iter().any(conflicts) {
                 return Ok(());
             }
             // Told even when the opener may not wait (`__break_lease`
@@ -231,7 +231,7 @@ impl Syscall<'_> {
         loop {
             {
                 let leases = LEASES.lock();
-                if !leases.iter().any(|l| conflicts(l)) {
+                if !leases.iter().any(conflicts) {
                     return Ok(());
                 }
             }
