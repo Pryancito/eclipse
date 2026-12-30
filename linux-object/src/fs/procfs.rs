@@ -104,7 +104,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 67] = [
+const PROC_ROOT_STATIC: [&str; 68] = [
     "net",
     "devices",
     "hung",
@@ -128,6 +128,7 @@ const PROC_ROOT_STATIC: [&str; 67] = [
     "loadavg",
     "locks",
     "diskstats",
+    "partitions",
     "interrupts",
     "sys",
     "version",
@@ -973,6 +974,10 @@ impl INode for ProcRootINode {
                 generate: locks::content,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
+            "partitions" => Ok(Arc::new(ProcSeqINode {
+                inode: 187,
+                generate: diskstats::proc_partitions_content,
+            })),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),

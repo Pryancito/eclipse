@@ -783,6 +783,29 @@ fn cache_vmo_of_ref(inode: &dyn INode) -> Option<Arc<VmObject>> {
 /// `MAP_SHARED` mapping (`lld` does by default) leaves the program in the
 /// page cache, and the inode alone still held the zeros of the `ftruncate`,
 /// so the exec answered ENOEXEC and the shell ran the binary as a script.
+/// A read of `inode` that sees what a `read(2)` of it would: the inode, and
+/// over it the stores a `MAP_SHARED` mapping left in the page cache. What a
+/// loop device reads its backing file with (`fs::loopdev`).
+pub(crate) fn backing_read(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &mut [u8],
+) -> Result<usize, FsError> {
+    let n = inode.read_at(offset, buf)?;
+    cache_overlay_read(&**inode, offset, &mut buf[..n]);
+    Ok(n)
+}
+
+/// The write of a `pwrite(2)` to `inode`, page cache copy included, with no
+/// open file around it: what a loop device writes its backing file with.
+pub(crate) fn backing_write(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &[u8],
+) -> Result<usize, FsError> {
+    writeback::write_mirrored(inode, offset, buf, |buf| inode.write_at_dense(offset, buf))
+}
+
 pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
