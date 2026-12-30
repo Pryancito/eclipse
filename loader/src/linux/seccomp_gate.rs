@@ -65,9 +65,9 @@ pub(super) fn seccomp_act(
     ip: usize,
 ) -> ZxResult<bool> {
     use linux_object::error::LxError;
-    #[cfg(not(target_arch = "x86_64"))]
-    use linux_object::process::Abi;
     use linux_object::seccomp::Verdict;
+    // Only x86_64 runs FreeBSD programs, whose errors are told otherwise.
+    #[cfg(target_arch = "x86_64")]
     let abi = thread.proc().linux().abi();
     let arch = data.arch;
     let errno = match verdict {

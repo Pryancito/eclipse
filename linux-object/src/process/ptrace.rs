@@ -389,6 +389,9 @@ pub fn detach(t: &Arc<Tracee>, signal: u8) {
 
 /// [`detach`], or the tracer's death (`exit_ptrace`) when `!asked`.
 fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
+    // Only the x86_64 single step is told apart below.
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = asked;
     {
         let mut s = t.state.lock();
         // `PTRACE_DETACH` ends a single step (`ptrace_disable`). The

@@ -37,7 +37,6 @@ pub(super) fn ioctl(
     file_like: &Arc<dyn FileLike>,
     cmd: usize,
     arg: usize,
-    ttou_blocked: bool,
 ) -> Answer {
     if !matches!(
         cmd,
@@ -58,7 +57,7 @@ pub(super) fn ioctl(
         tty: &tty,
         master,
         readable: file_like.flags().readable(),
-        ttou_blocked,
+        ttou_blocked: cmd == TIOCSPGRP && caller_blocks_sigttou(),
         arg,
     };
     if ctty::strict() {
@@ -66,6 +65,16 @@ pub(super) fn ioctl(
     } else {
         call.lenient(cmd)
     }
+}
+
+/// Whether the calling thread blocks `SIGTTOU`.
+fn caller_blocks_sigttou() -> bool {
+    use linux_object::signal::Signal;
+    use linux_object::thread::ThreadExt;
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .map(|t| t.lock_linux().signal_mask().contains(Signal::SIGTTOU))
+        .unwrap_or(false)
 }
 
 fn read_pgid(arg: usize) -> LxResult<i32> {

@@ -1442,6 +1442,12 @@ impl Syscall<'_> {
         for &offset in [read_offset, write_offset].iter().flatten() {
             linux_object::fs::user_offset_end(offset, count)?;
         }
+        if let (Some(src), Some(dst)) = (
+            in_file.downcast_ref::<File>(),
+            out_file.downcast_ref::<File>(),
+        ) {
+            super::copy_checks::copy_file_checks(src, read_offset, dst, write_offset, count)?;
+        }
         self.copy_files(
             &in_file,
             &mut in_offset,
@@ -2337,6 +2343,10 @@ impl Syscall<'_> {
                 return ret;
             }
         }
+        // `/dev/loopN` and `/dev/loop-control`: a backing file by fd.
+        if let Some(ret) = self.sys_loop_ioctl(&file_like, request, arg1) {
+            return ret;
+        }
         // `/dev/net/tun`: making an interface is the administrator's, which
         // only this layer knows (`tun_set_iff`).
         if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {
@@ -2470,11 +2480,7 @@ impl Syscall<'_> {
         }
         // The controlling-terminal ioctls ask about the CALLER, which the
         // terminal's own `io_control` cannot: see `ctty.rs`.
-        let ttou_blocked = cmd == linux_object::fs::ioctl::TIOCSPGRP
-            && self.thread.lock_linux().signal_mask().contains(linux_object::signal::Signal::SIGTTOU);
-        if let Some(done) =
-            super::ctty::ioctl(self.zircon_process(), &file_like, cmd, arg1, ttou_blocked)
-        {
+        if let Some(done) = super::ctty::ioctl(self.zircon_process(), &file_like, cmd, arg1) {
             return done;
         }
         // `TIOCGPTPEER` on a pty master: open its slave end and return a NEW
@@ -3538,9 +3544,9 @@ pub(crate) fn sigpipe_after_partial(e: LxError, pipe: bool) -> bool {
 /// call sends the signal only when that is its answer: a call that wrote
 /// some bytes before reaching the limit returns their count, and no signal.
 ///
-/// An `EFBIG` a filesystem gives for its own largest file comes with the
-/// signal here too, which Linux does not send; no filesystem this kernel
-/// mounts has a largest file this side of the 64-bit offsets.
+/// An `EFBIG` for a filesystem's own largest file (`MAX_LFS_FILESIZE`)
+/// comes without it when there is no `RLIMIT_FSIZE`, as in Linux: the
+/// dispatcher asks for a limit before it sends the signal.
 pub(crate) fn writes_a_file(sys: &crate::Sys) -> bool {
     use crate::Sys;
     matches!(

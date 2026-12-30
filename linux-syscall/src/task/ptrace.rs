@@ -7,6 +7,11 @@
 //! tracer and the tracee in a ptrace-stop (`ESRCH` otherwise, except for
 //! `PTRACE_KILL` and `PTRACE_INTERRUPT`) -- then the request itself, where
 //! an unknown one is `EIO`.
+//!
+//! The register requests, the single step and `PTRACE_GET_SYSCALL_INFO`
+//! are x86_64's only so far: on aarch64 and riscv64 they are `EIO`, and
+//! the numbers and helpers they use are left unused there.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 
 use super::*;
 use linux_object::process::ptrace::thread_of_tid;

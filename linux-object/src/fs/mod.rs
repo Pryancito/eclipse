@@ -75,6 +75,8 @@ pub(crate) mod kvm_state;
 #[path = "kvm/tables.rs"]
 pub(crate) mod kvm_tables;
 mod late_root;
+/// `/dev/loop-control` and `/dev/loopN`.
+pub mod loopdev;
 mod memfd;
 mod mnt_ns;
 mod mount_ops;
@@ -255,8 +257,8 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
-pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use procfs::ProcFS;
+pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
@@ -1728,6 +1730,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
         }
         Err(e) => warn!("failed to make /dev/net: {:?}", e),
     }
+    // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
+    loopdev::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:
