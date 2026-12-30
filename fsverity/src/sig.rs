@@ -50,6 +50,21 @@ const ID_AT_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
 const ID_AT_O: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
 const ID_EMAIL: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.1");
 
+/// A PKCS#1 `RSAPublicKey` of any size Linux's `rsa_check_key_length`
+/// takes: from 512 bits up (the `rsa` crate's own floor is 1024, and
+/// LTP's certificates are 512).
+fn rsa_public_key(der_bytes: &[u8]) -> Result<PublicKey, SigError> {
+    use rsa::BoxedUint;
+    let k = rsa::pkcs1::RsaPublicKeyRef::from_der(der_bytes).map_err(|_| SigError::BadMessage)?;
+    let uint = |b: &[u8]| {
+        BoxedUint::from_be_slice(b, (b.len() * 8) as u32).map_err(|_| SigError::BadMessage)
+    };
+    let n = uint(k.modulus.as_bytes())?;
+    let e = uint(k.public_exponent.as_bytes())?;
+    PublicKey::new_with_size_limits(n, e, 512..=PublicKey::MAX_SIZE)
+        .map_err(|_| SigError::BadMessage)
+}
+
 /// A certificate's public key, as the `asymmetric` key type keeps it.
 #[derive(Debug, Clone)]
 pub struct Cert {
@@ -73,18 +88,17 @@ fn hex(b: &[u8]) -> String {
 impl Cert {
     /// Parse a DER X.509 certificate with an RSA key.
     pub fn from_der(der: &[u8]) -> Result<Cert, SigError> {
-        let cert = Certificate::from_der(der).map_err(|_| SigError::BadMessage)?;
+        // `asn1_ber_decoder` stops at the end of the certificate: bytes
+        // after it (a C string's NUL, as LTP's keyctl05 passes) are left.
+        let mut reader = der::SliceReader::new(der).map_err(|_| SigError::BadMessage)?;
+        let cert = Certificate::decode(&mut reader).map_err(|_| SigError::BadMessage)?;
         let tbs = cert.tbs_certificate();
         let spki = tbs.subject_public_key_info();
         if spki.algorithm.oid != RSA_ENCRYPTION {
             return Err(SigError::NotSupported);
         }
-        let key_der = spki
-            .subject_public_key
-            .as_bytes()
-            .ok_or(SigError::BadMessage)?;
-        let key = <PublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(key_der)
-            .map_err(|_| SigError::BadMessage)?;
+        let key_der = spki.subject_public_key.as_bytes().ok_or(SigError::BadMessage)?;
+        let key = rsa_public_key(key_der)?;
         let skid = tbs.extensions().and_then(|exts| {
             exts.iter().find(|e| e.extn_id == ID_CE_SKID).and_then(|e| {
                 der::asn1::OctetString::from_der(e.extn_value.as_bytes())

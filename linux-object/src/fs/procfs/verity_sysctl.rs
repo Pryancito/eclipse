@@ -69,18 +69,3 @@ impl INode for ProcSysFsVerityDirINode {
         }
     }
 }
-
-/// `/proc/keys`: the keys the reader may view (`proc_keys_show`).
-pub(super) fn proc_keys() -> String {
-    let creds = current_process()
-        .map(|p| p.linux().credentials())
-        .unwrap_or_default();
-    let mut out = String::new();
-    for key in crate::process::keys::all_keys() {
-        if key.permits(&creds, false, crate::process::keys::KeyNeed::View) {
-            out.push_str(&key.proc_line(Arc::strong_count(&key) - 1));
-            out.push('\n');
-        }
-    }
-    out
-}

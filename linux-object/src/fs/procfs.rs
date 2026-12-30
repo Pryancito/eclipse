@@ -16,6 +16,7 @@ use zircon_object::task::{Process, Status, Thread, ThreadState, ROOT_JOB};
 
 use super::proc_self::{Held, ProcessLink};
 use crate::process::ProcessExt;
+use seq::ProcSeqINode;
 
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
@@ -100,6 +101,8 @@ mod pid_stat_tests;
 mod pid_tree_tests;
 /// `/proc/present`, in its own file: `procfs.rs` sits on the size ratchet.
 mod present;
+/// [`ProcSeqINode`], the `seq_file` of `/proc`.
+mod seq;
 #[cfg(test)]
 mod seq_tests;
 #[cfg(test)]
@@ -123,7 +126,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 71] = [
+const PROC_ROOT_STATIC: [&str; 72] = [
     "net",
     "devices",
     "hung",
@@ -147,6 +150,7 @@ const PROC_ROOT_STATIC: [&str; 71] = [
     "loadavg",
     "locks",
     "keys",
+    "key-users",
     "diskstats",
     "partitions",
     "misc",
@@ -1040,7 +1044,11 @@ impl INode for ProcRootINode {
             })),
             "keys" => Ok(Arc::new(ProcSeqINode {
                 inode: 188,
-                generate: verity_sysctl::proc_keys,
+                generate: crate::process::keys::proc::proc_keys,
+            })),
+            "key-users" => Ok(Arc::new(ProcSeqINode {
+                inode: 189,
+                generate: crate::process::keys::proc::proc_key_users,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "partitions" => Ok(Arc::new(ProcSeqINode {
@@ -2886,13 +2894,6 @@ fn proc_sys_file_max_content() -> String {
     format!("{}\n", FILE_MAX)
 }
 
-/// Proc file that regenerates text on each read (no snapshot in `find()`),
-/// a `seq_file` on Linux: an open one reads one copy ([`INode::seq_text`]).
-struct ProcSeqINode {
-    inode: usize,
-    generate: fn() -> String,
-}
-
 /// One `read(2)` of `bytes` starting at `offset`: the paging rule every file
 /// in `/proc` follows.
 ///
@@ -2916,43 +2917,6 @@ fn slice_read_at(bytes: &[u8], offset: usize, buf: &mut [u8]) -> Result<usize> {
 fn seq_read_at(generate: fn() -> String, offset: usize, buf: &mut [u8]) -> Result<usize> {
     let content = generate();
     slice_read_at(content.as_bytes(), offset, buf)
-}
-
-impl INode for ProcSeqINode {
-    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        seq_read_at(self.generate, offset, buf)
-    }
-
-    fn seq_text(&self) -> Option<Result<Vec<u8>>> {
-        Some(Ok((self.generate)().into_bytes()))
-    }
-
-    /// `proc_reg_write` with no `proc_write`: `EIO`, the "write error:
-    /// Input/output error" of `echo 1 > /proc/uptime` as root.
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::DeviceError)
-    }
-
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(file_metadata(self.inode, 0o444))
-    }
-
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
 }
 
 /// A `/proc/sys` value that is only read: read like [`ProcSeqINode`], but no
