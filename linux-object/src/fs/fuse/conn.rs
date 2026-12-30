@@ -31,8 +31,8 @@ use zircon_object::task::Thread;
 use super::abi::{self, Body, InHeader, OutHeader};
 use crate::error::LxError;
 use crate::process::ProcessExt;
-use zircon_object::object::KernelObject;
 use crate::sync::{Event, EventBus};
+use zircon_object::object::KernelObject;
 
 /// What a request got back: the server's payload, or an `errno`.
 pub type Reply = Result<Vec<u8>, LxError>;
@@ -341,7 +341,9 @@ impl Conn {
         for req in ended {
             req.finish(Err(LxError::ECONNABORTED));
         }
-        self.bus.lock().change(Event::empty(), Event::READABLE | Event::ERROR);
+        self.bus
+            .lock()
+            .change(Event::empty(), Event::READABLE | Event::ERROR);
     }
 
     fn readable(st: &State) -> bool {
@@ -539,8 +541,7 @@ impl Conn {
                 }
                 if let Some(thread) = thread {
                     let signalled = crate::process::check_signals_of(thread).is_err();
-                    if signalled && !st.interrupted && !self.no_interrupt.load(Ordering::Relaxed)
-                    {
+                    if signalled && !st.interrupted && !self.no_interrupt.load(Ordering::Relaxed) {
                         st.interrupted = true;
                         if st.phase == Phase::Sent {
                             drop(st);
@@ -597,7 +598,8 @@ impl Conn {
         if !st.connected {
             return Err(LxError::ENODEV);
         }
-        let need = abi::MIN_READ_BUFFER.max(abi::IN_HEADER + abi::WRITE_IN + st.init.max_write as usize);
+        let need =
+            abi::MIN_READ_BUFFER.max(abi::IN_HEADER + abi::WRITE_IN + st.init.max_write as usize);
         if room < need {
             return Err(LxError::EINVAL);
         }
@@ -693,7 +695,8 @@ impl Conn {
             return Err(LxError::EINVAL);
         }
         if oh.unique == 0 {
-            return super::notify::notify(self, oh.error, &buf[abi::OUT_HEADER..]).map(|_| buf.len());
+            return super::notify::notify(self, oh.error, &buf[abi::OUT_HEADER..])
+                .map(|_| buf.len());
         }
         if oh.error > 0 || oh.error <= -512 {
             return Err(LxError::EINVAL);
@@ -730,8 +733,7 @@ impl Conn {
             } else {
                 Err(errno_of(-oh.error))
             }
-        } else if payload.len() > req.out_max || (!req.out_var && payload.len() != req.out_max)
-        {
+        } else if payload.len() > req.out_max || (!req.out_var && payload.len() != req.out_max) {
             wrote = Err(LxError::EINVAL);
             Err(LxError::EIO)
         } else {
@@ -795,7 +797,11 @@ impl Conn {
 
 /// The `errno` a server said, as this kernel names it.
 pub fn errno_of(n: i32) -> LxError {
-    if n <= 0 { LxError::EIO } else { LxError::from_errno(n) }
+    if n <= 0 {
+        LxError::EIO
+    } else {
+        LxError::from_errno(n)
+    }
 }
 
 #[cfg(test)]
@@ -848,7 +854,10 @@ mod tests {
         assert!(conn.connected());
         conn.detach_dev();
         assert!(!conn.connected());
-        assert_eq!(conn.take(abi::MIN_READ_BUFFER).unwrap_err(), LxError::ENODEV);
+        assert_eq!(
+            conn.take(abi::MIN_READ_BUFFER).unwrap_err(),
+            LxError::ENODEV
+        );
         assert!(!conn.attach_dev());
     }
 

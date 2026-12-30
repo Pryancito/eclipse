@@ -284,7 +284,10 @@ fn a_job_never_takes_what_the_killer_may_not() {
         "only the killable member that leads no session"
     );
     assert!(group_of(500, [member(500, 0, 1)]).is_empty());
-    assert!(group_of(999, [member(500, 0, 1)]).is_empty(), "a victim gone");
+    assert!(
+        group_of(999, [member(500, 0, 1)]).is_empty(),
+        "a victim gone"
+    );
 }
 
 /// A victim that has taken its `SIGKILL` is marked exited at once, but its

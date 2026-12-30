@@ -38,10 +38,7 @@ const FL_MAP: [(u32, u64); 9] = [
 use super::block_mount::{backend_max_transfer, backend_size, device_from_backend, MountBackend};
 
 pub mod verity;
-use btrfs::structs::{
-    INODE_APPEND, INODE_COMPRESS, INODE_DIRSYNC, INODE_IMMUTABLE, INODE_NOATIME, INODE_NOCOMPRESS,
-    INODE_NODATACOW, INODE_NODUMP, INODE_RO_VERITY, INODE_SYNC,
-};
+use btrfs::structs::INODE_RO_VERITY;
 
 /// Adapter: rcore-fs `Device` (+ explicit size) → `btrfs::BlockDevice`, and
 /// `eclipsefs::BlockDevice` too (see `eclipsefs_mount`): both crates take the
@@ -1080,18 +1077,18 @@ impl INode for BtrfsMountINode {
                     return Err(FsError::DeviceError);
                 }
                 fs.read(self.ino, offset as u64, buf).map_err(|e| {
-                // Surface the exact failing operation in dmesg (klog bypasses the
-                // log-level filter), so an "I/O error" can be pinned to a btrfs
-                // reason + offset instead of guessing.
-                zcore_drivers::klog_err!(
-                    "btrfs: read ino={} off={:#x} len={} -> {:?}",
-                    self.ino,
-                    offset,
-                    buf.len(),
-                    e,
-                );
-                map_err(e)
-            })
+                    // Surface the exact failing operation in dmesg (klog bypasses the
+                    // log-level filter), so an "I/O error" can be pinned to a btrfs
+                    // reason + offset instead of guessing.
+                    zcore_drivers::klog_err!(
+                        "btrfs: read ino={} off={:#x} len={} -> {:?}",
+                        self.ino,
+                        offset,
+                        buf.len(),
+                        e,
+                    );
+                    map_err(e)
+                })
             }
         }
     }
@@ -1185,28 +1182,24 @@ impl INode for BtrfsMountINode {
         Some(found.map(|at| at as usize))
     }
 
-    /// `chattr` flags: the ones btrfs keeps (`btrfs_ioctl_getflags`).
+    /// `chattr` flags: the ones btrfs keeps (`btrfs_ioctl_getflags`), and
+    /// `FS_VERITY_FL` of a file with fs-verity.
     fn fs_flags(&self) -> Option<u32> {
+        if let Some((ino, flags)) = *self.fs.last_flags.lock() {
+            if ino == self.ino {
+                return Some(fs_flags_of(flags));
+            }
+        }
         let mut fs = self.fs.inner.lock();
         let f = fs.inode_flags(self.ino).ok()?;
-        Some(
-            FL_MAP
-                .iter()
-                .filter(|(_, b)| f & b != 0)
-                .fold(0, |a, (fl, _)| a | fl),
-        )
+        Some(fs_flags_of(f))
     }
 
     /// `FS_IOC_SETFLAGS`: `OpNotSupported` for a flag btrfs has not.
+    /// `FS_VERITY_FL` is only ever set by enabling verity, and may only
+    /// come back as it was.
     fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
         let known = FL_MAP.iter().fold(0, |a, (fl, _)| a | fl);
-        if flags & !known != 0 {
-            return Some(Err(FsError::OpNotSupported));
-        }
-        let b = FL_MAP
-            .iter()
-            .filter(|(fl, _)| flags & fl != 0)
-            .fold(0, |a, (_, b)| a | b);
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         if let Err(e) = self.fs.up() {
@@ -1215,14 +1208,31 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
             return Some(Err(e));
         }
-        Some(fs.set_inode_flags(self.ino, b).map_err(map_err).map(|_| {
+        let old = match fs.inode_flags(self.ino) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(map_err(e))),
+        };
+        if (flags ^ fs_flags_of(old)) & fsverity::FS_VERITY_FL != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let flags = flags & !fsverity::FS_VERITY_FL;
+        if flags & !known != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let b = FL_MAP
+            .iter()
+            .filter(|(fl, _)| flags & fl != 0)
+            .fold(0, |a, (_, b)| a | b);
+        let res = fs.set_inode_flags(self.ino, b).map_err(map_err).map(|_| {
             let mut c = self.fs.chattr.lock();
             if b == 0 {
                 c.remove(&self.ino);
             } else {
                 c.insert(self.ino, b);
             }
-        }))
+        });
+        self.fs.forget_flags(self.ino);
+        Some(res)
     }
 
     /// The inode made at `otime` (`STATX_BTIME`).
@@ -1647,96 +1657,18 @@ impl INode for BtrfsMountINode {
         self.fs.clone()
     }
 
-    /// `btrfs_fileattr_get`: the inode's flags as chattr names them.
-    fn fs_flags(&self) -> Option<u32> {
-        if let Some((ino, flags)) = *self.fs.last_flags.lock() {
-            if ino == self.ino {
-                return Some(fs_flags_of(flags));
-            }
-        }
-        let mut fs = self.fs.inner.lock();
-        let flags = fs.inode_flags(self.ino).ok()?;
-        Some(fs_flags_of(flags))
-    }
-
-    /// `btrfs_fileattr_set`: the flags btrfs keeps, `EOPNOTSUPP` for any
-    /// other. `FS_VERITY_FL` is only ever set by enabling verity, and may
-    /// only come back as it was.
-    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
-        let mut fs = self.fs.inner.lock();
-        let old = match fs.inode_flags(self.ino) {
-            Ok(f) => f,
-            Err(e) => return Some(Err(map_err(e))),
-        };
-        if (flags ^ fs_flags_of(old)) & fsverity::FS_VERITY_FL != 0 {
-            return Some(Err(FsError::OpNotSupported));
-        }
-        let flags = flags & !fsverity::FS_VERITY_FL;
-        if flags & !SETTABLE_FS_FLAGS != 0 {
-            return Some(Err(FsError::OpNotSupported));
-        }
-        let mut new = old as u32;
-        for (bit, fl) in FS_FLAG_MAP {
-            if SETTABLE_FS_FLAGS & fl == 0 {
-                continue;
-            }
-            if flags & fl != 0 {
-                new |= bit as u32;
-            } else {
-                new &= !(bit as u32);
-            }
-        }
-        // `FS_NOCOW_FL` changes only on an empty file (Linux leaves a
-        // file with data as it is); this driver writes every file nocow
-        // anyway.
-        if let Ok(st) = fs.stat(self.ino) {
-            if st.size != 0 && st.kind == FileKind::Regular {
-                new = (new & !(INODE_NODATACOW as u32)) | (old as u32 & INODE_NODATACOW as u32);
-            }
-        }
-        if new == old as u32 {
-            return Some(Ok(()));
-        }
-        let res = fs.set_inode_flags(self.ino, new).map_err(map_err);
-        self.fs.forget_flags(self.ino);
-        Some(res)
-    }
-
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
 }
 
-/// btrfs inode flags and the `FS_*_FL` chattr names them by
-/// (`btrfs_inode_flags_to_fsflags`).
-const FS_FLAG_MAP: [(u64, u32); 9] = [
-    (INODE_SYNC, 0x0000_0008),
-    (INODE_IMMUTABLE, 0x0000_0010),
-    (INODE_APPEND, 0x0000_0020),
-    (INODE_NODUMP, 0x0000_0040),
-    (INODE_NOATIME, 0x0000_0080),
-    (INODE_DIRSYNC, 0x0001_0000),
-    (INODE_NODATACOW, 0x0080_0000),
-    (INODE_NOCOMPRESS, 0x0000_0400),
-    (INODE_COMPRESS, 0x0000_0004),
-];
-
-/// What `btrfs_fileattr_set` takes (`check_fsflags`).
-const SETTABLE_FS_FLAGS: u32 = 0x0000_0008
-    | 0x0000_0010
-    | 0x0000_0020
-    | 0x0000_0040
-    | 0x0000_0080
-    | 0x0001_0000
-    | 0x0080_0000
-    | 0x0000_0400
-    | 0x0000_0004;
-
+/// The `FS_*_FL` chattr names `flags` (`btrfs_inode_flags_to_fsflags`)
+/// by, `FS_VERITY_FL` for a file with fs-verity.
 fn fs_flags_of(flags: u64) -> u32 {
-    let mut out = FS_FLAG_MAP
+    let mut out = FL_MAP
         .iter()
-        .filter(|(bit, _)| flags & bit != 0)
-        .fold(0, |a, (_, fl)| a | fl);
+        .filter(|(_, b)| flags & b != 0)
+        .fold(0, |a, (fl, _)| a | fl);
     if flags & INODE_RO_VERITY != 0 {
         out |= fsverity::FS_VERITY_FL;
     }

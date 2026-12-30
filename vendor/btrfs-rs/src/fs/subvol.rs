@@ -344,7 +344,11 @@ impl Btrfs {
     /// The subvolume a mount with no `subvol=` or `subvolid=` shows: what
     /// the root tree's `default` entry names, the top level when it has none.
     pub fn default_subvol(&mut self) -> Result<u64> {
-        let key = Key::new(ROOT_TREE_DIR, DIR_ITEM_KEY, crate::crc::name_hash(b"default"));
+        let key = Key::new(
+            ROOT_TREE_DIR,
+            DIR_ITEM_KEY,
+            crate::crc::name_hash(b"default"),
+        );
         Ok(match self.tree().get(ROOT_TREE, key)? {
             Some(d) => parse_dir_entries(&d)
                 .into_iter()
@@ -362,7 +366,11 @@ impl Btrfs {
             return Err(Error::NotFound);
         }
         self.prepare_mutation()?;
-        let key = Key::new(ROOT_TREE_DIR, DIR_ITEM_KEY, crate::crc::name_hash(b"default"));
+        let key = Key::new(
+            ROOT_TREE_DIR,
+            DIR_ITEM_KEY,
+            crate::crc::name_hash(b"default"),
+        );
         let item = DirEntryRaw {
             location: Key::new(id, ROOT_ITEM_KEY, u64::MAX),
             transid: 0,
@@ -380,7 +388,9 @@ impl Btrfs {
             t.insert(ROOT_TREE, key, &item)?;
         }
         let flags = self.vol.sb.incompat_flags();
-        self.vol.sb.set_incompat_flags(flags | INCOMPAT_DEFAULT_SUBVOL);
+        self.vol
+            .sb
+            .set_incompat_flags(flags | INCOMPAT_DEFAULT_SUBVOL);
         self.commit(false)
     }
 

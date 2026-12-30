@@ -94,11 +94,6 @@ impl INode for IdMapFile {
 
     /// Only from the start, all of it in one `write` (`map_write` refuses a
     /// write at an offset with `EINVAL`).
-    /// `O_TRUNC` changes nothing: the map is written once, whole.
-    fn resize(&self, _len: usize) -> Result<()> {
-        Ok(())
-    }
-
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
         if offset != 0 || buf.len() >= MAX_WRITE {
             return Err(FsError::InvalidParam);
@@ -134,13 +129,6 @@ impl INode for IdMapFile {
         )
         .map_err(fs_error)?;
         Ok(buf.len())
-    }
-
-    /// `O_TRUNC` does nothing to a proc file (`proc_notify_change` sets no
-    /// size): `fopen(path, "w")`, which LTP's `tst_setup_netns` uses, opens
-    /// these as it does any other.
-    fn resize(&self, _len: usize) -> Result<()> {
-        Ok(())
     }
 
     fn poll(&self) -> Result<PollStatus> {

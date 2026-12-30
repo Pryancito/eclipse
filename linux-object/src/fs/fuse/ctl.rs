@@ -61,7 +61,10 @@ fn meta(inode: usize, type_: FileType, mode: u16, uid: u32, gid: u32) -> Metadat
 
 /// The connections alive, by name.
 fn conns() -> Vec<(usize, Arc<Conn>)> {
-    let mut all: Vec<_> = conn::all().into_iter().map(|c| (minor_of(c.dev), c)).collect();
+    let mut all: Vec<_> = conn::all()
+        .into_iter()
+        .map(|c| (minor_of(c.dev), c))
+        .collect();
     all.sort_by_key(|(m, _)| *m);
     all
 }
@@ -195,7 +198,13 @@ impl INode for CtlDir {
     }
     fn metadata(&self) -> Result<Metadata> {
         let c = self.conn()?;
-        Ok(meta(ino_of(&c, 0), FileType::Dir, 0o500, c.user_id, c.group_id))
+        Ok(meta(
+            ino_of(&c, 0),
+            FileType::Dir,
+            0o500,
+            c.user_id,
+            c.group_id,
+        ))
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
         fs()
@@ -337,14 +346,24 @@ mod tests {
                 Err(_) => break,
             }
         }
-        assert_eq!(names, ["waiting", "abort", "max_background", "congestion_threshold"]);
+        assert_eq!(
+            names,
+            ["waiting", "abort", "max_background", "congestion_threshold"]
+        );
         let mut buf = [0u8; 16];
-        let n = dir.find("max_background").unwrap().read_at(0, &mut buf).unwrap();
+        let n = dir
+            .find("max_background")
+            .unwrap()
+            .read_at(0, &mut buf)
+            .unwrap();
         assert_eq!(&buf[..n], b"12\n");
         assert!(c.connected());
         dir.find("abort").unwrap().write_at(0, b"1").unwrap();
         assert!(!c.connected());
-        let bad = dir.find("congestion_threshold").unwrap().write_at(0, b"70000");
+        let bad = dir
+            .find("congestion_threshold")
+            .unwrap()
+            .write_at(0, b"70000");
         assert!(bad.is_err());
     }
 

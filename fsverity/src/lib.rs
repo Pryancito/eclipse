@@ -652,7 +652,8 @@ impl Info {
         for level in 0..p.num_levels {
             let in_level = index >> (p.log_arity * (level as u32 + 1));
             let block = p.level_start[level] + in_level;
-            let slot = ((index >> (p.log_arity * level as u32)) as usize & (p.hashes_per_block - 1)) * ds;
+            let slot =
+                ((index >> (p.log_arity * level as u32)) as usize & (p.hashes_per_block - 1)) * ds;
             if let Some(b) = verified.get(block) {
                 trusted = Some((b, slot));
                 break;

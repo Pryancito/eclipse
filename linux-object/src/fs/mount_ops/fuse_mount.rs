@@ -62,7 +62,16 @@ pub(super) fn mount(
         "fuse" => None,
         t => Some(t.strip_prefix("fuse.")?),
     };
-    Some(mount_fuse(ns, proc, source.unwrap_or(""), target, fstype, subtype, flags, data))
+    Some(mount_fuse(
+        ns,
+        proc,
+        source.unwrap_or(""),
+        target,
+        fstype,
+        subtype,
+        flags,
+        data,
+    ))
 }
 
 /// `mount -t fusectl` at a directory of a filesystem (the kernel's
@@ -125,7 +134,13 @@ fn mount_fuse(
             if rootmode & 0o170000 != 0o040000 && rootmode & 0o170000 != 0o100000 {
                 return Err(LxError::EINVAL);
             }
-            let conn = Conn::new(user_id, group_id, o.allow_other, o.default_permissions, o.max_read);
+            let conn = Conn::new(
+                user_id,
+                group_id,
+                o.allow_other,
+                o.default_permissions,
+                o.max_read,
+            );
             let fs = FuseFs::new(conn.clone(), rootmode, subtype.map(String::from));
             conn.send_init();
             // After `INIT` is queued: a watch the file had is not woken by

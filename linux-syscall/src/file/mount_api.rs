@@ -552,9 +552,6 @@ impl Syscall<'_> {
             // it is named from its root, not from the tree it copies.
             let built = linux_object::fs::clone_tree(&path, flags & AT_RECURSIVE != 0)?;
             let (root, name) = built.opened();
-            // Who copied it: an overlay of a copy made in a user namespace
-            // may take it as a layer there.
-            linux_object::fs::mount_fd::note_clone_root(&root, proc.credentials().user_ns.clone());
             file_like = File::new(root, OpenFlags::PATH, name);
             let mut clones = CLONES.lock();
             clones.retain(|(w, _)| w.strong_count() > 0);

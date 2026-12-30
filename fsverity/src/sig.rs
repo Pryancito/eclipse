@@ -79,7 +79,10 @@ impl Cert {
         if spki.algorithm.oid != RSA_ENCRYPTION {
             return Err(SigError::NotSupported);
         }
-        let key_der = spki.subject_public_key.as_bytes().ok_or(SigError::BadMessage)?;
+        let key_der = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or(SigError::BadMessage)?;
         let key = <PublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(key_der)
             .map_err(|_| SigError::BadMessage)?;
         let skid = tbs.extensions().and_then(|exts| {

@@ -266,7 +266,11 @@ impl Btrfs {
         if self.quota.is_some() {
             // Linux refuses to switch an enabled volume between the modes.
             let on_simple = self.quota_flags() & STATUS_FLAG_SIMPLE_MODE != 0;
-            return if on_simple == simple { Ok(()) } else { Err(Error::Invalid) };
+            return if on_simple == simple {
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            };
         }
         let generation = self.generation;
         if self.tree().root(QUOTA_TREE).is_err() {
@@ -297,7 +301,9 @@ impl Btrfs {
         self.write_limit_items_all()?;
         if simple {
             let flags = self.vol.sb.incompat_flags();
-            self.vol.sb.set_incompat_flags(flags | INCOMPAT_SIMPLE_QUOTA);
+            self.vol
+                .sb
+                .set_incompat_flags(flags | INCOMPAT_SIMPLE_QUOTA);
             self.squota_count()?;
         } else {
             self.quota_rescan()?;
@@ -323,7 +329,9 @@ impl Btrfs {
         }
         let flags = self.vol.sb.incompat_flags();
         if flags & INCOMPAT_SIMPLE_QUOTA != 0 {
-            self.vol.sb.set_incompat_flags(flags & !INCOMPAT_SIMPLE_QUOTA);
+            self.vol
+                .sb
+                .set_incompat_flags(flags & !INCOMPAT_SIMPLE_QUOTA);
         }
         self.apply_pending()?;
         self.commit(true)

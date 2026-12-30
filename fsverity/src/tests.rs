@@ -26,7 +26,11 @@ fn hex(b: &[u8]) -> String {
 fn digest_of(size: usize, alg: u32, log_bs: u32, salt: &[u8]) -> String {
     let (_, _, info) = build(&vec![0u8; size], alg, log_bs, salt);
     let ds = info.params.digest_size;
-    format!("{}:{}", info.params.alg.name(), hex(&info.file_digest[..ds]))
+    format!(
+        "{}:{}",
+        info.params.alg.name(),
+        hex(&info.file_digest[..ds])
+    )
 }
 
 const SALT: [u8; 16] = [
@@ -60,10 +64,22 @@ fn the_digests_xfstests_expects() {
         ]),
     ];
     for (alg, log_bs, want) in cases {
-        assert_eq!(digest_of(0, alg, log_bs, &[]), want[0], "alg {alg} bs {log_bs} empty");
-        assert_eq!(digest_of(4096, alg, log_bs, &[]), want[1], "alg {alg} bs {log_bs} 4096");
+        assert_eq!(
+            digest_of(0, alg, log_bs, &[]),
+            want[0],
+            "alg {alg} bs {log_bs} empty"
+        );
+        assert_eq!(
+            digest_of(4096, alg, log_bs, &[]),
+            want[1],
+            "alg {alg} bs {log_bs} 4096"
+        );
         // `--salt=` is no salt at all: the same digest.
-        assert_eq!(digest_of(65536, alg, log_bs, &[]), want[2], "alg {alg} bs {log_bs} 65536");
+        assert_eq!(
+            digest_of(65536, alg, log_bs, &[]),
+            want[2],
+            "alg {alg} bs {log_bs} 65536"
+        );
     }
 }
 
@@ -127,7 +143,8 @@ fn every_block_of_a_file_verifies_and_a_changed_one_does_not() {
                 buf.copy_from_slice(&tree[pos as usize..pos as usize + buf.len()]);
                 Ok(())
             };
-            info.verify_block(&mut v, i as u64, chunk, &mut read).unwrap();
+            info.verify_block(&mut v, i as u64, chunk, &mut read)
+                .unwrap();
         }
         assert!(!v.is_empty());
         // One byte changed in the data.
@@ -138,7 +155,10 @@ fn every_block_of_a_file_verifies_and_a_changed_one_does_not() {
             buf.copy_from_slice(&tree[pos as usize..pos as usize + buf.len()]);
             Ok(())
         };
-        assert_eq!(info.verify_block(&mut v, 0, &bad, &mut read), Err(VerifyError::Mismatch));
+        assert_eq!(
+            info.verify_block(&mut v, 0, &bad, &mut read),
+            Err(VerifyError::Mismatch)
+        );
         // One byte changed in the tree: no block under it verifies.
         tree[100] ^= 0x40;
         let mut v = VerifiedBlocks::new(1 << 20);
@@ -163,7 +183,8 @@ fn a_bound_on_kept_blocks_still_verifies() {
             buf.copy_from_slice(&tree[pos as usize..pos as usize + buf.len()]);
             Ok(())
         };
-        info.verify_block(&mut v, i as u64, chunk, &mut read).unwrap();
+        info.verify_block(&mut v, i as u64, chunk, &mut read)
+            .unwrap();
         assert!(v.len() <= 1);
     }
 }
@@ -199,13 +220,22 @@ fn the_enable_argument_is_checked_in_linux_order() {
 fn a_descriptor_that_does_not_fit_the_file_is_refused() {
     let (_, desc, _) = build(&[1u8; 5000], 1, 12, &[]);
     assert!(Info::from_descriptor(&desc, 5000, 12, 12).is_ok());
-    assert_eq!(Info::from_descriptor(&desc, 5001, 12, 12).unwrap_err(), Error::BadDescriptor);
+    assert_eq!(
+        Info::from_descriptor(&desc, 5001, 12, 12).unwrap_err(),
+        Error::BadDescriptor
+    );
     let mut bad = desc.clone();
     bad[200] = 1;
-    assert_eq!(Info::from_descriptor(&bad, 5000, 12, 12).unwrap_err(), Error::BadDescriptor);
+    assert_eq!(
+        Info::from_descriptor(&bad, 5000, 12, 12).unwrap_err(),
+        Error::BadDescriptor
+    );
     let mut sig = desc.clone();
     sig[4] = 1;
-    assert_eq!(Info::from_descriptor(&sig, 5000, 12, 12).unwrap_err(), Error::BadDescriptor);
+    assert_eq!(
+        Info::from_descriptor(&sig, 5000, 12, 12).unwrap_err(),
+        Error::BadDescriptor
+    );
 }
 
 #[test]
@@ -248,15 +278,25 @@ mod signatures {
     }
 
     fn f256() -> Vec<u8> {
-        formatted(1, "ecabbfca4efd69a721be824965da10d27900b109549f96687b35a4d91d810dac")
+        formatted(
+            1,
+            "ecabbfca4efd69a721be824965da10d27900b109549f96687b35a4d91d810dac",
+        )
     }
 
     #[test]
     fn a_certificate_loads_with_linux_s_description() {
         let a = Cert::from_der(CA).unwrap();
         assert_eq!(a.bits(), 2048);
-        assert!(a.description.starts_with("Internet Widgits Pty Ltd: "), "{}", a.description);
-        assert_eq!(Cert::from_der(b"foobarbaz\n").unwrap_err(), SigError::BadMessage);
+        assert!(
+            a.description.starts_with("Internet Widgits Pty Ltd: "),
+            "{}",
+            a.description
+        );
+        assert_eq!(
+            Cert::from_der(b"foobarbaz\n").unwrap_err(),
+            SigError::BadMessage
+        );
     }
 
     #[test]
@@ -272,7 +312,10 @@ mod signatures {
         // Another file's: EKEYREJECTED.
         assert_eq!(verify_pkcs7(&data, G_SIG, [&a]), Err(SigError::Rejected));
         // Malformed: EBADMSG.
-        assert_eq!(verify_pkcs7(&data, b"foobarbaz\n", [&a]), Err(SigError::BadMessage));
+        assert_eq!(
+            verify_pkcs7(&data, b"foobarbaz\n", [&a]),
+            Err(SigError::BadMessage)
+        );
         // The SHA-512 file digest.
         let d512 = formatted(
             2,
@@ -283,6 +326,9 @@ mod signatures {
         assert_eq!(verify_pkcs7(&data, F512_SIG, [&a]), Err(SigError::Rejected));
         // Signed attributes carry the digest.
         assert_eq!(verify_pkcs7(&data, FATTR_SIG, [&a]), Ok(()));
-        assert_eq!(verify_pkcs7(&d512, FATTR_SIG, [&a]), Err(SigError::Rejected));
+        assert_eq!(
+            verify_pkcs7(&d512, FATTR_SIG, [&a]),
+            Err(SigError::Rejected)
+        );
     }
 }

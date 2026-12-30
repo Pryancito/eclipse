@@ -10,8 +10,8 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec::Vec;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use async_trait::async_trait;
 use kernel_hal::user::UserInPtr;
 use lock::Mutex;
@@ -137,13 +137,17 @@ impl FuseDevFile {
 
     fn take_base(&self, conn: &Conn) {
         let bus = conn.bus.lock();
-        *self.seq_base.lock() = [PollEvents::IN, PollEvents::OUT, PollEvents::IN | PollEvents::OUT]
-            .iter()
-            .map(|e| {
-                let m = crate::fs::poll_events_to_bus_mask(*e);
-                (m, bus.seq_for(m))
-            })
-            .collect();
+        *self.seq_base.lock() = [
+            PollEvents::IN,
+            PollEvents::OUT,
+            PollEvents::IN | PollEvents::OUT,
+        ]
+        .iter()
+        .map(|e| {
+            let m = crate::fs::poll_events_to_bus_mask(*e);
+            (m, bus.seq_for(m))
+        })
+        .collect();
     }
 
     /// `FUSE_DEV_IOC_CLONE` with `from`'s file.

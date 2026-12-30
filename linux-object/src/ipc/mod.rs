@@ -914,7 +914,11 @@ mod sem_proc_tests {
         drop(parent);
         assert_eq!(array.get_sem(0).unwrap().get(), 5, "the child still has it");
         drop(child);
-        assert_eq!(array.get_sem(0).unwrap().get(), 8, "undone once, by the last");
+        assert_eq!(
+            array.get_sem(0).unwrap().get(),
+            8,
+            "undone once, by the last"
+        );
     }
 
     /// A child that joins after it was made: the list it had is given back

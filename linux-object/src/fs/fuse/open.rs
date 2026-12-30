@@ -15,8 +15,8 @@ use core::sync::atomic::Ordering;
 
 use lock::Mutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, INode, ListedEntries, ListedEntry, Metadata, PollStatus,
-    Result, XattrCall, XattrOut,
+    FileSystem, FileType, FsError, INode, ListedEntries, ListedEntry, Metadata, PollStatus, Result,
+    XattrCall, XattrOut,
 };
 
 use super::abi::{self, Body};
@@ -105,7 +105,13 @@ impl Drop for FuseOpen {
 }
 
 impl FuseOpen {
-    pub(super) fn new(outer: Arc<dyn INode>, node: Arc<Node>, o: Opened, flags: u32, dir: bool) -> Arc<Self> {
+    pub(super) fn new(
+        outer: Arc<dyn INode>,
+        node: Arc<Node>,
+        o: Opened,
+        flags: u32,
+        dir: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             outer,
             node,
@@ -120,7 +126,8 @@ impl FuseOpen {
 
     /// `GETATTR` of the open file, unless what is kept still holds.
     pub(super) fn refresh(&self) -> Result<Metadata> {
-        self.node.getattr((!self.no_open && !self.dir).then_some(self.fh))
+        self.node
+            .getattr((!self.no_open && !self.dir).then_some(self.fh))
     }
 
     /// `FLUSH`, at each `close(2)` of a descriptor of it.
@@ -145,7 +152,12 @@ impl FuseOpen {
         if conn.no_fallocate.load(Ordering::Relaxed) {
             return Err(LxError::EOPNOTSUPP);
         }
-        let body = Body::new().u64(self.fh).u64(offset).u64(len).u32(mode).u32(0);
+        let body = Body::new()
+            .u64(self.fh)
+            .u64(offset)
+            .u64(len)
+            .u32(mode)
+            .u32(0);
         match conn.call(abi::FALLOCATE, self.node.nodeid, body.0, 0, false) {
             Err(LxError::ENOSYS) => {
                 conn.no_fallocate.store(true, Ordering::Relaxed);
@@ -155,7 +167,8 @@ impl FuseOpen {
             Ok(_) => {
                 // `FALLOC_FL_KEEP_SIZE` (1) keeps the size; anything else
                 // may have grown it, which the kernel knows without asking.
-                self.node.grew_to(if mode & 1 == 0 { offset + len } else { 0 });
+                self.node
+                    .grew_to(if mode & 1 == 0 { offset + len } else { 0 });
                 Ok(())
             }
         }
@@ -215,11 +228,16 @@ impl INode for FuseOpen {
     }
 
     fn resize(&self, len: usize) -> Result<()> {
-        self.node
-            .set_size((!self.no_open).then_some(self.fh), len)
+        self.node.set_size((!self.no_open).then_some(self.fh), len)
     }
 
-    fn create2(&self, name: &str, type_: FileType, mode: u32, data: usize) -> Result<Arc<dyn INode>> {
+    fn create2(
+        &self,
+        name: &str,
+        type_: FileType,
+        mode: u32,
+        data: usize,
+    ) -> Result<Arc<dyn INode>> {
         self.outer.create2(name, type_, mode, data)
     }
 

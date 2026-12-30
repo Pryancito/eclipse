@@ -3,8 +3,8 @@
 //! number is little-endian, every struct is packed the way the C header
 //! packs it (no implicit padding: each has its padding fields spelled out).
 
-use core::convert::TryInto;
 use alloc::vec::Vec;
+use core::convert::TryInto;
 
 /// The protocol this kernel speaks: 7.41. A server that answers `INIT` with
 /// a lower minor is spoken to at its minor where the layouts differ.
@@ -329,9 +329,12 @@ pub fn dirents(b: &[u8]) -> Vec<(u64, u64, u32, &[u8])> {
     let mut out = Vec::new();
     let mut at = 0;
     while at + 24 <= b.len() {
-        let (Some(ino), Some(off), Some(namelen), Some(typ)) =
-            (u64_at(b, at), u64_at(b, at + 8), u32_at(b, at + 16), u32_at(b, at + 20))
-        else {
+        let (Some(ino), Some(off), Some(namelen), Some(typ)) = (
+            u64_at(b, at),
+            u64_at(b, at + 8),
+            u32_at(b, at + 16),
+            u32_at(b, at + 20),
+        ) else {
             break;
         };
         let namelen = namelen as usize;

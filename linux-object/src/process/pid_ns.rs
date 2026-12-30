@@ -215,7 +215,11 @@ impl PidNamespace {
             return Ok(n);
         }
         let max = pid_max();
-        let start = if (1..max).contains(&t.next) { t.next } else { 2 };
+        let start = if (1..max).contains(&t.next) {
+            t.next
+        } else {
+            2
+        };
         let mut n = start;
         while t.by_number.contains_key(&n) {
             n = if n + 1 >= max { 2 } else { n + 1 };
@@ -248,7 +252,7 @@ impl PidNamespace {
     /// next number handed out here is the first free one after `last`.
     /// `EINVAL` past `pid_max`, as `proc_dointvec_minmax` answers.
     pub fn set_last_number(&self, last: u32) -> LxResult<()> {
-        if last >= PID_MAX {
+        if last >= pid_max() {
             return Err(LxError::EINVAL);
         }
         if self.is_initial() {

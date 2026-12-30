@@ -26,7 +26,12 @@ pub(crate) fn data_owner(item: &[u8]) -> Option<u64> {
 
 /// Where a data extent item's backrefs start: after its owner ref, if any.
 pub(crate) fn data_refs_start(item: &[u8]) -> usize {
-    EXTENT_ITEM_LEN + if data_owner(item).is_some() { OWNER_REF_LEN } else { 0 }
+    EXTENT_ITEM_LEN
+        + if data_owner(item).is_some() {
+            OWNER_REF_LEN
+        } else {
+            0
+        }
 }
 
 impl Btrfs {

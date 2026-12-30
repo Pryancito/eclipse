@@ -1894,7 +1894,12 @@ pub fn serve(
     }
     let shown = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
     if flags
-        & !(SERVE_FOLD_CASE | SERVE_READ_ONLY | SERVE_TAKE_OVER | SERVE_POSIX | SERVE_EXTRAS | SERVE_IOCTLS)
+        & !(SERVE_FOLD_CASE
+            | SERVE_READ_ONLY
+            | SERVE_TAKE_OVER
+            | SERVE_POSIX
+            | SERVE_EXTRAS
+            | SERVE_IOCTLS)
         != 0
         || !target.starts_with('/')
         || !shown(source)

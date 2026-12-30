@@ -742,7 +742,10 @@ impl Link {
         }
         let n = (NVME_DATA_AT + data.len()).div_ceil(self.slot_len);
         let deadline = now_ms() + REPLY_TIMEOUT_MS;
-        let run = self.claim_run(n, deadline).await.ok_or(DeviceError::IoError)?;
+        let run = self
+            .claim_run(n, deadline)
+            .await
+            .ok_or(DeviceError::IoError)?;
         let slot = run.trailing_zeros() as usize;
         self.tails[slot].store(run & !(1 << slot), Ordering::Release);
         let part = [Part {
@@ -784,14 +787,19 @@ impl Link {
             }
             Err(_) if status > 0 => Ok(status as u16),
             Err(_) if status == ZxError::NOT_SUPPORTED as i64 => Err(DeviceError::NotSupported),
-            Err(_) if status == ZxError::INVALID_ARGS as i64 || status == ZxError::OUT_OF_RANGE as i64 => {
+            Err(_)
+                if status == ZxError::INVALID_ARGS as i64
+                    || status == ZxError::OUT_OF_RANGE as i64 =>
+            {
                 Err(DeviceError::InvalidParam)
             }
             Err(_) => Err(DeviceError::IoError),
         };
         let r = r.and_then(|status| {
             let mut back = [0u8; 8];
-            self.window.read(off, &mut back).map_err(|_| DeviceError::IoError)?;
+            self.window
+                .read(off, &mut back)
+                .map_err(|_| DeviceError::IoError)?;
             if cmd.data_in() && !data.is_empty() {
                 self.window
                     .read(off + NVME_DATA_AT, data)
@@ -1581,11 +1589,7 @@ impl BlockScheme for ServedDisk {
 
     /// Not made again with the next driver when this one dies under it, as
     /// a read or a write is: a command may not be one to make twice.
-    fn nvme_passthru<'a>(
-        &'a self,
-        cmd: NvmeCommand,
-        data: &'a mut [u8],
-    ) -> Option<NvmeFuture<'a>> {
+    fn nvme_passthru<'a>(&'a self, cmd: NvmeCommand, data: &'a mut [u8]) -> Option<NvmeFuture<'a>> {
         self.nvme_nsid()?;
         Some(Box::pin(async move {
             let link = self.link();
@@ -1945,7 +1949,10 @@ mod tests {
     fn link(sectors: u64) -> (Arc<Link>, Arc<Fifo>) {
         let (ours, drivers) = Fifo::create(SLOTS, BLOCK_MSG);
         let window = VmObject::new_paged(SLOTS);
-        (Arc::new(Link::new(ours, window, sectors, 0).unwrap()), drivers)
+        (
+            Arc::new(Link::new(ours, window, sectors, 0).unwrap()),
+            drivers,
+        )
     }
 
     #[test]

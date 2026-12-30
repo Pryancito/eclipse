@@ -14,7 +14,11 @@ pub fn strstrip(s: &str) -> &str {
 /// rest after it, or `None` with no digit, or on overflow.
 fn strtoull(s: &str) -> (Option<u64>, &str) {
     let b = s.as_bytes();
-    let (radix, mut i) = if b.len() >= 2 && b[0] == b'0' && (b[1] | 0x20) == b'x' && b.get(2).is_some_and(|c| c.is_ascii_hexdigit()) {
+    let (radix, mut i) = if b.len() >= 2
+        && b[0] == b'0'
+        && (b[1] | 0x20) == b'x'
+        && b.get(2).is_some_and(|c| c.is_ascii_hexdigit())
+    {
         (16, 2)
     } else if b.first() == Some(&b'0') {
         (8, 0)
@@ -56,7 +60,12 @@ pub fn kstrtoull(s: &str) -> LxResult<u64> {
     match v {
         Some(v) => Ok(v),
         // Digits all the way, but too many of them.
-        None if s.bytes().all(|c| c.is_ascii_hexdigit() || (c | 0x20) == b'x') => Err(LxError::ERANGE),
+        None if s
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() || (c | 0x20) == b'x') =>
+        {
+            Err(LxError::ERANGE)
+        }
         None => Err(LxError::EINVAL),
     }
 }
@@ -94,7 +103,10 @@ pub fn memparse_max(s: &str) -> LxResult<Option<u64>> {
     let v = v.unwrap_or(0);
     if v == 0 && rest.len() == s.len() && !s.starts_with('0') {
         // `memparse` stops at once: nothing it took is a number.
-        if !matches!(rest.as_bytes().first(), Some(b'k' | b'K' | b'm' | b'M' | b'g' | b'G' | b't' | b'T' | b'p' | b'P' | b'e' | b'E')) {
+        if !matches!(
+            rest.as_bytes().first(),
+            Some(b'k' | b'K' | b'm' | b'M' | b'g' | b'G' | b't' | b'T' | b'p' | b'P' | b'e' | b'E')
+        ) {
             return Err(LxError::EINVAL);
         }
     }
@@ -110,7 +122,10 @@ pub fn memparse_max(s: &str) -> LxResult<Option<u64>> {
     if !rest.is_empty() {
         return Err(LxError::EINVAL);
     }
-    let bytes = v.checked_shl(shift).filter(|b| b >> shift == v).unwrap_or(u64::MAX);
+    let bytes = v
+        .checked_shl(shift)
+        .filter(|b| b >> shift == v)
+        .unwrap_or(u64::MAX);
     let page = crate::cgroup::PAGE as u64;
     Ok(Some(bytes / page * page))
 }

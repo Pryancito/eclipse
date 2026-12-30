@@ -39,8 +39,8 @@ mod kani_proofs;
 
 pub use device::BlockDevice;
 pub use fs::{ino_handle, ino_objectid, ino_root, Btrfs, DirEntry, FsStat, InodeStat, SubvolInfo};
-pub use verity::VerityItems;
 pub use structs::FileKind;
+pub use verity::VerityItems;
 
 /// Crate-wide error type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

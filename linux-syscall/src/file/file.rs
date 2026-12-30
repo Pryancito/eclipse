@@ -178,8 +178,8 @@ mod fs_ioctl_ctx;
 use fs_ioctl_ctx::FsIoctlCtx;
 mod fs_flags;
 mod landlock_ioctl;
-mod wb_err;
 mod verity;
+mod wb_err;
 use fs_flags::fs_flags_ioctl;
 use linux_object::fs::FS_VERITY_FL;
 mod copy_file_range;
@@ -2165,7 +2165,7 @@ impl Syscall<'_> {
         // numbers come from `linux_object::fs::ioctl`, which is the one place
         // this kernel writes them: they used to be declared again right here,
         // and a second copy of an ABI number is a copy that can drift.
-        if let Some(res) = super::fown::socket_ioctl(&file_like, proc, request, arg1) {
+        if let Some(res) = super::fown::socket_ioctl(&file_like, proc, fd, request, arg1) {
             return res;
         }
         match request {

@@ -1113,7 +1113,10 @@ impl Syscall<'_> {
                 // to go by parents (its name no longer leads to it).
                 let parent = (linux_object::landlock::current().is_some()
                     && metadata.type_ != FileType::Dir)
-                    .then(|| proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true).ok())
+                    .then(|| {
+                        proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true)
+                            .ok()
+                    })
                     .flatten();
                 linux_object::landlock::fs::open_check(
                     &proc.root_inode(),

@@ -232,10 +232,12 @@ impl Syscall<'_> {
         let stream = self.is_stream(&file);
         let nowait = cb.rw_flags & RWF_NOWAIT != 0;
         let would_wait = |opcode| {
-            !file.poll(stream_events(opcode)).is_ok_and(|s| match opcode {
-                CMD_PREAD | CMD_PREADV => s.read || s.hangup || s.error,
-                _ => s.write || s.error,
-            })
+            !file
+                .poll(stream_events(opcode))
+                .is_ok_and(|s| match opcode {
+                    CMD_PREAD | CMD_PREADV => s.read || s.hangup || s.error,
+                    _ => s.write || s.error,
+                })
         };
         let res = match cb.opcode {
             CMD_PREAD | CMD_PREADV | CMD_PWRITE | CMD_PWRITEV

@@ -772,7 +772,8 @@ mod tests {
         assert_eq!(n, 32, "two bare events");
         let ev = |at: usize| {
             let w = i32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at..at + 4]).unwrap());
-            let m = u32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at + 4..at + 8]).unwrap());
+            let m =
+                u32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at + 4..at + 8]).unwrap());
             (w, m)
         };
         assert_eq!(ev(0), (wd, IN_UNMOUNT));

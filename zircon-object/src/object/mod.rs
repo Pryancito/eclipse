@@ -347,8 +347,9 @@ mod pid_pool {
         pub(super) fn alloc(&mut self) -> Option<u32> {
             // The first gap at or after `next`: the held ids from there on
             // are in order, so the gap is where they stop being consecutive.
-            let mut id = self.next.clamp(self.floor, self.ceil);
-            for worn in self.live.keys().filter(|&&k| k >= id) {
+            let start = self.next.clamp(self.floor, self.ceil);
+            let mut id = start;
+            for worn in self.live.range(start..).map(|(k, _)| k) {
                 if *worn != id {
                     break;
                 }
@@ -477,8 +478,7 @@ mod pid_pool {
     static POOL: Mutex<Pool> = Mutex::new(Pool::new(FLOOR as u32, CEIL as u32));
 
     /// What `kernel.pid_max` was last set to (`CEIL` until then).
-    static PID_MAX: core::sync::atomic::AtomicU32 =
-        core::sync::atomic::AtomicU32::new(CEIL as u32);
+    static PID_MAX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(CEIL as u32);
 
     /// `kernel.pid_max`.
     pub fn pid_max() -> u32 {

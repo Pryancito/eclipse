@@ -302,7 +302,9 @@ fn entry_of(payload: &[u8]) -> core::result::Result<EntryOut, LxError> {
 
 impl Node {
     pub(super) fn fs(&self) -> Result<Arc<FuseFs>> {
-        self.fs.upgrade().ok_or(FsError::Errno(LxError::ENOTCONN as i32))
+        self.fs
+            .upgrade()
+            .ok_or(FsError::Errno(LxError::ENOTCONN as i32))
     }
 
     pub(super) fn arc(&self) -> Arc<Node> {
@@ -331,7 +333,11 @@ impl Node {
             dev: self.conn.dev,
             inode: a.ino as usize,
             size: a.size as usize,
-            blk_size: if a.blksize != 0 { a.blksize as usize } else { 4096 },
+            blk_size: if a.blksize != 0 {
+                a.blksize as usize
+            } else {
+                4096
+            },
             blocks: a.blocks as usize,
             atime: Timespec {
                 sec: a.atime as i64,
@@ -603,7 +609,10 @@ impl Node {
     /// `STATFS`.
     pub(super) fn statfs(&self) -> core::result::Result<FsInfo, LxError> {
         self.check().map_err(LxError::from)?;
-        let p = match self.conn.call(abi::STATFS, self.nodeid, Vec::new(), abi::KSTATFS, false) {
+        let p = match self
+            .conn
+            .call(abi::STATFS, self.nodeid, Vec::new(), abi::KSTATFS, false)
+        {
             // `fuse_statfs`: a server that does not say gives zeros.
             Err(LxError::ENOSYS) => alloc::vec![0u8; abi::KSTATFS],
             r => r?,
@@ -695,7 +704,13 @@ impl Node {
     }
 
     /// `RENAME`/`RENAME2` of `old` here to `new` in `to`.
-    pub(super) fn rename(&self, old: &str, to: &Arc<dyn INode>, new: &str, flags: u32) -> Result<()> {
+    pub(super) fn rename(
+        &self,
+        old: &str,
+        to: &Arc<dyn INode>,
+        new: &str,
+        flags: u32,
+    ) -> Result<()> {
         self.check()?;
         let to = Self::other_node(to)?;
         self.same_conn(&to)?;
@@ -721,7 +736,12 @@ impl Node {
             if self.conn.no_rename2.load(Ordering::Relaxed) {
                 return Err(FsError::InvalidParam);
             }
-            let body = Body::new().u64(to.nodeid).u32(flags).u32(0).name(old).name(new);
+            let body = Body::new()
+                .u64(to.nodeid)
+                .u32(flags)
+                .u32(0)
+                .name(old)
+                .name(new);
             let r = self.conn.call(abi::RENAME2, self.nodeid, body.0, 0, false);
             if r == Err(LxError::ENOSYS) {
                 self.conn.no_rename2.store(true, Ordering::Relaxed);
@@ -752,7 +772,13 @@ impl Node {
         r
     }
 
-    pub(super) fn read_fh(&self, fh: u64, offset: usize, buf: &mut [u8], flags: u32) -> Result<usize> {
+    pub(super) fn read_fh(
+        &self,
+        fh: u64,
+        offset: usize,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> Result<usize> {
         self.check()?;
         let max_read = self.conn.init().max_read as usize;
         let mut done = 0;
@@ -890,7 +916,12 @@ impl Node {
         };
         match call {
             XattrCall::Get(name) => {
-                let p = ask(abi::GETXATTR, Body::new().u32(0).u32(0).name(name).0, 8, false)?;
+                let p = ask(
+                    abi::GETXATTR,
+                    Body::new().u32(0).u32(0).name(name).0,
+                    8,
+                    false,
+                )?;
                 let size = abi::u32_at(&p, 0).ok_or(FsError::DeviceError)?;
                 if size == 0 {
                     return Ok(XattrOut::Value(Vec::new()));
@@ -909,7 +940,12 @@ impl Node {
                 if size == 0 {
                     return Ok(XattrOut::Names(Vec::new()));
                 }
-                let v = ask(abi::LISTXATTR, Body::new().u32(size).u32(0).0, size as usize, true)?;
+                let v = ask(
+                    abi::LISTXATTR,
+                    Body::new().u32(size).u32(0).0,
+                    size as usize,
+                    true,
+                )?;
                 Ok(XattrOut::Names(v))
             }
             XattrCall::Set { name, value, flags } => {
@@ -1015,12 +1051,20 @@ impl INode for Node {
         self.set_size(None, len)
     }
 
-    fn create2(&self, name: &str, type_: FileType, mode: u32, data: usize) -> Result<Arc<dyn INode>> {
+    fn create2(
+        &self,
+        name: &str,
+        type_: FileType,
+        mode: u32,
+        data: usize,
+    ) -> Result<Arc<dyn INode>> {
         let (flags, umask) = super::create_flags().unwrap_or((0, 0));
         if type_ == FileType::File && super::create_flags().is_some() {
             // `open(O_CREAT)`: made and opened by one `CREATE`, unless the
             // server does not take it (then `MKNOD`, and `OPEN` after).
-            if let Some((node, o)) = self.create_open(name, mode & 0o7777 | 0o100000, flags, umask)? {
+            if let Some((node, o)) =
+                self.create_open(name, mode & 0o7777 | 0o100000, flags, umask)?
+            {
                 super::created_open(
                     node.clone(),
                     super::open::Opened {
@@ -1056,7 +1100,11 @@ impl INode for Node {
     fn unlink(&self, name: &str) -> Result<()> {
         self.check()?;
         let node = self.lookup(name)?.ok_or(FsError::EntryNotFound)?;
-        let op = if node.is_dir() { abi::RMDIR } else { abi::UNLINK };
+        let op = if node.is_dir() {
+            abi::RMDIR
+        } else {
+            abi::UNLINK
+        };
         self.conn
             .call(op, self.nodeid, Body::new().name(name).0, 0, false)
             .map_err(fs_err)?;
