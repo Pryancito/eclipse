@@ -469,6 +469,7 @@ impl Syscall<'_> {
             // it is named from its root, not from the tree it copies.
             file_like = match file_like.clone().downcast_arc::<File>() {
                 Ok(file) => {
+                    linux_object::fs::mount_fd::note_clone_root(&file.inode(), proc.credentials().user_ns.clone());
                     let (_, root) = linux_object::fs::mount_fd::note_clone(&file.inode());
                     File::new(file.inode(), OpenFlags::PATH, root) as Arc<dyn FileLike>
                 }

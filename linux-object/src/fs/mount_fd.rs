@@ -419,3 +419,42 @@ macro_rules! anon_file {
 
 anon_file!(FsContext, "anon_inode:[fscontext]");
 anon_file!(DetachedMount, "anon_inode:[mount]");
+
+/// The roots of the trees `open_tree(OPEN_TREE_CLONE)` copied, with the
+/// user namespace of the caller that copied each. A copy is lazy here (its
+/// descriptor stands on the original tree), so an overlay given one as a
+/// layer asks this to tell it from a path of another mount namespace.
+static CLONE_ROOTS: Mutex<
+    Vec<(
+        alloc::sync::Weak<dyn rcore_fs::vfs::INode>,
+        alloc::sync::Arc<crate::process::UserNamespace>,
+    )>,
+> = Mutex::new(Vec::new());
+
+/// Note that `root` is the root of a copied tree, made by a caller in `ns`.
+pub fn note_clone_root(
+    root: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
+    ns: alloc::sync::Arc<crate::process::UserNamespace>,
+) {
+    let mut roots = CLONE_ROOTS.lock();
+    roots.retain(|(w, _)| w.strong_count() > 0);
+    roots.push((alloc::sync::Arc::downgrade(root), ns));
+}
+
+/// The user namespace that copied the tree `inode` is the root of, if it is one.
+pub fn clone_root_owner(
+    inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
+) -> Option<alloc::sync::Arc<crate::process::UserNamespace>> {
+    let roots = CLONE_ROOTS.lock();
+    roots.iter().find_map(|(w, ns)| {
+        let r = w.upgrade()?;
+        let same = core::ptr::eq(
+            alloc::sync::Arc::as_ptr(&r) as *const u8,
+            alloc::sync::Arc::as_ptr(inode) as *const u8,
+        ) || match (r.metadata(), inode.metadata()) {
+            (Ok(a), Ok(b)) => (a.dev, a.inode) == (b.dev, b.inode),
+            _ => false,
+        };
+        same.then(|| ns.clone())
+    })
+}

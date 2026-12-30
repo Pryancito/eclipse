@@ -61,6 +61,33 @@ pub(crate) fn missing_in_proc(dir: &Arc<dyn INode>) -> LxResult<()> {
     }
 }
 
+/// `truncate(2)`'s write permission: `do_sys_truncate` asks
+/// `mnt_want_write` before the mode bits, so a file on a read-only mount is
+/// `EROFS` even to a caller its mode refuses.
+pub(super) fn may_write_file(
+    proc: &linux_object::process::LinuxProcess,
+    meta: &rcore_fs::vfs::Metadata,
+    walked: &rcore_fs::vfs::Walked,
+) -> LxResult<()> {
+    proc.check_access(meta, 0o2, true)
+        .map_err(|e| read_only_first(e, || walked.path()))
+}
+
+/// `mnt_want_write`, which the calls that change a directory ask right after
+/// the walk to its parent: on a read-only mount they are `EROFS` before
+/// the lookup of the name (`ENOENT`) and before the permission checks
+/// (`EACCES`, `EPERM`). Asked only once one of those has failed, so a call
+/// that succeeds pays nothing for it.
+pub(super) fn read_only_first(e: LxError, dir_path: impl FnOnce() -> String) -> LxError {
+    if matches!(e, LxError::ENOENT | LxError::EACCES | LxError::EPERM)
+        && linux_object::fs::path_is_read_only(&dir_path())
+    {
+        LxError::EROFS
+    } else {
+        e
+    }
+}
+
 #[cfg(test)]
 mod wiring_tests;
 
@@ -174,7 +201,8 @@ impl Syscall<'_> {
             &inode,
             linux_object::landlock::access_fs::MAKE_DIR,
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
         let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
             .create(file_name, FileType::Dir, create_mode as u32)
@@ -230,7 +258,8 @@ impl Syscall<'_> {
                 linux_object::landlock::fs::make_access(file_type)
             },
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
         // whiteout (overlayfs), which anybody may make.
@@ -486,7 +515,9 @@ impl Syscall<'_> {
         // directory the caller may not write said "Permission denied" where it
         // has to say "No such file or directory", so every script with the
         // usual "already gone, fine" branch on `ENOENT` took the error branch.
-        let file_inode = dir_inode.find(file_name)?;
+        let file_inode = dir_inode
+            .find(file_name)
+            .map_err(|e| read_only_first(e.into(), || dir_walked.path()))?;
         let file_metadata = file_inode.metadata()?;
         let is_dir = file_metadata.type_ == FileType::Dir;
         // `unlink("f/")` is `do_unlinkat`'s `slashes:`, before `vfs_unlink`.
@@ -507,8 +538,10 @@ impl Syscall<'_> {
                 linux_object::landlock::access_fs::REMOVE_FILE
             },
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
-        proc.check_sticky(&dir_metadata, &file_metadata)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || dir_walked.path()))?;
+        proc.check_sticky(&dir_metadata, &file_metadata)
+            .map_err(|e| read_only_first(e, || dir_walked.path()))?;
         unlinkat_type_check(remove_dir, is_dir, has_trailing_slash(path))?;
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
@@ -671,8 +704,10 @@ impl Syscall<'_> {
         {
             return Ok(0);
         }
-        proc.check_access(&old_dir_metadata, 0o3, true)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
+        proc.check_access(&old_dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || old_dir_walked.path()))?;
+        proc.check_access(&new_dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || new_dir_walked.path()))?;
         proc.check_rename(
             &old_dir_metadata,
             &old_metadata,
@@ -892,7 +927,8 @@ impl Syscall<'_> {
             &inode,
             linux_object::landlock::access_fs::MAKE_SYM,
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)

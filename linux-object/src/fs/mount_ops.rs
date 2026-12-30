@@ -201,7 +201,9 @@ pub(crate) fn is_virtual_fstype(fstype: &str) -> bool {
 /// Whether `fstype` is a filesystem type this kernel can mount
 /// (`get_fs_type`), for `fsopen(2)`.
 pub fn fstype_known(fstype: &str) -> bool {
-    is_virtual_fstype(fstype) || parse_fstype(fstype).is_ok()
+    is_virtual_fstype(fstype)
+        || parse_fstype(fstype).is_ok()
+        || fstype.eq_ignore_ascii_case("overlay")
 }
 
 /// The types a mount makes a new, empty filesystem of in the initial
@@ -351,12 +353,20 @@ fn mount_fs_in(
             .ns_capable(proc.pid_ns().user_ns(), crate::process::CAP_SYS_ADMIN)
     };
     let userns_mountable = match fstype {
-        "tmpfs" | "ramfs" | "devpts" => true,
+        "tmpfs" | "ramfs" | "devpts" | "overlay" => true,
         "proc" => owns_pid_ns(),
         _ => false,
     };
     if in_user_ns && !userns_mountable {
         return Err(LxError::EPERM);
+    }
+    if let Some(done) =
+        overlay_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
+    {
+        if done.is_ok() {
+            super::dcache::invalidate();
+        }
+        return done;
     }
     if !ns.is_initial() && is_virtual_fstype(fstype) {
         propagate(mount_pseudo_in(
@@ -1949,6 +1959,7 @@ mod move_tests {
 }
 
 mod cgroup_mount;
+mod overlay_mount;
 #[cfg(test)]
 mod mount_tree_tests;
 
