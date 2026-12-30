@@ -354,10 +354,11 @@ impl Btrfs {
     pub(crate) fn subvolume_ids(&mut self) -> Result<Vec<u64>> {
         let mut ids = Vec::new();
         self.tree().iter_from(ROOT_TREE, Key::MIN, |k, _| {
-            if k.item_type == ROOT_ITEM_KEY && is_fstree(k.objectid) {
-                if ids.last() != Some(&k.objectid) {
-                    ids.push(k.objectid);
-                }
+            if k.item_type == ROOT_ITEM_KEY
+                && is_fstree(k.objectid)
+                && ids.last() != Some(&k.objectid)
+            {
+                ids.push(k.objectid);
             }
             Ok(true)
         })?;

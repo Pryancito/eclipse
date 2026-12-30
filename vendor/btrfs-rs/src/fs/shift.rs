@@ -95,7 +95,7 @@ impl Btrfs {
             _ => return Err(Error::Invalid),
         }
         let sector = self.vol.sectorsize as u64;
-        if len == 0 || offset % sector != 0 || len % sector != 0 {
+        if len == 0 || !offset.is_multiple_of(sector) || !len.is_multiple_of(sector) {
             return Err(Error::Invalid);
         }
         self.set_nodatasum(ino, &mut inode)?;

@@ -646,7 +646,6 @@ impl Btrfs {
                     (Key::new(bytenr, EXTENT_ITEM_KEY, nodesize), d)
                 };
                 t.insert(EXTENT_TREE, key, &data)?;
-                drop(t);
                 if skinny {
                     self.squota_delta(owner, generation, nodesize, true);
                 }
@@ -670,7 +669,6 @@ impl Btrfs {
                     }
                     Some(data) => {
                         t.delete(EXTENT_TREE, key)?;
-                        drop(t);
                         // `btrfs check` counts skinny items only.
                         if skinny {
                             self.squota_delta(owner, get_u64(&data, 8), nodesize, false);
@@ -686,7 +684,6 @@ impl Btrfs {
                 objectid,
                 offset,
             } => {
-                drop(t);
                 let d = self.new_data_extent_item(generation, root, objectid, offset);
                 self.tree()
                     .insert(EXTENT_TREE, Key::new(bytenr, EXTENT_ITEM_KEY, len), &d)?;
@@ -713,9 +710,7 @@ impl Btrfs {
                     }
                     Some(data) => {
                         t.delete(EXTENT_TREE, key)?;
-                        drop(t);
                         self.squota_data_freed(&data, len);
-                        t = self.tree();
                         true
                     }
                     None => {
@@ -723,7 +718,6 @@ impl Btrfs {
                         true
                     }
                 };
-                drop(t);
                 if last {
                     self.alloc.release_data(bytenr, len)?;
                 }
@@ -2438,10 +2432,8 @@ impl Btrfs {
                 self.install_data_extent(ino, inode, pos, bytenr, got, &[inline_skip, write_skip])?;
                 pos += got;
             }
-            if !data.is_empty() {
-                if !self.write_extents(ino, 0, &data)? {
-                    return Err(Error::Corrupt("uncovered write range"));
-                }
+            if !data.is_empty() && !self.write_extents(ino, 0, &data)? {
+                return Err(Error::Corrupt("uncovered write range"));
             }
             return Ok(pos);
         }
@@ -2734,7 +2726,7 @@ impl Btrfs {
         // (fsx "READ BAD DATA", xfstests generic/091). Zero them first.
         let sector = self.vol.sectorsize as u64;
         if new_size < inode.size
-            && new_size % sector != 0
+            && !new_size.is_multiple_of(sector)
             && self.has_disk_bytes_at(ino, new_size)?
         {
             let tail_end = (new_size.div_ceil(sector) * sector).min(inode.size);

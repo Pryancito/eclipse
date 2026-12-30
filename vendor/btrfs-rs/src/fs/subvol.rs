@@ -126,6 +126,9 @@ fn put_time(d: &mut [u8], off: usize, t: (u64, u32)) {
     put_u32(d, off + 8, t.1);
 }
 
+/// A subvolume's `ROOT_BACKREF`: parent, directory, index and name.
+type RootBackref = (u64, u64, u64, Vec<u8>);
+
 impl Btrfs {
     /// Every subvolume tree id, the top level first.
     pub fn subvolumes(&mut self) -> Result<Vec<u64>> {
@@ -153,7 +156,7 @@ impl Btrfs {
     }
 
     /// The `ROOT_BACKREF` of `id`: (parent tree, dirid, sequence, name).
-    fn root_backref(&mut self, id: u64) -> Result<Option<(u64, u64, u64, Vec<u8>)>> {
+    fn root_backref(&mut self, id: u64) -> Result<Option<RootBackref>> {
         let mut out = None;
         self.tree()
             .iter_from(ROOT_TREE, Key::new(id, ROOT_BACKREF_KEY, 0), |k, d| {
