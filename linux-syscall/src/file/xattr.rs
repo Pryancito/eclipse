@@ -62,7 +62,8 @@ pub(crate) fn xattr_precheck(op: XattrOp, name: Option<&str>) -> LxResult<()> {
         }
     }
     if let Some(name) = name {
-        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        let bytes = kernel_hal::user_path::path_to_bytes(name).len();
+        if bytes == 0 || bytes > XATTR_NAME_MAX {
             return Err(LxError::ERANGE);
         }
     }
@@ -100,7 +101,9 @@ impl Syscall<'_> {
         let name = if op == XattrOp::List {
             None
         } else {
-            Some(name.as_c_str()?)
+            // A name is bytes, as a path is: one that is not UTF-8 is kept
+            // with its bytes escaped (generic/454's "urk\xc0\xafmoo").
+            Some(name.as_c_path()?.into_owned())
         };
         let name = name.as_deref();
         info!("xattr: op={:?}, target={:?}, name={:?}", op, target, name);
@@ -267,7 +270,14 @@ impl Syscall<'_> {
                     if n.starts_with(b"trusted.") && !admin {
                         continue;
                     }
-                    out.extend_from_slice(n);
+                    // A filesystem that keeps names as text keeps such a
+                    // name escaped: its bytes go back out.
+                    match core::str::from_utf8(n) {
+                        Ok(text) => {
+                            out.extend_from_slice(&kernel_hal::user_path::path_to_bytes(text))
+                        }
+                        Err(_) => out.extend_from_slice(n),
+                    }
                     out.push(0);
                 }
                 return xattr_copy_out(&out, buf, size);

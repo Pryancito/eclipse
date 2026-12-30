@@ -883,7 +883,7 @@ impl INode for BtrfsMountINode {
             }
         }
         Some(match call {
-            XattrCall::Get(name) => match fs.get_xattr(self.ino, name.as_bytes()) {
+            XattrCall::Get(name) => match fs.get_xattr(self.ino, &on_disk(name)) {
                 Ok(Some(v)) => Ok(XattrOut::Value(v)),
                 Ok(None) => Err(FsError::EntryNotFound),
                 Err(e) => Err(map_err(e)),
@@ -897,11 +897,11 @@ impl INode for BtrfsMountINode {
                 XattrOut::Names(out)
             }),
             XattrCall::Set { name, value, flags } => fs
-                .set_xattr(self.ino, name.as_bytes(), value, flags)
+                .set_xattr(self.ino, &on_disk(name), value, flags)
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
             XattrCall::Remove(name) => fs
-                .remove_xattr(self.ino, name.as_bytes())
+                .remove_xattr(self.ino, &on_disk(name))
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
         })
