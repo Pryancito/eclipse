@@ -53,6 +53,10 @@ pub struct MountNamespace {
     /// `None` for the initial namespace, whose tree and table are the
     /// kernel's ([`mount_ops::vfs_root`], [`MOUNT_TABLE`]).
     own: Option<Own>,
+    /// For an anonymous one ([`Self::anonymous`]): the namespace of whoever
+    /// made it, the only one that may copy from it or put it somewhere
+    /// (`is_mounted`, `check_mnt` of its `mnt_ns->seq_origin`).
+    origin: Option<Weak<MountNamespace>>,
 }
 
 /// The tree and table of a namespace that is not the initial one.
@@ -67,6 +71,7 @@ lazy_static! {
         inum: INIT_INUM,
         user_ns: UserNamespace::initial(),
         own: None,
+        origin: None,
     });
     /// Every namespace but the initial one that may still be alive: where a
     /// mount propagates to (see [`super::propagation`]).
@@ -153,7 +158,10 @@ impl MountNamespace {
     /// away from again ([`mount_ops::build_detached`]). What `fsmount(2)`
     /// makes lives in one like it (Linux's anonymous namespace) until
     /// `move_mount` puts it somewhere.
-    pub(crate) fn anonymous(user_ns: Arc<UserNamespace>) -> Arc<Self> {
+    pub(crate) fn anonymous(
+        user_ns: Arc<UserNamespace>,
+        origin: &Arc<MountNamespace>,
+    ) -> Arc<Self> {
         let base = rcore_fs_mountfs::MountFS::new(rcore_fs_ramfs::RamFS::new());
         Arc::new(MountNamespace {
             inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
@@ -162,7 +170,19 @@ impl MountNamespace {
                 root: RwLock::new(base.mountpoint_root_inode()),
                 table: Mutex::new(Vec::new()),
             }),
+            origin: Some(Arc::downgrade(origin)),
         })
+    }
+
+    /// Whether it is an anonymous one: a tree nobody is in, of a mount
+    /// made or copied and not put anywhere yet.
+    pub fn is_anonymous(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The namespace an anonymous one was made from, while it lives.
+    pub(crate) fn origin(&self) -> Option<Arc<MountNamespace>> {
+        self.origin.as_ref()?.upgrade()
     }
 
     /// A namespace of its own with a copy of this one's mounts, as
@@ -210,6 +230,7 @@ impl MountNamespace {
                 root: RwLock::new(new_root),
                 table: Mutex::new(table),
             }),
+            origin: None,
         });
         OTHERS.lock().push(Arc::downgrade(&ns));
         Ok(NsCopy { ns, map })

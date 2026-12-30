@@ -198,6 +198,11 @@ impl INode for FlaggedINode {
         self.state.is_nosymfollow() || self.inner.follow_denied()
     }
 
+    /// The mount's state: a file opened for writing is one of its writers.
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(self.state.clone())
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(

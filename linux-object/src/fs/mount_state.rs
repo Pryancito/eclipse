@@ -129,6 +129,9 @@ pub struct MountState {
     /// `MS_NOSYMFOLLOW`: a path walk does not follow a symlink on this
     /// mount (`ELOOP`); `readlink` still reads it.
     nosymfollow: AtomicBool,
+    /// Files open for writing through this mount (`mnt_writers`): while
+    /// there are any it is not made read-only.
+    writers: core::sync::atomic::AtomicUsize,
     /// The filesystem under this mount never writes an access time back
     /// (`FileSystem::updates_atime`), so the mount is `noatime` whatever
     /// it is asked: that is what it does, and what it says.
@@ -175,6 +178,7 @@ impl MountState {
             atime: Mutex::new(flags_atime(flags, data)),
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
             nosymfollow: AtomicBool::new(flags_nosymfollow(flags, data)),
+            writers: core::sync::atomic::AtomicUsize::new(0),
             keeps_no_atime: AtomicBool::new(false),
             locks: AtomicU8::new(0),
             shared: AtomicU32::new(0),
@@ -196,6 +200,7 @@ impl MountState {
             atime: Mutex::new(*self.atime.lock()),
             nodiratime: Mutex::new(self.is_nodiratime()),
             nosymfollow: AtomicBool::new(self.is_nosymfollow()),
+            writers: core::sync::atomic::AtomicUsize::new(0),
             keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
             locks: AtomicU8::new(self.locks()),
             // A copy into a new namespace is a peer of a shared mount and a
@@ -424,6 +429,21 @@ impl MountState {
     }
 
     /// Whether a walk may not follow a symlink on this mount.
+    /// A file was opened for writing through it, or one such closed.
+    pub fn add_writer(&self, up: bool) {
+        use core::sync::atomic::Ordering::AcqRel;
+        if up {
+            self.writers.fetch_add(1, AcqRel);
+        } else {
+            self.writers.fetch_sub(1, AcqRel);
+        }
+    }
+
+    /// Whether a file is open for writing through it.
+    pub fn has_writers(&self) -> bool {
+        self.writers.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+
     pub fn is_nosymfollow(&self) -> bool {
         self.nosymfollow.load(Ordering::Acquire)
     }

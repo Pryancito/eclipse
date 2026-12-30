@@ -2892,9 +2892,8 @@ async fn mount_fstab(root: &Arc<MNode>) {
 
 pub use mount_fd::path_now;
 pub use mount_ops::{
-    attach_detached, fstype_known, mount_fs, mount_setattr, nfs_host_to_resolve, pivot_root, umount_fs,
-    with_addr_option,
-    with_resolved_addr,
+    attach_detached, clone_tree, fstype_known, mount_fs, mount_setattr, mount_setattr_in,
+    nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,

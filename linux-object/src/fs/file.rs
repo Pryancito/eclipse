@@ -328,6 +328,9 @@ pub struct File {
     /// (`seq_file::poll_event`), for `/proc/<pid>/mounts` and `mountinfo`:
     /// a poll after a change says `POLLPRI` once (`mounts_poll`).
     mount_seen: core::sync::atomic::AtomicU64,
+    /// The mount it was opened for writing through, which it is a writer
+    /// of until it is closed (`mnt_get_write_access` in `do_dentry_open`).
+    writer_of: Option<Arc<super::mount_state::MountState>>,
 }
 
 impl_kobject!(File);
@@ -349,6 +352,9 @@ impl Drop for File {
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
         super::served::closed(&*self.inner.get_mut().inode);
+        if let Some(state) = &self.writer_of {
+            state.add_writer(false);
+        }
     }
 }
 
@@ -1600,6 +1606,16 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        let writer_of = if flags.writable() && !flags.is_path() {
+            inode
+                .mount_token()
+                .and_then(|t| t.downcast::<super::mount_state::MountState>().ok())
+        } else {
+            None
+        };
+        if let Some(state) = &writer_of {
+            state.add_writer(true);
+        }
         Arc::new(File {
             base: KObjectBase::new(),
             path,
@@ -1616,6 +1632,7 @@ impl File {
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
             mount_seen: core::sync::atomic::AtomicU64::new(super::mount_events()),
+            writer_of,
         })
     }
 

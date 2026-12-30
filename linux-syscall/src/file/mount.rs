@@ -209,6 +209,8 @@ mod setattr_tests;
 #[cfg(test)]
 mod fsmount_dir_tests;
 #[cfg(test)]
+mod clone_tree_tests;
+#[cfg(test)]
 mod userns_tests;
 #[cfg(test)]
 mod utsipc_tests;
