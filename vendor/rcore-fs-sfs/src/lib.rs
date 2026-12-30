@@ -43,6 +43,8 @@ mod device_tests;
 #[cfg(all(test, feature = "std"))]
 mod dot_tests;
 #[cfg(all(test, feature = "std"))]
+mod full_tests;
+#[cfg(all(test, feature = "std"))]
 mod space_tests;
 mod structs;
 #[cfg(all(test, feature = "std"))]
@@ -53,14 +55,29 @@ trait DeviceExt: Device {
         debug_assert!(offset + buf.len() <= BLKSIZE);
         match self.read_at(id * BLKSIZE + offset, buf) {
             Ok(len) if len == buf.len() => Ok(()),
-            _ => panic!("cannot read block {} offset {} from device", id, offset),
+            // A device that fails or comes back short is an I/O error for
+            // whoever asked (EIO), not a kernel panic: a short answer is what
+            // a fixed-size image (the initramfs `MemBuf`) gives past its end.
+            r => {
+                warn!(
+                    "sfs: cannot read block {} offset {} from device: {:?}",
+                    id, offset, r
+                );
+                Err(FsError::DeviceError)
+            }
         }
     }
     fn write_block(&self, id: BlockId, offset: usize, buf: &[u8]) -> vfs::Result<()> {
         debug_assert!(offset + buf.len() <= BLKSIZE);
         match self.write_at(id * BLKSIZE + offset, buf) {
             Ok(len) if len == buf.len() => Ok(()),
-            _ => panic!("cannot write block {} offset {} to device", id, offset),
+            r => {
+                warn!(
+                    "sfs: cannot write block {} offset {} to device: {:?}",
+                    id, offset, r
+                );
+                Err(FsError::DeviceError)
+            }
         }
     }
     /// Load struct `T` from given block in device
@@ -225,7 +242,9 @@ impl INodeImpl {
     /// The lookup without the index: every entry, in order.
     fn scan_for_entry(&self, name: &str) -> Option<(INodeId, usize)> {
         (0..self.disk_inode.read().size as usize / DIRENT_SIZE)
-            .map(|i| (self.read_direntry(i as usize).unwrap(), i))
+            // A slot the device cannot give back ends the scan (the caller
+            // sees "not there") instead of panicking.
+            .map_while(|i| self.read_direntry(i as usize).ok().map(|e| (e, i)))
             .find(|(entry, _)| entry.name.as_ref() == name)
             .map(|(entry, id)| (entry.id as INodeId, id as usize))
     }
@@ -1119,10 +1138,15 @@ impl vfs::INode for INodeImpl {
 impl Drop for INodeImpl {
     /// Auto sync when drop
     fn drop(&mut self) {
-        self.sync_all()
-            .expect("Failed to sync when dropping the SimpleFileSystem Inode");
+        // A drop cannot report an error, and a device error here is not worth
+        // the kernel: say so and go on (the data is as lost either way).
+        if let Err(e) = self.sync_all() {
+            warn!("sfs: inode {} not synced on drop: {:?}", self.id, e);
+        }
         if self.disk_inode.read().nlinks == 0 {
-            self._resize(0).unwrap();
+            if let Err(e) = self._resize(0) {
+                warn!("sfs: inode {} not freed on drop: {:?}", self.id, e);
+            }
             self.disk_inode.write().sync();
             self.fs.free_block(self.id);
         } else if let Some(index) = self.dir_index.write().take() {
@@ -1223,9 +1247,13 @@ impl SimpleFileSystem {
             )?;
         }
 
+        let mut super_block = super_block;
+        let mut free_map = BitVec::from_vec(freemap_disk);
+        fence_missing_blocks(&*device, &mut super_block, &mut free_map);
+
         Ok(SimpleFileSystem {
             super_block: RwLock::new(Dirty::new(super_block)),
-            free_map: RwLock::new(Dirty::new(BitVec::from_vec(freemap_disk))),
+            free_map: RwLock::new(Dirty::new(free_map)),
             inodes: RwLock::new(BTreeMap::new()),
             parked_dir_indexes: Mutex::new(BTreeMap::new()),
             device,
@@ -1238,7 +1266,10 @@ impl SimpleFileSystem {
     }
     /// Create a new SFS on blank disk
     pub fn create(device: Arc<dyn Device>, space: usize) -> vfs::Result<Arc<Self>> {
-        let blocks = (space + BLKSIZE - 1) / BLKSIZE;
+        // Round DOWN: a block that only partly fits in `space` is not on the
+        // device, and a filesystem that hands it out panicked (now: EIO) on
+        // the write that reached it instead of saying ENOSPC.
+        let blocks = space / BLKSIZE;
         let freemap_blocks = (space + BLKBITS * BLKSIZE - 1) / BLKBITS / BLKSIZE;
         assert!(blocks >= 16, "space too small");
 
@@ -1571,9 +1602,42 @@ impl vfs::FileSystem for SimpleFileSystem {
 impl Drop for SimpleFileSystem {
     /// Auto sync when drop
     fn drop(&mut self) {
-        self.sync()
-            .expect("Failed to sync when dropping the SimpleFileSystem");
+        if let Err(e) = self.sync() {
+            warn!("sfs: not synced on drop: {:?}", e);
+        }
     }
+}
+
+/// Take the blocks the super block counts but a fixed-size device does not
+/// hold out of reach.
+///
+/// Images made before `create` rounded down end with a block that hangs off
+/// the end of their image, and an initramfs cut short on its way to memory
+/// lacks more. A free block there was handed out like any other and the
+/// write that reached it failed; marked taken, it is never handed out, so a
+/// full root says ENOSPC. Only a device that states its `capacity` is
+/// fenced: a host file grows on write, and its end says nothing.
+fn fence_missing_blocks(device: &dyn Device, sb: &mut SuperBlock, free_map: &mut BitVec<Lsb0, u8>) {
+    let Some(capacity) = device.capacity() else {
+        return;
+    };
+    let on_device = capacity / BLKSIZE;
+    let blocks = (sb.blocks as usize).min(free_map.len());
+    if on_device >= blocks {
+        return;
+    }
+    let mut fenced = 0u32;
+    for id in on_device..blocks {
+        if free_map[id] {
+            free_map.set(id, false);
+            fenced += 1;
+        }
+    }
+    sb.unused_blocks = sb.unused_blocks.saturating_sub(fenced);
+    warn!(
+        "sfs: device holds {} of the {} blocks the super block counts; {} free ones fenced off",
+        on_device, sb.blocks, fenced
+    );
 }
 
 trait BitsetAlloc {
