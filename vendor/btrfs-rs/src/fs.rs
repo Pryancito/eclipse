@@ -2025,8 +2025,19 @@ impl Btrfs {
         // clone for it keeps the common path allocation-free.
         let mut compressed: Vec<(u64, FileExtent, Vec<u8>)> = Vec::new();
         let cache = self.read_cache.last().unwrap();
-        for (file_off, ext, raw) in cache.extents.iter() {
+        // The list is in file order and may hold the whole file: start at
+        // the last extent that begins at or before `offset` (the one that
+        // can cover it), and stop at the first past `end`, so a read costs
+        // the extents it touches, not every extent read so far.
+        let first = cache
+            .extents
+            .partition_point(|e| e.0 <= offset)
+            .saturating_sub(1);
+        for (file_off, ext, raw) in cache.extents[first..].iter() {
             let file_off = *file_off;
+            if file_off >= end {
+                break;
+            }
             if ext.compression() != COMPRESS_NONE {
                 compressed.push((file_off, ext.clone(), raw.clone()));
                 continue;
