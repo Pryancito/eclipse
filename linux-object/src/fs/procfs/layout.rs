@@ -173,16 +173,28 @@ pub(super) fn row_device(
             return *dev;
         }
     }
-    let found = proc
-        .try_linux()
-        .and_then(|lp| {
-            lp.lookup_inode_at_by(
-                crate::fs::FileDesc::CWD,
-                name,
-                true,
-                crate::fs::Walker::Kernel,
-            )
-            .ok()
+    // A file of a mount `fsmount` made is found from that mount.
+    let detached = crate::fs::mount_fd::is_detached_path(name);
+    let found = detached
+        .then(|| crate::fs::mount_fd::lookup_detached(name))
+        .flatten()
+        .or_else(|| {
+            let now;
+            let at = if detached {
+                now = crate::fs::path_now(name);
+                now.as_str()
+            } else {
+                name
+            };
+            proc.try_linux().and_then(|lp| {
+                lp.lookup_inode_at_by(
+                    crate::fs::FileDesc::CWD,
+                    at,
+                    true,
+                    crate::fs::Walker::Kernel,
+                )
+                .ok()
+            })
         })
         .and_then(|inode| inode.metadata().ok())
         .map_or((0, 0, 0), |m| {

@@ -185,8 +185,10 @@ static NEXT_DETACHED: AtomicU64 = AtomicU64::new(1);
 
 impl Built {
     pub(super) fn new(mount: Arc<MountFS>, entry: MountEntry) -> Self {
+        let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
+        ROOTS.lock().insert(id, Arc::downgrade(&mount));
         Built {
-            id: NEXT_DETACHED.fetch_add(1, Ordering::Relaxed),
+            id,
             mount: Mutex::new(Some(mount.clone())),
             at: mount,
             entry,
@@ -212,12 +214,38 @@ impl Built {
 impl Drop for Built {
     fn drop(&mut self) {
         PLACED.lock().remove(&self.id);
+        ROOTS.lock().remove(&self.id);
     }
 }
 
 lazy_static! {
     /// Where each mount `fsmount` made was put, by its number.
     static ref PLACED: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+    /// Each such mount, by its number, while its descriptor is open.
+    static ref ROOTS: Mutex<BTreeMap<u64, alloc::sync::Weak<MountFS>>> =
+        Mutex::new(BTreeMap::new());
+}
+
+/// Whether `path` names a file found from a mount `fsmount` made.
+pub fn is_detached_path(path: &str) -> bool {
+    path.starts_with(MARK)
+}
+
+/// The file `path` ([`is_detached_path`]) names, found from the mount
+/// itself and not by a walk from any root: a mount that is nowhere has no
+/// path to it. `None` once its descriptor is closed.
+pub fn lookup_detached(path: &str) -> Option<Arc<dyn INode>> {
+    let rest = path.strip_prefix(MARK)?;
+    let (id, below) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, ""),
+    };
+    let mount = ROOTS.lock().get(&id.parse::<u64>().ok()?)?.upgrade()?;
+    let root: Arc<dyn INode> = mount.mountpoint_root_inode();
+    if below.is_empty() {
+        return Some(root);
+    }
+    root.lookup(below).ok()
 }
 
 /// The first name of the paths of files found from a detached mount: no

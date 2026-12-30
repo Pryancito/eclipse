@@ -42,6 +42,14 @@ pub(super) fn proc_pid_maps(proc: &Arc<Process>) -> Result<String> {
         let p = if m.shared { 's' } else { 'p' };
         let name = layout::row_name(&m, mm.as_ref());
         let (major, minor, ino) = layout::row_device(proc, name, &mut last);
+        // Named from where it is now (`d_path`).
+        let now;
+        let name = if crate::fs::mount_fd::is_detached_path(name) {
+            now = crate::fs::path_now(name);
+            now.as_str()
+        } else {
+            name
+        };
         // The fixed columns are at most 95 bytes; the name is the rest.
         s.try_reserve(MAPS_ROW_FIXED + name.len())
             .map_err(|_| FsError::NoMemory)?;
