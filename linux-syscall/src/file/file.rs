@@ -1721,7 +1721,7 @@ impl Syscall<'_> {
         // The node of a disk served by a process: asleep until it has
         // flushed, which takes as long as the disk under it does.
         match file.sync_asleep().await {
-            Some(synced) => wb_err::note(&file, synced)?,
+            Some(synced) => wb_err::note(&file, file.after_sync(synced))?,
             None => wb_err::note(&file, file.sync_all())?,
         }
         Ok(0)
@@ -1733,7 +1733,7 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file = fsync_target(proc, fd)?;
         match file.sync_asleep().await {
-            Some(synced) => wb_err::note(&file, synced)?,
+            Some(synced) => wb_err::note(&file, file.after_sync(synced))?,
             None => wb_err::note(&file, file.sync_data())?,
         }
         Ok(0)
