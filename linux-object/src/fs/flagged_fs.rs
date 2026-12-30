@@ -74,6 +74,7 @@ impl FileSystem for FlaggedFs {
             fn updates_atime(&self) -> bool;
             fn shutdown(&self, flags: u32) -> Result<()>;
             fn is_shut_down(&self) -> bool;
+            fn make_writable(&self) -> Result<()>;
         }
     }
 

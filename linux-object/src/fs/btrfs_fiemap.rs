@@ -17,6 +17,8 @@ const EXTENT: usize = 56;
 const MAX_EXTENTS: usize = (u32::MAX as usize) / EXTENT;
 const FIEMAP_FLAG_SYNC: u32 = 1;
 const FIEMAP_EXTENT_LAST: u32 = 0x1;
+const FIEMAP_EXTENT_UNKNOWN: u32 = 0x2;
+const FIEMAP_EXTENT_DELALLOC: u32 = 0x4;
 const FIEMAP_EXTENT_ENCODED: u32 = 0x8;
 const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x100;
 const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
@@ -66,9 +68,35 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
             cache_flush(&inode, 0, m.size);
         }
         let end = start.saturating_add(len);
-        let extents = node.mapped_extents(start, end)?;
+        let (on_disk, delalloc) = node.mapped_extents(start, end, flags & FIEMAP_FLAG_SYNC != 0)?;
+        // (logical, physical, length, flags) of each extent of the map.
+        let mut extents: Vec<(u64, u64, u64, u32)> = on_disk
+            .iter()
+            .map(|e| {
+                let mut f = 0;
+                if e.inline {
+                    f |= FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_NOT_ALIGNED;
+                }
+                if e.compressed {
+                    f |= FIEMAP_EXTENT_ENCODED;
+                }
+                if e.shared {
+                    f |= FIEMAP_EXTENT_SHARED;
+                }
+                if e.unwritten {
+                    f |= FIEMAP_EXTENT_UNWRITTEN;
+                }
+                (e.logical, e.physical, e.length, f)
+            })
+            .collect();
+        // Written, not yet given a place on the disk: Linux shows it with no
+        // address, `DELALLOC | UNKNOWN`, until writeback (`filefrag -v`).
+        if let Some((from, to)) = delalloc {
+            let at = extents.partition_point(|e| e.0 < from);
+            let f = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
+            extents.insert(at, (from, 0, to - from, f));
+        }
         let size = inode.metadata()?.size as u64;
-        let last_of_file = |e: &btrfs::fs::MappedExtent| e.logical + e.length >= size;
         if count == 0 {
             put32(&mut head, 20, extents.len() as u32);
             UserOutPtr::<u8>::from(arg).write_array(&head)?;
@@ -80,31 +108,30 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
             .map_err(|_| LxError::ENOMEM)?;
         out.extend_from_slice(&head);
         out.resize(HEADER + n * EXTENT, 0);
-        for (i, e) in extents.iter().take(n).enumerate() {
+        for (i, &(logical, physical, length, mut f)) in extents.iter().take(n).enumerate() {
             let o = HEADER + i * EXTENT;
-            let mut f = 0;
-            if e.inline {
-                f |= FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_NOT_ALIGNED;
-            }
-            if e.compressed {
-                f |= FIEMAP_EXTENT_ENCODED;
-            }
-            if e.shared {
-                f |= FIEMAP_EXTENT_SHARED;
-            }
-            if e.unwritten {
-                f |= FIEMAP_EXTENT_UNWRITTEN;
-            }
-            if last_of_file(e) || (i + 1 == extents.len() && end >= size) {
+            if logical + length >= size || (i + 1 == extents.len() && end >= size) {
                 f |= FIEMAP_EXTENT_LAST;
             }
-            put64(&mut out, o, e.logical);
-            put64(&mut out, o + 8, e.physical);
-            put64(&mut out, o + 16, e.length);
+            put64(&mut out, o, logical);
+            put64(&mut out, o + 8, physical);
+            put64(&mut out, o + 16, length);
             put32(&mut out, o + 40, f);
         }
         put32(&mut out, 20, n as u32);
         UserOutPtr::<u8>::from(arg).write_array(&out)?;
         Ok(0)
     })())
+}
+
+/// `FITRIM` on `file`'s filesystem when it is btrfs, else `None`:
+/// `(start, len, minlen)` in, the bytes trimmed out (`btrfs_ioctl_fitrim`).
+pub fn btrfs_trim(file: &File, start: u64, len: u64, minlen: u64) -> Option<LxResult<u64>> {
+    let inode = file.inode();
+    let node = btrfs_inode_of(&inode)?;
+    // Shorter than a sector is EINVAL, before anything is looked at.
+    if len < 4096 {
+        return Some(Err(LxError::EINVAL));
+    }
+    Some(node.trim(start, len, minlen).map_err(LxError::from))
 }

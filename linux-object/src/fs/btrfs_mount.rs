@@ -432,8 +432,12 @@ impl BtrfsMountFs {
             seen.lock().contains_key(&ino)
         }));
         // Auto-expand to the partition size (the installer writes a small
-        // image onto a larger partition and relies on this).
-        if !read_only {
+        // image onto a larger partition and relies on this). Not on a loop
+        // device: its size is the backing file's, and a filesystem made
+        // smaller on it (`mkfs.btrfs -b`, xfstests' `_scratch_mkfs_sized`)
+        // is meant to stay that size (generic/427 must fill it).
+        let on_loop = matches!(backend, MountBackend::Block(b) if b.name().starts_with("loop"));
+        if !read_only && !on_loop {
             match fs.grow_to_device() {
                 Ok(true) => warn!("btrfs: filesystem expanded to device size"),
                 Ok(false) => warn!("btrfs: NOT expanded (FS dev size >= partition size)"),
@@ -543,6 +547,11 @@ impl BtrfsMountFs {
             if self.live.lock().contains_key(&ino) {
                 continue;
             }
+            // A shut-down filesystem writes nothing more: the orphan item
+            // stays, and the next mount frees the inode.
+            if self.is_shut_down() {
+                continue;
+            }
             if let Err(e) = fs.set_open(ino, false) {
                 warn!("btrfs: freeing unlinked inode {} failed: {:?}", ino, e);
             }
@@ -612,7 +621,9 @@ impl BtrfsMountFs {
             off += n as u64;
             done += n;
         }
-        Ok(())
+        // The write happened when it went into the buffer, and `stat` has
+        // said so since (generic/392, 474 compare it across a shutdown).
+        fs.stamp_write_time(pw.ino, pw.at).map_err(map_err)
     }
 
     /// Flush the buffer iff it belongs to `ino`.
@@ -768,6 +779,13 @@ impl FileSystem for BtrfsMountFs {
         self.down.load(Ordering::Acquire)
     }
 
+    fn make_writable(&self) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        fs.make_writable().map_err(map_err)
+    }
+
     /// Reads move access times (relatime by default), as btrfs does.
     fn updates_atime(&self) -> bool {
         true
@@ -816,16 +834,49 @@ impl FileSystem for BtrfsMountFs {
 
 impl BtrfsMountINode {
     /// The extents mapping `[start, end)` of this file (`FS_IOC_FIEMAP`).
+    /// The extents of `[start, end)`, and the stretch that is written but
+    /// still only in memory (`[from, to)`, delayed allocation), unless
+    /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     pub(super) fn mapped_extents(
         &self,
         start: u64,
         end: u64,
-    ) -> Result<Vec<btrfs::fs::MappedExtent>> {
+        sync: bool,
+    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
-        self.fs.flush_inode(&mut fs, self.ino)?;
-        fs.file_extents(self.ino, start, end).map_err(map_err)
+        let pending = match &*self.fs.write_buf.lock() {
+            Some(pw) if pw.ino == self.ino && !sync => Some((pw.start, pw.end())),
+            _ => None,
+        };
+        let mut extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+        // What is buffered over data already on the disk goes there first:
+        // the map has no way to show one stretch as both.
+        let over = |&(from, to): &(u64, u64)| {
+            extents
+                .iter()
+                .any(|e| e.logical < to && from < e.logical + e.length)
+        };
+        if pending.as_ref().is_none_or(over) {
+            self.fs.flush_inode(&mut fs, self.ino)?;
+            extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+            return Ok((extents, None));
+        }
+        Ok((
+            extents,
+            pending.filter(|&(from, to)| from < end && start < to),
+        ))
+    }
+}
+
+impl BtrfsMountINode {
+    /// `FITRIM` on the filesystem of this inode: the bytes trimmed.
+    pub(super) fn trim(&self, start: u64, len: u64, minlen: u64) -> Result<u64> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.up()?;
+        fs.trim(start, len, minlen).map_err(map_err)
     }
 }
 
@@ -999,7 +1050,7 @@ impl INode for BtrfsMountINode {
             }
         }
         Some(match call {
-            XattrCall::Get(name) => match fs.get_xattr(self.ino, name.as_bytes()) {
+            XattrCall::Get(name) => match fs.get_xattr(self.ino, &on_disk(name)) {
                 Ok(Some(v)) => Ok(XattrOut::Value(v)),
                 Ok(None) => Err(FsError::EntryNotFound),
                 Err(e) => Err(map_err(e)),
@@ -1013,11 +1064,11 @@ impl INode for BtrfsMountINode {
                 XattrOut::Names(out)
             }),
             XattrCall::Set { name, value, flags } => fs
-                .set_xattr(self.ino, name.as_bytes(), value, flags)
+                .set_xattr(self.ino, &on_disk(name), value, flags)
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
             XattrCall::Remove(name) => fs
-                .remove_xattr(self.ino, name.as_bytes())
+                .remove_xattr(self.ino, &on_disk(name))
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
         })
@@ -1276,7 +1327,8 @@ impl INode for BtrfsMountINode {
     fn metadata(&self) -> Result<Metadata> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
-        self.fs.up()?;
+        // Not refused on a shut-down filesystem: what is in memory still
+        // answers `stat`, and `umount` walks to the mount through it.
         let mut st = fs.stat(self.ino).map_err(map_err)?;
         // Reflect not-yet-flushed buffered writes in the reported size without
         // forcing a flush (keeps buffering effective when callers `fstat`).
