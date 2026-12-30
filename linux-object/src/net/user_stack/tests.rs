@@ -556,6 +556,58 @@ fn an_ipv6_datagram_socket_carries_ipv4() {
     assert_eq!(ip(Socket::endpoint(&other).unwrap()), at6("::1", 5354));
 }
 
+/// `MSG_MORE` and `UDP_CORK`: the parts go as one datagram, where the
+/// first said, at the first send without either (liburing's
+/// send-zerocopy).
+#[test]
+fn the_parts_of_a_corked_datagram_go_as_one() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let server = stack.socket();
+    assert_eq!(Socket::bind(&server, any(5355)), Ok(0));
+    let client = stack.socket();
+    while stack.told().is_some() {}
+    let mut buf = [0u8; 16];
+
+    client.send_more(true);
+    assert_eq!(
+        Socket::write(&client, b"ab", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert!(!readable(&server));
+    client.send_more(true);
+    assert_eq!(
+        Socket::write(&client, b"cd", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(
+        Socket::write(&client, b"ef", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(6));
+    assert_eq!(&buf[..6], b"abcdef");
+
+    assert_eq!(
+        Socket::setsockopt(&client, 17, 1, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::write(&client, b"gh", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(
+        Socket::write(&client, b"ij", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert!(!readable(&server));
+    assert_eq!(
+        Socket::setsockopt(&client, 17, 1, &0i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(4));
+    assert_eq!(&buf[..4], b"ghij");
+}
+
 /// `IP_PKTINFO` and `IP_RECVORIGDSTADDR`: a read says where the
 /// datagram was sent to, as liburing's recv tests read it.
 #[test]
