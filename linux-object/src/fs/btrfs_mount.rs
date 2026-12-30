@@ -675,6 +675,16 @@ impl INode for BtrfsMountINode {
         }
     }
 
+    /// A device node opens the device its number names (generic/306).
+    fn device_number(&self) -> Option<usize> {
+        let mut fs = self.fs.inner.lock();
+        let st = fs.stat(self.ino).ok()?;
+        match st.kind {
+            FileKind::CharDevice | FileKind::BlockDevice if st.rdev != 0 => Some(st.rdev as usize),
+            _ => None,
+        }
+    }
+
     fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
         let n = self.read_at(offset, buf)?;
         if atime == AtimeMode::Never {
