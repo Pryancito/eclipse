@@ -687,6 +687,32 @@ pub fn tiocspgrp_verdict(proc: &Arc<Process>, tty: &Ctty, pgid: i32) -> LxResult
     foreground_group_verdict(proc, pgid)
 }
 
+/// `tty_check_change`: a process in a background group of `tty`'s session
+/// that changes the terminal (`tcsetpgrp`) is sent `SIGTTOU`, its whole
+/// group, and the call is cut short (`EINTR` here, `-ERESTARTSYS` in
+/// Linux), unless it ignores or blocks the signal (`ttou_blocked`), which
+/// lets the change through. An orphaned group, which nobody would ever
+/// continue, gets `EIO` instead of the stop.
+pub fn tty_check_change(proc: &Arc<Process>, tty: &Ctty, ttou_blocked: bool) -> LxResult<()> {
+    let fg = tty.fg_pgrp();
+    let own = effective_pgid(proc);
+    if fg <= 0 || own == fg as KoID || tty.session() != effective_sid(proc) {
+        return Ok(());
+    }
+    let ignored = proc
+        .try_linux()
+        .map(|lp| lp.signal_action(Signal::SIGTTOU).handler == crate::signal::SIG_IGN)
+        .unwrap_or(true);
+    if ignored || ttou_blocked {
+        return Ok(());
+    }
+    if crate::process::pgrp_is_orphaned(own) {
+        return Err(LxError::EIO);
+    }
+    let _ = crate::process::send_signal_to_pgrp(own as usize, Signal::SIGTTOU);
+    Err(LxError::EINTR)
+}
+
 /// Fields 7 and 8 of `/proc/<pid>/stat`: `tty_nr`, and `tpgid`, the
 /// terminal's foreground group; `(0, -1)` with no terminal (`do_task_stat`).
 pub fn stat_fields(lp: &LinuxProcess) -> (i64, i64) {

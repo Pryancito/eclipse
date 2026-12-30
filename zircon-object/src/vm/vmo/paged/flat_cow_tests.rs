@@ -174,3 +174,17 @@ fn a_copying_write_keeps_the_old_share_until_the_caller_lets_go() {
     assert!(last.unshare().expect("no copy").is_none());
     assert_eq!(last.paddr(), paddr);
 }
+
+/// `/proc/<pid>/smaps` counts a page shared after a fork by how many
+/// objects hold its frame, and a write makes it the writer's alone.
+#[test]
+fn the_holders_of_a_frame_are_counted_until_a_write_copies_it() {
+    let (parent, child) = forked(2);
+    assert_eq!(parent.frame_holders(0), 2);
+    assert_eq!(child.frame_holders(1), 2);
+    child.test_write(0, 99);
+    assert_eq!(child.frame_holders(0), 1);
+    assert_eq!(parent.frame_holders(0), 1);
+    assert_eq!(parent.frame_holders(1), 2);
+    assert_eq!(VmObject::new_paged(1).frame_holders(0), 0);
+}

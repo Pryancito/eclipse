@@ -283,6 +283,13 @@ pub trait VMObjectTrait: Sync + Send {
         None
     }
 
+    /// How many objects hold the frame of committed page `page_idx`: 1 for
+    /// one of its own, more for one a flat copy-on-write fork shares, 0
+    /// when the page is not committed (or the object does not say).
+    fn frame_holders(&self, _page_idx: usize) -> usize {
+        0
+    }
+
     /// The committed pages of `start..end`, in order, as `(page, paddr,
     /// shared)` into `out` until it is full: how many it holds, and the page
     /// to go on from (`end` when there is nothing left). One look at the
@@ -1273,6 +1280,11 @@ impl VmObject {
     /// Physical address of `page_idx` if already committed (never commits).
     pub fn committed_paddr(&self, page_idx: usize) -> Option<PhysAddr> {
         self.trait_.committed_paddr(page_idx)
+    }
+
+    /// See [`VMObjectTrait::frame_holders`].
+    pub fn frame_holders(&self, page_idx: usize) -> usize {
+        self.trait_.frame_holders(page_idx)
     }
 
     /// The committed pages of `start..end`, many at a time (see

@@ -346,8 +346,11 @@ pub fn mount_fs(
     // mounts there hide nothing the kernel put in them.
     // (A target outside the namespace's tree -- a process whose root is
     // not the namespace's -- is still only recorded.)
-    if is_fresh_tmpfs(fstype)
-        && !tmpfs_already_at(&ns.table().lock(), &target_norm)
+    // A devpts with `newinstance` is one of its own, with its own `ptmx`,
+    // wherever it goes (`/dev/pts` itself stays the kernel's).
+    let new_devpts = fstype == "devpts" && super::pty::devpts::wants_new_instance(data);
+    if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
+        || new_devpts)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
@@ -1052,7 +1055,7 @@ fn mount_pseudo_in(
         "proc" if pid_ns.is_initial() => Some(Arc::new(super::procfs::ProcFS::new())),
         "proc" => Some(Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))),
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
-        "devpts" => super::dev_pts_fs(),
+        "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,
     };
     let opts = build_options_string(flags, data);
