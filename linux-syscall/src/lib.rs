@@ -1178,6 +1178,16 @@ impl Syscall<'_> {
             #[cfg(target_arch = "aarch64")]
             _ => self.aarch64_syscall(sys_type, args).await,
         };
+        // A change of a frozen filesystem was refused before it did
+        // anything: the call waits for the thaw and runs again
+        // (`fs::freeze`).
+        if let Some(frozen) = linux_object::fs::freeze::take_held() {
+            if ret.is_err() {
+                self.thread.set_current_syscall(None);
+                linux_object::fs::freeze::wait_thawed(frozen).await;
+                return alloc::boxed::Box::pin(self.syscall(num, args)).await;
+            }
+        }
         // `checked_sub` (not `-`): an async syscall can migrate CPUs across an
         // await, and with unsynchronised TSCs the end can read before the start,
         // which would panic on a plain `Duration` subtraction.

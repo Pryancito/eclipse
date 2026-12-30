@@ -30,6 +30,7 @@ pub mod exec_content;
 mod file;
 mod flagged_fs;
 pub mod flock;
+pub mod freeze;
 mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
