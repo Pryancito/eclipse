@@ -421,7 +421,9 @@ impl Syscall<'_> {
             XattrRequest::Set { value, flags, .. } => {
                 // `XATTR_CREATE` and `XATTR_REPLACE` mean nothing to an ACL.
                 let _ = flags;
-                Some(value)
+                // An empty value clears the ACL, as `removexattr` does
+                // (`posix_acl_xattr_set`, Linux 6.2 on).
+                (!value.is_empty()).then_some(value)
             }
             _ => None,
         };

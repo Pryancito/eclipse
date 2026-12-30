@@ -30,8 +30,30 @@ pub(super) fn mount(
     ))
 }
 
-fn layer(proc: &LinuxProcess, path: &str) -> LxResult<Arc<dyn INode>> {
-    proc.lookup_inode(path)
+/// The layer `path` names, as `ovl_mount_dir` and `clone_private_mount`
+/// take it: a layer of a mount in another namespace (reached through a
+/// descriptor of another process's tree) or one with a locked mount below
+/// it, which the overlay would uncover, is `EINVAL`.
+fn layer(ns: &MountNamespace, proc: &LinuxProcess, path: &str) -> LxResult<Arc<dyn INode>> {
+    let (inode, walked) = proc.lookup_inode_walked(crate::fs::FileDesc::CWD, path, true)?;
+    if let (Some(node), Some(root)) = (
+        (&*inode as &dyn core::any::Any).downcast_ref::<MNode>(),
+        ns.root(),
+    ) {
+        if !Arc::ptr_eq(&node.vfs().top(), &root.vfs().top()) {
+            // A tree `open_tree(OPEN_TREE_CLONE)` copied may be a layer,
+            // but not for a caller in another user namespace.
+            match crate::fs::mount_fd::clone_root_owner(&inode) {
+                Some(owner) if Arc::ptr_eq(&owner, &proc.credentials().user_ns) => {}
+                Some(_) => return Err(LxError::EPERM),
+                None => return Err(LxError::EINVAL),
+            }
+        }
+    }
+    if super::super::has_locked_below(&ns.table().lock(), &walked.path()) {
+        return Err(LxError::EINVAL);
+    }
+    Ok(inode)
 }
 
 fn mount_overlay(
@@ -47,11 +69,27 @@ fn mount_overlay(
     let lowers = opts
         .lowers
         .iter()
-        .map(|p| layer(proc, p))
+        .map(|p| layer(ns, proc, p))
         .collect::<LxResult<Vec<_>>>()?;
-    let upper = opts.upper.as_deref().map(|p| layer(proc, p)).transpose()?;
+    // Data-only layers are never merged in (see `OvlOptions::data`), but
+    // they must be directories that exist.
+    for p in &opts.data {
+        let d = layer(ns, proc, p)?;
+        if d.metadata()?.type_ != rcore_fs::vfs::FileType::Dir {
+            return Err(LxError::ENOTDIR);
+        }
+    }
+    let upper = opts
+        .upper
+        .as_deref()
+        .map(|p| layer(ns, proc, p))
+        .transpose()?;
     let work = match &upper {
-        Some(_) => opts.work.as_deref().map(|p| layer(proc, p)).transpose()?,
+        Some(_) => opts
+            .work
+            .as_deref()
+            .map(|p| layer(ns, proc, p))
+            .transpose()?,
         None => None,
     };
     if upper.is_some() && work.is_none() {
@@ -73,6 +111,21 @@ fn mount_overlay(
         LayerError::NotDir => LxError::ENOTDIR,
         LayerError::Invalid => LxError::EINVAL,
     })?;
+    // `xattr_permission` for the mounter, who writes the overlay's
+    // `user.overlay.*` marks: a sticky directory of somebody else takes
+    // them only with CAP_FOWNER over its owner.
+    let fowner = proc.capable(crate::process::CAP_FOWNER);
+    let (fsuid, user_ns) = (creds.fsuid, creds.user_ns.clone());
+    fs.set_mark_guard(alloc::boxed::Box::new(
+        move |m: &rcore_fs::vfs::Metadata| {
+            m.mode & 0o1000 == 0
+                || m.uid as u32 == fsuid
+                || (fowner
+                    && user_ns
+                        .up(crate::process::IdKind::Uid, m.uid as u32)
+                        .is_some())
+        },
+    ));
     // `ovl_fill_super`: no upper layer, no changes.
     let flags = match writable {
         true => flags,

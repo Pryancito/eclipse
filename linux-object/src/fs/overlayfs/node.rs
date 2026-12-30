@@ -617,7 +617,6 @@ impl INode for OvlNode {
         let from = self.upper_for_change()?;
         let to = target.upper_for_change()?;
         let old_whiteout = self.lower_positive(old_name)?;
-        let new_lower = target.lower_positive(new_name)?;
         // What is in the way in the upper layer: a whiteout goes, an empty
         // directory loses its whiteouts and is replaced.
         if !Self::remove_whiteout(&to, new_name)? {
@@ -627,16 +626,26 @@ impl INode for OvlNode {
                 }
             }
         }
+        // `ovl_rename`: a directory only in the upper layer that lands in a
+        // merged one is made opaque first, unless it is already, so that
+        // nothing of the lower layers shows through it there. A refusal
+        // stops the rename; a layer without attributes says `EXDEV`.
+        let mark = src_dir && !src.snapshot().opaque && !target.snapshot().lowers.is_empty();
+        if mark {
+            if let Some(u) = src.upper() {
+                fs.set_opaque(&u).map_err(|e| match e {
+                    FsError::OpNotSupported | FsError::NotSupported => FsError::NotSameFs,
+                    e => e,
+                })?;
+            }
+        }
         from.move_(old_name, &to, new_name)?;
         crate::fs::dcache_invalidate_name(&from, old_name);
         crate::fs::dcache_invalidate_name(&to, new_name);
         if old_whiteout {
             self.make_whiteout(&fs, &from, old_name)?;
         }
-        if src_dir && new_lower {
-            if let Some(u) = src.upper() {
-                fs.set_opaque(&u)?;
-            }
+        if mark {
             src.real.lock().opaque = true;
         }
         if let Some(dst) = &dst {

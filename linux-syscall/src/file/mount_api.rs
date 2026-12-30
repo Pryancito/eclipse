@@ -373,6 +373,9 @@ impl Syscall<'_> {
         if detached {
             let (path, _) = self.mount_api_path(dfd, &name, empty, follow)?;
             linux_object::landlock::check_ns(0x0002_0000)?;
+            if let Ok(file) = file_like.clone().downcast_arc::<File>() {
+                linux_object::fs::mount_fd::note_clone_root(&file.inode(), proc.credentials().user_ns.clone());
+            }
             let mut clones = CLONES.lock();
             clones.retain(|(w, _)| w.strong_count() > 0);
             clones.push((

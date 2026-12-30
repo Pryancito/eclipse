@@ -3,6 +3,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// The most lower and data layers one overlay takes.
+pub const OVL_MAX_STACK: usize = 500;
+
 /// What an overlay mount asks for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OvlOptions {
@@ -12,6 +15,11 @@ pub struct OvlOptions {
     pub work: Option<String>,
     /// `userxattr`: the overlay's own attributes are `user.overlay.*`.
     pub userxattr: bool,
+    /// `datadir+`: data-only layers, below the lower ones. Only a metacopy
+    /// redirect reaches into one, and this overlay copies whole files and
+    /// writes no redirects, so nothing is ever looked up there: they are
+    /// checked as layers and kept out of the merge.
+    pub data: Vec<String>,
 }
 
 /// The options split at the commas that are not escaped (`\,`).
@@ -79,15 +87,19 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
                 }
             }
             ("lowerdir+", Some(v)) if !v.is_empty() => o.lowers.push(unescape(v)),
+            ("datadir+", Some(v)) if !v.is_empty() => o.data.push(unescape(v)),
             ("upperdir", Some(v)) if !v.is_empty() => o.upper = Some(unescape(v)),
             ("workdir", Some(v)) if !v.is_empty() => o.work = Some(unescape(v)),
             ("userxattr", None) => o.userxattr = true,
             // Accepted, and what this overlay does anyway or does not
-            // need: there is no index, no NFS export, no metacopy.
+            // need: there is no index and no NFS export; with metacopy on,
+            // a copy-up still copies the data along with the metadata.
             ("redirect_dir", Some("off" | "nofollow" | "follow"))
             | ("index", Some("off"))
             | ("nfs_export", Some("off"))
-            | ("metacopy", Some("off"))
+            | ("metacopy", Some("off" | "on"))
+            | ("override_creds", None)
+            | ("nooverride_creds", None)
             | ("xino", Some("off" | "auto" | "on"))
             | ("uuid", Some("on" | "off" | "auto" | "null"))
             | ("verity", Some("off"))
@@ -98,7 +110,8 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             _ => return None,
         }
     }
-    if o.lowers.is_empty() {
+    // `OVL_MAX_STACK`: lower and data layers together.
+    if o.lowers.is_empty() || o.lowers.len() + o.data.len() > OVL_MAX_STACK {
         return None;
     }
     Some(o)

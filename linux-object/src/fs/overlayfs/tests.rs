@@ -408,6 +408,21 @@ fn options_are_read_as_overlayfs_reads_them() {
         parse("lowerdir+=/a,lowerdir+=/b").unwrap().lowers,
         ["/a", "/b"]
     );
+    // What `set_layers_via_fds` hands over through the mount API.
+    let o = parse(
+        "workdir=/w,upperdir=/u,lowerdir+=/l1,lowerdir+=/l2,datadir+=/d1,metacopy=on,override_creds",
+    )
+    .unwrap();
+    assert_eq!(
+        (o.lowers.len(), o.data.as_slice()),
+        (2, &["/d1".into()][..])
+    );
+    assert!(parse("lowerdir=/l,nooverride_creds").is_some());
+    let mut many = String::from("lowerdir=/l");
+    for _ in 0..500 {
+        many.push_str(",datadir+=/d");
+    }
+    assert_eq!(parse(&many), None);
 }
 
 #[test]

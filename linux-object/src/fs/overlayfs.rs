@@ -81,6 +81,11 @@ pub struct OvlFs {
     prefix: &'static str,
     /// Who the mounter was: whiteouts are theirs.
     owner: (usize, usize),
+    /// Whether the mounter may write a `user.*` attribute of an upper
+    /// directory with this metadata (`xattr_permission` for its
+    /// credentials): with `userxattr` the overlay writes its own attributes
+    /// as the mounter, so a sticky directory of somebody else refuses them.
+    may_mark: spin::Once<MarkGuard>,
     root: Arc<OvlNode>,
     /// The number of each object, by what it is in its layer
     /// (`node_identity`): a file copied up keeps the number it had.
@@ -216,6 +221,7 @@ impl OvlFs {
                 samefs,
                 prefix,
                 owner,
+                may_mark: spin::Once::new(),
                 root,
                 ids: Mutex::new(BTreeMap::new()),
                 origins: Mutex::new(BTreeMap::new()),
@@ -293,7 +299,19 @@ impl OvlFs {
 
     /// Mark `dir` (of the upper layer) opaque. A layer without attributes
     /// cannot be told, as on Linux with no xattr support.
+    /// Set what [`OvlFs::may_mark`] asks; once, at mount.
+    pub fn set_mark_guard(&self, guard: MarkGuard) {
+        self.may_mark.call_once(|| guard);
+    }
+
     fn set_opaque(&self, dir: &Arc<dyn INode>) -> Result<()> {
+        if self.prefix.starts_with("user.") {
+            if let Some(may) = self.may_mark.get() {
+                if !may(&dir.metadata()?) {
+                    return Err(FsError::NotPermitted);
+                }
+            }
+        }
         let name = self.xattr_name("opaque");
         match dir.xattr(XattrCall::Set {
             name: &name,
@@ -310,6 +328,9 @@ impl OvlFs {
         alloc::format!("#ovl{:x}", self.tmp_seq.fetch_add(1, Ordering::Relaxed))
     }
 }
+
+/// See [`OvlFs::set_mark_guard`].
+pub type MarkGuard = alloc::boxed::Box<dyn Fn(&Metadata) -> bool + Send + Sync>;
 
 /// `ovl_workdir_create`: `<workdir>/work`, made empty.
 fn work_dir(workdir: &Arc<dyn INode>) -> Result<Arc<dyn INode>> {
