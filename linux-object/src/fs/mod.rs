@@ -275,7 +275,7 @@ use pseudo::Pseudo;
 use sysfs::SysFS;
 
 pub use btrfs_ioctl::btrfs_ioctl;
-pub use btrfs_remap::{btrfs_copy_reflink, btrfs_remap_ioctl, copy_reflink};
+pub use btrfs_remap::{btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, copy_reflink};
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,

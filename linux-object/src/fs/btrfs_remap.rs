@@ -1,7 +1,8 @@
 //! `FICLONE`, `FICLONERANGE`, `FIDEDUPERANGE` and `copy_file_range(2)`
 //! reflinks on the kernel's own btrfs mount (`btrfs_mount`): the files share
 //! extents (see `btrfs::fs::reflink`) instead of copying bytes. Also
-//! `BTRFS_IOC_DEFRAG(_RANGE)`, which moves the same extents around.
+//! `BTRFS_IOC_DEFRAG(_RANGE)` and `fallocate`'s collapse and insert, which
+//! move the same extents around.
 //!
 //! The checks are the VFS's (`ioctl_file_clone`, `vfs_clone_file_range`,
 //! `vfs_dedupe_file_range`, `generic_remap_file_range_prep`) in their order,
@@ -17,7 +18,7 @@ use rcore_fs::vfs::{FileType, INode};
 
 use super::btrfs_mount::{btrfs_of, BtrfsMountFs};
 use super::eclipsefs_ioctl::FsIoctlContext;
-use super::file::{cache_flush, cache_reload};
+use super::file::{cache_flush, cache_reload, cache_truncate};
 use super::{File, FileLike, FICLONE, FICLONERANGE, FIDEDUPERANGE};
 use crate::error::{LxError, LxResult};
 
@@ -418,6 +419,22 @@ fn defrag(
     cache_flush(&side.inode, start as usize, len_or_all(len));
     side.fs.defrag(side.ino, start, len, thresh)?;
     Ok(0)
+}
+
+/// `fallocate(FALLOC_FL_COLLAPSE_RANGE)` (`collapse`) or `(INSERT_RANGE)`
+/// of `[offset, offset + len)`: `None` when `file` is not on the kernel's
+/// btrfs mount. The cache's pages after `offset` are read again: they moved.
+pub fn btrfs_shift(file: &File, collapse: bool, offset: u64, len: u64) -> Option<LxResult<()>> {
+    let side = Side::of(file)?;
+    Some((|| {
+        side.may_change()?;
+        cache_flush(&side.inode, 0, usize::MAX);
+        side.fs.shift(side.ino, collapse, offset, len)?;
+        let size = side.inode.metadata()?.size;
+        cache_truncate(&side.inode, size);
+        cache_reload(&side.inode, offset as usize, usize::MAX);
+        Ok(())
+    })())
 }
 
 fn len_or_all(len: u64) -> usize {

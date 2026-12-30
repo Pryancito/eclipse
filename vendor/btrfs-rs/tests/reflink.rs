@@ -424,7 +424,7 @@ fn random_sharing_matches_a_model() {
                         .unwrap();
                     model[f] = Some(Vec::new());
                 }
-                match next(10) {
+                match next(11) {
                     0..=2 => {
                         let size = model[f].as_ref().unwrap().len() as u64;
                         let off = next(size + 0x20000);
@@ -543,6 +543,33 @@ fn random_sharing_matches_a_model() {
                         fs.truncate(inos[f], to).unwrap();
                         model[f].as_mut().unwrap().resize(to as usize, 0);
                     }
+                    10 => {
+                        // Collapse or insert a range, as XFS does them.
+                        let size = model[f].as_ref().unwrap().len() as u64;
+                        let off = next(size.div_ceil(4096) + 1) * 4096;
+                        let len = (1 + next(8)) * 4096;
+                        let collapse = next(2) == 0;
+                        if std::env::var_os("TRACE").is_some() { eprintln!("{} f{f} {off:#x}+{len:#x} size {size:#x}", if collapse { "collapse" } else { "insert" }); }
+                        let m = model[f].as_mut().unwrap();
+                        if collapse {
+                            let r = fs.collapse_range(inos[f], off, len);
+                            if off + len >= size {
+                                assert_eq!(r, Err(Error::Invalid), "step {step}");
+                                continue;
+                            }
+                            r.unwrap();
+                            m.drain(off as usize..(off + len) as usize);
+                        } else {
+                            let r = fs.insert_range(inos[f], off, len);
+                            if off >= size {
+                                assert_eq!(r, Err(Error::Invalid), "step {step}");
+                                continue;
+                            }
+                            r.unwrap();
+                            let at = off as usize;
+                            m.splice(at..at, std::iter::repeat(0u8).take(len as usize));
+                        }
+                    }
                     _ => {
                         fs.unlink(root, &format!("f{f}")).unwrap();
                         model[f] = None;
@@ -574,4 +601,37 @@ fn random_sharing_matches_a_model() {
             check(&img.0);
         }
     }
+}
+
+static STOP_AFTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn stop_soon() -> bool {
+    use std::sync::atomic::Ordering;
+    STOP_AFTER.fetch_sub(1, Ordering::SeqCst) == 0
+}
+
+#[test]
+fn an_interrupted_clone_keeps_what_it_did_and_the_volume_checks() {
+    each_layout("intr", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        // 200 extents: every other sector cut by a punch.
+        fs.write(a, 0, &pattern(1, 400 * 4096)).unwrap();
+        for i in 0..200u64 {
+            fs.punch_hole(a, (2 * i + 1) * 4096, 4096).unwrap();
+        }
+        STOP_AFTER.store(3, std::sync::atomic::Ordering::SeqCst);
+        fs.set_interrupt(stop_soon);
+        assert_eq!(fs.clone_range(a, 0, b, 0, 0), Err(Error::Interrupted));
+        STOP_AFTER.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        // What came over matches the source; the rest reads zeros.
+        let (wa, wb) = (whole(fs, a), whole(fs, b));
+        assert!(!wb.is_empty() && wb.len() < wa.len());
+        for (i, (x, y)) in wa.iter().zip(&wb).enumerate() {
+            assert!(x == y || *y == 0, "byte {i}");
+        }
+        assert_eq!(fs.clone_range(a, 0, b, 0, 0), Ok(400 * 4096));
+        assert_eq!(whole(fs, b), wa);
+    });
 }

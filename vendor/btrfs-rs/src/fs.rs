@@ -14,6 +14,7 @@ use crate::{Error, Result};
 mod defrag;
 mod flags;
 mod inline;
+mod shift;
 mod prealloc;
 mod reflink;
 mod subvol;
@@ -1818,10 +1819,17 @@ impl Btrfs {
             if file_off + len <= start || file_off >= end {
                 continue;
             }
-            // Speculative room past the end is not the file's.
-            if file_off >= size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64 {
+            // Speculative room past the end is not the file's (room
+            // preallocated past it is, as on Linux).
+            let eof = size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64;
+            if !unwritten && file_off >= eof {
                 continue;
             }
+            let len = if unwritten || inline {
+                len
+            } else {
+                len.min(eof - file_off)
+            };
             match out.last_mut() {
                 Some(MappedExtent {
                     logical,
@@ -2560,6 +2568,15 @@ impl Btrfs {
         if let Some(n) = self.write_inline(ino, &mut inode, offset, data)? {
             return Ok(n);
         }
+        // Skipped past the end: what lay between is a hole, not room.
+        let sector = self.vol.sectorsize as u64;
+        let (eof, skip_to) = (
+            inode.size.div_ceil(sector) * sector,
+            offset / sector * sector,
+        );
+        if skip_to > eof {
+            self.trim_room(ino, &mut inode, eof, skip_to)?;
+        }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,
             Err(e) => {
@@ -2590,16 +2607,18 @@ impl Btrfs {
             return Err(Error::NoSpace);
         }
         let part = &data[..(write_end - offset) as usize];
-        if let Err(e) = self.convert_prealloc(ino, &mut inode, offset, write_end) {
-            let _ = self.write_inode(ino, &inode);
-            let _ = self.commit(false);
-            return Err(e);
-        }
         let written = match self.write_extents(ino, offset, part) {
             Ok(true) => Ok(()),
-            // A shared extent, a hole or a compressed extent under the
-            // write: new extents for those sectors (see `reflink`).
-            Ok(false) => self.cow_write(ino, &mut inode, offset, part),
+            // Preallocated room under the write becomes data in place;
+            // what is still not writable there (a shared extent, a hole, a
+            // compressed extent) gets new extents (see `reflink`).
+            Ok(false) => self
+                .convert_prealloc(ino, &mut inode, offset, write_end)
+                .and_then(|()| self.write_extents(ino, offset, part))
+                .and_then(|done| match done {
+                    true => Ok(()),
+                    false => self.cow_write(ino, &mut inode, offset, part),
+                }),
             Err(e) => Err(e),
         };
         if let Err(e) = written {
@@ -2665,6 +2684,9 @@ impl Btrfs {
             inode = self.read_inode(ino)?;
         }
         if new_size > inode.size {
+            let sector = self.vol.sectorsize as u64;
+            let eof = inode.size.div_ceil(sector) * sector;
+            self.trim_room(ino, &mut inode, eof, new_size.div_ceil(sector) * sector)?;
             // NO_HOLES filesystems read missing ranges as zeros; for older
             // layouts insert an explicit hole extent.
             if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES == 0 {

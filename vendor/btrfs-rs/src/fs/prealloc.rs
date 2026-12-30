@@ -210,3 +210,44 @@ impl Btrfs {
         Ok(())
     }
 }
+
+impl Btrfs {
+    /// Give back the speculative room (zeroed data extents `ensure_coverage`
+    /// laid past the end) inside `[from, to)` (sector aligned, past the
+    /// old end): a grow that skips over it leaves a hole there, as on
+    /// Linux, not zeros that `SEEK_HOLE` and `FIEMAP` see as data
+    /// (generic/225). Preallocated room stays.
+    pub(crate) fn trim_room(
+        &mut self,
+        ino: u64,
+        inode: &mut InodeItem,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        if from >= to {
+            return Ok(());
+        }
+        let mut cuts: Vec<(u64, u64)> = Vec::new();
+        for (fo, ext, raw) in self.extents_in_range(ino, from, to)? {
+            if let FileExtent::Regular {
+                disk_bytenr,
+                num_bytes,
+                ..
+            } = ext
+            {
+                if disk_bytenr == 0 || is_prealloc(&raw) {
+                    continue;
+                }
+                let (lo, hi) = (fo.max(from), (fo + num_bytes).min(to));
+                if lo < hi {
+                    cuts.push((lo, hi));
+                }
+            }
+        }
+        for (lo, hi) in cuts {
+            self.unmap_range(ino, inode, lo, hi)?;
+            self.insert_hole(ino, lo, hi)?;
+        }
+        Ok(())
+    }
+}
