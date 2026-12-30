@@ -4440,6 +4440,20 @@ impl LinuxProcess {
         self.inner.lock().semaphores.has_undo_list()
     }
 
+    /// See [`SemProc::undo_list_id`].
+    pub fn semaphores_undo_list_id(&self) -> Option<usize> {
+        self.inner.lock().semaphores.undo_list_id()
+    }
+
+    /// `clone(CLONE_SYSVSEM)`: this new process takes `parent`'s `SEM_UNDO`
+    /// list, which goes back when the last of the two lets go of it.
+    pub fn share_undo_list_of(&self, parent: &LinuxProcess) {
+        let theirs = parent.inner.lock().semaphores.shared();
+        let mine = self.inner.lock().semaphores.join_undo_list(&theirs);
+        drop(theirs);
+        drop(mine);
+    }
+
     /// Remove an `SemArray` by ID
     pub fn semaphores_remove(&self, id: usize) {
         self.inner.lock().semaphores.remove(id)

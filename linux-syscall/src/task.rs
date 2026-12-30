@@ -3885,15 +3885,13 @@ pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
         | CloneFlags::NEWTIME.bits(),
 );
 
-/// The sharing flags that are only implemented together with `CLONE_THREAD`.
-///
-/// Accepting one as a plain fork lies about what it shares: a child's
-/// `semop(.., SEM_UNDO)` was undone when the child exited, where Linux
-/// keeps it until the last of the two does. The memory, the descriptor
-/// table, the filesystem information and the signal handlers are shared
-/// by a process too ([`fork_start::CloneShare`]); `CLONE_PARENT` is
-/// implemented, see [`ChildOf`].
-const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::SYSVSEM;
+/// The sharing flags that are only implemented together with `CLONE_THREAD`:
+/// none now. The memory, the descriptor table, the filesystem information,
+/// the signal handlers and the `SEM_UNDO` list are shared by a process too
+/// ([`fork_start::CloneShare`]); `CLONE_PARENT` is implemented, see
+/// [`ChildOf`]. A flag added here is refused with `EINVAL` without
+/// `CLONE_THREAD` rather than accepted and then not shared.
+const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::empty();
 
 /// Which of `f`'s namespace flags this kernel refuses, if any.
 ///
