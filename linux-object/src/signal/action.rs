@@ -461,6 +461,15 @@ impl SigInfo {
         info
     }
 
+    /// The `SIGSYS` of a system call Syscall User Dispatch sent back
+    /// (`trigger_sigsys`): `SYS_USER_DISPATCH`, `si_errno` 0, and the same
+    /// `_sigsys` as [`Self::seccomp`]'s.
+    pub fn user_dispatch(call_addr: usize, nr: i32, arch: u32) -> Self {
+        let mut info = Self::seccomp(0, call_addr, nr, arch);
+        info.code = SignalCode::SYS_USER_DISPATCH;
+        info
+    }
+
     /// The address a fault signal carries (`si_addr`), for the kernel's own
     /// report of a process it is about to kill.
     ///
@@ -576,6 +585,9 @@ impl SignalCode {
     pub const KERNEL: SignalCode = SignalCode(128);
     /// `SIGSYS`: a seccomp filter trapped a system call.
     pub const SYS_SECCOMP: SignalCode = SignalCode(1);
+    /// `SIGSYS`: a system call Syscall User Dispatch sent back to the
+    /// thread ([`crate::sud`]).
+    pub const SYS_USER_DISPATCH: SignalCode = SignalCode(2);
     /// `SIGIO`/`SIGPOLL`, or an `F_SETSIG` signal: data to read.
     pub const POLL_IN: SignalCode = SignalCode(1);
     /// ... room to write.

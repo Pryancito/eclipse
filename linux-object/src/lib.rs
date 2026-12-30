@@ -28,6 +28,7 @@ extern crate log;
 pub mod aio;
 pub mod boot_trace;
 pub mod bpf;
+pub mod cgroup;
 pub mod coredump;
 pub mod error;
 
@@ -46,6 +47,7 @@ pub mod perf;
 pub mod process;
 pub mod seccomp;
 pub mod signal;
+pub mod sud;
 pub mod sync;
 pub mod syscall_stats;
 pub mod thread;

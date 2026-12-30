@@ -159,6 +159,7 @@ impl Syscall<'_> {
                 let owner = match &ns {
                     NsRef::Uts(n) => n.user_ns().clone(),
                     NsRef::Ipc(n) => n.user_ns().clone(),
+                    NsRef::Cgroup(n) => linux_object::cgroup::ns::owner_of(*n),
                     NsRef::Net(n) => n.user_ns().clone(),
                     _ => lp.user_ns(),
                 };
