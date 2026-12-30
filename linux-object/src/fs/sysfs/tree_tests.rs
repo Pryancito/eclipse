@@ -42,6 +42,11 @@ pub(super) fn whole_tree() -> Vec<Node> {
                     .inode
                     .find(&name)
                     .unwrap_or_else(|e| panic!("{}/{} listed but {:?}", node.path, name, e));
+                // Another filesystem inside `/sys` (tracefs at
+                // `/sys/kernel/tracing`) is not sysfs's tree.
+                if child.fs().info().ftype != rcore_fs::vfs::SYSFS_MAGIC {
+                    continue;
+                }
                 let type_ = child.metadata().unwrap().type_;
                 queue.push(Node {
                     path: format!("{}/{}", node.path, name),

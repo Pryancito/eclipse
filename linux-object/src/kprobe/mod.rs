@@ -258,7 +258,7 @@ fn run(cmd: Command) -> LxResult<()> {
             let at = st
                 .probes
                 .iter()
-                .position(|p| p.event == event && group.as_ref().map_or(true, |g| *g == p.group))
+                .position(|p| p.event == event && group.as_ref().is_none_or(|g| *g == p.group))
                 .ok_or(LxError::ENOENT)?;
             if st.probes[at].enabled {
                 return Err(LxError::EBUSY);
