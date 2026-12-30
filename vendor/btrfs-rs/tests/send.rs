@@ -446,6 +446,11 @@ fn shared_extents_are_sent_as_clones() {
     // A new file in the next snapshot that shares the parent's extents.
     let baz = fs.create(r, "baz", FileKind::Regular, 0o644, 0).unwrap();
     fs.clone_range(foo, 0, baz, 0, 0).unwrap();
+    // foo grows past its old end, inside the sector its last extent
+    // ends in: a clone of that extent from the parent stops at the
+    // parent's end of file (btrfs/038).
+    fs.write(foo, (1 << 20) + 5, b"more").unwrap();
+    fs.write(foo, 3 << 20, b"far").unwrap();
     let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
     fs.sync().unwrap();
 
@@ -492,7 +497,10 @@ fn set_fslabel_reaches_the_disk() {
         btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_GET_FSLABEL, &mut back, who).unwrap();
         assert_eq!(&back[..7], b"foobar\0");
         let no = btrfs::ioctl::Caller { admin: false, ..who };
-        assert_eq!(btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_SET_FSLABEL, &mut arg, no), Err(1));
+        assert_eq!(
+            btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_SET_FSLABEL, &mut arg, no),
+            Err(1)
+        );
     }
     let out = Command::new("btrfs").args(["filesystem", "label"]).arg(&img.0).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "foobar");

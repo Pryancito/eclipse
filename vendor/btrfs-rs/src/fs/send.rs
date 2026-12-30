@@ -855,16 +855,18 @@ impl Btrfs {
             }
             if d[20] == FILE_EXTENT_REG {
                 let (bytenr, eoff) = (get_u64(d, 21), get_u64(d, 37));
-                if let Some(c) =
+                if let Some((c, n)) =
                     self.clone_source(clones, names, ino, start, bytenr, eoff, end - start)
                 {
                     flush(&mut ranges, ops);
                     ops.push_back(Op::Cmd(
-                        c.path(A_PATH, path)
-                            .u64(A_FILE_OFFSET, start)
-                            .u64(A_CLONE_LEN, end - start)
-                            .finish(),
+                        c.path(A_PATH, path).u64(A_FILE_OFFSET, start).u64(A_CLONE_LEN, n).finish(),
                     ));
+                    if start + n == end {
+                        continue;
+                    }
+                    // The source ends inside the extent: the rest is data.
+                    ranges.push((start + n, end));
                     continue;
                 }
                 clones.at.entry(bytenr).or_default().push((
@@ -899,7 +901,7 @@ impl Btrfs {
         bytenr: u64,
         eoff: u64,
         len: u64,
-    ) -> Option<Cmd> {
+    ) -> Option<(Cmd, u64)> {
         let sector = self.vol.sb.sectorsize() as u64;
         if start % sector != 0 {
             return None;
@@ -909,7 +911,10 @@ impl Btrfs {
                 continue;
             }
             let from = soff + (eoff - seoff);
-            if from % sector != 0 || (len % sector != 0 && from + len != ssize) {
+            // Never past the source's end (`EINVAL`): what is past it goes
+            // as data.
+            let len = len.min(ssize.saturating_sub(from));
+            if len == 0 || from % sector != 0 || (len % sector != 0 && from + len != ssize) {
                 continue;
             }
             // Not over itself.
@@ -921,13 +926,14 @@ impl Btrfs {
             } else {
                 (clones.me, names.path(src))
             };
-            return Some(
+            return Some((
                 Cmd::new(C_CLONE)
                     .attr(A_CLONE_UUID, &ids.0)
                     .u64(A_CLONE_CTRANSID, ids.1)
                     .path(A_CLONE_PATH, &path)
                     .u64(A_CLONE_OFFSET, from),
-            );
+                len,
+            ));
         }
         None
     }
