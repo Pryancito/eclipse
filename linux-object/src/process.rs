@@ -51,11 +51,13 @@ mod child_usage;
 /// Who may chown what, and the set-ID bits it takes away.
 mod chown;
 mod cwd;
+mod group_hold;
 mod mnt_ns;
 mod ns_ids;
 mod pid_ns;
-pub use pid_ns::{PidNamespace, PidNumber};
+pub use pid_ns::{pid_max, PidNamespace, PidNumber};
 mod nsproxy;
+pub mod time_ns;
 mod pid_ns_reaper;
 pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy, CGROUP_INIT_INUM};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
@@ -73,15 +75,16 @@ mod fd_table;
 mod fs_share;
 mod mm_share;
 mod thread_creds;
+pub use thread_creds::SavedCreds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
 pub mod acct;
+pub mod core_state;
 mod grows_down;
 pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
-pub mod core_state;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -408,6 +411,12 @@ impl ProcessExt for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        // `io_uring_files_cancel` -> `io_uring_unreg_ringfd`:
+                        // the rings registered by number go with the files,
+                        // or a ring of a zombie nobody reaps kept its
+                        // registered files open (a killed ublk server held
+                        // its `/dev/ublkcN`, and its device never stopped).
+                        lp.io_uring_rings.clear();
                         fd_table::forget_released();
                     }
                 }
@@ -537,10 +546,11 @@ impl NewChild for Process {
         } else {
             linux_parent_inner.sid
         };
+        let shares_memory = matches!(memory, ChildMemory::Parents);
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked(shares_memory)),
             core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
@@ -557,6 +567,7 @@ impl NewChild for Process {
             exit_stage: Default::default(),
             exited_leader: Default::default(),
             aio: Default::default(),
+            io_uring_rings: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
             _slot: reserved
@@ -575,6 +586,7 @@ impl NewChild for Process {
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
             cgroup: Default::default(),
+            groups: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -686,6 +698,9 @@ impl NewChild for Process {
                 _ => ZxError::NO_MEMORY,
             });
         }
+        // Its group's and session's numbers are not given to anybody else
+        // while it is in them (`attach_pid(PIDTYPE_PGID/SID)`).
+        new_proc.linux().groups.set(parent_pgid, parent_sid);
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());
         // `create_with_ext` publishes the child into ROOT_JOB before its address
@@ -793,6 +808,12 @@ impl NewChild for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        // `io_uring_files_cancel` -> `io_uring_unreg_ringfd`:
+                        // the rings registered by number go with the files,
+                        // or a ring of a zombie nobody reaps kept its
+                        // registered files open (a killed ublk server held
+                        // its `/dev/ublkcN`, and its device never stopped).
+                        lp.io_uring_rings.clear();
                         fd_table::forget_released();
                         // Only now may a `wait*` take it (`exit_handover`).
                         lp.mark_exit_handed_over();
@@ -1012,7 +1033,11 @@ pub struct VforkWait(Arc<Process>, KoID);
 impl Drop for VforkWait {
     fn drop(&mut self) {
         let tid = self.1;
-        self.0.linux().vfork_waits.lock().retain(|(t, _, _)| *t != tid);
+        self.0
+            .linux()
+            .vfork_waits
+            .lock()
+            .retain(|(t, _, _)| *t != tid);
     }
 }
 
@@ -1030,15 +1055,32 @@ pub async fn wait_child_reporting(
     reap: bool,
     interest: WaitInterest,
 ) -> LxResult<(ExitCode, ChildCpu, u32)> {
+    let got = wait_child_reporting_now(proc, pid, nonblock, reap, interest).await;
+    if reap && got.is_ok() {
+        exit_handover::settle_reaped(pid).await;
+    }
+    got
+}
+
+async fn wait_child_reporting_now(
+    proc: &Arc<Process>,
+    pid: KoID,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+) -> LxResult<(ExitCode, ChildCpu, u32)> {
     let mut park = WaitPark::new(nonblock);
     loop {
         park.prepare();
-        check_signals()?;
+        // A signal ends the wait only when nothing is there to report, as
+        // `do_wait` checks `signal_pending` after its scan: a child that
+        // died with its exit signal pending is reported (LTP clone301).
         let seen = child_events_seen(proc);
         match ptrace::wait_for_pid(proc, pid, reap) {
             ptrace::PidWait::Report(status) => return Ok((status, ChildCpu::default(), 0)),
             ptrace::PidWait::Hold if nonblock => return Err(LxError::EAGAIN),
             ptrace::PidWait::Hold => {
+                check_signals()?;
                 park.sleep(proc, seen).await;
                 continue;
             }
@@ -1092,6 +1134,7 @@ pub async fn wait_child_reporting(
         }
         // Exit, stop and continue all count an event at the parent, and one
         // after `seen` ends the wait at once: see [`child_event`].
+        check_signals()?;
         park.sleep(proc, seen).await;
     }
 }
@@ -1126,10 +1169,24 @@ pub async fn wait_child_any_reporting(
     interest: WaitInterest,
     pgid: Option<KoID>,
 ) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
+    let got = wait_child_any_reporting_now(proc, nonblock, reap, interest, pgid).await;
+    if let (true, Ok((pid, ..))) = (reap, &got) {
+        exit_handover::settle_reaped(*pid).await;
+    }
+    got
+}
+
+async fn wait_child_any_reporting_now(
+    proc: &Arc<Process>,
+    nonblock: bool,
+    reap: bool,
+    interest: WaitInterest,
+    pgid: Option<KoID>,
+) -> LxResult<(KoID, ExitCode, ChildCpu, u32)> {
     let mut park = WaitPark::new(nonblock);
     loop {
         park.prepare();
-        check_signals()?;
+        // As in `wait_child_reporting`, signals are looked at before a sleep.
         let seen = child_events_seen(proc);
         if pgid.is_none() {
             if let Some((tid, status)) = ptrace::take_report(proc.id(), None, reap) {
@@ -1143,6 +1200,7 @@ pub async fn wait_child_any_reporting(
             if nonblock {
                 return Err(LxError::EAGAIN);
             }
+            check_signals()?;
             park.sleep(proc, seen).await;
             continue;
         }
@@ -1169,6 +1227,7 @@ pub async fn wait_child_any_reporting(
         }
         // An event after `seen` ends the wait at once: see [`child_event`].
         trace!("wait_child_any: waiting for SIGCHLD");
+        check_signals()?;
         park.sleep(proc, seen).await;
         trace!("wait_child_any: woke up from SIGCHLD");
     }
@@ -1347,6 +1406,9 @@ pub struct LinuxProcess {
     exited_leader: exited_leader::ExitedLeader,
     /// Its native AIO contexts ([`crate::aio`]).
     aio: crate::aio::AioContexts,
+    /// Its rings registered with `IORING_REGISTER_RING_FDS`
+    /// ([`crate::fs::io_uring::RegisteredRings`]).
+    io_uring_rings: crate::fs::io_uring::RegisteredRings,
     /// Per-process syscall accounting (surfaced at `/proc/<pid>/perf`).
     perf: crate::perf::ProcPerf,
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
@@ -1381,6 +1443,9 @@ pub struct LinuxProcess {
     child_events: child_event::ChildEvents,
     /// Where it is in the cgroup hierarchy.
     cgroup: crate::cgroup::Link,
+    /// The numbers of its process group and session, kept out of the pid
+    /// pool while it is in them ([`group_hold`]).
+    groups: group_hold::GroupHold,
 }
 
 /// A thread asleep in `vfork`: its id, the child it waits for and the
@@ -1554,6 +1619,9 @@ struct LinuxProcessInner {
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
     membarrier: u32,
+    /// io_uring restrictions of the task (`IORING_REGISTER_RESTRICTIONS` with
+    /// no ring): every ring it creates starts with them; kept by fork and exec.
+    io_uring_restrict: Option<Arc<crate::fs::io_uring::Restrictions>>,
     /// Signal actions, shared by `clone(CLONE_SIGHAND)` (`sighand_struct`).
     signal_actions: Arc<Mutex<SignalActions>>,
     /// Process-directed signals that every thread currently has blocked.
@@ -1960,6 +2028,7 @@ impl LinuxProcess {
             exit_stage: Default::default(),
             exited_leader: Default::default(),
             aio: Default::default(),
+            io_uring_rings: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
@@ -1973,6 +2042,7 @@ impl LinuxProcess {
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
             cgroup: Default::default(),
+            groups: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
                 fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
                     files,
@@ -2031,7 +2101,9 @@ impl LinuxProcess {
     /// Set this process's group id (`setpgid`). A `0` argument is stored as-is
     /// and resolves to the own pid; callers normally pass a concrete pgid.
     pub fn set_pgid_raw(&self, pgid: u64) {
-        self.inner.lock().pgid = pgid;
+        let mut inner = self.inner.lock();
+        inner.pgid = pgid;
+        self.groups.set(pgid, inner.sid);
     }
 
     /// Whether this process has `execve`'d since the fork that created it
@@ -2052,6 +2124,7 @@ impl LinuxProcess {
         inner.sid = pid;
         inner.pgid = pid;
         inner.ctty = Default::default();
+        self.groups.set(pid, pid);
     }
 
     /// Run `f` on the controlling-terminal record, under this process's lock:
@@ -2212,6 +2285,39 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         inner.membarrier |= cmds;
         inner.membarrier
+    }
+
+    /// The task's io_uring restrictions, if it registered any.
+    pub fn io_uring_restrict(&self) -> Option<Arc<crate::fs::io_uring::Restrictions>> {
+        self.inner.lock().io_uring_restrict.clone()
+    }
+
+    /// Set them, once: `EPERM` if they are set already.
+    pub fn set_io_uring_restrict(&self, r: crate::fs::io_uring::Restrictions) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        if inner.io_uring_restrict.is_some() {
+            return Err(LxError::EPERM);
+        }
+        inner.io_uring_restrict = Some(Arc::new(r));
+        Ok(())
+    }
+
+    /// Change them, starting from none (`IORING_REGISTER_BPF_FILTER` with
+    /// no ring): the change goes into a copy, so a child that shares them
+    /// keeps its own.
+    pub fn update_io_uring_restrict(
+        &self,
+        f: impl FnOnce(&mut crate::fs::io_uring::Restrictions) -> LxResult<()>,
+    ) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        let mut r = inner
+            .io_uring_restrict
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut r)?;
+        inner.io_uring_restrict = Some(Arc::new(r));
+        Ok(())
     }
 
     /// Get lowest free fd
@@ -2609,7 +2715,7 @@ impl LinuxProcess {
         if new.cur > new.max {
             return Err(LxError::EINVAL);
         }
-        if resource == RLIMIT_NOFILE && new.max > NR_OPEN {
+        if resource == RLIMIT_NOFILE && new.max > crate::sysctl::nr_open() {
             return Err(LxError::EPERM);
         }
         if new.max > old.max && !may_raise_hard {
@@ -2944,6 +3050,12 @@ impl LinuxProcess {
 
     /// Get the `FileLike` with given `fd`.
     pub fn get_file_like(&self, fd: FileDesc) -> LxResult<Arc<dyn FileLike>> {
+        // A registered io_uring file an operation of this process is using
+        // (`fs::io_uring::AliasGuard`): never a number `open` hands out.
+        if crate::fs::io_uring::is_alias(fd) {
+            return crate::fs::io_uring::alias_lookup(self as *const Self as usize, fd)
+                .ok_or(LxError::EBADF);
+        }
         let inner = self.inner.lock();
         let t = inner.fds.lock();
         trace!("get_file_like: {:x?}", t.files);
@@ -2971,6 +3083,18 @@ impl LinuxProcess {
             out.push(t.files.get(&fd).cloned());
         }
         out
+    }
+
+    /// [`Self::get_file_likes`] into `out`, emptied first: for a caller that
+    /// asks again and again (each pass of a `poll`) and keeps the buffer.
+    pub fn get_file_likes_into<I>(&self, fds: I, out: &mut Vec<Option<Arc<dyn FileLike>>>)
+    where
+        I: IntoIterator<Item = FileDesc>,
+    {
+        out.clear();
+        let inner = self.inner.lock();
+        let t = inner.fds.lock();
+        out.extend(fds.into_iter().map(|fd| t.files.get(&fd).cloned()));
     }
 
     /// get all files
@@ -3777,6 +3901,11 @@ impl LinuxProcess {
         mode: u16,
         is_dir: bool,
     ) -> LxResult {
+        // A FUSE server made the node with the caller's ids and the mode it
+        // was asked (in the request): what it says is the node.
+        if crate::fs::fuse::is_fuse_inode(inode) {
+            return Ok(());
+        }
         let creds = self.credentials();
         let mut metadata = inode.metadata()?;
         // `inode_init_owner()`: `inode_fsuid_set()` / `inode_fsgid_set()`,
@@ -3884,6 +4013,9 @@ impl LinuxProcess {
     pub fn reset_for_exec(&self, privileged: bool) {
         // `exec_mmap` -> `exit_aio`: the old image's AIO contexts go with it.
         self.aio.clear();
+        // `io_uring_task_cancel` -> `io_uring_unreg_ringfd`: so do the rings
+        // registered by number.
+        self.io_uring_rings.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
         let old_attachments = self.lock_creds_mut().reset_for_exec(privileged);
@@ -4442,8 +4574,9 @@ impl LinuxProcess {
             // close-on-exec pipe is refused by `setpgid`. See `has_execed`.
             inner.has_execed = true;
             // `unshare_files()`: a table shared by `CLONE_FILES` is copied
-            // first, and the close-on-exec sweep is the copy's.
-            fd_table::unshare(&mut inner.fds);
+            // first, and the close-on-exec sweep is the copy's. Past the
+            // point of no return: copied whatever `fs.nr_open` says now.
+            let _ = fd_table::unshare_within(&mut inner.fds, u64::MAX);
             let mut t = inner.fds.lock();
             // Per-fd state is authoritative — NOT the flag inside the (possibly
             // fork-shared) `File` objects, which is only a creation-time record.
@@ -4990,6 +5123,7 @@ impl LinuxProcessInner {
             keep_caps: self.keep_caps,
             securebits: self.securebits,
             membarrier: self.membarrier,
+            io_uring_restrict: self.io_uring_restrict.clone(),
             // shmat(2): the attachments come along with the copied address
             // space, so the child must be able to `shmdt` them. Without the
             // record it cannot, and the mapping stays for the child's life.

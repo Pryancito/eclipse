@@ -460,7 +460,7 @@ pub fn mce_msr_ok(msr: u32, write: Option<u64>, mcg_cap: u64, hwcr: u64, amd: bo
     match msr {
         0x179 => write.is_none(),
         0x17a => true,
-        0x17b => mcg_cap & (1 << 8) != 0 && write.map_or(true, |v| v == 0 || v == u64::MAX),
+        0x17b => mcg_cap & (1 << 8) != 0 && write.is_none_or(|v| v == 0 || v == u64::MAX),
         0x400..=0x47f => {
             let off = msr - 0x400;
             if off / 4 >= (mcg_cap & 0xff) as u32 {
@@ -494,7 +494,7 @@ pub fn spec_msr_ok(msr: u32, write: Option<u64>, leaf7_edx: u32, ext8_ebx: u32) 
                 return Some(false);
             }
             let bits = ibrs as u64 | (stibp as u64) << 1 | (ssbd as u64) << 2;
-            write.map_or(true, |v| v & !bits == 0)
+            write.is_none_or(|v| v & !bits == 0)
         }
         0x49 => {
             let ibpb = spec_ctrl || ext8_ebx & (1 << 12) != 0;
@@ -597,7 +597,7 @@ pub fn svm_iopm_hit_at(mut byte: impl FnMut(usize) -> Option<u8>, info1: u64) ->
     } else {
         4
     };
-    (port..port + size).any(|p| byte(p / 8).map_or(true, |b| b & (1 << (p % 8)) != 0))
+    (port..port + size).any(|p| byte(p / 8).is_none_or(|b| b & (1 << (p % 8)) != 0))
 }
 
 /// An MSR access is in an SVM MSR map: two bits (read, write) per MSR in
@@ -615,7 +615,7 @@ pub fn svm_msrpm_hit_at(mut byte: impl FnMut(usize) -> Option<u8>, msr: u32, wri
         _ => return true,
     };
     let bit = 2 * (msr as usize & 0x1fff) + write as usize;
-    byte(off + bit / 8).map_or(true, |b| b & (1 << (bit % 8)) != 0)
+    byte(off + bit / 8).is_none_or(|b| b & (1 << (bit % 8)) != 0)
 }
 
 /// Whether exit `code` of L2 goes to L1 (`nested_svm_exit_handled`):
@@ -659,7 +659,7 @@ pub fn pae_pdptes_ok(pdptes: &[u64; 4], maxphyaddr: u32) -> bool {
 pub fn svm_map_ok(base: u64, len: u64, maxphyaddr: u32) -> bool {
     (base & !0xfff)
         .checked_add(len)
-        .map_or(false, |end| end < (1u64 << maxphyaddr))
+        .is_some_and(|end| end < (1u64 << maxphyaddr))
 }
 
 /// EVENTINJ of a nested VMRUN is one hardware takes: none, or a valid

@@ -92,7 +92,14 @@ impl Syscall<'_> {
             new_proc.linux().enter_mnt_ns(copy);
         }
         if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns.forked());
+            new_proc.linux().set_nsproxy(ns.forked(shares_memory));
+        }
+        // `timens_on_fork` -> `vdso_join_timens`: a child that reads its
+        // clocks in another time namespace than the one its vDSO was made
+        // for stops answering them from the vDSO, which knows nothing of
+        // the offsets.
+        if !shares_memory {
+            linux_object::vdso::follow_time_ns(&new_proc.vmar(), &new_proc.linux().nsproxy().time);
         }
         // Before the child's first thread exists: it runs with them shared
         // from its first instruction.

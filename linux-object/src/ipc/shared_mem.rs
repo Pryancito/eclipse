@@ -42,13 +42,13 @@ pub fn shm_register(guard: &Arc<Mutex<ShmGuard>>) -> Result<ShmId, LxError> {
     // So the table is the only thing holding those alive, and without a bound
     // a loop of `shmget(IPC_PRIVATE, ...)` would pin memory for ever from an
     // ordinary process. Linux bounds it the same way and with the same error.
-    if table.len() >= SHMMNI {
+    if table.len() >= ipc_ns.limits.shmmni() {
         return Err(LxError::ENOSPC);
     }
     let ipc_ns = crate::ipc::ns::current();
+    let want = ipc_ns.limits.take_next_id(crate::ipc::ns::IpcKind::Shm);
     let mut next = ipc_ns.next_shmid.lock();
-    let id = *next;
-    *next += 1;
+    let id = crate::ipc::ns::pick_id(want, &mut next, |i| table.contains_key(&i))?;
     table.insert(id, guard.clone());
     Ok(id)
 }
@@ -149,6 +149,8 @@ pub fn shm_unregister(id: ShmId) -> bool {
 /// numeric value as `IPC_CREAT`, but that flag lives in `shmget`'s argument,
 /// not in the stored mode.
 pub const SHM_DEST: u32 = 0o1000;
+/// `shm_perm.mode` of a segment `SHM_LOCK` has locked into RAM.
+pub const SHM_LOCKED: u32 = 0o2000;
 
 /// Take `guard` out of the key table, and only when the key still names
 /// **this** segment.
@@ -389,6 +391,15 @@ impl ShmIdentifier {
             return Err(LxError::EINVAL);
         }
         let ipc_ns = crate::ipc::ns::current();
+        // The pages of the segments there are, for `shm_ctlall` below:
+        // counted before the key table is locked (they take each segment's
+        // lock), and only when `kernel.shmall` was lowered from its
+        // unreachable default.
+        let shm_tot = if ipc_ns.limits.shmall() < SHMMAX {
+            shm_totals().1
+        } else {
+            0
+        };
         let mut key2shm = ipc_ns.key2shm.write();
         let flag = IpcGetFlag::from_bits_truncate(flags);
 
@@ -422,7 +433,12 @@ impl ShmIdentifier {
                 return Err(LxError::ENOENT);
             }
         }
-        let npages = shm_segment_pages(memsize)?;
+        let npages = shm_segment_pages_under(memsize, ipc_ns.limits.shmmax())?;
+        // `shm_ctlall`: pages of segments in this namespace, `ENOSPC` past
+        // it (`newseg`'s `ns->shm_tot + numpages > ns->shm_ctlall`).
+        if shm_tot.saturating_add(npages) > ipc_ns.limits.shmall() {
+            return Err(LxError::ENOSPC);
+        }
         let shared_guard = Arc::new(Mutex::new(ShmGuard {
             shared_guard: {
                 let vmo = VmObject::new_paged(npages);
@@ -531,6 +547,17 @@ impl ShmGuard {
         Ok(())
     }
 
+    /// `SHM_LOCK` (`locked`) or `SHM_UNLOCK`: the [`SHM_LOCKED`] bit that
+    /// `IPC_STAT` shows. There is no swap, so the pages already stay in RAM.
+    pub fn set_locked(&self, locked: bool) {
+        let mut ds = self.shmid_ds.lock();
+        if locked {
+            ds.perm.mode |= SHM_LOCKED;
+        } else {
+            ds.perm.mode &= !SHM_LOCKED;
+        }
+    }
+
     /// Whether `euid` may `IPC_SET` or `IPC_RMID` this segment.
     pub fn may_control(&self, euid: u32) -> bool {
         self.shmid_ds.lock().perm.may_control(euid)
@@ -585,10 +612,9 @@ pub const SHMMIN: usize = 1;
 /// `SHMMAX`: the largest, Linux's `ULONG_MAX - (1UL << 24)` default. The
 /// same number `shmctl(IPC_INFO)` reports.
 pub const SHMMAX: usize = usize::MAX - (1 << 24);
-/// `SHM_HUGETLB`: ask for a hugepage-backed segment. This kernel has no
-/// hugepage pool, so the bit is `EINVAL` — the same answer as
-/// `mmap(..., MAP_HUGETLB)` here and as a Linux build without
-/// `CONFIG_HUGETLBFS`. It shares the numeric value of `IPC_NOWAIT` (which
+/// `SHM_HUGETLB`: ask for a hugepage-backed segment. The hugetlb pool
+/// (`crate::hugetlb`) backs `mmap(MAP_HUGETLB)` only, so the bit is
+/// `EINVAL` — the answer of a Linux build without `CONFIG_HUGETLBFS`. It shares the numeric value of `IPC_NOWAIT` (which
 /// `shmget` does not take), and `from_bits_truncate` used to swallow it
 /// while creating a normal paged VMO.
 pub const SHM_HUGETLB: usize = 0o4000;
@@ -597,7 +623,13 @@ pub const SHM_HUGETLB: usize = 0o4000;
 /// SHMMIN || size > ns->shm_ctlmax` is `EINVAL`; what is left cannot
 /// overflow the page rounding, which is what `SHMMAX` is for.
 pub fn shm_segment_pages(size: usize) -> Result<usize, LxError> {
-    if !(SHMMIN..=SHMMAX).contains(&size) {
+    shm_segment_pages_under(size, SHMMAX)
+}
+
+/// [`shm_segment_pages`] against a `kernel.shmmax` of `shmmax` (`newseg`:
+/// `size < SHMMIN || size > ns->shm_ctlmax` is `EINVAL`; LTP shmget02).
+pub fn shm_segment_pages_under(size: usize, shmmax: usize) -> Result<usize, LxError> {
+    if size < SHMMIN || size > shmmax {
         return Err(LxError::EINVAL);
     }
     Ok(pages(size))
@@ -1036,8 +1068,8 @@ mod shm_tests {
     }
 
     /// `SHM_HUGETLB` shares the value of `IPC_NOWAIT`; truncating it used to
-    /// create a normal segment and answer success. No hugepages here →
-    /// `EINVAL`, same as `mmap(..., MAP_HUGETLB)`.
+    /// create a normal segment and answer success. No huge-page segments
+    /// here → `EINVAL`.
     #[test]
     fn hugetlb_is_einval_not_a_silent_normal_segment() {
         let _guard = test_lock();

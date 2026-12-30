@@ -154,6 +154,130 @@ pub(crate) fn parse_fstype(fstype: &str) -> LxResult<&'static str> {
     }
 }
 
+/// A filesystem open on a disk: one per disk, as Linux keeps one superblock
+/// per device, so a second mount of the disk is the same filesystem seen
+/// from another place and a file made through one is there through the other.
+struct OpenedDisk {
+    disk: String,
+    fstype: String,
+    read_only: bool,
+    fs: alloc::sync::Weak<dyn FileSystem>,
+    /// The mounts made of it by `mount(2)`. At the last one's unmount the
+    /// disk counts as closed, even if something still holds the
+    /// filesystem: a disk made afresh (`mkfs`) and mounted again is read
+    /// anew, not shown as the one that was unmounted.
+    mounts: usize,
+}
+
+lazy_static! {
+    static ref OPENED_DISKS: Mutex<Vec<OpenedDisk>> = Mutex::new(Vec::new());
+}
+
+/// The filesystem of type `fstype` already open on `disk`, while some mount
+/// still holds it. A read-only one is not handed to a read-write mount: that
+/// one opens the disk afresh.
+fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSystem>> {
+    let mut opened = OPENED_DISKS.lock();
+    opened.retain(|o| o.fs.strong_count() > 0);
+    let o = opened.iter_mut().find(|o| o.disk == disk)?;
+    if o.fstype != fstype || (o.read_only && !read_only) {
+        return None;
+    }
+    // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
+    // nothing more: the new mount reads the disk afresh. Nor does one whose
+    // disk a mkfs or a btrfstune made another volume since.
+    let fs = o.fs.upgrade().filter(|fs| !fs.is_shut_down())?;
+    drop(opened);
+    if !super::btrfs_mount::btrfs_still_on_disk(&fs) {
+        return None;
+    }
+    let mut opened = OPENED_DISKS.lock();
+    if let Some(o) = opened.iter_mut().find(|o| o.disk == disk) {
+        o.mounts += 1;
+    }
+    Some(fs)
+}
+
+/// Whether `a` and `b` are one filesystem, either wrapped for a mount.
+fn same_fs(a: &Arc<dyn FileSystem>, b: &Arc<dyn FileSystem>) -> bool {
+    let bare = |f: &Arc<dyn FileSystem>| {
+        let inner = super::flagged_fs::inner_fs(f).unwrap_or_else(|| f.clone());
+        Arc::as_ptr(&inner) as *const u8
+    };
+    bare(a) == bare(b)
+}
+
+/// A mount of each of `fss` went: a disk whose last mount it was is closed.
+fn forget_unmounted(fss: &[Arc<dyn FileSystem>]) {
+    let mut opened = OPENED_DISKS.lock();
+    for o in opened.iter_mut() {
+        if let Some(fs) = o.fs.upgrade() {
+            if fss.iter().any(|f| same_fs(f, &fs)) {
+                o.mounts = o.mounts.saturating_sub(1);
+            }
+        }
+    }
+    opened.retain(|o| o.mounts > 0 && o.fs.strong_count() > 0);
+}
+
+fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
+    let mut opened = OPENED_DISKS.lock();
+    opened.retain(|o| o.fs.strong_count() > 0 && o.disk != disk);
+    opened.push(OpenedDisk {
+        disk,
+        fstype: String::from(fstype),
+        read_only,
+        fs: Arc::downgrade(fs),
+        mounts: 1,
+    });
+}
+
+/// `mount -o remount,rw` of a mount whose filesystem was opened read-only:
+/// the filesystem is asked to take writes (`reconfigure_super`), and if it
+/// can, the mount no longer counts as opened read-only. One that cannot
+/// stays as it is, and the remount is then `EROFS`.
+pub(super) fn reopen_writable(
+    ns: &Arc<MountNamespace>,
+    target: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
+    if flags & super::mount_state::MS_BIND != 0 || flags_read_only(flags, data) {
+        return Ok(());
+    }
+    let target = normalize_target(target);
+    let Some(state) = (ns.table().lock().iter().rev())
+        .find(|m| m.target == target)
+        .map(|m| m.state.clone())
+    else {
+        return Ok(());
+    };
+    if !state.is_opened_read_only() {
+        return Ok(());
+    }
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    let Some(fs) = mount_holder_from(&root, &target)?
+        .and_then(|h| h.mounted_root())
+        .map(|r| r.fs())
+    else {
+        return Ok(());
+    };
+    match fs.make_writable() {
+        Ok(()) => {
+            state.clear_opened_read_only();
+            for o in OPENED_DISKS.lock().iter_mut() {
+                let same = o.fs.upgrade().is_some_and(|f| same_fs(&f, &fs));
+                if same {
+                    o.read_only = false;
+                }
+            }
+            Ok(())
+        }
+        Err(rcore_fs::vfs::FsError::NotSupported) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Open `backend` as a filesystem of type `fstype`. `data` is mount(2)'s
 /// option string; only EclipseFS reads options of its own from it.
 pub(crate) fn open_filesystem(
@@ -163,10 +287,18 @@ pub(crate) fn open_filesystem(
     data: &str,
 ) -> LxResult<Arc<dyn FileSystem>> {
     match fstype {
+        // Linux's btrfs has no DAX: `dax` is an option it does not know
+        // (generic/470 then knows it cannot test MAP_SYNC on it).
+        "btrfs" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
         "btrfs" => open_btrfs(&backend, read_only).map_err(LxError::from),
         "eclipsefs" => open_eclipsefs(&backend, read_only, data).map_err(LxError::from),
         _ => Err(LxError::ENODEV),
     }
+}
+
+/// `dax` or `dax=...`, a mount option.
+fn is_dax(option: &str) -> bool {
+    option.trim().split('=').next() == Some("dax")
 }
 
 /// Pseudo-filesystems the Eclipse kernel already provides (procfs at `/proc`,
@@ -302,6 +434,15 @@ fn mount_fs_in(
         if propagation::unbindable_at(&ns, &source) {
             return Err(LxError::EINVAL);
         }
+        // An nsfs file (`/proc/<pid>/ns/net` on `/run/netns/NAME`, what `ip
+        // netns add` does) is reached only through `/proc`, which is not in
+        // the tree: bound as the file it opens to, it holds its namespace
+        // as long as it is mounted, and opening the target opens it.
+        if let Some(state) = bind_nsfs(proc, &root, ns.table(), &source, &target_norm)? {
+            state.unlock_mount();
+            super::dcache::invalidate();
+            return Ok(());
+        }
         let parent = propagation::shared_parent(&ns, &target_norm);
         let state = bind_from(&root, ns.table(), &source, &target_norm)?;
         state.unlock_mount();
@@ -348,6 +489,12 @@ fn mount_fs_in(
     };
 
     if let Some(done) = cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
+    if let Some(done) = fuse_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
+    if let Some(done) = fuse_mount::mount_ctl(&ns, source, &target_norm, fstype, flags, data) {
         return done;
     }
 
@@ -412,9 +559,14 @@ fn mount_fs_in(
     // `/proc` does not have, is a mount of its own too.
     let new_proc =
         fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    // A sysfs anywhere but `/sys` is a mount of its own over the same
+    // tree, so what is mounted inside it stays its own (gVisor's
+    // LockedMountStopsOverlayOfSysfs puts a tmpfs on `<it>/kernel`).
+    let new_sysfs = fstype == "sysfs" && target_norm != "/sys";
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
-        || new_proc)
+        || new_proc
+        || new_sysfs)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         propagate(mount_pseudo_in(
@@ -489,6 +641,13 @@ fn mount_fs_in(
     }
 
     let source_inode = proc.lookup_inode(source)?;
+    // A disk a device-mapper table sits on is held by it: `EBUSY`, as
+    // Linux's exclusive claim answers.
+    if let Ok(m) = source_inode.metadata() {
+        if m.type_ == FileType::BlockDevice && super::dm::claimed(m.rdev) {
+            return Err(LxError::EBUSY);
+        }
+    }
     // btrfs and EclipseFS are served by a process (`eclipse-btrfs`,
     // `eclipse-eclipsefs`) too. ENODEV is the helper saying the kernel's
     // own code is the volume's: no helper, a volume its server does not
@@ -505,9 +664,33 @@ fn mount_fs_in(
             }
         }
     }
-    let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
     let read_only = flags_read_only(flags, data);
-    let fs = open_filesystem(backend, fstype, read_only, data)?;
+    // A read-write mount of a write-protected disk is EACCES (the open of
+    // the disk for writing fails), and mount(8) answers it by mounting
+    // read-only: "device write-protected, mounting read-only".
+    if !read_only && super::block_mount::is_read_only_disk(&source_inode) {
+        return Err(LxError::EACCES);
+    }
+    let disk = super::block_mount::disk_name_of(&source_inode);
+    let fs = match disk
+        .as_deref()
+        .and_then(|d| opened_on(d, fstype, read_only))
+    {
+        Some(fs) => fs,
+        None => {
+            let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
+            let fs = open_filesystem(backend, fstype, read_only, data)?;
+            if let Some(d) = disk {
+                note_opened(d, fstype, read_only, &fs);
+            }
+            fs
+        }
+    };
+    let fs = if fstype == "btrfs" {
+        super::btrfs_subvol_mount::subvol_view(fs, data)?
+    } else {
+        fs
+    };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
     let opts = build_options_string(flags, data);
@@ -916,6 +1099,40 @@ fn bind_between(
     };
     super::record_mount(&mut table.lock(), entry);
     Ok(state)
+}
+
+/// [`bind_from`] for a source that is an nsfs file reached through `/proc`
+/// (`Ok(None)` for any other): the file itself is what is mounted on the
+/// target, a file too.
+fn bind_nsfs(
+    proc: &crate::process::LinuxProcess,
+    root: &Arc<MNode>,
+    table: &Table,
+    source: &str,
+    target: &str,
+) -> LxResult<Option<Arc<mount_state::MountState>>> {
+    if !source.starts_with("/proc/") {
+        return Ok(None);
+    }
+    let Ok(inode) = proc.lookup_inode(source) else {
+        return Ok(None);
+    };
+    if super::nsfs_target(&inode).is_none() {
+        return Ok(None);
+    }
+    let mount_node = resolve_from(root, target)?;
+    if mount_node.metadata()?.type_ == FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let state = Arc::new(mount_state::MountState::from_options(0, "rw"));
+    let fs = wrap_fs_at(inode.fs(), inode, state.clone());
+    mount_node.mount(fs).map_err(LxError::from)?;
+    let entry = MountEntry {
+        root: String::from(source),
+        ..super::new_mount_entry("nsfs", target, "nsfs", "rw", Some(state.clone()))
+    };
+    super::record_mount(&mut table.lock(), entry);
+    Ok(Some(state))
 }
 
 /// `mount --move source target`, on the tree under `root` and the table
@@ -1664,13 +1881,43 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 .into_iter()
                 .chain(holder.mounted_inner_fs())
                 .collect();
-            super::file::writeback::before_umount(&fss, flags & MNT_FORCE != 0)?;
-            if flags & MNT_FORCE != 0 {
-                holder.force_umount()
-            } else {
-                holder.umount()
+            // The path cache pins the inodes it found, and those are what
+            // keeps a file's cache from going with the mount: drop it now,
+            // not at its next use, or the filesystem (and the disk it
+            // holds: a mapped device could not be removed) outlives the
+            // umount until memory runs short.
+            super::dcache::forget_where(&|_| true);
+            // A write that the device refuses is lost, and the mount goes
+            // all the same: Linux's `generic_shutdown_super` cannot fail, and
+            // a disk that answers EIO (a dm-error or dm-flakey table, a disk
+            // that died) must not keep its filesystem mounted for good
+            // (generic/475, 484, 753).
+            if let Err(e) = super::file::writeback::before_umount(&fss, false) {
+                warn!("umount {}: writeback failed ({:?}), lost", target, e);
+                super::file::writeback::before_umount(&fss, true)?;
             }
-            .map_err(LxError::from)?;
+            let devs: Vec<usize> = fss
+                .iter()
+                .filter_map(|fs| fs.root_inode().metadata().ok().map(|m| m.dev))
+                .collect();
+            let gone = match flags & MNT_FORCE != 0 {
+                true => holder.force_umount(),
+                false => holder.umount(),
+            };
+            if let Err(e) = gone {
+                warn!("umount {}: sync failed ({:?}), lost", target, e);
+                holder.force_umount().map_err(LxError::from)?;
+            }
+            for dev in devs {
+                super::inotify::registry::unmounted(dev);
+            }
+            super::file::writeback::forget_unmounted(&fss);
+            // A lazy unmount leaves the filesystem to what holds it, and a
+            // mount of the disk meanwhile finds it, as `sget` finds a live
+            // superblock.
+            if flags & MNT_DETACH == 0 {
+                forget_unmounted(&fss);
+            }
         }
     }
     super::mount_event();
@@ -2105,6 +2352,7 @@ mod move_tests {
 }
 
 mod cgroup_mount;
+mod fuse_mount;
 mod overlay_mount;
 #[cfg(test)]
 mod mount_tree_tests;

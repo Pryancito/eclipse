@@ -330,8 +330,8 @@ impl FreeSpace {
         objectid: u64,
         offset: u64,
     ) -> Result<()> {
-        self.free.insert(bytenr, len);
-        self.account(bytenr, len, -1)?;
+        // The space comes back when the last ref goes, which only the
+        // extent tree knows: `release_data` from the applied op.
         self.pending.push(PendingOp::DelData {
             bytenr,
             len,
@@ -340,6 +340,12 @@ impl FreeSpace {
             offset,
         });
         Ok(())
+    }
+
+    /// The last ref of a data extent went: its space is free again.
+    pub fn release_data(&mut self, bytenr: u64, len: u64) -> Result<()> {
+        self.free.insert(bytenr, len);
+        self.account(bytenr, len, -1)
     }
 
     fn alloc_range(&mut self, flags: u64, len: u64, align: u64) -> Option<u64> {

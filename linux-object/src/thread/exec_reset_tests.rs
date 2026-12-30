@@ -53,7 +53,24 @@ fn a_thread_in_full_swing() -> LinuxThread {
             len: 0x1000,
             selector: 0x7000_0000,
         }),
+        ioports: {
+            let mut io = ioperm::IoPerm::default();
+            io.ioperm(0x80, 1, true, true).unwrap();
+            io.set_iopl(3, true).unwrap();
+            io
+        },
     }
+}
+
+/// ioperm(2): "Permissions are preserved across execve(2); this is useful
+/// for giving port access permissions to unprivileged programs", and
+/// `iopl` the same.
+#[test]
+fn a_thread_that_execs_keeps_its_io_ports() {
+    let mut t = a_thread_in_full_swing();
+    t.reset_for_exec();
+    assert_eq!(t.ioports.iopl(), 3);
+    assert!(t.ioports.bitmap().is_some_and(|b| b.allows(0x80)));
 }
 
 /// `begin_new_exec` clears the Syscall User Dispatch: its range and its

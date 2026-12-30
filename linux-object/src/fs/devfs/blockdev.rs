@@ -5,12 +5,17 @@ use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, R
 use rcore_fs_devfs::DevFS;
 use zcore_drivers::{scheme::BlockScheme, scheme::Scheme, DeviceError};
 
+use crate::fs::dm::{DmDevice, DmUser};
 use crate::fs::loopdev::{LoopBlock, LoopUser};
 
 /// Linux `BLKGETSIZE64` — total size in bytes (`linux/fs.h`).
 const BLKGETSIZE64: u32 = 0x8008_1272;
 /// Linux `BLKGETSIZE` — size in 512-byte sectors (`linux/fs.h`).
 const BLKGETSIZE: u32 = 0x0000_1260;
+/// Linux `BLKRASET` and `BLKRAGET` — set and get the read-ahead
+/// (`_IO(0x12,98)`, `_IO(0x12,99)`).
+const BLKRASET: u32 = 0x0000_1262;
+const BLKRAGET: u32 = 0x0000_1263;
 /// Linux `BLKFLSBUF` — flush block device buffers (`_IO(0x12,97)`).
 const BLKFLSBUF: u32 = 0x0000_1261;
 /// Linux `BLKSSZGET` — logical sector size, an `int` (`_IO(0x12,104)`).
@@ -18,6 +23,30 @@ const BLKSSZGET: u32 = 0x0000_1268;
 /// Linux `BLKPBSZGET` — physical sector size, an `unsigned int`
 /// (`_IO(0x12,123)`).
 const BLKPBSZGET: u32 = 0x0000_127b;
+
+/// Linux `BLKROSET` -- mark the disk read-only (`_IO(0x12,93)`), an `int`.
+const BLKROSET: u32 = 0x0000_125d;
+
+/// The disks `blockdev --setro` made read-only, by node name: the flag is
+/// the disk's (`set_disk_ro`), not the node's, so it outlives the open that
+/// set it and holds for every node of the disk.
+static READ_ONLY_DISKS: spin::Mutex<alloc::collections::BTreeSet<alloc::string::String>> =
+    spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Whether the caller may change a disk's flags: `CAP_SYS_ADMIN`, as
+/// `blkdev_roset` asks. A kernel thread (no process) may.
+fn may_set_disk_flags() -> bool {
+    use crate::process::ProcessExt as _;
+    let Some(arc) = kernel_hal::thread::get_current_thread() else {
+        return true;
+    };
+    let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() else {
+        return true;
+    };
+    let proc = thread.proc();
+    proc.try_linux()
+        .is_none_or(|lp| lp.capable(crate::process::CAP_SYS_ADMIN))
+}
 
 /// Block device INode.
 pub struct BlockDev {
@@ -27,6 +56,9 @@ pub struct BlockDev {
     name: alloc::string::String,
     /// The loop device this node is, for `/dev/loopN` (`fs::loopdev`).
     looped: Option<Arc<LoopBlock>>,
+    /// The mapped device this node is, for `/dev/dm-N` and
+    /// `/dev/mapper/<name>` (`fs::dm`).
+    mapped: Option<Arc<DmDevice>>,
 }
 
 impl BlockDev {
@@ -37,7 +69,34 @@ impl BlockDev {
             inode_id: DevFS::new_inode_id(),
             name,
             looped: None,
+            mapped: None,
         }
+    }
+
+    /// A node of a mapped device: block major `dm::DM_MAJOR`, its minor.
+    /// Both its nodes, `dm-N` and the one under `/dev/mapper`, carry the
+    /// `dm-N` name, which is what gives the node its number.
+    pub fn new_dm(dev: Arc<DmDevice>) -> Self {
+        Self {
+            index: dev.minor(),
+            name: alloc::string::String::from(dev.node_name()),
+            block: dev.clone(),
+            inode_id: DevFS::new_inode_id(),
+            looped: None,
+            mapped: Some(dev),
+        }
+    }
+
+    /// The mapped device behind this node, if it is one.
+    pub fn dm_device(&self) -> Option<Arc<DmDevice>> {
+        self.mapped.clone()
+    }
+
+    /// A disk the kernel makes of something else -- a loop or a mapped
+    /// device -- which has no partitions and answers as Linux's do at its
+    /// end and when read-only.
+    fn is_virtual(&self) -> bool {
+        self.looped.is_some() || self.mapped.is_some()
     }
 
     /// The node of a loop device: `/dev/loopN`, block major 7, minor `N`.
@@ -48,7 +107,71 @@ impl BlockDev {
             block: dev.clone(),
             inode_id: DevFS::new_inode_id(),
             looped: Some(dev),
+            mapped: None,
         }
+    }
+
+    /// The node's name in `/dev`, which names its disk: `loop1`, `sda2`.
+    pub fn disk_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the disk is read-only: a loop device bound with
+    /// `LO_FLAGS_READ_ONLY`, a mapped device with a read-only table, or one
+    /// `BLKROSET` marked (`bdev_read_only`).
+    pub fn is_read_only(&self) -> bool {
+        self.looped.as_ref().is_some_and(|l| l.read_only())
+            || self.mapped.as_ref().is_some_and(|d| d.read_only())
+            || READ_ONLY_DISKS.lock().contains(&self.name)
+    }
+
+    /// `bdev_read_only`: read-only by `BLKROSET`, or a loop device bound
+    /// read-only.
+    pub fn read_only(&self) -> bool {
+        self.is_read_only()
+    }
+
+    /// `BLKROSET`, which the caller has checked `CAP_SYS_ADMIN` for.
+    pub fn set_policy_read_only(&self, ro: bool) {
+        let mut disks = READ_ONLY_DISKS.lock();
+        match ro {
+            true => disks.insert(self.name.clone()),
+            false => disks.remove(&self.name),
+        };
+    }
+
+    /// `BLOCK_URING_CMD_DISCARD` of `len` bytes from byte `start`
+    /// (`blkdev_cmd_discard`), on a node opened for writing if
+    /// `writable`. Only a loop device discards, by punching a hole in its
+    /// backing file as Linux's loop driver does; every other disk here
+    /// has no discard to give and says EOPNOTSUPP, as a disk with no
+    /// `max_discard_sectors` does.
+    pub fn discard(&self, writable: bool, start: u64, len: u64) -> crate::error::LxResult {
+        use crate::error::LxError;
+        let Some(dev) = self.looped.as_ref() else {
+            return Err(LxError::EOPNOTSUPP);
+        };
+        if !writable {
+            return Err(LxError::EBADF);
+        }
+        if self.read_only() {
+            return Err(LxError::EPERM);
+        }
+        // `blk_validate_byte_range`: whole logical blocks, inside the disk.
+        let lbs = device_block_size(&self.block) as u64;
+        let size = (self.block.block_count() as u64).saturating_mul(512);
+        if (start | len) & (lbs - 1) != 0 || start.checked_add(len).is_none_or(|e| e > size) {
+            return Err(LxError::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        dev.discard(start, len)
+    }
+
+    /// The disk this node reads and writes.
+    pub fn block(&self) -> &Arc<dyn BlockScheme> {
+        &self.block
     }
 
     /// The loop device behind this node, if it is one.
@@ -60,6 +183,9 @@ impl BlockDev {
     /// loop device that is a [`LoopUser`], which keeps `LOOP_CLR_FD` from
     /// pulling the file out from under the mount (`fs::loopdev`).
     pub fn block_scheme(&self) -> Arc<dyn BlockScheme> {
+        if let Some(d) = &self.mapped {
+            return Arc::new(DmUser::new(d.clone()));
+        }
         match &self.looped {
             Some(l) => Arc::new(LoopUser::new(l.clone())),
             None => self.block.clone(),
@@ -74,7 +200,7 @@ impl BlockDev {
         match self.block.block_count().saturating_mul(512) {
             // A loop device bound to nothing (or to an empty file) is a disk
             // of size zero: a read of it is at its end, as on Linux.
-            0 if self.looped.is_some() => 0,
+            0 if self.is_virtual() => 0,
             0 => len,
             size => len.min(size.saturating_sub(offset)),
         }
@@ -250,23 +376,23 @@ impl INode for BlockDev {
         let mut temp_buf = AlignedBuf([0u8; 512]);
         let mut done = 0usize;
         // A read-only disk refuses a write with EPERM (`blkdev_write_iter`).
-        if self.looped.as_ref().is_some_and(|l| l.read_only()) {
+        if self.is_read_only() {
             return Err(FsError::NotPermitted);
         }
         // And one past its end is ENOSPC, not a short write.
-        if !buf.is_empty() && self.looped.is_some() {
+        if !buf.is_empty() && self.is_virtual() {
             let size = self.block.block_count().saturating_mul(BS);
             if offset >= size {
                 return Err(FsError::NoDeviceSpace);
             }
         }
-        let buf = match self.looped {
-            Some(_) => {
+        let buf = match self.is_virtual() {
+            true => {
                 &buf[..buf
                     .len()
                     .min((self.block.block_count() * BS).saturating_sub(offset))]
             }
-            None => buf,
+            false => buf,
         };
 
         // Partial leading sector: read-modify-write.
@@ -363,15 +489,31 @@ impl INode for BlockDev {
             }
             // A loop device without `LO_FLAGS_PARTSCAN` has no partitions
             // to look for, and says so (`blkdev_reread_part`: EINVAL).
-            0x0000_125f if self.looped.is_some() => Err(FsError::InvalidParam),
+            0x0000_125f if self.is_virtual() => Err(FsError::InvalidParam),
             // BLKROGET: an `int`, 1 for a read-only disk.
             0x0000_125e => {
                 if data == 0 {
                     return Err(FsError::InvalidParam);
                 }
-                let ro = self.looped.as_ref().is_some_and(|l| l.read_only()) as i32;
+                let ro = self.is_read_only() as i32;
                 let mut out_ptr = kernel_hal::user::UserOutPtr::<i32>::from(data);
                 out_ptr.write(ro).map_err(|_| FsError::InvalidParam)?;
+                Ok(0)
+            }
+            BLKROSET => {
+                if !may_set_disk_flags() {
+                    return Err(FsError::NoPermission);
+                }
+                if data == 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let ptr = kernel_hal::user::UserInPtr::<i32>::from(data);
+                let ro = ptr.read().map_err(|_| FsError::BadAddress)? != 0;
+                let mut disks = READ_ONLY_DISKS.lock();
+                match ro {
+                    true => disks.insert(self.name.clone()),
+                    false => disks.remove(&self.name),
+                };
                 Ok(0)
             }
             0x0000_125f => {
@@ -403,6 +545,19 @@ impl INode for BlockDev {
                 let _ = self.block.flush();
                 Ok(0)
             }
+            // BLKRAGET: the read-ahead, in sectors, a `long`. There is no
+            // read-ahead at this layer; Linux's default is 128 KiB, which is
+            // what `dmsetup info` and `blockdev --getra` are told.
+            BLKRAGET => {
+                if data == 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let mut out_ptr = kernel_hal::user::UserOutPtr::<u64>::from(data);
+                out_ptr.write(256).map_err(|_| FsError::InvalidParam)?;
+                Ok(0)
+            }
+            // BLKRASET: taken and not kept, for the same reason.
+            BLKRASET => Ok(0),
             _ => Err(FsError::NotSupported),
         }
     }
@@ -2319,10 +2474,14 @@ pub fn block_major(name: &str) -> usize {
     const VIRTBLK: usize = 254;
     if name.starts_with("loop") {
         crate::fs::loopdev::LOOP_MAJOR
+    } else if name.starts_with("dm-") {
+        crate::fs::dm::DM_MAJOR
     } else if name.starts_with("nvme") {
         NVME
     } else if name.starts_with("vd") {
         VIRTBLK
+    } else if name.starts_with("ublkb") {
+        crate::fs::ublk::UBLKB_MAJOR
     } else {
         SD
     }

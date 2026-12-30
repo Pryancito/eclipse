@@ -10,6 +10,7 @@ use crate::{Sys, SysResult, Syscall};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::convert::TryFrom;
+use linux_object::fs::fanotify::{self, fsnotify, Obj, Source};
 use linux_object::fs::inotify::registry::{self, WatchKey, What};
 use linux_object::fs::inotify::*;
 use linux_object::fs::{File, FileDesc, FileWatch};
@@ -17,14 +18,28 @@ use rcore_fs::vfs::{FileType, INode, Metadata};
 
 /// What an `open` reports, and the keys its file reports under from now
 /// on (`fsnotify_create`, then `fsnotify_modify` of an `O_TRUNC`, then
-/// `fsnotify_open`).
-pub(crate) fn opened(file: &Arc<File>, metadata: &Metadata, created: bool, truncated: bool) {
-    registry::opened((metadata.dev, metadata.inode));
+/// `fsnotify_open`). With `defer_open` the open itself is left to
+/// [`open_permission`], which first asks fanotify's permission listeners.
+pub(crate) fn opened(
+    file: &Arc<File>,
+    metadata: &Metadata,
+    created: bool,
+    truncated: bool,
+    defer_open: bool,
+) {
+    use linux_object::fs::FileLike;
+    let writes = file.flags().writable();
+    registry::opened((metadata.dev, metadata.inode), writes);
     file.set_watch(FileWatch {
         key: (metadata.dev, metadata.inode),
         parent: None,
         is_dir: metadata.type_ == FileType::Dir,
         resolve_parent: true,
+        is_reg: metadata.type_ == FileType::File,
+        writes,
+        silent: false,
+        exec: false,
+        open_pending: defer_open,
     });
     if !registry::active() {
         return;
@@ -34,7 +49,61 @@ pub(crate) fn opened(file: &Arc<File>, metadata: &Metadata, created: bool, trunc
     } else if truncated {
         file.watch_event(IN_MODIFY);
     }
-    file.watch_event(IN_OPEN);
+    if !defer_open {
+        file.watch_event(IN_OPEN);
+    }
+}
+
+/// Whether an open should leave its `IN_OPEN` to [`open_permission`].
+pub(crate) fn defers_open() -> bool {
+    fanotify::marks::perm_active()
+}
+
+/// `fsnotify_open_perm` and then `fsnotify_open` of `file`, an open whose
+/// `IN_OPEN` was deferred: a listener's refusal silences the file and
+/// comes back as its error (the caller closes the descriptor).
+pub(crate) async fn open_permission(file: &Arc<File>) -> crate::LxResult<()> {
+    if !file.watch_take_open_pending() {
+        return Ok(());
+    }
+    let exec = file.watch_is_exec();
+    let mut res = Ok(());
+    if exec {
+        res = file.fanotify_perm(fanotify::FAN_OPEN_EXEC_PERM).await;
+    }
+    if res.is_ok() {
+        res = file.fanotify_perm(fanotify::FAN_OPEN_PERM).await;
+    }
+    if let Err(e) = res {
+        file.watch_silence();
+        return Err(e);
+    }
+    let exec_bit = if exec { fanotify::FAN_OPEN_EXEC } else { 0 };
+    file.watch_event_with(IN_OPEN, exec_bit);
+    Ok(())
+}
+
+/// `do_open_execat` for fanotify and inotify: the program `execve` opens,
+/// reported as opened to execute, and asked of the permission listeners.
+pub(crate) async fn exec_opened(inode: &Arc<dyn INode>, path: &str) -> crate::LxResult<()> {
+    if !registry::active() {
+        return Ok(());
+    }
+    let Ok(metadata) = inode.metadata() else {
+        return Ok(());
+    };
+    let file = File::new(
+        inode.clone(),
+        linux_object::fs::OpenFlags::RDONLY,
+        String::from(path),
+    );
+    opened(&file, &metadata, false, false, true);
+    file.watch_mark_exec();
+    let res = open_permission(&file).await;
+    // The program's file is the new image's from here on: its last close
+    // is not reported.
+    file.watch_silence();
+    res
 }
 
 /// A name about to go: what is known of it before (`unlink`, `rmdir`, a
@@ -43,6 +112,7 @@ pub(crate) struct Removal {
     parent: Option<WatchKey>,
     key: Option<WatchKey>,
     is_dir: bool,
+    is_reg: bool,
     last_link: bool,
 }
 
@@ -59,6 +129,7 @@ impl Removal {
             parent: registry::key_of(&**dir),
             key: Some((m.dev, m.inode)),
             is_dir,
+            is_reg: m.type_ == FileType::File,
             last_link: is_dir || m.nlinks <= 1,
         })
     }
@@ -66,9 +137,22 @@ impl Removal {
     /// The inode's own events once its name is gone: a file's link count
     /// changed (`IN_ATTRIB`, `fsnotify_link_count`), and with its last name
     /// it goes (`IN_DELETE_SELF`, `IN_IGNORED`).
+    fn obj(&self, key: WatchKey) -> Obj<'static> {
+        Obj {
+            key,
+            is_dir: self.is_dir,
+            reg_or_dir: self.is_dir || self.is_reg,
+            target: None,
+        }
+    }
+
     fn inode_side(&self) {
         let Some(key) = self.key else { return };
         if !self.is_dir {
+            fsnotify(Source::Inode {
+                obj: self.obj(key),
+                mask: fanotify::FAN_ATTRIB,
+            });
             registry::notify(
                 key,
                 What {
@@ -78,7 +162,7 @@ impl Removal {
             );
         }
         if self.last_link {
-            registry::last_name_gone(key);
+            registry::last_name_gone(key, self.is_dir);
         }
     }
 
@@ -87,6 +171,15 @@ impl Removal {
     pub(crate) fn done(self, name: &str) {
         self.inode_side();
         if let Some(parent) = self.parent {
+            if let Some(key) = self.key {
+                fsnotify(Source::Dirent {
+                    dir: parent,
+                    name,
+                    child: self.obj(key),
+                    mask: fanotify::FAN_DELETE,
+                    moved: None,
+                });
+            }
             let mask = IN_DELETE | if self.is_dir { IN_ISDIR } else { 0 };
             registry::notify(
                 parent,
@@ -122,7 +215,39 @@ pub(crate) fn moved(
         0
     };
     let cookie = registry::new_cookie();
-    if let Some(key) = registry::key_of(&**old_dir) {
+    let old_key = registry::key_of(&**old_dir);
+    let new_key = registry::key_of(&**new_dir);
+    let child = registry::key_of(&*inode).map(|k| Obj::of(&*inode, k, None));
+    // `fsnotify_move`: the `FAN_RENAME` with both names, then each
+    // directory's side.
+    if let (Some(od), Some(nd), Some(c)) = (old_key, new_key, child) {
+        fsnotify(Source::Dirent {
+            dir: od,
+            name: old_name,
+            child: c,
+            mask: fanotify::FAN_RENAME,
+            moved: Some((nd, new_name)),
+        });
+        fsnotify(Source::Dirent {
+            dir: od,
+            name: old_name,
+            child: c,
+            mask: fanotify::FAN_MOVED_FROM,
+            moved: None,
+        });
+        fsnotify(Source::Dirent {
+            dir: nd,
+            name: new_name,
+            child: c,
+            mask: fanotify::FAN_MOVED_TO,
+            moved: None,
+        });
+    }
+    // `FS_DN_RENAME`: a rename within one directory.
+    if let Some(key) = old_key.filter(|k| Some(*k) == new_key) {
+        linux_object::fs::dnotify::event(key, linux_object::fs::dnotify::DN_RENAME);
+    }
+    if let Some(key) = old_key {
         let what = What {
             mask: IN_MOVED_FROM | isdir,
             name: Some(old_name),
@@ -131,7 +256,7 @@ pub(crate) fn moved(
         };
         registry::notify(key, what);
     }
-    if let Some(key) = registry::key_of(&**new_dir) {
+    if let Some(key) = new_key {
         let what = What {
             mask: IN_MOVED_TO | isdir,
             name: Some(new_name),
@@ -143,9 +268,15 @@ pub(crate) fn moved(
     if let Some(r) = replaced {
         r.inode_side();
     }
-    if let Some(key) = registry::key_of(&*inode) {
+    if let Some(c) = child {
+        // Its open files are named by where it went from now on.
+        registry::renamed(c.key, new_key, new_name);
+        fsnotify(Source::Inode {
+            obj: c,
+            mask: fanotify::FAN_MOVE_SELF,
+        });
         registry::notify(
-            key,
+            c.key,
             What {
                 mask: IN_MOVE_SELF,
                 ..Default::default()
@@ -210,7 +341,7 @@ impl Syscall<'_> {
         let (dir, name) = match trimmed.rfind('/') {
             Some(0) => ("/", &trimmed[1..]),
             Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
-            None => ("", trimmed),
+            None => (".", trimmed),
         };
         let parent = proc.lookup_parent_at(dirfd, dir).ok();
         let inode = proc.lookup_inode_at(dirfd, &path, follow).ok()?;
@@ -228,6 +359,15 @@ impl Syscall<'_> {
     /// `IN_CREATE` for the name just made at `(dirfd, path)`.
     fn created(&self, dirfd: usize, path: usize) {
         if let Some((Some(parent), name, inode)) = self.named(dirfd, path, false) {
+            if let Some(key) = registry::key_of(&*inode) {
+                fsnotify(Source::Dirent {
+                    dir: parent,
+                    name: &name,
+                    child: Obj::of(&*inode, key, None),
+                    mask: fanotify::FAN_CREATE,
+                    moved: None,
+                });
+            }
             let mask = IN_CREATE
                 | if registry::is_dir(&*inode) {
                     IN_ISDIR
@@ -260,6 +400,30 @@ impl Syscall<'_> {
         }
         self.created(newdirfd, newpath);
     }
+}
+
+/// The dispatcher's hook before call `call` with `args`: the permission
+/// fanotify's listeners give a read (`fsnotify_file_area_perm`, and
+/// `iterate_dir`'s `fsnotify_file_perm`).
+pub(crate) async fn before(sys: &Syscall<'_>, call: Sys, args: &[usize; 6]) -> crate::LxResult<()> {
+    use linux_object::fs::FileLike;
+    let fd = match call {
+        Sys::READ | Sys::PREAD64 | Sys::READV | Sys::PREADV | Sys::PREADV2 | Sys::GETDENTS64 => {
+            args[0]
+        }
+        Sys::SPLICE | Sys::COPY_FILE_RANGE => args[0],
+        Sys::SENDFILE => args[1],
+        #[cfg(target_arch = "x86_64")]
+        Sys::GETDENTS => args[0],
+        _ => return Ok(()),
+    };
+    let Some(file) = sys.watched_file(fd) else {
+        return Ok(());
+    };
+    if !file.flags().readable() {
+        return Ok(());
+    }
+    file.fanotify_perm(fanotify::FAN_ACCESS_PERM).await
 }
 
 /// The dispatcher's hook: what call `num` with `args` did, now that it

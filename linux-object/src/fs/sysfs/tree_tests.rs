@@ -42,6 +42,11 @@ pub(super) fn whole_tree() -> Vec<Node> {
                     .inode
                     .find(&name)
                     .unwrap_or_else(|e| panic!("{}/{} listed but {:?}", node.path, name, e));
+                // `/sys/fs/fuse/connections` is `fusectl`, a filesystem of
+                // its own that Linux mounts there: not part of sysfs's tree.
+                if child.metadata().unwrap().dev != rcore_fs::vfs::SYSFS_DEV {
+                    continue;
+                }
                 let type_ = child.metadata().unwrap().type_;
                 queue.push(Node {
                     path: format!("{}/{}", node.path, name),

@@ -33,6 +33,7 @@ use linux_object::process::LinuxProcess;
 use lock::Mutex;
 
 mod sigio;
+pub(crate) use sigio::{any_due as sigio_due, run_due as run_sigio_due};
 
 /// `F_SETOWN`.
 pub(super) const F_SETOWN: usize = 8;
@@ -121,11 +122,41 @@ const NOBODY: Fown = Fown {
     setter_pid: 0,
 };
 
+/// `sock_do_ioctl`'s owner requests, on a socket only: `FIOSETOWN` and
+/// `SIOCSPGRP` read an int and are `f_setown`, `FIOGETOWN` and `SIOCGPGRP`
+/// write `f_getown`. `None` for any other request or file.
+pub(super) fn socket_ioctl(
+    file: &Arc<dyn FileLike>,
+    proc: &LinuxProcess,
+    request: usize,
+    arg: usize,
+) -> Option<LxResult<usize>> {
+    const FIOSETOWN: usize = 0x8901;
+    const SIOCSPGRP: usize = 0x8902;
+    const FIOGETOWN: usize = 0x8903;
+    const SIOCGPGRP: usize = 0x8904;
+    if !matches!(request, FIOSETOWN | SIOCSPGRP | FIOGETOWN | SIOCGPGRP) || !file.is_socket() {
+        return None;
+    }
+    Some(if matches!(request, FIOGETOWN | SIOCGPGRP) {
+        UserOutPtr::<i32>::from(arg)
+            .write(owner(file))
+            .map(|_| 0)
+            .map_err(Into::into)
+    } else {
+        UserInPtr::<i32>::from(arg)
+            .read()
+            .map_err(Into::into)
+            .and_then(|who| fcntl(file, proc, F_SETOWN, who as isize as usize).unwrap_or(Err(LxError::EINVAL)))
+    })
+}
+
 /// `fcntl`'s owner and signal commands: `None` when `cmd` is none of them,
 /// so the caller goes on with its own.
 pub(super) fn fcntl(
     file: &Arc<dyn FileLike>,
     proc: &LinuxProcess,
+    fd: linux_object::fs::FileDesc,
     cmd: usize,
     arg: usize,
 ) -> Option<LxResult<usize>> {
@@ -169,8 +200,45 @@ pub(super) fn fcntl(
                 Ok(0)
             }
         }
+        F_NOTIFY => dnotify(file, proc, fd, arg as u32).map(|_| 0),
         _ => return None,
     })
+}
+
+/// `F_NOTIFY` (dnotify).
+const F_NOTIFY: usize = 1026;
+
+/// `fcntl_dirnotify`: watch the directory `file` is, with the caller as
+/// its owner (`__f_setown(filp, task_pid(current), PIDTYPE_TGID)`).
+fn dnotify(
+    file: &Arc<dyn FileLike>,
+    proc: &LinuxProcess,
+    fd: linux_object::fs::FileDesc,
+    arg: u32,
+) -> LxResult<()> {
+    use linux_object::fs::dnotify;
+    if arg & !dnotify::DN_MULTISHOT == 0 {
+        dnotify::flush(file);
+        return Ok(());
+    }
+    let inode = file
+        .downcast_ref::<linux_object::fs::File>()
+        .map(|f| f.inode())
+        .ok_or(LxError::ENOTDIR)?;
+    if inode.metadata()?.type_ != linux_object::fs::vfs::FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let key = linux_object::fs::inotify::registry::key_of(&*inode).ok_or(LxError::ENOTDIR)?;
+    let me = linux_object::landlock::current_pid() as i32;
+    let cred = proc.credentials();
+    set_owner(file, me, |_| true, || (cred.ruid, cred.euid))?;
+    dnotify::set(key, file, i32::from(fd), arg, send_dnotify);
+    Ok(())
+}
+
+/// `send_sigio(&filp->f_owner, fd, POLL_MSG)` for dnotify.
+fn send_dnotify(file: &Arc<dyn FileLike>, fd: i32) {
+    sigio::send(&get(file), fd, linux_object::signal::SignalCode::POLL_MSG);
 }
 
 /// The owners and signals set, by description.

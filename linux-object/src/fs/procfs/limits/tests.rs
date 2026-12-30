@@ -58,7 +58,7 @@ fn every_process_has_the_file() {
         LinuxProcess::new(RamFS::new(), 0),
     )
     .unwrap();
-    let inode = ProcPidDirINode { pid: proc.id() }.find("limits").unwrap();
+    let inode = ProcPidDirINode::new(proc.id()).find("limits").unwrap();
     let mut buf = [0u8; 4096];
     let len = inode.read_at(0, &mut buf).unwrap();
     assert_eq!(
@@ -66,7 +66,7 @@ fn every_process_has_the_file() {
         proc_pid_limits(proc.linux())
     );
     let listed: Vec<String> = (0..)
-        .map_while(|id| ProcPidDirINode { pid: proc.id() }.get_entry(id).ok())
+        .map_while(|id| ProcPidDirINode::new(proc.id()).get_entry(id).ok())
         .collect();
     assert!(listed.iter().any(|n| n == "limits"), "{:?}", listed);
 }

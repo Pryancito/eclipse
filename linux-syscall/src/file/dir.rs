@@ -426,6 +426,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let metadata = inode.metadata()?;
         // `may_linkat` (protected hard links, `EPERM`) runs before
         // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
@@ -623,6 +624,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let old_dir_metadata = old_dir_inode.metadata()?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // The source name first: `do_renameat2` resolves both sides before
@@ -633,7 +635,16 @@ impl Syscall<'_> {
         // `ENOENT` from that lookup, and RENAME_NOREPLACE's `EEXIST`, the
         // slash rules and the ancestor trap all come before `vfs_rename`
         // asks about either parent's mode (`may_delete`, `may_create`).
-        let new_inode = new_dir_inode.find(new_file_name).ok();
+        // An error a FUSE server answers that lookup with is the rename's,
+        // before Landlock or the modes are asked about (`lookup_one_qstr_excl`).
+        let new_inode = match new_dir_inode.find(new_file_name) {
+            Ok(inode) => Some(inode),
+            Err(FsError::EntryNotFound) => None,
+            Err(e) if linux_object::fs::fuse::is_fuse_inode(&new_dir_inode) => {
+                return Err(e.into())
+            }
+            Err(_) => None,
+        };
         if new_inode.is_none() {
             missing_in_proc(&new_dir_inode)?;
             // The filesystem's lookup refuses a name past `NAME_MAX`
@@ -669,7 +680,10 @@ impl Syscall<'_> {
             );
         }
         if flags & RENAME_WHITEOUT != 0
-            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+            && !matches!(
+                old_dir_inode.fs().info().ftype,
+                rcore_fs::vfs::TMPFS_MAGIC | rcore_fs::vfs::BTRFS_SUPER_MAGIC
+            )
         {
             // Only a filesystem that can hold a whiteout takes one.
             return Err(LxError::EINVAL);
@@ -683,6 +697,14 @@ impl Syscall<'_> {
         // EINVAL before any permission is asked (`lock_rename`'s trap).
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
+        }
+        // And "target should not be an ancestor of source": `ENOTEMPTY`,
+        // the other half of the same trap, also before Landlock asks.
+        if let Some(new_inode) = new_inode.as_ref() {
+            let new_meta = new_inode.metadata()?;
+            if new_meta.type_ == FileType::Dir && is_same_or_below(&old_dir_inode, &new_meta)? {
+                return Err(LxError::ENOTEMPTY);
+            }
         }
         // `security_path_rename`: Landlock's refer rules, before
         // `vfs_rename` looks at whether anything moves at all.
@@ -933,6 +955,16 @@ impl Syscall<'_> {
         )?;
         proc.check_access(&dir_metadata, 0o3, true)
             .map_err(|e| read_only_first(e, || walked.path()))?;
+        // A FUSE server makes a link with its target in one request.
+        if let Some(r) = linux_object::fs::fuse::symlink(
+            &inode,
+            file_name,
+            &alloc::string::String::from_utf8_lossy(&kernel_hal::user_path::path_to_bytes(target)),
+        ) {
+            r?;
+            linux_object::fs::dcache_invalidate_name(&inode, file_name);
+            return Ok(0);
+        }
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)

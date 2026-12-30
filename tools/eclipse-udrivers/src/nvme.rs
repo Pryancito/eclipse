@@ -20,7 +20,7 @@
 
 use core::ptr;
 
-use crate::blk::{Backend, Io, DATA_MAX, SECTOR};
+use crate::blk::{Backend, Io, Msg, DATA_MAX, NVME_DATA_AT, SECTOR};
 use crate::claim;
 use crate::hybrid::Hybrid;
 use crate::zx::{Handle, Status};
@@ -37,6 +37,12 @@ const ACQ: usize = 0x30;
 const DOORBELLS: usize = 0x1000;
 
 const CC_EN: u32 = 1;
+/// `CC.CSS` 110b: every I/O command set the controller has (`CAP.CSS` bit
+/// 6 says it can), so that a zoned namespace answers its own commands --
+/// with the NVM set alone it is an ordinary one that has no zones. What
+/// Linux selects whenever it can (`NVME_CC_CSS_CSI`).
+const CC_CSS_CSI: u32 = 6 << 4;
+const CAP_CSS_CSI: u64 = 1 << 43;
 /// `IOSQES` 6 (64-byte entries) and `IOCQES` 4 (16-byte entries).
 const CC_ENTRY_SIZES: u32 = (6 << 16) | (4 << 20);
 const CSTS_RDY: u32 = 1;
@@ -59,7 +65,8 @@ const IO_DEPTH: u16 = 64;
 pub const MAX_CMDS: usize = 32;
 const SQE: usize = 64;
 const CQE: usize = 16;
-const NSID: u32 = 1;
+/// The namespace served, the only one.
+pub const NSID: u32 = 1;
 
 /// The DMA area, one contiguous VMO: the four queues a page each, a page
 /// for what Identify answers, a page of PRP list per command, then the
@@ -71,7 +78,19 @@ pub const DMA_IOCQ: usize = 3 * PAGE;
 pub const DMA_IDENTIFY: usize = 4 * PAGE;
 pub const DMA_PRP: usize = 5 * PAGE;
 pub const DMA_DATA: usize = DMA_PRP + MAX_CMDS * PAGE;
-pub const DMA_SIZE: usize = DMA_DATA + DATA_MAX;
+/// After the window, the driver's own buffer for the data of a command
+/// passed through, so that the controller is never pointed at the window,
+/// where the other requests' data is.
+pub const DMA_PASS: usize = DMA_DATA + DATA_MAX;
+/// A page nothing reads, and a page of PRP entries that all point at it:
+/// where a command passed through finds its data pointers past the end of
+/// what the program gave. The command says how much the controller moves,
+/// and a controller that moves more than it was given -- a command that lies
+/// about its length -- moves it there, never to address 0 or to an
+/// address the program wrote in its data.
+pub const DMA_SINK: usize = DMA_PASS + DATA_MAX;
+pub const DMA_SINK_LIST: usize = DMA_SINK + PAGE;
+pub const DMA_SIZE: usize = DMA_SINK_LIST + PAGE;
 const _: () = assert!(ADMIN_DEPTH as usize * SQE <= PAGE);
 const _: () = assert!(IO_DEPTH as usize * SQE <= PAGE);
 const _: () = assert!(MAX_CMDS < IO_DEPTH as usize);
@@ -136,6 +155,8 @@ pub struct Command {
     pub opcode: u8,
     pub cid: u16,
     pub nsid: u32,
+    /// Command dwords 2 and 3.
+    pub cdw23: [u32; 2],
     pub prp1: u64,
     pub prp2: u64,
     /// Command dwords 10 to 15.
@@ -148,6 +169,8 @@ impl Command {
         let mut d = [0u32; 16];
         d[0] = self.opcode as u32 | (self.cid as u32) << 16;
         d[1] = self.nsid;
+        d[2] = self.cdw23[0];
+        d[3] = self.cdw23[1];
         d[6] = self.prp1 as u32;
         d[7] = (self.prp1 >> 32) as u32;
         d[8] = self.prp2 as u32;
@@ -178,11 +201,14 @@ pub struct Completion {
     pub phase: bool,
     /// Status code and type; 0 is success.
     pub status: u16,
+    /// Dwords 0 and 1: what the command answers, for those that do.
+    pub result: u64,
 }
 
 impl Completion {
     pub fn decode(d: [u32; 4]) -> Completion {
         Completion {
+            result: d[0] as u64 | (d[1] as u64) << 32,
             sq_head: d[2] as u16,
             cid: d[3] as u16,
             phase: d[3] & (1 << 16) != 0,
@@ -329,6 +355,8 @@ impl Pair {
 /// The disk: the controller, its I/O queues and its DMA memory.
 pub struct Nvme {
     regs: Regs,
+    /// The admin queues, polled: for the commands passed through to them.
+    admin: Pair,
     io: Pair,
     dma: *mut u8,
     daddr: u64,
@@ -393,7 +421,8 @@ impl Nvme {
         // Pin-based and single-message MSI interrupts can be masked: none
         // while the admin queue is polled.
         regs.write32(INTMS, u32::MAX);
-        regs.write32(CC, CC_ENTRY_SIZES | CC_EN);
+        let css = if cap & CAP_CSS_CSI != 0 { CC_CSS_CSI } else { 0 };
+        regs.write32(CC, CC_ENTRY_SIZES | css | CC_EN);
         wait_until("became ready", ready, || {
             regs.read32(CSTS) & (CSTS_RDY | CSTS_CFS) != 0
         })?;
@@ -463,6 +492,7 @@ impl Nvme {
         }
         Ok(Nvme {
             io: Pair::new(dma.add(DMA_IOSQ), dma.add(DMA_IOCQ), IO_DEPTH, 1, stride),
+            admin,
             regs,
             dma,
             daddr,
@@ -605,25 +635,42 @@ impl Nvme {
     }
 }
 
-/// One admin command, polled until it is answered.
-fn admin_call(regs: &Regs, admin: &mut Pair, cmd: &Command) -> Result<(), String> {
+/// One admin command, polled until it is answered or `limit` ns are gone:
+/// its completion.
+fn admin_answer(regs: &Regs, admin: &mut Pair, cmd: &Command, limit: u64) -> Option<Completion> {
     admin.push(cmd);
     admin.ring(regs);
     let start = now_ns();
+    let mut turns = 0u32;
     let c = loop {
         if let Some(c) = admin.peek() {
             break c;
         }
-        if now_ns() - start > READY_NS {
-            return Err(format!(
-                "admin command {:#x} was never answered",
-                cmd.opcode
-            ));
+        turns = turns.wrapping_add(1);
+        if turns.is_multiple_of(SPINS_PER_CLOCK) {
+            if now_ns() - start > limit {
+                return None;
+            }
+            // Long ones (a format, a sanitize) give the CPU away meanwhile.
+            if now_ns() - start > DEVICE_LOOK_NS {
+                std::thread::yield_now();
+            }
         }
         core::hint::spin_loop();
     };
     admin.pop();
     admin.release(regs);
+    Some(c)
+}
+
+/// One admin command, polled until it is answered.
+fn admin_call(regs: &Regs, admin: &mut Pair, cmd: &Command) -> Result<(), String> {
+    let Some(c) = admin_answer(regs, admin, cmd, READY_NS) else {
+        return Err(format!(
+            "admin command {:#x} was never answered",
+            cmd.opcode
+        ));
+    };
     if c.status != 0 {
         return Err(format!(
             "admin command {:#x} failed: status {:#x}",
@@ -633,6 +680,91 @@ fn admin_call(regs: &Regs, admin: &mut Pair, cmd: &Command) -> Result<(), String
     Ok(())
 }
 
+/// Admin commands a program may not pass through: those that make, take
+/// away or wait on the driver's own queues, which it would lose track of.
+pub fn admin_refused(opcode: u8) -> bool {
+    // Delete and create I/O SQ, delete and create I/O CQ, abort,
+    // asynchronous event request, doorbell buffer config.
+    matches!(opcode, 0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x0c | 0x7c)
+}
+
+/// Where an [`blk::OP_NVME`](crate::blk::OP_NVME) message's entry and data
+/// are: `(window offset of the entry, data bytes)`, or the status that
+/// refuses it.
+/// The bytes a command moves, when its opcode is one whose length this
+/// driver can tell from the command (NVMe 2.0 NVM and ZNS command sets, on
+/// 512-byte blocks): read, write, compare and zone append count blocks in
+/// `CDW12`, dataset management 16-byte ranges in `CDW10`, zone management
+/// receive dwords in `CDW12`; a zone management send carries data only to
+/// set a zone's extension, which this driver does not offer.
+pub fn io_length(d: &[u32; 16]) -> Option<usize> {
+    let blocks = || ((d[12] & 0xffff) as usize + 1) * SECTOR;
+    match d[0] as u8 {
+        0x01 | 0x02 | 0x05 | 0x7d => Some(blocks()),
+        0x09 => Some(((d[10] & 0xff) as usize + 1) * 16),
+        0x7a => Some((d[12] as usize + 1) * 4),
+        0x79 if d[13] & 0xff != 0x10 => Some(0),
+        // Flush, write zeroes, verify: no data.
+        0x00 | 0x08 | 0x0c => Some(0),
+        _ => None,
+    }
+}
+
+pub fn passthru_place(m: &Msg, max_xfer: usize) -> Result<(usize, usize), Status> {
+    let (off, len) = (m.buf_off as usize, m.sectors as usize);
+    let room = DATA_MAX
+        .checked_sub(off)
+        .and_then(|r| r.checked_sub(NVME_DATA_AT));
+    if m.sector & !1 != 0 || !off.is_multiple_of(PAGE) || room.is_none_or(|r| len > r) {
+        return Err(Status::OUT_OF_RANGE);
+    }
+    if len > max_xfer {
+        return Err(Status::INVALID_ARGS);
+    }
+    Ok((off, len))
+}
+
+impl Nvme {
+    /// The command a program asked for, as the controller gets it: its
+    /// opcode, namespace and command dwords, with this driver's data
+    /// pointers to the first `len` bytes of [`DMA_PASS`] (its list in the
+    /// page of command 0) and to [`DMA_SINK`] past them, no metadata
+    /// pointer, and PRPs, not SGLs (`PSDT` and `FUSE` cleared).
+    fn passthru_command(&mut self, d: &[u32; 16], len: usize) -> Command {
+        let mut cmd = Command {
+            opcode: d[0] as u8,
+            nsid: d[1],
+            cdw23: [d[2], d[3]],
+            ..Command::default()
+        };
+        cmd.cdw.copy_from_slice(&d[10..16]);
+        let sink = self.daddr + DMA_SINK as u64;
+        let sink_list = self.daddr + DMA_SINK_LIST as u64;
+        // SAFETY: the page of command 0's PRP list, and the sink's.
+        let (list, sinks) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(self.dma.add(DMA_PRP).cast::<u64>(), PAGE / 8),
+                core::slice::from_raw_parts_mut(self.dma.add(DMA_SINK_LIST).cast::<u64>(), PAGE / 8),
+            )
+        };
+        // Rewritten each time: a controller that took the sink list for a
+        // data page wrote over it.
+        sinks.fill(sink);
+        list.fill(sink);
+        if len == 0 {
+            cmd.prp1 = sink;
+            cmd.prp2 = sink_list;
+            return cmd;
+        }
+        let addr = self.daddr + DMA_PASS as u64;
+        let prp = prps(addr, len, list, self.daddr + DMA_PRP as u64)
+            .expect("the data is at most DATA_MAX, which one list page holds");
+        cmd.prp1 = prp.0;
+        cmd.prp2 = if prp.1 == 0 { sink_list } else { prp.1 };
+        cmd
+    }
+}
+
 impl Backend for Nvme {
     fn capacity(&self) -> u64 {
         self.capacity
@@ -640,6 +772,66 @@ impl Backend for Nvme {
 
     fn has_flush(&self) -> bool {
         self.has_flush
+    }
+
+    /// Between two batches, so the I/O queue is empty: the command goes
+    /// on it alone, as command 0, or on the admin queue.
+    fn passthru(&mut self, m: &mut Msg) -> Result<(), Status> {
+        let (off, len) = match passthru_place(m, self.max_xfer) {
+            Ok(place) => place,
+            Err(status) => {
+                m.status = status.0 as i64;
+                return Ok(());
+            }
+        };
+        // SAFETY: the entry's 64 bytes, inside the data window (checked).
+        let entry = unsafe { self.dma.add(DMA_DATA + off).cast::<u32>() };
+        // SAFETY: as above.
+        let d: [u32; 16] = core::array::from_fn(|i| unsafe { ptr::read_volatile(entry.add(i)) });
+        let admin = m.sector & 1 != 0;
+        if admin && admin_refused(d[0] as u8) {
+            m.status = Status::NOT_SUPPORTED.0 as i64;
+            return Ok(());
+        }
+        // A command that says it moves other than what it was given goes
+        // no further: the controller goes by what it says.
+        if !admin && io_length(&d).is_some_and(|n| n != len) {
+            m.status = Status::INVALID_ARGS.0 as i64;
+            return Ok(());
+        }
+        let cmd = self.passthru_command(&d, len);
+        // SAFETY: the window's data of this command (checked), and the
+        // driver's own buffer, `max_xfer` long at least: neither is the
+        // controller's while no command is out.
+        unsafe {
+            let data = self.dma.add(DMA_DATA + off + NVME_DATA_AT);
+            let pass = self.dma.add(DMA_PASS);
+            ptr::copy_nonoverlapping(data, pass, len);
+        }
+        let c = if admin {
+            match admin_answer(&self.regs, &mut self.admin, &cmd, IO_TIMEOUT_NS) {
+                Some(c) => c,
+                None => return Err(self.hung(1)),
+            }
+        } else {
+            self.io.push(&cmd);
+            self.io.ring(&self.regs);
+            let mut got = None;
+            self.reap(1, |c| got = Some(c))?;
+            got.expect("reap took one")
+        };
+        // SAFETY: as above.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.dma.add(DMA_PASS),
+                self.dma.add(DMA_DATA + off + NVME_DATA_AT),
+                len,
+            );
+            ptr::write_volatile(entry, c.result as u32);
+            ptr::write_volatile(entry.add(1), (c.result >> 32) as u32);
+        }
+        m.status = c.status as i64;
+        Ok(())
     }
 
     fn run(&mut self, ios: &[Io], done: &mut [bool]) -> Result<(), Status> {
@@ -805,9 +997,91 @@ mod tests {
         assert!(broken(u32::MAX).unwrap().contains("bus"));
     }
 
+    fn nvme_msg(buf_off: u32, bytes: u32, admin: bool) -> Msg {
+        Msg {
+            op: crate::blk::OP_NVME,
+            sectors: bytes,
+            buf_off,
+            sector: admin as u64,
+            ..Msg::default()
+        }
+    }
+
+    #[test]
+    fn a_passed_through_command_has_its_entry_and_data_inside_the_window() {
+        let max = 512 * 1024;
+        assert_eq!(passthru_place(&nvme_msg(0, 4096, false), max), Ok((0, 4096)));
+        assert_eq!(passthru_place(&nvme_msg(65536, 0, true), max), Ok((65536, 0)));
+        let last = (DATA_MAX - NVME_DATA_AT - PAGE) as u32;
+        assert!(passthru_place(&nvme_msg(last, PAGE as u32, false), max).is_ok());
+        // Past the window, off a page, flags nobody defined.
+        let out = Err(Status::OUT_OF_RANGE);
+        assert_eq!(passthru_place(&nvme_msg(last, PAGE as u32 + 1, false), max), out);
+        assert_eq!(passthru_place(&nvme_msg(DATA_MAX as u32, 0, false), max), out);
+        assert_eq!(passthru_place(&nvme_msg(100, 512, false), max), out);
+        assert_eq!(passthru_place(&nvme_msg(u32::MAX & !4095, 0, false), max), out);
+        let mut m = nvme_msg(0, 512, false);
+        m.sector = 2;
+        assert_eq!(passthru_place(&m, max), out);
+        // More than one command moves: the controller would refuse it.
+        assert_eq!(
+            passthru_place(&nvme_msg(0, max as u32 + 512, false), max),
+            Err(Status::INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn the_length_a_command_moves_is_told_from_its_dwords() {
+        let mut d = [0u32; 16];
+        d[0] = 0x02;
+        d[12] = 15;
+        assert_eq!(io_length(&d), Some(8192), "16 blocks of 512");
+        d[12] = 0x4000_000f; // the flags above the count do not count
+        assert_eq!(io_length(&d), Some(8192));
+        d[0] = 0x7a;
+        d[12] = 1023;
+        assert_eq!(io_length(&d), Some(4096), "1024 dwords");
+        d[0] = 0x79;
+        d[13] = 0x104;
+        assert_eq!(io_length(&d), Some(0), "reset all: no data");
+        d[13] = 0x10;
+        assert_eq!(io_length(&d), None, "an extension: not told");
+        d[0] = 0x09;
+        d[10] = 1;
+        assert_eq!(io_length(&d), Some(32), "two ranges");
+        d[0] = 0x92;
+        assert_eq!(io_length(&d), None, "vendor specific");
+    }
+
+    #[test]
+    fn a_program_cannot_take_the_driver_s_queues_away() {
+        for op in [0x00, 0x01, 0x04, 0x05, 0x08, 0x0c, 0x7c] {
+            assert!(admin_refused(op), "{op:#x}");
+        }
+        // Identify, get log page, get/set features, format.
+        for op in [0x06, 0x02, 0x0a, 0x09, 0x80] {
+            assert!(!admin_refused(op), "{op:#x}");
+        }
+    }
+
+    #[test]
+    fn a_completion_carries_its_two_result_dwords() {
+        let c = Completion::decode([0x1234_5678, 0x9abc_def0, 0, 0x0001_0000]);
+        assert_eq!(c.result, 0x9abc_def0_1234_5678);
+        let d = Command {
+            cdw23: [7, 8],
+            ..Command::default()
+        }
+        .encode();
+        assert_eq!((d[2], d[3]), (7, 8));
+    }
+
     #[test]
     fn the_dma_area_has_room_for_every_command_s_list() {
         assert_eq!(DMA_DATA % PAGE, 0);
-        assert_eq!(DMA_SIZE, DMA_DATA + DATA_MAX);
+        assert_eq!(DMA_PASS, DMA_DATA + DATA_MAX);
+        assert_eq!(DMA_SINK, DMA_PASS + DATA_MAX);
+        assert_eq!(DMA_SIZE, DMA_SINK_LIST + PAGE);
+        assert!(max_xfer(0) <= DATA_MAX, "the passthrough buffer holds any command");
     }
 }

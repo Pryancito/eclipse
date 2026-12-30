@@ -33,6 +33,22 @@ pub async fn preempt_now() {
     YieldFuture::involuntary().await
 }
 
+/// Run `f`, whose wakes are sync wakes: the caller blocks right after them,
+/// or the task they wake only waits again. A woken task on this CPU then does
+/// not take the CPU from the caller; it runs next once the caller blocks. See
+/// `executor::wake_sync`; `SYNCHANDOFF=0` on the kernel command line turns it
+/// off.
+pub fn wake_sync<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        executor::wake_sync(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 /// Whether [`preempt_behind`] files the thread behind the woken ones. Off by
 /// default; `PREEMPTBEHIND=1` on the kernel command line turns it on.
 ///

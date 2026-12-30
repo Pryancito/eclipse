@@ -62,7 +62,8 @@ pub(crate) fn xattr_precheck(op: XattrOp, name: Option<&str>) -> LxResult<()> {
         }
     }
     if let Some(name) = name {
-        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        let bytes = kernel_hal::user_path::path_to_bytes(name).len();
+        if bytes == 0 || bytes > XATTR_NAME_MAX {
             return Err(LxError::ERANGE);
         }
     }
@@ -100,7 +101,9 @@ impl Syscall<'_> {
         let name = if op == XattrOp::List {
             None
         } else {
-            Some(name.as_c_str()?)
+            // A name is bytes, as a path is: one that is not UTF-8 is kept
+            // with its bytes escaped (generic/454's "urk\xc0\xafmoo").
+            Some(name.as_c_path()?.into_owned())
         };
         let name = name.as_deref();
         info!("xattr: op={:?}, target={:?}, name={:?}", op, target, name);
@@ -267,7 +270,14 @@ impl Syscall<'_> {
                     if n.starts_with(b"trusted.") && !admin {
                         continue;
                     }
-                    out.extend_from_slice(n);
+                    // A filesystem that keeps names as text keeps such a
+                    // name escaped: its bytes go back out.
+                    match core::str::from_utf8(n) {
+                        Ok(text) => {
+                            out.extend_from_slice(&kernel_hal::user_path::path_to_bytes(text))
+                        }
+                        Err(_) => out.extend_from_slice(n),
+                    }
                     out.push(0);
                 }
                 return xattr_copy_out(&out, buf, size);
@@ -306,9 +316,18 @@ impl Syscall<'_> {
         if name == ACL_ACCESS || name == ACL_DEFAULT {
             return self.stored_acl(inode, &meta, name, request, owner, buf, size);
         }
+        let caps = name == fscaps::NAME;
+        let converted = match request {
+            XattrRequest::Set { value, .. } if caps => fscaps::on_set(value, &proc.user_ns())?,
+            _ => None,
+        };
         let call = match request {
             XattrRequest::Get(n) => XattrCall::Get(n),
-            XattrRequest::Set { name, value, flags } => XattrCall::Set { name, value, flags },
+            XattrRequest::Set { name, value, flags } => XattrCall::Set {
+                name,
+                value: converted.as_deref().unwrap_or(value),
+                flags,
+            },
             XattrRequest::Remove(n) => XattrCall::Remove(n),
             XattrRequest::List => XattrCall::List,
         };
@@ -317,6 +336,9 @@ impl Syscall<'_> {
             .unwrap_or(Err(FsError::NotSupported))
             .map_err(absent)?
         {
+            XattrOut::Value(v) if caps => {
+                xattr_copy_out(&fscaps::on_get(v, &proc.user_ns())?, buf, size)
+            }
             XattrOut::Value(v) | XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
             XattrOut::Done => Ok(0),
         }
@@ -705,6 +727,7 @@ fn xattr_copy_out(bytes: &[u8], buf: usize, size: usize) -> SysResult {
 /// each number names (the `l*` forms differ by one `bool`, and only a dangling
 /// symlink can tell them apart), the order the arguments are judged in, and
 /// which of the two user buffers each call touches.
+mod fscaps;
 #[cfg(test)]
 mod wiring_tests;
 

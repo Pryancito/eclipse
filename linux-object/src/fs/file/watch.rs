@@ -22,6 +22,20 @@ pub struct FileWatch {
     /// reports the first event: an open pays nothing for it while no watch
     /// exists anywhere.
     pub resolve_parent: bool,
+    /// A regular file (fanotify reports open files of these and of
+    /// directories only).
+    pub is_reg: bool,
+    /// Opened for writing: what the inode's writers count (and the last
+    /// close reports as `IN_CLOSE_WRITE`).
+    pub writes: bool,
+    /// Reports nothing (`FMODE_NONOTIFY`): a file fanotify opened for a
+    /// listener. It still keeps its inode open.
+    pub silent: bool,
+    /// Opened by `execve` (`__FMODE_EXEC`): its open is also
+    /// `FAN_OPEN_EXEC`.
+    pub exec: bool,
+    /// Its `IN_OPEN` waits for fanotify's permission listeners.
+    pub open_pending: bool,
 }
 
 /// The key of the directory `path` names, as the current process reaches
@@ -54,7 +68,118 @@ impl File {
             return;
         }
         let inode = self.inner.read().inode.clone();
-        self.report(&*inode, mask);
+        self.report(&inode, mask, 0);
+    }
+
+    /// [`Self::watch_event`] with bits only fanotify has (`FAN_OPEN_EXEC`)
+    /// in the same event.
+    pub fn watch_event_with(&self, mask: u32, fanotify_only: u32) {
+        if !registry::active() {
+            return;
+        }
+        let inode = self.inner.read().inode.clone();
+        self.report(&inode, mask, fanotify_only);
+    }
+
+    /// Reports `mask` to fanotify alone (`FAN_OPEN_EXEC`, which inotify
+    /// has no bit for).
+    pub fn fanotify_event(&self, mask: u32) {
+        if !crate::fs::fanotify::marks::active() {
+            return;
+        }
+        let inode = self.inner.read().inode.clone();
+        if let Some(w) = self.keys() {
+            self.fanotify_report(&inode, &w, mask);
+        }
+    }
+
+    /// What fanotify is told of `mask` on this file.
+    fn fanotify_report(&self, inode: &Arc<dyn INode>, w: &FileWatch, mask: u32) {
+        use crate::fs::fanotify::{fsnotify, Obj, Source, Target};
+        if !crate::fs::fanotify::marks::active() || w.silent {
+            return;
+        }
+        let target = Target {
+            inode: inode.clone(),
+            path: self.path.clone(),
+            key: w.key,
+            mount: crate::fs::mount_id_of(inode),
+        };
+        let name = self.name_now(w);
+        fsnotify(Source::Child {
+            obj: Obj {
+                key: w.key,
+                is_dir: w.is_dir,
+                reg_or_dir: w.is_dir || w.is_reg,
+                target: Some(&target),
+            },
+            parent: w.parent,
+            name: &name,
+            mask: mask & !IN_ISDIR,
+        });
+    }
+
+    /// A permission event for this file (`FAN_OPEN_PERM`,
+    /// `FAN_ACCESS_PERM`, `FAN_OPEN_EXEC_PERM`): what the access is told.
+    pub async fn fanotify_perm(&self, mask: u32) -> LxResult<()> {
+        use crate::fs::fanotify::{fsnotify_perm, Obj, Source, Target};
+        if !crate::fs::fanotify::marks::perm_active() {
+            return Ok(());
+        }
+        let Some(w) = self.keys() else {
+            return Ok(());
+        };
+        if w.silent {
+            return Ok(());
+        }
+        let inode = self.inner.read().inode.clone();
+        let target = Target {
+            inode: inode.clone(),
+            path: self.path.clone(),
+            key: w.key,
+            mount: crate::fs::mount_id_of(&inode),
+        };
+        let name = self.name_now(&w);
+        fsnotify_perm(Source::Child {
+            obj: Obj {
+                key: w.key,
+                is_dir: w.is_dir,
+                reg_or_dir: w.is_dir || w.is_reg,
+                target: Some(&target),
+            },
+            parent: w.parent,
+            name: &name,
+            mask,
+        })
+        .await
+    }
+
+    /// Whether `execve` opened this file.
+    pub fn watch_is_exec(&self) -> bool {
+        self.watch.lock().as_ref().is_some_and(|w| w.exec)
+    }
+
+    /// Whether the open's own event was left for later, which this
+    /// answers once.
+    pub fn watch_take_open_pending(&self) -> bool {
+        self.watch
+            .lock()
+            .as_mut()
+            .is_some_and(|w| core::mem::take(&mut w.open_pending))
+    }
+
+    /// Marks the file as `execve`'s (`__FMODE_EXEC`).
+    pub fn watch_mark_exec(&self) {
+        if let Some(w) = self.watch.lock().as_mut() {
+            w.exec = true;
+        }
+    }
+
+    /// Never reports anything again: a file whose open was refused.
+    pub fn watch_silence(&self) {
+        if let Some(w) = self.watch.lock().as_mut() {
+            w.silent = true;
+        }
     }
 
     /// This file's keys, its directory's found now if it was left for later.
@@ -65,7 +190,19 @@ impl File {
             w.resolve_parent = false;
             *self.watch.lock() = Some(w);
         }
+        if let Some((parent, _)) = registry::renamed_to(w.key) {
+            w.parent = parent;
+        }
         Some(w)
+    }
+
+    /// The name the file has in its directory now: the one it was opened
+    /// by, unless a `rename` moved it since (the dentry's name).
+    fn name_now(&self, w: &FileWatch) -> String {
+        match registry::renamed_to(w.key) {
+            Some((_, name)) => name,
+            None => String::from(self.path.rsplit('/').next().unwrap_or("")),
+        }
     }
 
     /// `IN_CREATE` in the directory, for the file an `open` just made.
@@ -73,8 +210,28 @@ impl File {
         if !registry::active() {
             return;
         }
-        if let Some(parent) = self.keys().and_then(|w| w.parent) {
-            let name = self.path.rsplit('/').next().unwrap_or("");
+        let Some(w) = self.keys() else { return };
+        if w.silent {
+            return;
+        }
+        if let Some(parent) = w.parent {
+            let name = self.name_now(&w);
+            let name = name.as_str();
+            if crate::fs::fanotify::marks::active() {
+                use crate::fs::fanotify::{fsnotify, Obj, Source};
+                fsnotify(Source::Dirent {
+                    dir: parent,
+                    name,
+                    child: Obj {
+                        key: w.key,
+                        is_dir: w.is_dir,
+                        reg_or_dir: w.is_dir || w.is_reg,
+                        target: None,
+                    },
+                    mask: crate::fs::fanotify::FAN_CREATE,
+                    moved: None,
+                });
+            }
             registry::notify(
                 parent,
                 What {
@@ -86,20 +243,24 @@ impl File {
         }
     }
 
-    fn report(&self, inode: &dyn INode, mask: u32) {
+    fn report(&self, inode: &Arc<dyn INode>, mask: u32, fanotify_only: u32) {
         let Some(w) = self.keys() else {
             return;
         };
+        if w.silent {
+            return;
+        }
+        self.fanotify_report(inode, &w, mask | fanotify_only);
         let mask = mask | if w.is_dir { IN_ISDIR } else { 0 };
         // The directory first, as `fsnotify_parent` reports it.
         if let Some(parent) = w.parent.filter(|p| *p != w.key) {
             let unlinked = inode.metadata().map(|m| m.nlinks == 0).unwrap_or(false);
-            let name = self.path.rsplit('/').next().unwrap_or("");
+            let name = self.name_now(&w);
             registry::notify(
                 parent,
                 What {
                     mask,
-                    name: Some(name),
+                    name: Some(&name),
                     cookie: 0,
                     unlinked,
                 },
@@ -112,16 +273,20 @@ impl File {
                 ..Default::default()
             },
         );
+        // The real file under an overlay's is opened, read and closed too.
+        if let Some(real) = inode.notify_backing() {
+            registry::inode_event(&*real, mask);
+        }
     }
 
     /// The last close: its `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`
     /// (`fsnotify_close`), and the inode has one open file fewer.
     pub(super) fn watch_closed(&mut self) {
-        let Some(key) = self.watch.get_mut().map(|w| w.key) else {
+        let Some((key, writes)) = self.watch.get_mut().map(|w| (w.key, w.writes)) else {
             return;
         };
         self.closed_event();
-        registry::closed(key);
+        registry::closed(key, writes);
     }
 
     fn closed_event(&mut self) {
@@ -135,6 +300,6 @@ impl File {
             IN_CLOSE_NOWRITE
         };
         let inode = inner.inode.clone();
-        self.report(&*inode, mask);
+        self.report(&inode, mask, 0);
     }
 }

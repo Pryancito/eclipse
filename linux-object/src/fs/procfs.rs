@@ -19,6 +19,11 @@ use crate::process::ProcessExt;
 
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
+/// `/proc/config.gz`: the options of Linux's that Eclipse has.
+mod checkpoint;
+mod config_gz;
+mod sys_kernel_dirs;
+use sys_kernel_dirs::{ProcSysKernelRandomDirINode, ProcSysKernelSeccompDirINode};
 #[cfg(test)]
 mod comm_field_tests;
 #[cfg(test)]
@@ -45,6 +50,7 @@ mod hunter_proc;
 #[cfg(test)]
 mod hunter_proc_tests;
 mod id_map;
+mod timens_offsets;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
 mod io;
@@ -61,15 +67,22 @@ mod mounts_tests;
 mod net_arp_tests;
 mod ns;
 pub use ns::{namespaces_of, nsfs_target, NsRef};
+pub use checkpoint::{register_timers_reporter, TimerShown};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod coredump_sysctl;
+mod hugetlb_sysctl;
 mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
+mod vm_dirty_sysctl;
+mod verity_sysctl;
+mod fanotify_sysctl;
+mod user_sysctl;
+mod ns_last_pid;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -93,9 +106,10 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
-mod syscall;
 #[cfg(test)]
 mod sys_tests;
+mod syscall;
+mod tunables;
 mod yama_sysctl;
 
 mod fixed_files;
@@ -109,7 +123,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 68] = [
+const PROC_ROOT_STATIC: [&str; 69] = [
     "net",
     "devices",
     "hung",
@@ -132,11 +146,14 @@ const PROC_ROOT_STATIC: [&str; 68] = [
     "stat",
     "loadavg",
     "locks",
+    "keys",
     "diskstats",
     "partitions",
+    "misc",
     "interrupts",
     "sys",
     "version",
+    "config.gz",
     "perf",
     "hunter",
     "hunter_scan",
@@ -531,7 +548,10 @@ pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> Stri
         .filter(|c| !c.is_empty())
         .map(|c| set_comm(&c))
         .unwrap_or_else(|| {
-            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
+            let path = proc
+                .try_linux()
+                .map(|l| l.exe_path_leaf())
+                .unwrap_or_default();
             if path.is_empty() {
                 exec_comm(&proc.name())
             } else {
@@ -935,7 +955,7 @@ pub(super) fn root_entry_at(
         }
     };
     Some(
-        (ProcPidDirINode { pid })
+        (ProcPidDirINode::new(pid))
             .metadata()
             .map(|meta| (meta, alloc::format!("{}", pid), fixed + pid as usize + 1)),
     )
@@ -1018,14 +1038,20 @@ impl INode for ProcRootINode {
                 inode: 186,
                 generate: locks::content,
             })),
+            "keys" => Ok(Arc::new(ProcSeqINode {
+                inode: 188,
+                generate: verity_sysctl::proc_keys,
+            })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "partitions" => Ok(Arc::new(ProcSeqINode {
                 inode: 187,
                 generate: diskstats::proc_partitions_content,
             })),
+            "misc" => Ok(fixed_files::proc_misc()),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
+            "config.gz" => Ok(Arc::new(config_gz::ProcConfigGzINode)),
             "perf" => Ok(PROC_PERF_DIR.clone()),
             "hunter" => Ok(PROC_HUNTER.clone()),
             "hunter_scan" => Ok(PROC_HUNTER_SCAN.clone()),
@@ -1077,7 +1103,7 @@ impl INode for ProcRootINode {
             name => {
                 if let Some(pid) = proc_name_to_int(name) {
                     if crate::process::find_task(pid as _).is_some() {
-                        return Ok(Arc::new(ProcPidDirINode { pid }));
+                        return Ok(Arc::new(ProcPidDirINode::new(pid)));
                     }
                     // A thread's tid is found too, though not listed
                     // (`proc_pid_lookup` looks up any task, not a leader).
@@ -1149,6 +1175,10 @@ fn tid_inode(tid: u64, slot: usize) -> usize {
 /// `/proc/<pid>/` — `stat`, `cmdline`, `status` for BusyBox `ps`.
 struct ProcPidDirINode {
     pid: u64,
+    /// The process the name found when it was looked up (`proc_pid_lookup`
+    /// keeps the `struct pid`): once that one is reaped, an open directory
+    /// names nothing, even after its number has gone to somebody else.
+    whose: alloc::sync::Weak<Process>,
 }
 
 /// `/proc/<pid>`, which is what `/proc/<pid>/fd`'s `..` names.
@@ -1156,12 +1186,64 @@ struct ProcPidDirINode {
 /// `proc_self::ProcSelfFdDir` serves that `fd` directory for any pid and lives
 /// in another module, so it needs a way to name its parent.
 pub(crate) fn pid_dir_inode(pid: u64) -> Arc<dyn INode> {
-    Arc::new(ProcPidDirINode { pid })
+    Arc::new(ProcPidDirINode::new(pid))
 }
 
+/// The process a `/proc/<pid>` directory was looked up for, when `inode` is
+/// one: what `pidfd_send_signal` signals through such a directory, which
+/// must not be whoever has been given the pid since (`tgid_pidfd_to_pid`
+/// takes the `struct pid` the inode keeps).
+pub fn pid_dir_target(inode: &Arc<dyn INode>) -> Option<alloc::sync::Weak<Process>> {
+    inode
+        .downcast_ref::<ProcPidDirINode>()
+        .map(|dir| dir.whose.clone())
+}
+
+/// The process `pid` names now, held weakly: what a `/proc/<pid>` inode
+/// keeps of it.
+fn pid_task_weak(pid: u64) -> alloc::sync::Weak<Process> {
+    crate::process::find_task(pid as _)
+        .map(|p| Arc::downgrade(&p))
+        .unwrap_or_default()
+}
+
+/// The process behind `whose`, unless it has been reaped since: from then
+/// on its pid names nothing, even with the object still alive.
+fn pid_task_alive(whose: &alloc::sync::Weak<Process>) -> Option<Arc<Process>> {
+    whose
+        .upgrade()
+        .filter(|p| p.try_linux().is_none_or(|lp| !lp.is_reaped()))
+}
+
+/// The inode number of a `/proc/<pid>` directory: one of its own for each
+/// process, from the order it was made in, rather than from the pid. A
+/// second process given the same pid gets a directory of another number, as
+/// a fresh inode does in Linux (`get_next_ino()`), so `fstat` tells an old
+/// open directory from a new one -- in the low 32 bits, which is all LTP
+/// `pidfd_send_signal03` keeps of it before it compares them. The range is
+/// above every other one of `/proc` (the pid slots end below `0xC00_0000`,
+/// the thread ones below `0x1200_0000`). A directory whose process is gone
+/// falls back to the pid's own slot.
+fn pid_dir_ino(pid: u64, whose: &alloc::sync::Weak<Process>) -> usize {
+    match whose.upgrade() {
+        Some(p) => PID_DIR_INO_BASE | ((p.birth() as usize) & (PID_DIR_INO_BASE - 1)),
+        None => pid_inode(pid, 0),
+    }
+}
+
+/// Where [`pid_dir_ino`]'s range starts.
+const PID_DIR_INO_BASE: usize = 0x4000_0000;
+
 impl ProcPidDirINode {
+    fn new(pid: u64) -> Self {
+        ProcPidDirINode {
+            pid,
+            whose: pid_task_weak(pid),
+        }
+    }
+
     fn process(&self) -> Option<Arc<Process>> {
-        crate::process::find_task(self.pid as _)
+        pid_task_alive(&self.whose)
     }
 
     /// `EACCES` unless the caller may read this process's innards.
@@ -1179,7 +1261,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 37] {
+    fn entries() -> [&'static str; 40] {
         [
             ".",
             "..",
@@ -1214,10 +1296,13 @@ impl ProcPidDirINode {
             "uid_map",
             "gid_map",
             "setgroups",
+            "timens_offsets",
             "io",
             "coredump_filter",
             "smaps",
             "pagemap",
+            "timers",
+            "map_files",
         ]
     }
 }
@@ -1245,7 +1330,7 @@ impl INode for ProcPidDirINode {
             self.pid,
             Metadata {
                 dev: dev(),
-                inode: pid_inode(self.pid, 0),
+                inode: pid_dir_ino(self.pid, &self.whose),
                 size: 0,
                 blk_size: BLOCK_SIZE,
                 blocks: 0,
@@ -1277,30 +1362,39 @@ impl INode for ProcPidDirINode {
             return Err(FsError::EntryNotFound);
         }
         match name {
-            "." => Ok(Arc::new(ProcPidDirINode { pid: self.pid })),
+            "." => Ok(Arc::new(ProcPidDirINode {
+                pid: self.pid,
+                whose: self.whose.clone(),
+            })),
             ".." => Ok(PROC_ROOT.clone()),
             "stat" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Stat,
             })),
             "cmdline" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Cmdline,
             })),
             "status" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Status,
             })),
             "perf" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Perf,
             })),
             "maps" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Maps,
             })),
             "smaps" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Smaps,
             })),
             // Reuse the /proc/self/fd directory for any pid: it resolves the
@@ -1321,40 +1415,49 @@ impl INode for ProcPidDirINode {
             }
             "comm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Comm,
             })),
             "environ" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Environ,
             })),
             "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
             "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Statm,
             })),
             "threads" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Threads,
             })),
             "syscall" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Syscall,
             })),
             "limits" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Limits,
             })),
             "io" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Io,
             })),
             "auxv" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Auxv,
             })),
             "kmem" | "kmem_limit" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: match name {
                     "kmem" => ProcPidFileKind::Kmem,
                     _ => ProcPidFileKind::KmemLimit,
@@ -1362,10 +1465,12 @@ impl INode for ProcPidDirINode {
             })),
             "coredump_filter" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::CoredumpFilter,
             })),
             "oom_score_adj" | "oom_adj" | "oom_score" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: match name {
                     "oom_score_adj" => ProcPidFileKind::OomScoreAdj,
                     "oom_adj" => ProcPidFileKind::OomAdj,
@@ -1383,6 +1488,7 @@ impl INode for ProcPidDirINode {
                 }
                 Ok(Arc::new(ProcPidFileINode {
                     pid: self.pid,
+                    whose: self.whose.clone(),
                     kind: match name {
                         "mounts" => ProcPidFileKind::Mounts,
                         _ => ProcPidFileKind::MountInfo,
@@ -1391,10 +1497,20 @@ impl INode for ProcPidDirINode {
             }
             "cgroup" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Cgroup,
             })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            "timers" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Timers,
+            })),
+            "map_files" => Ok(Arc::new(checkpoint::MapFilesDir::new(self.pid))),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
+            "timens_offsets" => {
+                crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+                Ok(Arc::new(timens_offsets::TimensOffsetsFile::new(self.pid)))
+            }
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
                 id_map::IdMapFile::new(self.pid, name).ok_or(FsError::EntryNotFound)?,
             )),
@@ -1568,10 +1684,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 14] {
+    fn entries() -> [&'static str; 15] {
         [
             ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-            "maps", "ns", "mem",
+            "maps", "ns", "mem", "children",
         ]
     }
 
@@ -1640,6 +1756,11 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
                 kind: ProcTidFileKind::Io,
             })),
+            "children" => Ok(Arc::new(ProcTidFileINode {
+                pid: self.pid,
+                tid: self.tid,
+                kind: ProcTidFileKind::Children,
+            })),
             // What the threads of a process share.
             "fd" | "fdinfo" | "cwd" | "root" | "exe" | "maps" | "ns" => {
                 pid_dir_inode(self.pid).find(name)
@@ -1663,6 +1784,7 @@ enum ProcTidFileKind {
     Stat,
     Status,
     Io,
+    Children,
 }
 
 impl ProcTidFileKind {
@@ -1673,6 +1795,7 @@ impl ProcTidFileKind {
             Self::Stat => 2,
             Self::Status => 3,
             Self::Io => io::TID_IO_SLOT,
+            Self::Children => checkpoint::TID_CHILDREN_SLOT,
         }
     }
 }
@@ -1690,6 +1813,7 @@ impl ProcTidFileINode {
             ProcTidFileKind::Stat => proc_task_stat(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Status => proc_task_status(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Io => io::thread_text(&thread).into_bytes(),
+            ProcTidFileKind::Children => checkpoint::children_text(&proc, &thread).into_bytes(),
         })
     }
 }
@@ -2000,7 +2124,7 @@ impl INode for ProcSysDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(40, 4))
+        Ok(dir_metadata(40, 5))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2016,6 +2140,7 @@ impl INode for ProcSysDirINode {
             "vm" => Ok(PROC_SYS_VM_DIR.clone()),
             "fs" => Ok(PROC_SYS_FS_DIR.clone()),
             "net" => Ok(Arc::new(net_sysctl::ProcSysNetDirINode)),
+            "user" => Ok(Arc::new(user_sysctl::ProcSysUserDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2027,6 +2152,7 @@ impl INode for ProcSysDirINode {
             3 => Ok("vm".into()),
             4 => Ok("fs".into()),
             5 => Ok("net".into()),
+            6 => Ok("user".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2091,13 +2217,15 @@ impl INode for ProcSysKernelDirINode {
                     crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
                 },
             })),
-            // No taint source exists here: LTP reads it to catch kernel warnings.
+            // `D` per contained oops, `W` per warning (`kernel_hal::taint`).
             "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
                 inode: 321,
-                generate: || "0\n".into(),
+                generate: || format!("{}\n", kernel_hal::taint::get()),
             }))),
+            "ns_last_pid" => Ok(Arc::new(ns_last_pid::ProcSysNsLastPidINode)),
             _ => ipc_sysctl::find(name)
                 .or_else(|| coredump_sysctl::find(name))
+                .or_else(|| tunables::kernel(name))
                 .ok_or(FsError::EntryNotFound),
         }
     }
@@ -2124,106 +2252,17 @@ impl INode for ProcSysKernelDirINode {
             18 => Ok("yama".into()),
             19 => Ok("unprivileged_bpf_disabled".into()),
             20 => Ok("tainted".into()),
+            21 => Ok("ns_last_pid".into()),
             _ => ipc_sysctl::FILES
-                .get(id - 21)
-                .map(|(n, _)| *n)
-                .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
+                .get(id - 22)
+                .map(|(n, _, _)| *n)
+                .or_else(|| coredump_sysctl::name(id - 22 - ipc_sysctl::FILES.len()))
+                .or_else(|| {
+                    let i = (id - 22 - ipc_sysctl::FILES.len()).checked_sub(coredump_sysctl::COUNT)?;
+                    tunables::KERNEL_FILES.get(i).copied()
+                })
                 .map(String::from)
                 .ok_or(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/random` — `boot_id` (stable for this boot; D-Bus and
-/// systemd-alikes use it to tell boots apart) and `uuid` (fresh per read).
-struct ProcSysKernelRandomDirINode;
-
-impl INode for ProcSysKernelRandomDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(59, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_RANDOM_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "boot_id" => Ok(PROC_SYS_BOOT_ID.clone()),
-            "uuid" => Ok(PROC_SYS_UUID.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("boot_id".into()),
-            3 => Ok("uuid".into()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/seccomp` — `actions_avail`, what a filter may answer.
-/// No `actions_logged`: nothing chooses here what is written down.
-struct ProcSysKernelSeccompDirINode;
-
-impl INode for ProcSysKernelSeccompDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(114, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "actions_avail" => Ok(PROC_SYS_SECCOMP_ACTIONS.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("actions_avail".into()),
-            _ => Err(FsError::EntryNotFound),
         }
     }
 }
@@ -2263,7 +2302,11 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
-            _ => Err(FsError::EntryNotFound),
+            "vfs_cache_pressure" => Ok(fanotify_sysctl::vfs_cache_pressure()),
+            _ => match vm_dirty_sysctl::find(name).or_else(|| tunables::vm(name)) {
+                Some(f) => Ok(f),
+                None => hugetlb_sysctl::find(name),
+            },
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2274,7 +2317,18 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
-            _ => Err(FsError::EntryNotFound),
+            6 => Ok("vfs_cache_pressure".into()),
+            _ => {
+                let i = id - 7;
+                let after_dirty = i.checked_sub(vm_dirty_sysctl::COUNT);
+                if let Some(n) = vm_dirty_sysctl::name(i) {
+                    Ok(n.into())
+                } else if let Some(n) = after_dirty.and_then(|j| tunables::VM_FILES.get(j)) {
+                    Ok(String::from(*n))
+                } else {
+                    hugetlb_sysctl::entry(i - vm_dirty_sysctl::COUNT - tunables::VM_FILES.len())
+                }
+            }
         }
     }
 }
@@ -2298,7 +2352,7 @@ impl INode for ProcSysFsDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(65, 2))
+        Ok(dir_metadata(65, 3))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2316,7 +2370,9 @@ impl INode for ProcSysFsDirINode {
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
-            _ => Err(FsError::EntryNotFound),
+            "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
+            "fanotify" => Ok(Arc::new(fanotify_sysctl::ProcSysFsFanotifyDirINode)),
+            _ => tunables::pipe_user_pages(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2329,6 +2385,10 @@ impl INode for ProcSysFsDirINode {
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
+            8 => Ok("verity".into()),
+            9 => Ok("fanotify".into()),
+            10 => Ok("pipe-user-pages-hard".into()),
+            11 => Ok("pipe-user-pages-soft".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2380,10 +2440,7 @@ impl INode for ProcSysFsInotifyDirINode {
         match name {
             "." => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             ".." => Ok(PROC_SYS_FS_DIR.clone()),
-            "max_user_watches" => Ok(PROC_SYS_INOTIFY_MAX_USER_WATCHES.clone()),
-            "max_user_instances" => Ok(PROC_SYS_INOTIFY_MAX_USER_INSTANCES.clone()),
-            "max_queued_events" => Ok(PROC_SYS_INOTIFY_MAX_QUEUED_EVENTS.clone()),
-            _ => Err(FsError::EntryNotFound),
+            _ => tunables::inotify(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2396,21 +2453,6 @@ impl INode for ProcSysFsInotifyDirINode {
             _ => Err(FsError::EntryNotFound),
         }
     }
-}
-
-/// Linux's own default since 5.x (`inotify_user.c`: `watches_max`).
-fn proc_sys_inotify_max_user_watches_content() -> String {
-    alloc::format!("{}\n", crate::fs::inotify::MAX_USER_WATCHES)
-}
-
-/// `instances_max`.
-fn proc_sys_inotify_max_user_instances_content() -> String {
-    String::from("128\n")
-}
-
-/// `queued_events_max`.
-fn proc_sys_inotify_max_queued_events_content() -> String {
-    String::from("16384\n")
 }
 
 /// The metadata of a `/proc` directory that holds `subdirs` directories of its
@@ -2683,12 +2725,6 @@ fn proc_sys_version_content() -> String {
     alloc::format!("{}\n", crate::uname::os_version())
 }
 
-/// Highest pid value + 1; 64-bit Linux default ceiling. `ps`, container
-/// runtimes and some allocators size tables from it.
-fn proc_sys_pid_max_content() -> String {
-    String::from("4194304\n")
-}
-
 /// NGROUPS_MAX, constant on Linux since 2.6.4.
 fn proc_sys_ngroups_max_content() -> String {
     String::from("65536\n")
@@ -2757,12 +2793,6 @@ fn proc_sys_uuid_content() -> String {
     let mut bytes = [0u8; 16];
     kernel_hal::rand::fill_random(&mut bytes);
     alloc::format!("{}\n", format_uuid_v4(bytes))
-}
-
-/// 0 = heuristic overcommit, the Linux default. Anonymous mappings here are
-/// demand-paged and never charged up front, which is what 0 describes.
-fn proc_sys_overcommit_content() -> String {
-    String::from("0\n")
 }
 
 /// `/proc/sysvipc/msg`: the live System V message-queue table.
@@ -2837,6 +2867,8 @@ fn store_drop_caches(value: &str) -> Result<()> {
     }
     if others {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
+        // The inodes reclaim lets go take their evictable fanotify marks.
+        crate::fs::fanotify::marks::drop_evictable();
     }
     use core::sync::atomic::Ordering;
     if value.trim() == "4" {
@@ -2850,11 +2882,6 @@ fn store_drop_caches(value: &str) -> Result<()> {
 
 fn proc_sys_file_max_content() -> String {
     format!("{}\n", FILE_MAX)
-}
-
-/// fs.pipe-max-size: upper bound for fcntl(F_SETPIPE_SZ), Linux default 1 MiB.
-fn proc_sys_pipe_max_size_content() -> String {
-    String::from("1048576\n")
 }
 
 /// Proc file that regenerates text on each read (no snapshot in `find()`),
@@ -3132,6 +3159,7 @@ enum ProcPidFileKind {
     Io,
     CoredumpFilter,
     Cgroup,
+    Timers,
 }
 
 impl ProcPidFileKind {
@@ -3163,6 +3191,7 @@ impl ProcPidFileKind {
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
             Self::Cgroup => 43,
+            Self::Timers => checkpoint::PID_TIMERS_SLOT,
             Self::Syscall => syscall::PID_SYSCALL_SLOT,
         }
     }
@@ -3374,11 +3403,29 @@ const SMAPS_ROW_FIXED: usize = 21 * 32 + 64;
 struct ProcPidFileINode {
     pid: u64,
     kind: ProcPidFileKind,
+    /// The process it was opened for ([`ProcPidDirINode::whose`]).
+    whose: alloc::sync::Weak<Process>,
 }
 
 impl ProcPidFileINode {
+    #[cfg(test)]
+    fn new(pid: u64, kind: ProcPidFileKind) -> Self {
+        ProcPidFileINode {
+            pid,
+            kind,
+            whose: pid_task_weak(pid),
+        }
+    }
+
+    /// Its process, unless that one has been reaped: an open
+    /// `/proc/<pid>/stat` of a dead process does not read whoever has its
+    /// number now.
+    fn task(&self) -> Result<Arc<Process>> {
+        pid_task_alive(&self.whose).ok_or(FsError::EntryNotFound)
+    }
+
     fn bytes(&self) -> Result<Vec<u8>> {
-        let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+        let proc = self.task()?;
         if self.kind.guarded() && !may_read_innards_of(&proc) {
             return Err(FsError::NoPermission);
         }
@@ -3418,6 +3465,7 @@ impl ProcPidFileINode {
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
             ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
+            ProcPidFileKind::Timers => checkpoint::timers_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
@@ -3485,7 +3533,7 @@ impl INode for ProcPidFileINode {
     /// time) for every `read(2)` made a read in pieces quadratic.
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         if let ProcPidFileKind::Cmdline | ProcPidFileKind::Environ = self.kind {
-            let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+            let proc = self.task()?;
             if self.kind.guarded() && !may_read_innards_of(&proc) {
                 return Err(FsError::NoPermission);
             }
@@ -3514,7 +3562,7 @@ impl INode for ProcPidFileINode {
         if !self.kind.writable() {
             return Err(FsError::InvalidParam);
         }
-        let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+        let proc = self.task()?;
         if matches!(self.kind, ProcPidFileKind::KmemLimit) {
             return kmem::write(&proc, buf);
         }
@@ -3551,7 +3599,7 @@ impl INode for ProcPidFileINode {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+        let proc = self.task()?;
         let mode = match self.kind {
             ProcPidFileKind::Environ | ProcPidFileKind::Auxv => 0o400,
             kind if kind.writable() => 0o644,
@@ -3680,8 +3728,12 @@ fn proc_uptime_content() -> String {
     // Format: "<uptime_seconds> <idle_seconds>\n". `idle_seconds` is the
     // idle column of `/proc/stat` summed over the CPUs, as Linux sums it
     // (`kstats::idle_ns_total`): the halts plus the time no task claimed.
-    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
-    uptime_text(now, kernel_hal::kstats::idle_ns_total(now))
+    let host = kernel_hal::timer::timer_now();
+    let now = host.as_nanos() as u64;
+    // The uptime on the reader's boot clock, which a time namespace moves
+    // (`timens_add_boottime`); the idle time is the machine's.
+    let up = crate::process::time_ns::from_host(7, host).as_nanos() as u64;
+    uptime_text(up, kernel_hal::kstats::idle_ns_total(now))
 }
 
 /// `/proc/uptime` from its two inputs: nanoseconds up, and nanoseconds
@@ -3749,11 +3801,11 @@ fn proc_stat_content() -> String {
     // permanently idle, which is precisely the picture of a machine "running on
     // fewer cores than it has".
     let online = kernel_hal::cpu_online_mask();
-    let times: Vec<(usize, (u64, u64, u64))> = (0..64)
+    let times: Vec<(usize, (u64, u64, u64, u64))> = (0..64)
         .filter(|cpu| online & (1u64 << cpu) != 0)
-        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies(cpu)))
+        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies_iowait(cpu)))
         .collect();
-    let cpu_lines = cpu_times_text(&times);
+    let cpu_lines = cpu_times_text_iowait(&times);
 
     format!(
         "{cpu_lines}\
@@ -3778,17 +3830,20 @@ fn proc_stat_content() -> String {
 /// scheduler this build does not run: on the host every column is 0, and two
 /// columns can be swapped, or the sum taken over the wrong one, without a
 /// single test changing its answer.
-fn cpu_times_text(times: &[(usize, (u64, u64, u64))]) -> String {
-    let (mut total_user, mut total_sys, mut total_idle) = (0u64, 0u64, 0u64);
+/// Each CPU's columns are `user`, `system`, `idle` and `iowait`.
+#[allow(clippy::type_complexity)]
+fn cpu_times_text_iowait(times: &[(usize, (u64, u64, u64, u64))]) -> String {
+    let (mut total_user, mut total_sys, mut total_idle, mut total_io) = (0u64, 0u64, 0u64, 0u64);
     let mut per_cpu = String::new();
-    for &(cpu, (user, sys, idle)) in times.iter() {
+    for &(cpu, (user, sys, idle, io)) in times.iter() {
         total_user += user;
         total_sys += sys;
         total_idle += idle;
+        total_io += io;
         // "cpuN user nice system idle iowait irq softirq steal guest guest_nice"
-        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} 0 0 0 0 0 0");
+        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} {io} 0 0 0 0 0");
     }
-    format!("cpu  {total_user} 0 {total_sys} {total_idle} 0 0 0 0 0 0\n{per_cpu}")
+    format!("cpu  {total_user} 0 {total_sys} {total_idle} {total_io} 0 0 0 0 0\n{per_cpu}")
 }
 
 /// The `btime` of `/proc/stat`: when the machine booted, in seconds since
@@ -3814,12 +3869,11 @@ fn proc_loadavg_content() -> String {
     // `idr_get_cursor() - 1`: the last pid HANDED OUT. This was the last
     // process the job-tree walk reached, which is an order the tree decides
     // and not an order in time, so a shell's own pid was printed as the
-    // newest long after it had forked. KoIDs are handed out in increasing
-    // order, so the largest live one is the newest.
-    // In a PID namespace it is the reader's namespace's own last number
-    // (kselftest proc-loadavg-001), reaped or not.
+    // newest long after it had forked. It is the reader's namespace's own
+    // last number (kselftest proc-loadavg-001), reaped or not; in the
+    // machine's, the pid pool's cursor.
     let last_pid = current_process()
-        .and_then(|p| p.try_linux().and_then(|lp| lp.pid_ns().last_number()))
+        .and_then(|p| p.try_linux().map(|lp| lp.pid_ns().last_number()))
         .map(u64::from)
         .unwrap_or_else(|| procs.iter().map(|p| p.id()).max().unwrap_or(1));
     loadavg_text(crate::loadavg::loadavg_f64(), running, total, last_pid)
@@ -3848,6 +3902,7 @@ fn proc_meminfo_content() -> String {
         .saturating_add(kernel_hal::shrinker::deferred_reclaimable_recent());
     let reserve = kernel_hal::mem::memory_reserve();
     meminfo_text(used, total, kheap_used, kheap_total, cached, reserve)
+        + &hugetlb_sysctl::meminfo_text(crate::hugetlb::counters())
 }
 
 /// The text of `/proc/meminfo` for a given set of counters.
@@ -5223,10 +5278,7 @@ lazy_static! {
         inode: 55,
         generate: proc_sys_version_content,
     }));
-    static ref PROC_SYS_PID_MAX: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 56,
-        generate: proc_sys_pid_max_content,
-    }));
+    static ref PROC_SYS_PID_MAX: Arc<dyn INode> = tunables::pid_max();
     static ref PROC_SYS_NGROUPS_MAX: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 57,
         generate: proc_sys_ngroups_max_content,
@@ -5273,10 +5325,7 @@ lazy_static! {
         generate: proc_sysvipc_shm_content,
     });
     static ref PROC_SYS_VM_DIR: Arc<dyn INode> = Arc::new(ProcSysVmDirINode);
-    static ref PROC_SYS_OVERCOMMIT: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 63,
-        generate: proc_sys_overcommit_content,
-    }));
+    static ref PROC_SYS_OVERCOMMIT: Arc<dyn INode> = tunables::overcommit_memory();
     static ref PROC_SYS_CAP_LAST_CAP: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 1001,
         generate: proc_sys_cap_last_cap_content,
@@ -5308,27 +5357,9 @@ lazy_static! {
         inode: 66,
         generate: proc_sys_file_max_content,
     }));
-    static ref PROC_SYS_NR_OPEN: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 67,
-        generate: proc_sys_nr_open_content,
-    }));
-    static ref PROC_SYS_PIPE_MAX_SIZE: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 68,
-        generate: proc_sys_pipe_max_size_content,
-    }));
+    static ref PROC_SYS_NR_OPEN: Arc<dyn INode> = tunables::nr_open();
+    static ref PROC_SYS_PIPE_MAX_SIZE: Arc<dyn INode> = tunables::pipe_max_size();
     static ref PROC_SYS_FS_INOTIFY_DIR: Arc<dyn INode> = Arc::new(ProcSysFsInotifyDirINode);
-    static ref PROC_SYS_INOTIFY_MAX_USER_WATCHES: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 25,
-        generate: proc_sys_inotify_max_user_watches_content,
-    }));
-    static ref PROC_SYS_INOTIFY_MAX_USER_INSTANCES: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 26,
-        generate: proc_sys_inotify_max_user_instances_content,
-    }));
-    static ref PROC_SYS_INOTIFY_MAX_QUEUED_EVENTS: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 27,
-        generate: proc_sys_inotify_max_queued_events_content,
-    }));
     static ref PROC_NET_TCP: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 70,
         generate: proc_net_tcp_content,
@@ -5545,7 +5576,7 @@ mod proc_inode_tests {
         // and it had the inode of `fd`. `..` is `/proc`, and the links (`exe`,
         // `cwd`, `root`) are inode 0 whoever's they are.
         let inodes_of = |pid: u64| -> Vec<(&'static str, usize)> {
-            let dir = ProcPidDirINode { pid };
+            let dir = ProcPidDirINode::new(pid);
             ProcPidDirINode::entries()
                 .iter()
                 .filter(|&&name| name != "..")
@@ -5598,14 +5629,8 @@ mod proc_inode_tests {
         };
         let inode = fd_dir.metadata().unwrap().inode;
         assert_eq!(inode, pid_inode(4501, PID_FD_DIR_SLOT));
-        assert_ne!(
-            inode,
-            ProcPidDirINode { pid: 4501 }.metadata().unwrap().inode
-        );
-        assert_ne!(
-            inode,
-            ProcPidDirINode { pid: 4461 }.metadata().unwrap().inode
-        );
+        assert_ne!(inode, ProcPidDirINode::new(4501).metadata().unwrap().inode);
+        assert_ne!(inode, ProcPidDirINode::new(4461).metadata().unwrap().inode);
     }
 }
 
@@ -5704,171 +5729,11 @@ mod stat_file_tests {
     }
 }
 
-/// `ipcs` walks `/proc/sysvipc/{msg,sem,shm}`; a table that is not there is
-/// a mechanism whose objects nobody can list or clean up.
 #[cfg(test)]
-mod sysvipc_dir_tests {
-    use super::*;
-
-    fn read_all(inode: &Arc<dyn INode>) -> String {
-        let mut buf = alloc::vec![0u8; 4096];
-        let n = inode.read_at(0, &mut buf).unwrap();
-        String::from_utf8(buf[..n].to_vec()).unwrap()
-    }
-
-    #[test]
-    fn the_directory_lists_and_resolves_all_three_tables() {
-        let dir = PROC_SYSVIPC_DIR.clone();
-        let mut names = alloc::vec::Vec::new();
-        let mut i = 0;
-        while let Ok(name) = dir.get_entry(i) {
-            names.push(name);
-            i += 1;
-        }
-        for table in ["msg", "sem", "shm"] {
-            assert!(names.iter().any(|n| n == table), "{} is listed", table);
-            let inode = dir
-                .find(table)
-                .unwrap_or_else(|_| panic!("{} resolves", table));
-            let text = read_all(&inode);
-            assert!(
-                text.starts_with("       key "),
-                "{} reads as a kernel table:\n{}",
-                table,
-                text
-            );
-        }
-        assert!(dir.find("nope").is_err());
-    }
-
-    #[test]
-    fn each_table_has_its_own_inode() {
-        let sem = PROC_SYSVIPC_DIR
-            .find("sem")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let shm = PROC_SYSVIPC_DIR
-            .find("shm")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let msg = PROC_SYSVIPC_DIR
-            .find("msg")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        assert!(sem != shm && shm != msg && sem != msg);
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("sem").unwrap()).contains("semid"),
-            "sem is the semaphore table"
-        );
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("shm").unwrap()).contains("shmid"),
-            "shm is the shared-memory table"
-        );
-    }
-}
+mod sysvipc_dir_tests;
 
 #[cfg(test)]
-mod dir_shape_tests {
-    //! What a directory of `/proc` looks like to a walker: its entries and its
-    //! link count. Both were wrong in ways only a tool notices.
-
-    use super::*;
-
-    fn names(dir: &Arc<dyn INode>) -> alloc::vec::Vec<String> {
-        let mut out = alloc::vec::Vec::new();
-        let mut i = 0;
-        while let Ok(name) = dir.get_entry(i) {
-            out.push(name);
-            i += 1;
-        }
-        out
-    }
-
-    /// `/proc/net` was the one directory whose listing had no `.` and no `..`,
-    /// so `ls -a` showed neither although `find()` resolved both.
-    #[test]
-    fn proc_net_lists_dot_and_dotdot_like_every_other_directory() {
-        let dir = PROC_NET_DIR.clone();
-        let names = names(&dir);
-        assert_eq!(names.first().map(|s| s.as_str()), Some("."));
-        assert_eq!(names.get(1).map(|s| s.as_str()), Some(".."));
-        // And the tables are still all there, after the two.
-        for table in [
-            "dev", "route", "arp", "if_inet6", "tcp", "udp", "unix", "tcp6", "udp6",
-        ] {
-            assert!(names.iter().any(|n| n == table), "{} is listed", table);
-        }
-        assert_eq!(names.len(), 11);
-    }
-
-    /// Every listed name resolves, which is the property that makes a listing
-    /// walkable: `fts(3)` looks up what `readdir` handed it.
-    #[test]
-    fn every_name_proc_net_lists_resolves() {
-        let dir = PROC_NET_DIR.clone();
-        for name in names(&dir) {
-            assert!(dir.find(&name).is_ok(), "{} resolves", name);
-        }
-    }
-
-    /// A live directory reports at least two links. Zero reads as removed, and
-    /// `fts(3)` subtracts 2 from it to decide how far to descend.
-    #[test]
-    fn no_proc_directory_claims_to_have_no_links() {
-        let dirs: alloc::vec::Vec<(&str, Arc<dyn INode>)> = alloc::vec![
-            ("/proc", PROC_ROOT.clone()),
-            ("/proc/net", PROC_NET_DIR.clone()),
-            ("/proc/sysvipc", PROC_SYSVIPC_DIR.clone()),
-            ("/proc/sys", PROC_SYS_DIR.clone()),
-            ("/proc/perf", PROC_PERF_DIR.clone()),
-        ];
-        for (path, dir) in dirs {
-            let m = dir.metadata().unwrap();
-            assert_eq!(m.type_, FileType::Dir, "{} is a directory", path);
-            assert!(m.nlinks >= 2, "{} has {} links", path, m.nlinks);
-        }
-    }
-
-    /// And a directory that holds directories says so: `/proc/sys` has
-    /// `kernel`, `vm`, `fs` and `net` under it, so 2 + 4.
-    /// `0o555`, not `0o755`: nothing creates a file in `/proc`, and the write
-    /// bit is what makes `cp -r`, `rsync` and `rm -r` try before being told
-    /// no by the directory itself.
-    #[test]
-    fn a_proc_directory_is_read_only_to_everyone_root_included() {
-        let m = dir_metadata(7, 3);
-        assert_eq!(m.mode, 0o555);
-        assert_eq!(m.type_, FileType::Dir);
-        assert_eq!(m.nlinks, 5);
-        assert_eq!((m.uid, m.gid), (0, 0));
-    }
-
-    #[test]
-    fn a_directory_counts_its_subdirectories_in_its_links() {
-        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 6);
-        assert_eq!(
-            PROC_SYS_DIR
-                .find("kernel")
-                .unwrap()
-                .metadata()
-                .unwrap()
-                .nlinks,
-            4,
-            "/proc/sys/kernel holds random and seccomp"
-        );
-        assert_eq!(
-            PROC_SYS_DIR.find("vm").unwrap().metadata().unwrap().nlinks,
-            2,
-            "/proc/sys/vm holds only files"
-        );
-    }
-}
+mod dir_shape_tests;
 
 #[cfg(test)]
 mod sysctl_tests {
@@ -6028,7 +5893,7 @@ mod sysctl_tests {
 /// division by 1024, printing system time in the idle column and the run queue
 /// upside down all passed. Taking the counters as arguments is what makes the
 /// difference visible at all -- see [`meminfo_text`], [`uptime_text`],
-/// [`loadavg_text`], [`cpu_times_text`] and [`route_row`].
+/// [`loadavg_text`], [`cpu_times_text_iowait`] and [`route_row`].
 #[cfg(test)]
 mod proc_numbers_tests;
 
@@ -6064,7 +5929,7 @@ mod pid_task_dir_tests {
     #[test]
     fn the_pid_directory_lists_and_resolves_task() {
         let proc = a_process(9_100_001, "navegador");
-        let dir = ProcPidDirINode { pid: proc.id() };
+        let dir = ProcPidDirINode::new(proc.id());
         assert!(names_of(&dir).contains(&"task".to_string()));
         let task = dir.find("task").unwrap();
         assert_eq!(task.metadata().unwrap().type_, FileType::Dir);
@@ -6137,7 +6002,7 @@ mod pid_task_dir_tests {
             names_of(&dir),
             alloc::vec![
                 ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-                "maps", "ns", "mem"
+                "maps", "ns", "mem", "children"
             ]
         );
         for name in ["comm", "stat", "status"] {
@@ -6148,7 +6013,7 @@ mod pid_task_dir_tests {
         }
         // The descriptors, the working directory, the root and the program
         // are the process's.
-        let whose = ProcPidDirINode { pid: proc.id() };
+        let whose = ProcPidDirINode::new(proc.id());
         for name in ["fd", "fdinfo", "cwd", "root", "exe"] {
             let (a, b) = (dir.find(name).unwrap(), whose.find(name).unwrap());
             assert_eq!(
@@ -6354,20 +6219,17 @@ mod pid_task_dir_tests {
             }
         }
         // The process's own directory and files, which these must miss.
-        inodes.push(ProcPidDirINode { pid: proc.id() }.metadata().unwrap().inode);
+        inodes.push(ProcPidDirINode::new(proc.id()).metadata().unwrap().inode);
         for kind in [
             ProcPidFileKind::Stat,
             ProcPidFileKind::Status,
             ProcPidFileKind::Comm,
         ] {
             inodes.push(
-                ProcPidFileINode {
-                    pid: proc.id(),
-                    kind,
-                }
-                .metadata()
-                .unwrap()
-                .inode,
+                ProcPidFileINode::new(proc.id(), kind)
+                    .metadata()
+                    .unwrap()
+                    .inode,
             );
         }
         inodes.push(pid_inode(proc.id(), PID_TASK_DIR_SLOT));

@@ -227,6 +227,10 @@ pub struct LinuxThreadExt {
     rseq_kick: AtomicBool,
     /// The CPU last written into the `struct rseq`, plus one; 0 for none.
     rseq_cpu: core::sync::atomic::AtomicU32,
+    /// [`ioperm::IoPerm::seq`] of the thread's port rights, published the
+    /// same way: every return to user mode asks, and almost no thread has
+    /// any.
+    io_seq: AtomicU64,
     /// The state itself.
     inner: Mutex<LinuxThread>,
     /// The waker of the wait this thread is parked in, when the wait asked
@@ -462,6 +466,7 @@ impl LinuxThreadExt {
         let landlock_subject = Mutex::new(linux.landlock.clone());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
         let sud = AtomicBool::new(linux.sud.is_some());
+        let io_seq = AtomicU64::new(linux.ioports.seq());
         Self {
             deliverable,
             seccomp,
@@ -473,6 +478,7 @@ impl LinuxThreadExt {
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
+            io_seq,
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
@@ -589,6 +595,12 @@ impl LinuxThreadExt {
     /// The CPU last written into the thread's `struct rseq`.
     pub fn rseq_last_cpu(&self) -> Option<u32> {
         self.rseq_cpu.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// What the thread's I/O port rights are to the CPU
+    /// ([`ioperm::IoPerm::seq`]): 0, the common answer, for none.
+    pub fn io_seq(&self) -> u64 {
+        self.io_seq.load(Ordering::Acquire)
     }
 
     /// Take the request [`Self::rseq_kick`] left.
@@ -737,6 +749,7 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .sud
             .store(self.guard.sud.is_some(), Ordering::Release);
+        self.ext.io_seq.store(self.guard.ioports.seq(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -1182,7 +1195,9 @@ impl CurrentThreadExt for CurrentThread {
         let leader = self.id() == self.proc().id();
         self.proc().hint_exit_code(exit_code as i64);
         if last_thread_of(self.proc().thread_count()) {
-            self.proc().exit(exit_code as i64);
+            // By this thread, the last: the process is a zombie once it is
+            // gone and its memory with it (`Process::exit_from`).
+            self.proc().exit_from(self.id(), exit_code as i64);
         } else if leader {
             // The leader, leaving before the rest of its group: it stays a
             // task, a zombie, until they have gone (`exited_leader`).
@@ -1549,6 +1564,9 @@ pub struct LinuxThread {
     /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
     /// in `dup_task_struct` and `begin_new_exec` leave it.
     sud: Option<crate::sud::Sud>,
+    /// Its x86 I/O port rights: see [`ioperm`]. Every new task gets its
+    /// creator's, and `execve` keeps them.
+    pub ioports: ioperm::IoPerm,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1851,6 +1869,7 @@ impl LinuxThread {
             seccomp: Seccomp::Disabled,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 
@@ -1935,6 +1954,9 @@ impl LinuxThread {
             // `dup_task_struct`: a new task, thread or process, starts
             // without its creator's dispatch.
             sud: None,
+            // `copy_thread` -> `io_bitmap_share`, and `iopl_emul` copied:
+            // threads and children alike.
+            ioports: self.ioports.clone(),
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -2034,6 +2056,8 @@ impl LinuxThread {
             // layer on changes (`hook_bprm_creds_for_exec`).
             landlock,
             sud,
+            // ioperm(2): "Permissions are preserved across execve(2)".
+            ioports: _,
         } = self;
         landlock.exec();
         *restart_sleep = None;
@@ -2319,6 +2343,7 @@ impl LinuxThread {
 mod child_fresh_tests;
 
 pub mod io_acct;
+pub mod ioperm;
 pub mod rseq;
 
 #[cfg(test)]
@@ -2383,6 +2408,7 @@ mod signal_delivery_tests {
             seccomp: Seccomp::Disabled,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 
@@ -3099,6 +3125,7 @@ mod clone_inheritance_tests {
             seccomp: Seccomp::Strict,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 

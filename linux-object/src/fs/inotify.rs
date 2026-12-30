@@ -32,6 +32,8 @@ pub const IN_DELETE: u32 = 0x0000_0200;
 pub const IN_DELETE_SELF: u32 = 0x0000_0400;
 pub const IN_MOVE_SELF: u32 = 0x0000_0800;
 pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+/// `IN_UNMOUNT`: the filesystem of the watched inode was unmounted.
+pub const IN_UNMOUNT: u32 = 0x0000_2000;
 pub const IN_IGNORED: u32 = 0x0000_8000;
 
 /// `/proc/sys/fs/inotify/max_queued_events`: past it one `IN_Q_OVERFLOW`
@@ -50,6 +52,34 @@ pub struct Inotify {
     eventbus: Arc<Mutex<EventBus>>,
     /// Behind a lock so `fcntl(F_SETFL)` can change it after creation.
     flags: Mutex<OpenFlags>,
+    /// The user this instance counts against, one of its
+    /// `fs.inotify.max_user_instances` (`None`: uncounted, the tests').
+    counted_for: Option<u32>,
+}
+
+/// The inotify instances each user holds (`UCOUNT_INOTIFY_INSTANCES`).
+static INSTANCES: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+/// Take one of `uid`'s instances, `EMFILE` past `limit` (`inotify_new_group`).
+fn take_instance(uid: u32, limit: usize) -> LxResult<()> {
+    let mut all = INSTANCES.lock();
+    let n = all.entry(uid).or_insert(0);
+    if *n >= limit {
+        return Err(LxError::EMFILE);
+    }
+    *n += 1;
+    Ok(())
+}
+
+/// Give one of `uid`'s instances back.
+fn give_instance(uid: u32) {
+    let mut all = INSTANCES.lock();
+    if let Some(n) = all.get_mut(&uid) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            all.remove(&uid);
+        }
+    }
 }
 
 /// One watch.
@@ -137,6 +167,9 @@ impl Drop for InotifyInner {
 
 impl Drop for Inotify {
     fn drop(&mut self) {
+        if let Some(uid) = self.counted_for {
+            give_instance(uid);
+        }
         let keys: alloc::vec::Vec<WatchKey> =
             self.inner.lock().watches.values().map(|w| w.key).collect();
         registry::forget_instance(self as *const Inotify as usize, keys.into_iter());
@@ -226,6 +259,17 @@ impl Inotify {
     /// Create an inotify instance. `flags` carries `IN_NONBLOCK`/`IN_CLOEXEC`,
     /// which share the `O_NONBLOCK`/`O_CLOEXEC` bit values.
     pub fn new(flags: OpenFlags) -> Arc<Self> {
+        Self::make(flags, None)
+    }
+
+    /// `inotify_init1` by a process whose real user is `uid`: one of the
+    /// user's `fs.inotify.max_user_instances`, `EMFILE` past it.
+    pub fn new_for(flags: OpenFlags, uid: u32) -> LxResult<Arc<Self>> {
+        take_instance(uid, crate::sysctl::inotify_max_user_instances())?;
+        Ok(Self::make(flags, Some(uid)))
+    }
+
+    fn make(flags: OpenFlags, counted_for: Option<u32>) -> Arc<Self> {
         Arc::new_cyclic(|me| Inotify {
             base: KObjectBase::new(),
             me: me.clone(),
@@ -239,6 +283,7 @@ impl Inotify {
             })),
             eventbus: EventBus::new(),
             flags: Mutex::new(flags),
+            counted_for,
         })
     }
 
@@ -273,7 +318,7 @@ impl Inotify {
             return Ok(wd as usize);
         }
         if let Some(acct) = &inner.account {
-            acct.inotify_watches_get(MAX_USER_WATCHES)?;
+            acct.inotify_watches_get(crate::sysctl::inotify_max_user_watches())?;
             if let Err(why) = acct.try_charge(WATCH_COST) {
                 acct.inotify_watches_put(1);
                 return Err(why.into());
@@ -336,7 +381,7 @@ impl Inotify {
         if inner.queue.back() == Some(&ev) {
             return;
         }
-        if inner.queue.len() >= MAX_QUEUED_EVENTS {
+        if inner.queue.len() >= crate::sysctl::inotify_max_queued_events() {
             let overflow = Queued {
                 wd: -1,
                 mask: IN_Q_OVERFLOW,
@@ -372,14 +417,17 @@ impl Inotify {
             let Some(watch) = inner.watches.get(&wd).copied() else {
                 return;
             };
-            let events = what.mask & IN_ALL_EVENTS;
-            if events & watch.mask == 0 {
+            // `IN_UNMOUNT` reaches every watch (`inotify_arg_to_mask`
+            // always adds `FS_UNMOUNT`).
+            let wanted = watch.mask | IN_UNMOUNT;
+            let events = what.mask & (IN_ALL_EVENTS | IN_UNMOUNT);
+            if events & wanted == 0 {
                 return;
             }
             if what.name.is_some() && what.unlinked && watch.mask & IN_EXCL_UNLINK != 0 {
                 return;
             }
-            let mask = what.mask & (IN_ALL_EVENTS | IN_ISDIR) & (watch.mask | IN_ISDIR);
+            let mask = what.mask & (IN_ALL_EVENTS | IN_UNMOUNT | IN_ISDIR) & (wanted | IN_ISDIR);
             let ev = Queued {
                 wd,
                 mask,
@@ -426,6 +474,39 @@ impl FileLike for Inotify {
     /// `inotify_init1` names it `anon_inode_getfd("inotify", ...)`, without brackets.
     fn link_name(&self) -> String {
         String::from("anon_inode:inotify")
+    }
+
+    /// `inotify_show_fdinfo`: a line per watch, with the handle
+    /// `name_to_handle_at` would give its inode.
+    fn fdinfo(&self) -> String {
+        use core::fmt::Write;
+        let watches: alloc::vec::Vec<(i32, Watch)> = self
+            .inner
+            .lock()
+            .watches
+            .iter()
+            .map(|(wd, w)| (*wd, *w))
+            .collect();
+        let mut out = String::new();
+        for (wd, w) in watches {
+            let (dev, ino) = w.key;
+            let fh = crate::fs::fanotify::handle_of(w.key);
+            let _ = write!(
+                out,
+                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 fhandle-bytes:{:x} fhandle-type:{:x} f_handle:",
+                wd,
+                ino,
+                dev,
+                w.mask,
+                crate::fs::fanotify::HANDLE_BYTES,
+                fh.ty
+            );
+            for b in fh.bytes.iter() {
+                let _ = write!(out, "{:02x}", b);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {
@@ -675,6 +756,28 @@ mod tests {
         assert!(inotify_watch_lookup(IN_ONLYDIR).is_ok());
         assert!(inotify_watch_lookup(IN_MASK_CREATE).is_ok());
         assert_eq!(ALL_INOTIFY_BITS, 0xf700_efff);
+    }
+
+    /// `umount` of the filesystem a watch is on: `IN_UNMOUNT` even though
+    /// the watch did not ask for it, then `IN_IGNORED`, and the watch is
+    /// gone; a watch on another device hears nothing (LTP `inotify03`).
+    #[test]
+    fn an_unmount_says_so_and_ends_the_watches_on_that_device() {
+        let i = inotify(OpenFlags::NON_BLOCK);
+        let wd = i.add_watch((0x7e57_0001, 12), IN_MODIFY).unwrap() as i32;
+        i.add_watch((0x7e57_0002, 12), IN_MODIFY).unwrap();
+        registry::unmounted(0x7e57_0001);
+        let mut buf = [0u8; 256];
+        let n = block_on(i.read(&mut buf)).unwrap();
+        assert_eq!(n, 32, "two bare events");
+        let ev = |at: usize| {
+            let w = i32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at..at + 4]).unwrap());
+            let m = u32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at + 4..at + 8]).unwrap());
+            (w, m)
+        };
+        assert_eq!(ev(0), (wd, IN_UNMOUNT));
+        assert_eq!(ev(16), (wd, IN_IGNORED));
+        assert_eq!(watched(&i).len(), 1);
     }
 
     #[test]

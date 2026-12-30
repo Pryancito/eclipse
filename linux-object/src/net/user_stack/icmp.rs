@@ -10,8 +10,13 @@
 //! The same two of `AF_INET6` speak ICMPv6, and what is different about
 //! them is in [`super::icmp6`].
 //!
-//! Not here: `IP_HDRINCL` (the header is the stack's to write), a raw
-//! socket bound to one address hearing only what is for it, and what
+//! A raw one may write the header too (`IP_HDRINCL`): its packet goes
+//! to this machine as it is, and to anybody else as the stack writes an
+//! ICMP packet, with the header's destination and hop limit; its source,
+//! identification, type of service and options do not travel, and a
+//! header of another protocol is `EOPNOTSUPP`.
+//!
+//! Not here: a raw socket bound to one address hearing only what is for it, and what
 //! Linux queues for a socket that pings when an echo comes back as an
 //! error.
 
@@ -193,6 +198,8 @@ pub struct ServedIcmpSocket {
     opts: Mutex<StoredInetOpts>,
     /// And the ones of a socket of ICMPv6.
     pub(super) six: Mutex<icmp6::Opts>,
+    /// `IP_HDRINCL` of a raw one: the program writes the header.
+    header_included: core::sync::atomic::AtomicBool,
 }
 
 impl ServedIcmpSocket {
@@ -224,7 +231,43 @@ impl ServedIcmpSocket {
             shared,
             opts: Mutex::new(StoredInetOpts::default()),
             six: Mutex::new(icmp6::Opts::default()),
+            header_included: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// What a raw one whose program writes the header sends: to this
+    /// machine the packet itself, to anybody else its ICMP message.
+    fn write_included(&self, data: &[u8]) -> SysResult {
+        let mut packet = raw::included(data)?;
+        if packet[9] != raw::ICMP {
+            return Err(LxError::EOPNOTSUPP);
+        }
+        let to = Ipv4Address::from_bytes(&packet[16..20]);
+        let header = usize::from(packet[0] & 0x0f) * 4;
+        if self.link.is_here(to) {
+            if packet[12..16] == [0; 4] {
+                let from = self.link.here_for(to);
+                packet[12..16].copy_from_slice(&from.0);
+            }
+            raw::seal(&mut packet);
+            crate::net::count_on_lo(packet.len() - header, header);
+            let from = Ipv4Address::from_bytes(&packet[12..16]);
+            self.link.heard(from, &packet);
+            return Ok(data.len());
+        }
+        if to.is_broadcast() && !self.opts.lock().broadcast {
+            return Err(LxError::EACCES);
+        }
+        if self.link.is_down() {
+            return Err(self.link.down());
+        }
+        let message = &packet[header..];
+        if message.len() > self.link.max_datagram.load(Ordering::Acquire) + ECHO_HEADER {
+            return Err(LxError::EMSGSIZE);
+        }
+        let said = icmp_message(self.sock, to.0, packet[8], message);
+        self.link.tell(said, false)?;
+        Ok(data.len())
     }
 
     pub(super) fn is_raw(&self) -> bool {
@@ -295,6 +338,12 @@ impl Socket for ServedIcmpSocket {
             Some(_) => return Err(LxError::EAFNOSUPPORT),
             None => self.shared.inner.lock().remote.ok_or(LxError::ENOTCONN)?,
         };
+        if self.header_included.load(Ordering::Relaxed) {
+            if data.len() > usize::from(u16::MAX) {
+                return Err(LxError::EMSGSIZE);
+            }
+            return self.write_included(data);
+        }
         let to = destination(to.addr)?;
         // The length of an IPv4 packet is 16 bits, header and all.
         if data.len() > usize::from(u16::MAX) - IP_HEADER {
@@ -413,6 +462,10 @@ impl Socket for ServedIcmpSocket {
         self.is_raw() && !self.is_six()
     }
 
+    fn ip_hdrincl(&self) -> bool {
+        self.header_included.load(Ordering::Relaxed)
+    }
+
     fn so_domain(&self) -> Option<u32> {
         Some(if self.is_six() {
             Domain::AF_INET6
@@ -463,18 +516,14 @@ impl Socket for ServedIcmpSocket {
             }
         }
         if level == IPPROTO_IP && opt == IP_HDRINCL {
-            // Not an option of a socket that pings. A raw one may say it
-            // leaves the header to who sends for it, which is how it is;
-            // that it writes its own is what the stack does not take.
+            // Not an option of a socket that pings.
             if !self.is_raw() {
                 return Err(LxError::ENOPROTOOPT);
             }
             check_setsockopt_len(level, opt, data)?;
-            return if data.iter().take(4).any(|b| *b != 0) {
-                Err(LxError::EOPNOTSUPP)
-            } else {
-                Ok(0)
-            };
+            let on = data.iter().take(4).any(|b| *b != 0);
+            self.header_included.store(on, Ordering::Relaxed);
+            return Ok(0);
         }
         // The two timeouts are kept where the waits look.
         if let Some(kept) = self.shared.inner.lock().patience.set(level, opt, data) {
@@ -634,6 +683,11 @@ impl FileLike for ServedIcmpSocket {
             return super::say_outq(arg1, 0);
         }
         handle_net_ioctl(request, arg1, arg2, arg3, false)
+    }
+
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(0)
     }
 
     /// `FIONREAD`: the size of what is read next, 0 when there is nothing.
@@ -836,13 +890,24 @@ mod tests {
         assert_eq!(echo_reply_ident(message_of(&packet).unwrap()), Some(0x9999));
         assert_eq!(next(&s), None);
 
-        // The header is the stack's to write.
+        // Or the program's (`IP_HDRINCL`): its ICMP message leaves with
+        // the header's destination and hop limit; LTP's sendmsg03 says
+        // it, and then sends what is no header.
         assert_eq!(Socket::setsockopt(&s, 0, 3, &0u32.to_ne_bytes()), Ok(0));
-        assert_eq!(
-            Socket::setsockopt(&s, 0, 3, &1u32.to_ne_bytes()),
-            Err(LxError::EOPNOTSUPP)
-        );
         assert!(!Socket::ip_hdrincl(&s));
+        assert_eq!(Socket::setsockopt(&s, 0, 3, &1u32.to_ne_bytes()), Ok(0));
+        assert!(Socket::ip_hdrincl(&s));
+        let ping = icmp(8, 7, b"mine");
+        let mut whole = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 33, 1, 0, 0, 0, 0, 0, 0];
+        whole.extend_from_slice(&HOST);
+        whole.extend_from_slice(&ping);
+        assert_eq!(Socket::write(&s, &whole, to(HOST)), Ok(whole.len()));
+        assert_eq!(stack.told(), Some(icmp_message(s.sock, HOST, 33, &ping)));
+        assert_eq!(
+            Socket::write(&s, &[0xcc; 64], to(HOST)),
+            Err(LxError::EINVAL)
+        );
+        assert_eq!(stack.told(), None);
 
         let closed = s.sock;
         drop(s);

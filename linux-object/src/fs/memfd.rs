@@ -373,9 +373,9 @@ pub fn memfd_dump_live(max: usize) {
 /// `mmap`/`ftruncate`/`read`/`write` reuse the regular-file machinery. Wayland
 /// (`os_create_anonymous_file`), wlroots and Mesa use this to share xkb keymaps
 /// and shm pools.
-/// `memfd_create(2)` flags. `MFD_HUGETLB` is refused (`EINVAL`): there are
-/// no huge pages to back the file with — same answer as `MAP_HUGETLB` /
-/// `SHM_HUGETLB` here. `MFD_NOEXEC_SEAL` implies sealing is available
+/// `memfd_create(2)` flags. `MFD_HUGETLB` is refused (`EINVAL`): the
+/// hugetlb pool (`crate::hugetlb`) backs `mmap(MAP_HUGETLB)` only, there is
+/// no hugetlbfs file to give it — the same answer as `SHM_HUGETLB` here. `MFD_NOEXEC_SEAL` implies sealing is available
 /// (Linux 6.3) and is otherwise a no-op here, since a memfd is never executed.
 pub const MFD_CLOEXEC: usize = 0x0001;
 /// See [`MFD_CLOEXEC`].
@@ -410,9 +410,9 @@ pub fn memfd_args(name: &str, flags: usize) -> LxResult<usize> {
     const MFD_ALL_FLAGS: usize = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
 
     let flags = flags & u32::MAX as usize;
-    // No hugepage pool. Accepting `MFD_HUGETLB` used to hand back a normal
+    // No hugetlbfs file. Accepting `MFD_HUGETLB` used to hand back a normal
     // ramfs memfd, so a probe thought it got huge pages (same trap as
-    // `MAP_HUGETLB` / `SHM_HUGETLB` before those were refused). The size
+    // `SHM_HUGETLB` before it was refused). The size
     // encoding in bits 26..31 is only meaningful with that bit, so it falls
     // out of the allowed mask with it.
     if flags & MFD_HUGETLB != 0 {

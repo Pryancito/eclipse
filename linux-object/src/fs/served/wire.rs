@@ -238,6 +238,7 @@ pub fn error_of(status: i64) -> FsError {
         77 => FsError::BadState,
         95 => FsError::OpNotSupported,
         116 => FsError::StaleHandle,
+        122 => FsError::QuotaExceeded,
         126 => FsError::NoKey,
         _ => FsError::DeviceError,
     }

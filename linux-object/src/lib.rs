@@ -34,9 +34,11 @@ pub mod error;
 
 // layer 1
 pub mod fs;
+pub mod hugetlb;
 
 // layer 2
 pub mod ipc;
+pub mod kconfig;
 pub mod kmem;
 mod kmem_zircon;
 pub mod landlock;
@@ -49,6 +51,7 @@ pub mod seccomp;
 pub mod signal;
 pub mod sud;
 pub mod sync;
+pub mod sysctl;
 pub mod syscall_stats;
 pub mod thread;
 pub mod time;

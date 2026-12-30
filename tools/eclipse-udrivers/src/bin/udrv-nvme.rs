@@ -86,7 +86,9 @@ fn main() {
                 kernels as usize,
                 window as usize,
                 capacity as usize,
-                0,
+                // Disk 0 of the controller, and the namespace this driver
+                // passes NVMe commands through to (`blk::OP_NVME`).
+                (nvme::NSID as usize) << 32,
                 0,
                 0,
             ],

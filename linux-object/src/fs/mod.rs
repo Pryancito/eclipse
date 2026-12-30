@@ -2,7 +2,22 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_fiemap;
+mod btrfs_ioctl;
 mod btrfs_mount;
+mod btrfs_remap;
+mod btrfs_subvol_mount;
+pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
+pub use fsverity::FS_VERITY_FL;
+pub mod verity_sig;
+
+/// Write down what of `inode` is only in the page cache.
+pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
+    file::cache_flush(inode, 0, usize::MAX);
+}
+pub use btrfs_mount::verity::{
+    btrfs_verity_target, note_writer as note_btrfs_writer, BtrfsVerity, VerityFile,
+};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
@@ -25,12 +40,18 @@ pub mod exec_content;
 mod file;
 mod flagged_fs;
 pub mod flock;
+pub mod freeze;
+pub mod fuse;
 mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
 pub mod idmap;
+pub mod dnotify;
+pub mod fanotify;
 pub mod inotify;
+pub mod io_uring;
+pub mod kmsg;
 pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -79,6 +100,8 @@ pub(crate) mod kvm_tables;
 mod late_root;
 /// `/dev/loop-control` and `/dev/loopN`.
 pub mod loopdev;
+/// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
+pub mod dm;
 mod memfd;
 mod mnt_ns;
 pub mod mount_fd;
@@ -105,6 +128,7 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
@@ -266,11 +290,17 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
+pub use procfs::pid_dir_target;
 use procfs::ProcFS;
 pub use procfs::{namespaces_of, nsfs_target, NsRef};
+pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_ioctl::btrfs_ioctl;
+pub use btrfs_remap::{
+    btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
+};
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
@@ -408,7 +438,7 @@ lazy_static! {
 }
 
 /// The mounts [`dress_root`] makes on every root it dresses.
-const DRESSED_TARGETS: [&str; 11] = [
+const DRESSED_TARGETS: [&str; 12] = [
     "/",
     "/dev",
     "/dev/shm",
@@ -420,6 +450,7 @@ const DRESSED_TARGETS: [&str; 11] = [
     "/var/cache/apk",
     "/proc",
     "/sys",
+    "/sys/fs/fuse/connections",
 ];
 
 /// Whether [`create_root_fs`] has dressed a root already.
@@ -1020,7 +1051,11 @@ fn has_locked_below(mounts: &[MountEntry], path: &str) -> bool {
 }
 
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
-    remount_entry(&mut mnt_ns::current().table().lock(), target, flags, data)
+    let ns = mnt_ns::current();
+    mount_ops::reopen_writable(&ns, target, flags, data)?;
+    let table = ns.table();
+    let mut mounts = table.lock();
+    remount_entry(&mut mounts, target, flags, data)
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -1429,6 +1464,19 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
         let _ = (events, waker, seen);
         None
     }
+    /// Run `l` at each event the file publishes for `events`, with what was
+    /// published and the flags after it, in the publisher's context: once
+    /// per event, as a callback on Linux's wait queue (`io_poll_wake`) is.
+    /// `l` runs under the file's own locks and must not touch the file.
+    /// `None`: the file has no such source.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let _ = (events, l);
+        None
+    }
     /// manipulates the underlying device parameters of special files
     fn ioctl(&self, _request: usize, _arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         Err(LxError::ENOSYS)
@@ -1492,6 +1540,13 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
     /// socket reports its receive queue, a pipe its buffer -- rather than
     /// generically, so this is where each kind says what it has.
     fn readable_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// Bytes sent and not yet out of this end's send queue, for an inet
+    /// socket's `SIOCOUTQ` (`sk_wmem_alloc`; unacknowledged for TCP).
+    /// `None`: no protocol `ioctl` answers it (what io_uring's
+    /// `SOCKET_URING_OP_SIOCINQ`/`SIOCOUTQ` take as `EOPNOTSUPP`).
+    fn unsent_bytes(&self) -> Option<usize> {
         None
     }
     /// Whether the peer will send no more: what `EPOLLRDHUP` / `POLLRDHUP`
@@ -1732,6 +1787,10 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     devfs_mknod(&devfs_root, "null", Arc::new(NullINode::new()));
     devfs_mknod(&devfs_root, "zero", Arc::new(ZeroINode::new()));
     devfs_mknod(&devfs_root, "full", Arc::new(FullINode::new()));
+    // `/dev/kmsg`: the kernel log as records (`kmsg`); kernel lines reach it
+    // from here on.
+    devfs_mknod(&devfs_root, "kmsg", Arc::new(kmsg::KmsgDev::new()));
+    kmsg::install_tap();
     // `/dev/kvm` only where guests can run, as on Linux without kvm-intel /
     // kvm-amd loaded.
     #[cfg(all(
@@ -1745,6 +1804,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
+    // `/dev/fuse`: filesystems served by a program (`fuse`).
+    devfs_mknod(&devfs_root, "fuse", Arc::new(fuse::dev::FuseDev::new()));
     // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
     match devfs_root.add_dir("net") {
         Ok(net_dir) => {
@@ -1756,6 +1817,11 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    devfs_mknod(&devfs_root, "btrfs-control", devfs::btrfs_control::BtrfsControl::new());
+    // `/dev/mapper/control`.
+    dm::init_nodes(&devfs_root);
+    // `/dev/ublk-control` (`fs::ublk`).
+    ublk::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:
@@ -2150,6 +2216,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             warn!("failed to mknod /dev/{}: {:?}", &fname, e);
         } else {
             eclipsefs_mount::register_block_device(&fname, block.clone());
+            devfs::nvme::add_generic_node(&devfs_root, &fname, block, i);
             if devfs::blockdev::is_removable_disk(name) {
                 removable_nodes.push(fname.clone());
             }
@@ -2525,6 +2592,15 @@ fn dress_root(
             "sysfs",
             "/sys",
             "sysfs",
+            "rw,nosuid,nodev,noexec,relatime",
+            None,
+        );
+        // `/sys/fs/fuse/connections` is the `fusectl` tree, where
+        // systemd mounts it on Linux.
+        register_mount(
+            "fusectl",
+            "/sys/fs/fuse/connections",
+            "fusectl",
             "rw,nosuid,nodev,noexec,relatime",
             None,
         );
@@ -3660,6 +3736,13 @@ mod auto_root_tests;
 /// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
 /// the offset and whence. They checked it as on a file, and a seek to a
 /// negative offset was `EINVAL` (stress-ng `full` failed).
+/// `/dev/random` and `/dev/urandom`: `noop_llseek` answers the position the
+/// file is at and moves nothing, whatever the offset and whence (gVisor
+/// `LseekDevUrandom`: a seek to -10 succeeds).
+pub(crate) fn seeks_nowhere(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<RandomINode>().is_some()
+}
+
 pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
     inode.downcast_ref::<NullINode>().is_some()
         || inode.downcast_ref::<ZeroINode>().is_some()

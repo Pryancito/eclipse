@@ -62,8 +62,12 @@ fn kill_capability(inode: &Arc<dyn INode>, meta: &Metadata) {
 /// The write path's: only for a filesystem whose metadata is kept here
 /// (a tmpfs: one that keeps its own inode flags), so that a write to a
 /// served file does not pay a round trip for it.
+///
+/// A btrfs mount answers `fs_flags` (chattr, fs-verity) but is still left
+/// out, as before it did: each write would look its attributes up on disk,
+/// and nothing caches Linux's `S_NOSEC` for it yet.
 pub(super) fn remove_privs_on_write(inode: &Arc<dyn INode>) {
-    if inode.fs_flags().is_none() {
+    if crate::fs::btrfs_verity_target(inode).is_some() || inode.fs_flags().is_none() {
         return;
     }
     let Ok(meta) = inode.metadata() else { return };

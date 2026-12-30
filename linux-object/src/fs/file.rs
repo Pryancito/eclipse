@@ -17,6 +17,7 @@ use crate::error::{LxError, LxResult};
 mod append;
 mod atime;
 mod dirlist;
+mod errseq;
 mod fsize;
 pub mod setid;
 mod watch;
@@ -324,6 +325,8 @@ pub struct File {
     /// for the log of a later refusal (`landlock_file_security::deny_masks`
     /// and the opener's credentials).
     landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
+    /// The file's write-back errors it has been told of (`f_wb_err`).
+    wb_err: core::sync::atomic::AtomicU32,
     /// The mount table changes this open file has been told about
     /// (`seq_file::poll_event`), for `/proc/<pid>/mounts` and `mountinfo`:
     /// a poll after a change says `POLLPRI` once (`mounts_poll`).
@@ -351,10 +354,16 @@ impl Drop for File {
         self.watch_closed();
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
-        super::served::closed(&*self.inner.get_mut().inode);
+        let inner = self.inner.get_mut();
+        super::served::closed(&*inner.inode);
+        if inner.flags.writable() {
+            super::note_btrfs_writer(&*inner.inode, false);
+        }
         if let Some(state) = &self.writer_of {
             state.add_writer(false);
         }
+        super::loopdev::closed(&*self.inner.get_mut().inode);
+        super::ublk::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1378,17 +1387,27 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
-        self.fill_range(offset, buf);
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_page_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
+        self.fill_range_checked(offset, buf)
     }
 
     /// One `read_at` for the whole range (the inode reads as much as it can
     /// per call; the loop only covers a short read). This is the read a page
     /// fault's 16-page window costs now: one filesystem walk and one block
-    /// cache lookup, instead of one per page.
-    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+    /// cache lookup, instead of one per page. A read error (`EIO`, a block
+    /// of an fs-verity file that fails its hash) is `false`: the fault is
+    /// `SIGBUS` and the page is not kept, as Linux's `filemap_fault`.
+    fn fill_range_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
         let source_len = self.source_len();
         if offset >= source_len {
-            return;
+            return true;
         }
         let want = (source_len - offset).min(buf.len());
         let file_pos = self.file_offset + offset;
@@ -1397,11 +1416,10 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
             match self.inode.read_at(file_pos + done, &mut buf[done..want]) {
                 Ok(0) => break,
                 Ok(n) => done += n,
-                // A read error mid-mapping leaves the rest zero-filled; the
-                // faulting access proceeds rather than wedging the kernel.
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
+        true
     }
 }
 
@@ -1486,10 +1504,32 @@ fn write_to_inode(
         setid::remove_privs_on_write(inode);
     }
     // The write and its copy into the page cache, apart from a writeback.
-    writeback::write_mirrored(inode, offset as usize, buf, |buf| {
+    let written = writeback::write_mirrored(inode, offset as usize, buf, |buf| {
         inode.write_at_dense(offset as usize, buf)
     })
-    .map_err(|e| fs_grow_error(inode, e))
+    .map_err(|e| fs_grow_error(inode, e));
+    match inode.downcast_ref::<super::devfs::BlockDev>() {
+        Some(_) => deferred_disk_error(inode, flags, buf.len(), written),
+        None => written,
+    }
+}
+
+/// A buffered write to a disk's node goes to the page cache on Linux and
+/// cannot fail for the disk: the disk's `EIO` is the file's write-back
+/// error, which the next `fsync` reports (generic/442). `O_DIRECT` sees it.
+fn deferred_disk_error(
+    inode: &Arc<dyn INode>,
+    flags: OpenFlags,
+    len: usize,
+    written: LxResult<usize>,
+) -> LxResult<usize> {
+    match written {
+        Err(LxError::EIO) if !flags.contains(OpenFlags::DIRECT) => {
+            errseq::set(inode);
+            Ok(len)
+        }
+        w => w,
+    }
 }
 
 /// Errno for a failed write/resize. A regular file that cannot grow is
@@ -1606,6 +1646,7 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        let wb_err = core::sync::atomic::AtomicU32::new(errseq::sample(&inode));
         let writer_of = if flags.writable() && !flags.is_path() {
             inode
                 .mount_token()
@@ -1615,6 +1656,13 @@ impl File {
         };
         if let Some(state) = &writer_of {
             state.add_writer(true);
+        }
+        super::loopdev::opened(&*inode);
+        super::ublk::opened(&*inode);
+        // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
+        // under (`ETXTBSY`).
+        if flags.writable() {
+            super::note_btrfs_writer(&*inode, true);
         }
         Arc::new(File {
             base: KObjectBase::new(),
@@ -1631,6 +1679,7 @@ impl File {
             watch: lock::Mutex::new(None),
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
+            wb_err,
             mount_seen: core::sync::atomic::AtomicU64::new(super::mount_events()),
             writer_of,
         })
@@ -1675,7 +1724,7 @@ impl File {
 
     /// True for a `pipe2` pipe or a FIFO node — not seekable / not
     /// `pread`/`pwrite`-able (`ESPIPE`).
-    fn is_pipe_or_fifo(&self) -> bool {
+    pub fn is_pipe_or_fifo(&self) -> bool {
         let inner = self.inner.read();
         inner.inode.downcast_ref::<super::pipe::Pipe>().is_some()
             || matches!(
@@ -1685,6 +1734,14 @@ impl File {
     }
 
     /// seek from given type and offset
+    /// Whether a seek leaves this file's position to its device, which
+    /// answers any offset and whence (`null_lseek`, `noop_llseek`): then a
+    /// negative absolute offset is no `EINVAL` either.
+    pub fn seek_ignores_offset(&self) -> bool {
+        let inner = self.inner.read();
+        super::seeks_to_zero(&*inner.inode) || super::seeks_nowhere(&*inner.inode)
+    }
+
     pub fn seek(&self, pos: SeekFrom) -> LxResult<u64> {
         // Pipes and FIFOs are not seekable (`ESPIPE`); `fallocate` already
         // refuses them the same way. Without this, `lseek(pipe_fd, 0, SEEK_SET)`
@@ -1696,9 +1753,16 @@ impl File {
         if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
-        if super::seeks_to_zero(&*self.inner.read().inode) {
-            self.inner.write().offset = 0;
-            return Ok(0);
+        {
+            let inner = self.inner.read();
+            if super::seeks_nowhere(&*inner.inode) {
+                return Ok(inner.offset);
+            }
+            if super::seeks_to_zero(&*inner.inode) {
+                drop(inner);
+                self.inner.write().offset = 0;
+                return Ok(0);
+            }
         }
         // A file written out when it is read has no end to seek from
         // (`seq_lseek`). Asked with no lock held: writing out
@@ -1786,17 +1850,28 @@ impl File {
         let inode = self.inner.read().inode.clone();
         // The stores made through `MAP_SHARED` mappings first: they are in
         // the page cache only.
-        writeback::flush_inode(&inode)?;
-        inode.sync_all()?;
-        Ok(())
+        let synced = writeback::flush_inode(&inode).and_then(|()| Ok(inode.sync_all()?));
+        self.after_sync(synced)
+    }
+
+    /// What an `fsync` of this open file answers, given what its sync did:
+    /// a failure is the file's write-back error, told to this description
+    /// now and to each other one at its own next `fsync`; with none, an
+    /// error an earlier write left that this one was not told of.
+    pub fn after_sync(&self, synced: LxResult) -> LxResult {
+        let inode = self.inner.read().inode.clone();
+        if let Err(LxError::EIO) = synced {
+            errseq::set(&inode);
+        }
+        let told = errseq::check_and_advance(&inode, &self.wb_err);
+        synced.and(told)
     }
 
     /// Sync data (not include metadata)
     pub fn sync_data(&self) -> LxResult {
         let inode = self.inner.read().inode.clone();
-        writeback::flush_inode(&inode)?;
-        inode.sync_data()?;
-        Ok(())
+        let synced = writeback::flush_inode(&inode).and_then(|()| Ok(inode.sync_data()?));
+        self.after_sync(synced)
     }
 
     /// Write `buf` at `offset` past the caller's `RLIMIT_FSIZE`: for what
@@ -1992,6 +2067,9 @@ impl File {
             (inner.flags, inner.inode.clone())
         };
         let dev = inode.downcast_ref::<super::devfs::BlockDev>()?;
+        if dev.read_only() && flags.writable() {
+            return Some(Err(LxError::EPERM));
+        }
         // Whole sectors in one transfer; anything else (a GPT header, an odd
         // `dd bs`) as the read-modify-write, asleep all the same: the
         // synchronous `write_at` waits with this file's lock held.
@@ -2007,7 +2085,7 @@ impl File {
             }
             write.await
         };
-        let written = written.map_err(LxError::from);
+        let written = deferred_disk_error(&inode, flags, buf.len(), written.map_err(LxError::from));
         if let Ok(n) = written {
             // As after `write_at`: the mappings of the node see the write.
             cache_overlay_write(&inode, offset as usize, &buf[..n]);
@@ -2558,6 +2636,17 @@ impl FileLike for File {
             .map(|pipe| pipe.subscribe_edge(events, waker, seen))
     }
 
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let inode = self.inner.read().inode.clone();
+        inode
+            .downcast_ref::<super::pipe::Pipe>()
+            .and_then(|pipe| pipe.listen_events(events, l))
+    }
+
     fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         // ioctl syscall
         // A served node's `ioctl` returns what its server answers, which
@@ -2733,6 +2822,8 @@ impl FileLike for File {
                     fbdev.get_vmo(offset, len)
                 } else if let Some(drmdev) = inode.downcast_ref::<DrmDev>() {
                     drmdev.get_vmo(offset, len).map_err(Into::into)
+                } else if let Some(ublkc) = inode.downcast_ref::<super::ublk::UblkChar>() {
+                    ublkc.get_vmo(offset, len)
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {

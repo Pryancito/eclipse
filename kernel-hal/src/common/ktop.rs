@@ -298,7 +298,7 @@ pub fn note_kernel_tick(rip: u64, rbp: u64) {
     let read = |a: u64| unsafe { core::ptr::read_volatile(a as *const u64) };
     let path = walk(rip, rbp, readable, read, crate::kaddr::is_kernel_text);
     let leaf = path[0];
-    let mut path = fold(&path, |a| crate::ksyms::lookup(a).map(|(_, off)| a - off));
+    let mut path = fold(&path, crate::ksyms::start_of);
     if LEAF_ADDRESSES.load(Relaxed) {
         path[0] = leaf;
     }

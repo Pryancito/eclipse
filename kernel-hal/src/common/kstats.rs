@@ -312,6 +312,58 @@ pub fn cpu_times_ns(cpu: usize, now_ns: u64) -> (u64, u64, u64) {
     (user, sys, idle)
 }
 
+/// Per CPU: tasks asleep in an I/O wait there (`rq->nr_iowait`), the time
+/// the count last went from 0 to 1, and the waits already over, in ns.
+static IOWAIT_COUNT: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static IOWAIT_SINCE: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+static IOWAIT_DONE: [AtomicU64; MAX_CORE_NUM] = [const { AtomicU64::new(0) }; MAX_CORE_NUM];
+
+/// A task of this CPU starts to wait for I/O (`io_schedule_prepare`, as an
+/// io_uring wait with requests in flight does). Returns the CPU, for
+/// [`iowait_end`]. The time counts as `iowait` while the CPU has nothing
+/// else to run: at most its idle time.
+pub fn iowait_begin() -> usize {
+    let cpu = crate::hal_fn::cpu::cpu_id() as usize % MAX_CORE_NUM;
+    let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    if IOWAIT_COUNT[cpu].fetch_add(1, Relaxed) == 0 {
+        IOWAIT_SINCE[cpu].store(now, Relaxed);
+    }
+    cpu
+}
+
+/// The wait [`iowait_begin`] started on `cpu` is over.
+pub fn iowait_end(cpu: usize) {
+    let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    if IOWAIT_COUNT[cpu].fetch_sub(1, Relaxed) == 1 {
+        let since = IOWAIT_SINCE[cpu].load(Relaxed);
+        IOWAIT_DONE[cpu].fetch_add(now.saturating_sub(since), Relaxed);
+    }
+}
+
+/// The `iowait` of `cpu`, in ns: the time some task of it waited for I/O,
+/// the wait going on included.
+pub fn iowait_ns(cpu: usize, now_ns: u64) -> u64 {
+    if cpu >= MAX_CORE_NUM {
+        return 0;
+    }
+    let mut t = IOWAIT_DONE[cpu].load(Relaxed);
+    if IOWAIT_COUNT[cpu].load(Relaxed) > 0 {
+        t += now_ns.saturating_sub(IOWAIT_SINCE[cpu].load(Relaxed));
+    }
+    t
+}
+
+/// `(user, system, idle, iowait)` for one logical CPU in USER_HZ jiffies:
+/// [`cpu_times_jiffies`] with the I/O wait taken out of the idle time.
+pub fn cpu_times_jiffies_iowait(cpu: usize) -> (u64, u64, u64, u64) {
+    const NS_PER_JIFFY: u64 = 10_000_000;
+    let now = crate::hal_fn::timer::timer_now().as_nanos() as u64;
+    let (user, sys, idle) = cpu_times_ns(cpu, now);
+    let io = iowait_ns(cpu, now).min(idle);
+    let (idle_j, io_j) = (idle / NS_PER_JIFFY, io / NS_PER_JIFFY);
+    (user / NS_PER_JIFFY, sys / NS_PER_JIFFY, idle_j - io_j, io_j)
+}
+
 /// The idle time of every CPU, summed, in ns: the second number of
 /// `/proc/uptime`, which Linux sums from the same counters as `/proc/stat`.
 pub fn idle_ns_total(now_ns: u64) -> u64 {

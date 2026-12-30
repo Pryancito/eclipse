@@ -1,5 +1,6 @@
 pub mod blockdev;
 pub mod blockhotplug;
+pub mod btrfs_control;
 pub mod drm;
 pub mod drm_scheme;
 pub mod drm_trail;
@@ -13,6 +14,7 @@ mod mixer;
 /// (`nvidia.nvidiactl`). x86_64 only, like the NVIDIA driver under it.
 #[cfg(target_arch = "x86_64")]
 pub mod nvidia;
+pub mod nvme;
 /// `/dev/nvidia-uvm`, which CUDA opens beside `/dev/nvidiactl`
 /// (`nvidia.uvm`). x86_64 only, for the same reason.
 #[cfg(target_arch = "x86_64")]

@@ -11,7 +11,7 @@ use alloc::string::ToString;
 use rcore_fs_ramfs::RamFS;
 
 fn read(pid: u64, kind: ProcPidFileKind) -> String {
-    String::from_utf8(ProcPidFileINode { pid, kind }.bytes().unwrap()).unwrap()
+    String::from_utf8(ProcPidFileINode::new(pid, kind).bytes().unwrap()).unwrap()
 }
 
 fn read_task(pid: u64, tid: u64, kind: ProcTidFileKind) -> String {

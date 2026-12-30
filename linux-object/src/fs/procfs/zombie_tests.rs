@@ -19,7 +19,7 @@ fn listed() -> Vec<u64> {
 }
 
 fn read(pid: u64, kind: ProcPidFileKind) -> Result<String> {
-    let bytes = ProcPidFileINode { pid, kind }.bytes()?;
+    let bytes = ProcPidFileINode::new(pid, kind).bytes()?;
     Ok(String::from_utf8(bytes).unwrap())
 }
 

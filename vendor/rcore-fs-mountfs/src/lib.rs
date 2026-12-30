@@ -351,6 +351,19 @@ impl MountFS {
         }
     }
 
+    /// Take every mount inside this one off its mount point, all the way
+    /// down, and this one off its own (`umount_tree` of a namespace that is
+    /// put). A mount and the ones mounted in it hold each other (its map of
+    /// them, their mount point in it), so a tree no process uses any more
+    /// is only freed once it is taken apart. What is open in it stays open.
+    pub fn dismantle(&self) {
+        *self.self_mountpoint.write() = None;
+        let children = core::mem::take(&mut *self.mountpoints.write());
+        for child in children.into_values() {
+            child.dismantle();
+        }
+    }
+
     /// Whether this mount is mounted on another one.
     pub fn is_attached(&self) -> bool {
         self.self_mountpoint.read().is_some()
@@ -776,6 +789,18 @@ impl FileSystem for MountFS {
     fn updates_atime(&self) -> bool {
         self.inner.updates_atime()
     }
+
+    fn shutdown(&self, flags: u32) -> Result<()> {
+        self.inner.shutdown(flags)
+    }
+
+    fn is_shut_down(&self) -> bool {
+        self.inner.is_shut_down()
+    }
+
+    fn make_writable(&self) -> Result<()> {
+        self.inner.make_writable()
+    }
 }
 
 impl INode for MNode {
@@ -967,6 +992,10 @@ impl INode for MNode {
     /// What the node really is, not the mount it was reached through.
     fn node_identity(&self) -> Option<(usize, usize)> {
         self.inode.node_identity()
+    }
+
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        self.inode.notify_backing()
     }
 
     fn as_any_ref(&self) -> &dyn Any {

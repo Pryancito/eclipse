@@ -63,11 +63,15 @@ fn prefault_writable(
 ) -> ZxResult {
     const PAGE: usize = 4096;
     let mut page = base & !(PAGE - 1);
+    let want = kernel_hal::MMUFlags::WRITE | kernel_hal::MMUFlags::USER;
     while page < end {
-        vmar.handle_page_fault(
-            page,
-            kernel_hal::MMUFlags::WRITE | kernel_hal::MMUFlags::USER,
-        )?;
+        // A page the table already maps writable is one the stores below
+        // cannot fault on: asking the address space anyway re-mapped it,
+        // with a TLB flush, at every signal delivered on a warm stack.
+        let mapped = matches!(vmar.query_vaddr(page), Ok((_, flags, _)) if flags.contains(want));
+        if !mapped {
+            vmar.handle_page_fault(page, want)?;
+        }
         page += PAGE;
     }
     Ok(())
@@ -142,6 +146,10 @@ pub fn run_init_if_present(
     if args.is_empty() || args[0].is_empty() {
         return None;
     }
+    // A network namespace with a card of its own gets a stack, forked
+    // from init.
+    #[cfg(feature = "zircon-gateway")]
+    linux_object::net::netns::set_stack_starter(netns_stack::start);
     if !program_exists(&args[0], &shared_root, &rootfs) {
         warn!(
             "INIT {:?} not present on root or initramfs; booting WITHOUT a PID 1 init (only the per-terminal shells run). Expected /sbin/init (default INIT=/sbin/init -> eclipse-init, busybox init fallback); rebuild the rootfs or set INIT= in rboot.conf.",
@@ -705,9 +713,17 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         proc.get_object_with_rights::<Channel>(args[0] as u32, Rights::READ | Rights::WRITE)?;
     let _ = proc.remove_handle(args[0] as u32);
     let address = (args[2] as u32).to_be_bytes();
-    let serving = linux_object::net::user_stack::serve(channel, args[1], address)?;
+    // The sockets of the network namespace it was started for, or of the
+    // caller's: the machine's for the stack init starts.
+    let ns = linux_object::net::netns::served_by(proc.id() as usize)
+        .unwrap_or_else(linux_object::net::netns::current);
+    let serving = ns.link().attach(channel, args[1], address)?;
     let link = serving.link();
-    let card = show_stack_card(address, args, link.carried(), link.sixes(), link.more());
+    let card = if ns.is_initial() {
+        show_stack_card(address, args, link.carried(), link.sixes(), link.more())
+    } else {
+        netns_stack::card(address, args, link)
+    };
     // What the stack says of its first card from here on is that one's.
     let mac = (args[5] as u64).to_be_bytes();
     let said = linux_object::net::user_stack::cards::Said::first(
@@ -717,6 +733,16 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         args[4],
     );
     link.first_card(said, card.clone());
+    // A namespace's first card is one a program made, which shows itself:
+    // given the stack's word once the stack has its first card, so that
+    // the addresses it was given before reach the stack.
+    if !ns.is_initial() {
+        let mac = (args[5] as u64).to_be_bytes();
+        let mac = [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]];
+        if let Some(card) = &card {
+            linux_object::net::user_stack::cards::adopt_virtual(mac, card);
+        }
+    }
     // The stack's interrupt, in effect: sleep on the channel and put what
     // arrives on its sockets, which wake whoever reads them. Until this
     // process is gone: the next one's channel has its own task.
@@ -729,6 +755,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // sockets wait for it as when a stack dies. Not what is unread alone: a
     // stack frozen in its read takes the one message it was reading.
     let pid = proc.id() as usize;
+    let initial = ns.is_initial();
     kernel_hal::thread::spawn(async move {
         use core::future::Future;
         use core::task::Poll;
@@ -790,7 +817,8 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             link.give_up_redials(turn);
         });
         // No stack, no card: the next one says its own.
-        if let Some(card) = card {
+        // A namespace's card is not among the machine's: it shows itself.
+        if let Some(card) = card.filter(|_| initial) {
             let gone = kernel_hal::drivers::prelude::Device::Net(card);
             if !kernel_hal::drivers::hotplug::remove(&gone) {
                 warn!("stack card: its interface was not registered any more");
@@ -1874,13 +1902,15 @@ async fn run_user(thread: CurrentThread) {
 /// (`force_sigsegv`), which the next pass of the run loop delivers.
 fn rseq_resume(thread: &CurrentThread, ctx: &mut UserContext) -> bool {
     let ip = ctx.get_field(UserContextField::InstrPointer);
-    match linux_syscall::rseq_before_user(&thread.inner(), ip) {
+    match linux_syscall::rseq_before_user(thread, ip) {
         linux_syscall::RseqResume::Continue => true,
         linux_syscall::RseqResume::At(to) => {
             ctx.set_field(UserContextField::InstrPointer, to);
             true
         }
         linux_syscall::RseqResume::Segv => {
+            // Not going out: the ports armed for this trip are not used.
+            kernel_hal::ioport::disarm();
             force_fault_signal(
                 thread,
                 Signal::SIGSEGV,
@@ -2139,7 +2169,7 @@ fn handle_signal(
         // Store "killed by this signal", so `WIFSIGNALED` can be true.
         thread
             .proc()
-            .exit(linux_object::process::exit_code_killed_by(signal as u8));
+            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(signal as u8));
         return ctx;
     }
     // The set the handler runs under: what the thread already had blocked,
@@ -2259,7 +2289,7 @@ fn handle_signal(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2283,7 +2313,7 @@ fn handle_signal(
         );
         thread
             .proc()
-            .exit(linux_object::process::exit_code_killed_by(
+            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                 Signal::SIGSEGV as u8,
             ));
         return ctx;
@@ -2307,7 +2337,7 @@ fn handle_signal(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2409,7 +2439,7 @@ fn setup_i386_frame(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2493,7 +2523,7 @@ fn setup_old_i386_frame(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2643,11 +2673,12 @@ fn undeliverable_fault_exit_code(signal: Signal) -> i64 {
 /// the address, `SEGV_ACCERR` when something is but not for this access, and
 /// `si_addr` in both cases. A page the mapping covers but its object no
 /// longer has (`OUT_OF_RANGE`: the file was truncated, the VMO shrunk under
-/// the mapping) is `SIGBUS`/`BUS_ADRERR`, as Linux's `VM_FAULT_SIGBUS`.
+/// the mapping), or could not read (`IO`), is `SIGBUS`/`BUS_ADRERR`, as
+/// Linux's `VM_FAULT_SIGBUS`.
 fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
     let (signal, code) = match err {
         ZxError::NOT_FOUND => (Signal::SIGSEGV, SignalCode::SEGV_MAPERR),
-        ZxError::OUT_OF_RANGE => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
+        ZxError::OUT_OF_RANGE | ZxError::IO => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
         _ => (Signal::SIGSEGV, SignalCode::SEGV_ACCERR),
     };
     SigInfo::fault(signal, code, vaddr)
@@ -2656,7 +2687,7 @@ fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
 /// The signal [`page_fault_info`] reports.
 fn page_fault_signal(err: ZxError) -> Signal {
     match err {
-        ZxError::OUT_OF_RANGE => Signal::SIGBUS,
+        ZxError::OUT_OF_RANGE | ZxError::IO => Signal::SIGBUS,
         _ => Signal::SIGSEGV,
     }
 }
@@ -2763,7 +2794,7 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
             fault_code_name(signal, info.code),
         );
         let exit_code = undeliverable_fault_exit_code(signal);
-        thread.proc().exit(exit_code);
+        thread.proc().exit_from(thread.id(), exit_code);
         thread.exit_linux(exit_code as i32);
     } else {
         // Deliverable custom handler: unblock so it cannot be deferred and queue
@@ -3825,6 +3856,8 @@ mod mount_help;
 mod net_lend;
 #[cfg(feature = "zircon-gateway")]
 mod net_wire;
+#[cfg(feature = "zircon-gateway")]
+mod netns_stack;
 #[cfg(feature = "zircon-gateway")]
 mod syncobj_serve;
 #[cfg(feature = "zircon-gateway")]

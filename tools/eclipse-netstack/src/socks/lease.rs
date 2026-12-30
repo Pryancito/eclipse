@@ -52,6 +52,11 @@ impl Addressing {
         if word == "dhcp" {
             return Some(Addressing::Leased);
         }
+        // No address until somebody gives the card one (`ip addr`): the
+        // stack of a network namespace, whose cards are made by programs.
+        if word == "none" {
+            return Some(Addressing::Unset);
+        }
         let (address, gateway) = match word.split_once(',') {
             Some((address, gateway)) => (address, Some(gateway.parse::<Ipv4Address>().ok()?)),
             None => (word, None),

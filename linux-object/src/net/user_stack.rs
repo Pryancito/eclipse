@@ -1338,7 +1338,7 @@ impl Shared {
     /// The next datagram, taken off the queue or only looked at, as a
     /// socket of that family says who sent it.
     async fn receive(&self, data: &mut [u8], take: bool) -> (SysResult, Endpoint) {
-        self.receive_now(data, take, false).await
+        self.receive_now(data, take, false, false).await
     }
 
     /// [`receive`](Self::receive), not waiting when `dontwait`
@@ -1348,6 +1348,7 @@ impl Shared {
         data: &mut [u8],
         take: bool,
         dontwait: bool,
+        trunc: bool,
     ) -> (SysResult, Endpoint) {
         let nobody = || Endpoint::Ip(IpEndpoint::UNSPECIFIED);
         let mut until = Until::default();
@@ -1384,6 +1385,8 @@ impl Shared {
                     if inner.queue.is_empty() && !inner.read_closed {
                         self.bus.lock().clear(Event::READABLE);
                     }
+                    // `MSG_TRUNC` asked: the datagram's whole length.
+                    let n = if trunc { len } else { n };
                     return (Ok(n), Endpoint::Ip(shown(self.takes(), from)));
                 }
                 // `__skb_recv_datagram`: one that does not wait is told to
@@ -1934,6 +1937,8 @@ pub struct StackLink {
     alone: AtomicBool,
     /// The cards of the stack that are not its first: see [`cards`].
     others: cards::Others,
+    /// Itself, for the cards it shows, which reach their stack through it.
+    me: Weak<StackLink>,
 }
 
 /// A stack process's turn at serving: what the task that reads its
@@ -2026,7 +2031,7 @@ pub fn serves() -> bool {
 }
 
 pub fn cards_arrived() {
-    let _ = machine().tell(header(OP_CARDS, 0, 0), true);
+    machine().cards_arrived();
 }
 
 /// Wait (50 ms at most) until the stack that serves this machine has done
@@ -2154,7 +2159,7 @@ fn shown_lo6(takes: Takes, endpoint: IpEndpoint, lo6: bool) -> IpEndpoint {
 impl StackLink {
     /// Sockets that no stack serves yet.
     pub fn new() -> Arc<StackLink> {
-        Arc::new(StackLink {
+        Arc::new_cyclic(|me| StackLink {
             served: Mutex::new(None),
             up: AtomicBool::new(false),
             turns: AtomicU64::new(0),
@@ -2172,7 +2177,26 @@ impl StackLink {
             wishes: AtomicU32::new(0),
             alone: AtomicBool::new(false),
             others: cards::Others::default(),
+            me: me.clone(),
         })
+    }
+
+    /// Itself, as the way to its stack of a card it shows.
+    pub fn wire(&self) -> Arc<dyn zcore_drivers::net::stack_card::Wire> {
+        let me: Arc<StackLink> = self.me.upgrade().expect("a link is used while it lives");
+        me
+    }
+
+    /// Whether a stack process serves these sockets now.
+    pub fn serves_now(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Tell the stack that serves these sockets there is a card to borrow
+    /// ([`OP_CARDS`]). Nothing happens where none serves: the card waits
+    /// for the next one, which borrows it at its start.
+    pub fn cards_arrived(&self) {
+        let _ = self.tell(header(OP_CARDS, 0, 0), true);
     }
 
     /// The datagram sockets as `/proc/net/udp` and `/proc/net/udp6` list
@@ -3408,7 +3432,7 @@ impl Socket for ServedUdpSocket {
     ) -> (SysResult, Endpoint, Vec<Arc<dyn FileLike>>) {
         let (read, from) = self
             .shared
-            .receive_now(data, !flags.peek, flags.dontwait)
+            .receive_now(data, !flags.peek, flags.dontwait, flags.trunc)
             .await;
         (read, from, Vec::new())
     }
@@ -3934,6 +3958,11 @@ impl FileLike for ServedUdpSocket {
             return say_outq(arg1, 0);
         }
         super::handle_net_ioctl(request, arg1, arg2, arg3, false)
+    }
+
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(0)
     }
 
     /// `FIONREAD`: the size of the next datagram, 0 when there is none.

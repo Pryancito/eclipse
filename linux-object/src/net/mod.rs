@@ -275,11 +275,13 @@ pub mod netns;
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
 
+pub mod ethtool;
 /// missing documentation
 pub mod packet;
 /// `/dev/net/tun`: TUN and TAP interfaces.
 pub mod sysctl;
 pub mod tun;
+pub mod veth;
 pub use packet::*;
 
 /// missing documentation
@@ -290,6 +292,8 @@ pub use unix::*;
 
 /// `NETLINK_AUDIT`: the audit socket and its records.
 pub mod audit;
+/// `AF_RDS`: reliable datagram sockets between the sockets of the machine.
+pub mod rds;
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
 
@@ -352,6 +356,8 @@ pub const SIOCGIFNETMASK: usize = 0x891b;
 pub const SIOCSIFNETMASK: usize = 0x891c;
 pub const SIOCGIFMETRIC: usize = 0x891d;
 pub const SIOCGIFMTU: usize = 0x8921;
+/// Set the MTU of an interface.
+pub const SIOCSIFMTU: usize = 0x8922;
 pub const SIOCGIFHWADDR: usize = 0x8927;
 pub const SIOCGIFINDEX: usize = 0x8933;
 pub const SIOCGIFTXQLEN: usize = 0x8942;
@@ -550,6 +556,8 @@ numeric_enum! {
         AF_NETLINK = 16,
     /// Low-level packet interface
     AF_PACKET = 17,
+        /// Reliable Datagram Sockets (`net::rds`)
+        AF_RDS = 21,
     }
 }
 
@@ -763,7 +771,20 @@ numeric_enum! {
 
 // ============= Define =============
 
-use kernel_hal::net::get_net_device;
+/// The interfaces of the caller's network namespace, in the order that
+/// numbers them there (`ifindex` is the place plus one): `lo` and the
+/// cards that are in it ([`netns::sees`]). Every one of the machine's in
+/// its own namespace.
+pub fn get_net_device() -> alloc::vec::Vec<Arc<dyn zcore_drivers::scheme::NetScheme>> {
+    let all = kernel_hal::net::get_net_device();
+    let ns = netns::current().card_id();
+    if ns == 0 && !netns::any_card_moved() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|iface| iface.is_loopback() || iface.netns() == ns)
+        .collect()
+}
 
 /// Deferred IRQ drain when epoll/poll is not waiting on sockets.
 const DEFERRED_IDLE_INTERVAL_US: u64 = 20_000;
@@ -1076,13 +1097,21 @@ fn net_ioctl_arg(request: usize, ipv6: bool) -> Option<(usize, bool)> {
         SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFDSTADDR
         | SIOCGIFNETMASK | SIOCGIFHWADDR | SIOCGIFTXQLEN | SIOCGIFMAP | SIOCGIFMTU
         | SIOCGIFMETRIC => (size_of::<IfReq>(), true),
-        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK => (size_of::<IfReq>(), false),
+        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK | SIOCSIFMTU => {
+            (size_of::<IfReq>(), false)
+        }
         SIOCADDRT | SIOCDELRT if ipv6 => (size_of::<In6RtMsg>(), false),
         SIOCADDRT | SIOCDELRT => (size_of::<RtEntry>(), false),
         SIOCGARP => (ARPREQ_LEN, true),
         SIOCSARP | SIOCDARP => (ARPREQ_LEN, false),
         _ => return None,
     })
+}
+
+/// [`net_ioctl_changes`], and an `ethtool` request that sets something
+/// ([`ethtool::changes`], `arg` its `ifreq`).
+pub fn ioctl_changes(request: usize, arg: usize) -> bool {
+    net_ioctl_changes(request) || (request == ethtool::SIOCETHTOOL && ethtool::changes(arg))
 }
 
 /// Whether a `SIOC*` request changes the machine's network (an address,
@@ -1092,6 +1121,7 @@ pub fn net_ioctl_changes(request: usize) -> bool {
     matches!(
         request,
         SIOCSIFFLAGS
+            | SIOCSIFMTU
             | SIOCSIFADDR
             | SIOCSIFBRDADDR
             | SIOCSIFNETMASK
@@ -1125,6 +1155,9 @@ pub fn handle_net_ioctl(
     arg3: usize,
     ipv6: bool,
 ) -> LxResult<usize> {
+    if request == ethtool::SIOCETHTOOL {
+        return ethtool::ioctl(arg1);
+    }
     let (len, answers) = net_ioctl_arg(request, ipv6).ok_or(LxError::ENOSYS)?;
     let said = UserInPtr::<u8>::from(arg1).read_array(len)?;
     let mut held = [0u64; NET_IOCTL_WORDS];
@@ -1307,6 +1340,12 @@ fn net_ioctl_held(
                 }
             );
             let iface = iface_by_name(ifname)?;
+            // The `lo` of a namespace of its own is only its `IFF_UP`.
+            let ns = crate::net::netns::current();
+            if !ns.is_initial() && iface.is_loopback() {
+                ns.set_lo_up(new_flags & IFF_UP != 0);
+                return Ok(0);
+            }
             let _ = iface.set_promiscuous(new_flags & IFF_PROMISC != 0);
             let _ = iface.set_allmulti(new_flags & IFF_ALLMULTI != 0);
             // Do not soft-reset the PHY (that used to drop RX on every `ifconfig up`).
@@ -1459,9 +1498,31 @@ fn net_ioctl_held(
             let ifr = unsafe { &mut *(arg1 as *mut IfReq) };
             let ifname = ifreq_name(&ifr.ifr_name)?;
             let iface = iface_by_name(ifname)?;
-            ifr.ifr_ifru = IfReqUnion {
-                ifmtu: iface.get_mtu() as i32,
+            let mtu = if iface.is_loopback() {
+                crate::net::netns::current().lo_mtu()
+            } else {
+                iface.get_mtu()
             };
+            ifr.ifr_ifru = IfReqUnion { ifmtu: mtu as i32 };
+            Ok(0)
+        }
+
+        // SIOCSIFMTU: `dev_set_mtu`. A negative one is `EINVAL`; the `lo`
+        // of a namespace of its own keeps what it is given, a card takes
+        // it if its driver can.
+        SIOCSIFMTU => {
+            #[allow(unsafe_code)]
+            let ifr = unsafe { &*(arg1 as *const IfReq) };
+            let iface = iface_by_name(ifreq_name(&ifr.ifr_name)?)?;
+            #[allow(unsafe_code)]
+            let mtu = unsafe { ifr.ifr_ifru.ifmtu };
+            let mtu = core::convert::TryFrom::try_from(mtu).map_err(|_| LxError::EINVAL)?;
+            let ns = crate::net::netns::current();
+            if iface.is_loopback() {
+                ns.set_lo_mtu(mtu);
+                return Ok(0);
+            }
+            iface.set_mtu(mtu).map_err(|_| LxError::EOPNOTSUPP)?;
             Ok(0)
         }
 
@@ -1916,6 +1977,20 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
         }
         self.write(data, to)
     }
+    /// `sendmsg`'s `flags` and every control message (`level`, `type`,
+    /// data), before the bytes are gathered, for a family with flags or
+    /// control messages of its own to check (RDS: `MSG_ZEROCOPY`,
+    /// `RDS_CMSG_*`). Asked only of a socket whose [`Socket::so_domain`] is
+    /// one that has them; the default takes them all.
+    fn send_control(&self, _flags: usize, _cmsgs: &[(i32, i32, alloc::vec::Vec<u8>)]) -> SysResult {
+        Ok(0)
+    }
+    /// What a send that may not wait answers when the socket said `EAGAIN`:
+    /// `EAGAIN` itself, but `ENOBUFS` on RDS, where it means the receiver
+    /// is congested (`rds_cong_wait`).
+    fn send_full_errno(&self) -> LxError {
+        LxError::EAGAIN
+    }
     /// `MSG_MORE` of the send that follows: a datagram socket keeps
     /// what it is given until a send without it (`UDP_CORK` for one
     /// send).
@@ -2137,6 +2212,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// option (`ENOPROTOOPT`).
     fn getsockopt_own(&self, _level: usize, _opt: usize) -> Option<alloc::vec::Vec<u8>> {
         None
+    }
+    /// `getsockopt(SOL_PACKET, opt)` of a packet socket, `input` being what
+    /// the caller's buffer held (`PACKET_HDRLEN` reads a version there).
+    fn getsockopt_packet(&self, _opt: usize, _input: &[u8]) -> LxResult<alloc::vec::Vec<u8>> {
+        Err(LxError::ENOPROTOOPT)
     }
 }
 
@@ -2552,14 +2632,14 @@ fn proc_net_hex_addr6(addr: zcore_drivers::wire::IpAddress, port: u16) -> alloc:
 /// stack that runs as a process, are not here: they are
 /// [`proc_net_tcp6_content`]'s.
 pub fn proc_net_tcp_content() -> alloc::string::String {
-    proc_net_tcp_of(ProcNetFamily::V4, &user_stack::machine().listed_streams())
+    proc_net_tcp_of(ProcNetFamily::V4, &netns::current().link().listed_streams())
 }
 
 /// `/proc/net/tcp6`: the same table for the sockets of the other family,
 /// with its wider addresses. `netstat` reads both, and said that this one
 /// was missing each time it ran.
 pub fn proc_net_tcp6_content() -> alloc::string::String {
-    proc_net_tcp_of(ProcNetFamily::V6, &user_stack::machine().listed_streams())
+    proc_net_tcp_of(ProcNetFamily::V6, &netns::current().link().listed_streams())
 }
 
 /// One of the two tables of TCP, with `served` the sockets of the stack
@@ -2607,12 +2687,18 @@ fn proc_net_peer(
 /// and state 01 when they are connected, and the bytes they hold unread.
 /// The sockets of the other family are [`proc_net_udp6_content`]'s.
 pub fn proc_net_udp_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V4, &user_stack::machine().listed_datagrams())
+    proc_net_udp_of(
+        ProcNetFamily::V4,
+        &netns::current().link().listed_datagrams(),
+    )
 }
 
 /// `/proc/net/udp6`: as [`proc_net_tcp6_content`].
 pub fn proc_net_udp6_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V6, &user_stack::machine().listed_datagrams())
+    proc_net_udp_of(
+        ProcNetFamily::V6,
+        &netns::current().link().listed_datagrams(),
+    )
 }
 
 /// One of the two tables of UDP, with `served` the sockets of the stack

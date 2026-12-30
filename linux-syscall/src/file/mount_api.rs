@@ -87,6 +87,38 @@ lazy_static::lazy_static! {
     static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Arc<Built>)>> = Mutex::new(Vec::new());
 }
 
+/// Which `open_tree(OPEN_TREE_CLONE)` tree `fd` is the root of, as an
+/// identity: a path walked from it is on that detached mount, not on the
+/// one it was cloned from.
+pub(crate) fn clone_of(proc: &LinuxProcess, fd: FileDesc) -> Option<usize> {
+    let f = proc.get_file_like(fd).ok()?;
+    let clones = CLONES.lock();
+    clones
+        .iter()
+        .any(|(w, _)| same_file(&f, w))
+        .then(|| Arc::as_ptr(&f) as *const u8 as usize)
+}
+
+/// `EXDEV` when the two ends of a `linkat`/`renameat` walk from different
+/// mounts by way of a cloned tree's descriptor.
+pub(crate) fn across_clones(
+    proc: &LinuxProcess,
+    (fd1, path1): (FileDesc, &str),
+    (fd2, path2): (FileDesc, &str),
+) -> LxResult<()> {
+    let of = |fd, path: &str| {
+        if path.starts_with('/') {
+            None
+        } else {
+            clone_of(proc, fd)
+        }
+    };
+    if of(fd1, path1) != of(fd2, path2) {
+        return Err(LxError::EXDEV);
+    }
+    Ok(())
+}
+
 fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
     core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
 }
@@ -485,7 +517,16 @@ impl Syscall<'_> {
             if !empty {
                 return Err(LxError::ENOENT);
             }
-            proc.get_file_like(dfd)?
+            let f = proc.get_file_like(dfd)?;
+            // A clone is a mount of its own: its descriptor is a new one,
+            // not the one it was made from (`linkat` across the two is
+            // `EXDEV`, generic/633).
+            match f.downcast_ref::<File>() {
+                Some(file) if detached => {
+                    File::new(file.inode(), OpenFlags::PATH, file.path().clone())
+                }
+                _ => f,
+            }
         } else {
             let mut oflags = OpenFlags::PATH;
             if !follow {
@@ -511,6 +552,9 @@ impl Syscall<'_> {
             // it is named from its root, not from the tree it copies.
             let built = linux_object::fs::clone_tree(&path, flags & AT_RECURSIVE != 0)?;
             let (root, name) = built.opened();
+            // Who copied it: an overlay of a copy made in a user namespace
+            // may take it as a layer there.
+            linux_object::fs::mount_fd::note_clone_root(&root, proc.credentials().user_ns.clone());
             file_like = File::new(root, OpenFlags::PATH, name);
             let mut clones = CLONES.lock();
             clones.retain(|(w, _)| w.strong_count() > 0);

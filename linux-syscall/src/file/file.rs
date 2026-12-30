@@ -114,25 +114,6 @@ impl Staging {
     }
 }
 
-/// SEEK_DATA (3) and SEEK_HOLE (4) on a filesystem that cannot tell holes
-/// from data, as `generic_file_llseek_size` answers them: the whole file
-/// is data and the end of file is the only hole.
-fn seek_data_hole_generic(
-    size: u64,
-    whence: usize,
-    offset: i64,
-) -> linux_object::error::LxResult<u64> {
-    const SEEK_DATA: usize = 3;
-    if offset < 0 || offset as u64 >= size {
-        return Err(LxError::ENXIO);
-    }
-    Ok(if whence == SEEK_DATA {
-        offset as u64
-    } else {
-        size
-    })
-}
-
 /// `lseek(2)`'s `whence`, which the syscall declares `int` and this tree read
 /// as a `u8`.
 ///
@@ -193,33 +174,15 @@ fn sync_file_range_flags(register: usize) -> u32 {
     register as u32
 }
 
-/// What an EclipseFS ioctl needs from the calling process: its descriptors,
-/// its view of the tree and its credentials.
-struct FsIoctlCtx<'a> {
-    proc: &'a LinuxProcess,
-}
-
-impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
-    fn file(&self, fd: i32) -> LxResult<Arc<File>> {
-        self.proc.get_file(FileDesc::from(fd))
-    }
-
-    fn lookup(&self, path: &str) -> LxResult<Arc<dyn INode>> {
-        self.proc.lookup_inode(path)
-    }
-
-    fn capable(&self, cap: u32) -> bool {
-        self.proc.capable(cap)
-    }
-
-    fn euid(&self) -> u32 {
-        self.proc.euid()
-    }
-}
-
+mod fs_ioctl_ctx;
+use fs_ioctl_ctx::FsIoctlCtx;
 mod fs_flags;
 mod landlock_ioctl;
+mod wb_err;
+mod verity;
 use fs_flags::fs_flags_ioctl;
+use linux_object::fs::FS_VERITY_FL;
+mod copy_file_range;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
 #[cfg(test)]
@@ -559,7 +522,7 @@ impl Syscall<'_> {
     /// `sk_stream_error`), as opposed to a device reusing the errno.
     /// A socket of datagrams is not one: `udp_sendmsg` and
     /// `unix_dgram_sendmsg` answer `EPIPE` after `SHUT_WR` and send nothing.
-    fn is_stream(&self, file_like: &Arc<dyn FileLike>) -> bool {
+    pub(super) fn is_stream(&self, file_like: &Arc<dyn FileLike>) -> bool {
         self.is_pipe(file_like) || file_like.as_socket().is_ok_and(crate::net::signals_epipe)
     }
 
@@ -884,8 +847,21 @@ impl Syscall<'_> {
         offset: i64,
         flags: usize,
     ) -> SysResult {
-        if flags != 0 {
+        // `RWF_HIPRI` (polled I/O) changes nothing here; `RWF_NOWAIT` is an
+        // `EAGAIN` where the read would wait, and nothing ever waits on a
+        // file whose data is in memory.
+        if flags & !(RWF_HIPRI | RWF_NOWAIT) != 0 {
             return Err(LxError::EOPNOTSUPP);
+        }
+        if flags & RWF_NOWAIT != 0 {
+            let file = self.linux_process().get_file_like(fd)?;
+            let want = PollEvents::IN;
+            if file
+                .poll(want)
+                .is_ok_and(|st| PollEvents::revents(&st, want).is_empty())
+            {
+                return Err(LxError::EAGAIN);
+            }
         }
         if offset == -1 {
             return self.sys_readv(fd, iov_ptr, iov_count).await;
@@ -969,37 +945,13 @@ impl Syscall<'_> {
     /// repositions the offset of the open file associated with the file descriptor fd
     /// to the argument offset according to the directive whence
     pub fn sys_lseek(&self, fd: FileDesc, offset: i64, whence: usize) -> SysResult {
-        const SEEK_DATA: usize = 3;
-        const SEEK_HOLE: usize = 4;
+        use super::seek::{SEEK_DATA, SEEK_HOLE};
         let proc = self.linux_process();
         // `ksys_lseek`: the descriptor (`EBADF`) before the whence
         // (`EINVAL`), so `lseek(-1, 0, 99)` is `EBADF`.
         let file_like = proc.get_open_file_like(fd)?;
         if whence == SEEK_DATA || whence == SEEK_HOLE {
-            let file = file_like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
-            // A pipe or a FIFO has no `llseek` at all, so `vfs_llseek` fails
-            // before the `whence` is looked at and all five answer ESPIPE.
-            // Asking the file where it is now is how `File::seek` already
-            // answers that, and it moves nothing. Without it these two
-            // whences computed a position from an inode size of zero, which
-            // puts every offset at or past the end, and answered ENXIO --
-            // which a caller reads as "this is a seekable file and there is
-            // no data from here on", so it treats the pipe as fully sparse
-            // and stops reading it.
-            file.seek(SeekFrom::Current(0))?;
-            let pos = match linux_object::fs::eclipsefs_seek(file, whence, offset) {
-                Some(r) => r?,
-                None => {
-                    match linux_object::fs::seek_data_hole_of(file, whence == SEEK_DATA, offset) {
-                        Some(r) => r?,
-                        None => {
-                            seek_data_hole_generic(file.metadata()?.size as u64, whence, offset)?
-                        }
-                    }
-                }
-            };
-            file.seek(SeekFrom::Start(pos))?;
-            return Ok(pos as usize);
+            return super::seek::data_or_hole(&file_like, whence, offset);
         }
         let pos = super::seek::espipe_first(&file_like, whence, seek_from(whence, offset))?;
         info!("lseek: fd={:?}, pos={:?}", fd, pos);
@@ -1113,7 +1065,11 @@ impl Syscall<'_> {
             )?;
         }
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
-        if inode.fs_flags().is_some_and(|f| f & 0x30 != 0) {
+        // Immutable, append-only, or verity (`fsverity_prepare_setattr`).
+        if inode
+            .fs_flags()
+            .is_some_and(|f| f & (0x30 | FS_VERITY_FL) != 0)
+        {
             return Err(LxError::EPERM);
         }
         linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
@@ -1288,6 +1244,7 @@ impl Syscall<'_> {
         }
         let keep_size = match op {
             FallocateOp::Allocate { keep_size } | FallocateOp::ZeroRange { keep_size } => keep_size,
+            FallocateOp::Shift { .. } => true,
         };
         let grows = resizable && !keep_size;
         // Only a call that grows the file answers to `RLIMIT_FSIZE`
@@ -1295,6 +1252,13 @@ impl Syscall<'_> {
         // new end is past `i_size`), and before anything is allocated.
         if grows {
             self.check_fsize_growth(meta.size as u64, end as u64)?;
+        }
+        // A FUSE file's server does it (`FALLOCATE`), or says it cannot.
+        if let Some(res) =
+            linux_object::fs::fuse::fallocate(&file.inode(), mode as u32, offset as u64, len as u64)
+        {
+            res?;
+            return Ok(0);
         }
         // EclipseFS has an extent map: real preallocation, and a punched
         // hole that gives its blocks back instead of a write of zeros.
@@ -1311,6 +1275,9 @@ impl Syscall<'_> {
         // set-group-ID and file-capability marks as a write does (xfstests
         // generic/683-688).
         linux_object::fs::setid::remove_privs_of(self.linux_process(), &file.inode(), &meta)?;
+        if let FallocateOp::Shift { collapse } = op {
+            return shift(&file, collapse, offset, len, meta.size);
+        }
         // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
@@ -1326,6 +1293,11 @@ impl Syscall<'_> {
             let inode = file.inode();
             linux_object::fs::grow_cached(&inode, end)
                 .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
+        }
+        if mode & FALLOC_FL_ZERO_RANGE != 0 {
+            if let Some(res) = zero_on_fs(&file, offset, len) {
+                return res;
+            }
         }
         // A punch gives the blocks back where the filesystem can (a tmpfs):
         // zeros written over the range kept them, so it was still data to
@@ -1407,82 +1379,6 @@ impl Syscall<'_> {
         .await
     }
 
-    /// copies data between one file descriptor and anothe, read from specified offset and write new offset back
-    pub async fn sys_copy_file_range(
-        &self,
-        in_fd: FileDesc,
-        mut in_offset: UserInOutPtr<u64>,
-        out_fd: FileDesc,
-        mut out_offset: UserInOutPtr<u64>,
-        count: usize,
-        flags: usize,
-    ) -> SysResult {
-        info!(
-            "copy_file_range: in={:?}, out={:?}, in_offset={:?}, out_offset={:?}, count={}, flags={}",
-            in_fd, out_fd, in_offset, out_offset, count, flags
-        );
-        // `SYSCALL_DEFINE6(copy_file_range)`: both descriptors, then both
-        // offsets copied in, then the flag word -- which Linux reserves, so
-        // that the day one means something a program can tell a kernel that
-        // honoured it from a kernel that dropped it.
-        let proc = self.linux_process();
-        let in_file = proc.get_open_file_like(in_fd)?;
-        let out_file = proc.get_open_file_like(out_fd)?;
-        let read_offset = if in_offset.is_null() {
-            None
-        } else {
-            Some(in_offset.read()?)
-        };
-        let write_offset = if out_offset.is_null() {
-            None
-        } else {
-            Some(out_offset.read()?)
-        };
-        copy_file_range_flags(flags)?;
-        // `generic_file_rw_checks`: a directory on either side is `EISDIR`,
-        // anything but two regular files `EINVAL` (since 5.3 this call is
-        // for files only; `sendfile` and `splice` are for the rest), then
-        // the access modes and an `O_APPEND` output are `EBADF`.
-        let kinds = [copy_file_kind(&in_file)?, copy_file_kind(&out_file)?];
-        if kinds.contains(&Some(FileType::Dir)) {
-            return Err(LxError::EISDIR);
-        }
-        if kinds.iter().any(|k| *k != Some(FileType::File)) {
-            return Err(LxError::EINVAL);
-        }
-        if !in_file.flags().readable()
-            || !out_file.flags().writable()
-            || out_file.flags().is_append()
-        {
-            return Err(LxError::EBADF);
-        }
-        // Both offsets are `off_t` read from a user pointer, and both are
-        // *walked* by the copy below, so each needs the window checked and not
-        // just the starting position -- see `user_offset_end`. Unvalidated, a
-        // negative one arrived here as a number near 2^64 and went straight
-        // into `read_at`/`seek`, and the `+=` further down wrapped on top.
-        // `rw_verify_area` asks this after the checks above.
-        for &offset in [read_offset, write_offset].iter().flatten() {
-            linux_object::fs::user_offset_end(offset, count)?;
-        }
-        if let (Some(src), Some(dst)) = (
-            in_file.downcast_ref::<File>(),
-            out_file.downcast_ref::<File>(),
-        ) {
-            super::copy_checks::copy_file_checks(src, read_offset, dst, write_offset, count)?;
-        }
-        self.copy_files(
-            &in_file,
-            &mut in_offset,
-            read_offset,
-            &out_file,
-            &mut out_offset,
-            write_offset,
-            count,
-        )
-        .await
-    }
-
     /// The copy `sendfile` and `copy_file_range` share once each has judged
     /// its arguments: a reflink where one can be made, else `copy_range`,
     /// and the explicit offsets written back.
@@ -1512,22 +1408,18 @@ impl Syscall<'_> {
                     Some(off) => off,
                     None => dst.seek(SeekFrom::Current(0))?,
                 };
-                if let Some(res) = linux_object::fs::eclipsefs_copy_reflink(
-                    src,
-                    src_pos,
-                    dst,
-                    dst_pos,
-                    count as u64,
-                ) {
+                let reflinked =
+                    linux_object::fs::copy_reflink(src, src_pos, dst, dst_pos, count as u64);
+                if let Some(res) = reflinked {
                     let n = res?;
                     match read_offset {
-                        Some(_) => in_offset.write(src_pos + n)?,
+                        Some(_) => put_offset(in_offset, src_pos + n)?,
                         None => {
                             src.seek(SeekFrom::Start(src_pos + n))?;
                         }
                     }
                     match write_offset {
-                        Some(_) => out_offset.write(dst_pos + n)?,
+                        Some(_) => put_offset(out_offset, dst_pos + n)?,
                         None => {
                             dst.seek(SeekFrom::Start(dst_pos + n))?;
                         }
@@ -1541,13 +1433,23 @@ impl Syscall<'_> {
             .await
             .inspect_err(|&e| self.raise_sigpipe_if_due(e, self.is_stream(out_file)))?;
         if let Some(off) = copied.in_offset {
-            in_offset.write(off)?;
+            put_offset(in_offset, off)?;
         }
         if let Some(off) = copied.out_offset {
-            out_offset.write(off)?;
+            put_offset(out_offset, off)?;
         }
         Ok(copied.moved)
     }
+}
+
+/// Write an offset back where the caller gave a place for it: an io_uring
+/// request carries its offsets in the SQE and gives none.
+fn put_offset(ptr: &mut UserInOutPtr<u64>, off: u64) -> LxResult<()> {
+    if ptr.is_null() {
+        return Ok(());
+    }
+    ptr.write(off)?;
+    Ok(())
 }
 
 /// What `copy_file_range` asks of each side before anything else: the type
@@ -1720,8 +1622,8 @@ impl Syscall<'_> {
         // The node of a disk served by a process: asleep until it has
         // flushed, which takes as long as the disk under it does.
         match file.sync_asleep().await {
-            Some(synced) => synced?,
-            None => file.sync_all()?,
+            Some(synced) => wb_err::note(&file, file.after_sync(synced))?,
+            None => wb_err::note(&file, file.sync_all())?,
         }
         Ok(0)
     }
@@ -1732,14 +1634,13 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file = fsync_target(proc, fd)?;
         match file.sync_asleep().await {
-            Some(synced) => synced?,
-            None => file.sync_data()?,
+            Some(synced) => wb_err::note(&file, file.after_sync(synced))?,
+            None => wb_err::note(&file, file.sync_data())?,
         }
         Ok(0)
     }
 
-    /// Commit filesystem caches of the filesystem containing `fd` to disk
-    /// (see syncfs(2)). Unlike `sync`, only that one filesystem is flushed.
+    /// Commit the caches of the filesystem of `fd` to disk (see syncfs(2)).
     pub fn sys_syncfs(&self, fd: FileDesc) -> SysResult {
         info!("syncfs: fd={:?}", fd);
         let proc = self.linux_process();
@@ -1754,9 +1655,9 @@ impl Syscall<'_> {
         };
         let fs = file.inode().fs();
         // Its files' `MAP_SHARED` stores first, and their errors with them.
-        linux_object::fs::sync_page_cache(Some(&fs))?;
-        fs.sync()?;
-        Ok(0)
+        wb_err::note(&file, linux_object::fs::sync_page_cache(Some(&fs)))?;
+        wb_err::note(&file, fs.sync().map_err(LxError::from))?;
+        wb_err::check_and_advance(&file).map(|()| 0)
     }
 
     /// initiate file readahead into the page cache
@@ -2059,6 +1960,10 @@ impl Syscall<'_> {
             }
         };
         landlock_ioctl::check(&file_like, request as u32)?;
+        // NVMe commands and zones: they wait for the disk's driver.
+        if let Some(r) = self.nvme_ioctl(&file_like, request as u32, arg1).await {
+            return r;
+        }
         // `[x11-pace]`: the wall time of every DRM ioctl, sleeps included,
         // while an X11 client is flipping (one relaxed load otherwise).
         let _pace = drm_pace_span(&file_like, request as u32, self.zircon_process().id());
@@ -2213,12 +2118,19 @@ impl Syscall<'_> {
                 }
             }
         }
-        // The filesystem ioctls of an EclipseFS mount (chattr, reflink,
-        // snapshots, quotas, scrub, devices): some carry another descriptor
-        // or a device path, which only the process can resolve.
+        // fs-verity's ioctls (enable, measure, read metadata).
+        if let Some(res) = verity::ioctl(self, proc, &file_like, request as u32, arg1).await {
+            return res;
+        }
+        // The filesystem ioctls of an EclipseFS mount (chattr, reflink, snapshots,
+        // quotas, scrub, devices) and reflink/dedupe on a btrfs one: some carry
+        // another descriptor or a device path, which only the process resolves.
         if let Some(file) = file_like.downcast_ref::<File>() {
-            let ctx = FsIoctlCtx { proc };
-            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
+            let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
+            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
+                .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
+                .or_else(|| linux_object::fs::btrfs_ioctl(file, cmd, arg1, &ctx))
+            {
                 return res;
             }
             if let Some(res) = fs_flags_ioctl(proc, file, request as u32, arg1) {
@@ -2253,6 +2165,9 @@ impl Syscall<'_> {
         // numbers come from `linux_object::fs::ioctl`, which is the one place
         // this kernel writes them: they used to be declared again right here,
         // and a second copy of an ABI number is a copy that can drift.
+        if let Some(res) = super::fown::socket_ioctl(&file_like, proc, request, arg1) {
+            return res;
+        }
         match request {
             // FIONREAD/SIOCINQ: bytes waiting to be read. Legal on sockets and
             // pipes, and answered per object kind (see `FileLike::
@@ -2375,9 +2290,7 @@ impl Syscall<'_> {
         // `/dev/net/tun`: making an interface is the administrator's, which
         // only this layer knows (`tun_set_iff`).
         if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {
-            let admin = self
-                .linux_process()
-                .capable(linux_object::process::CAP_NET_ADMIN);
+            let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
             return tun.ioctl_as(request as u32, arg1, admin);
         }
         // A seccomp listener: its RECV and ADDFD wait.
@@ -2553,10 +2466,11 @@ impl Syscall<'_> {
         // `PcmDev::writei_sleeping`. Its answer goes through the same
         // errno normalisation and logging as every other ioctl below.
         // The `SIOC*` requests that change the network are the
-        // administrator's (`dev_ioctl`, `ip_rt_ioctl`, `arp_ioctl`).
-        if linux_object::net::net_ioctl_changes(request)
+        // administrator's of its namespace (`dev_ioctl`, `ip_rt_ioctl`,
+        // `arp_ioctl`: `ns_capable(net->user_ns, CAP_NET_ADMIN)`).
+        if linux_object::net::ioctl_changes(request, arg1)
             && file_like.as_socket().is_ok()
-            && !proc.capable(linux_object::process::CAP_NET_ADMIN)
+            && !self.net_capable(linux_object::process::CAP_NET_ADMIN)
         {
             return Err(LxError::EPERM);
         }
@@ -2727,7 +2641,7 @@ impl Syscall<'_> {
         if cmd == super::lease::F_SETLEASE || cmd == super::lease::F_GETLEASE {
             return self.fcntl_lease(fd, &file_like, cmd, arg);
         }
-        if let Some(done) = super::fown::fcntl(&file_like, proc, cmd, arg) {
+        if let Some(done) = super::fown::fcntl(&file_like, proc, fd, cmd, arg) {
             return done;
         }
         // Pipe capacity (fcntl(2), F_SETPIPE_SZ/F_GETPIPE_SZ): valid only on
@@ -2970,6 +2884,11 @@ impl Syscall<'_> {
         } else {
             proc.lookup_inode_at_by(dirfd, path, follow, walker)?
         };
+        // `fuse_permission` without `default_permissions`: the server says.
+        if let Some(r) = linux_object::fs::fuse::access(&inode, requested as u32 & 7) {
+            r?;
+            return Ok(0);
+        }
         let metadata = inode.metadata()?;
         let verdict = proc.check_access(&metadata, requested, use_effective);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
@@ -3495,30 +3414,13 @@ numeric_enum_macro::numeric_enum! {
     }
 }
 
-/// `struct flock` from `<fcntl.h>` (x86-64/generic 64-bit layout: the i16
-/// pair, 4 bytes padding, two i64s, an i32 and tail padding — 32 bytes).
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Flock {
-    /// F_RDLCK / F_WRLCK / F_UNLCK.
-    pub l_type: i16,
-    /// SEEK_SET / SEEK_CUR / SEEK_END base for `l_start`.
-    pub l_whence: i16,
-    /// The alignment hole before `l_start`, spelt out so `F_GETLK` copies
-    /// zeros out and not kernel stack bytes. Always zeros.
-    pub _pad: [u8; 4],
-    /// Offset relative to `l_whence`.
-    pub l_start: i64,
-    /// Byte count; 0 = to EOF and beyond, negative = the range before start.
-    pub l_len: i64,
-    /// Owner pid, filled in by F_GETLK.
-    pub l_pid: i32,
-    /// Tail padding, zeroed like `_pad`.
-    pub _tail: [u8; 4],
-}
+mod flock_abi;
+pub use flock_abi::Flock;
 
+mod fallocate;
 mod pipe_size;
 mod sync_all;
+use fallocate::*;
 use pipe_size::pipe_size_round;
 
 /// What `write(2)`/`writev(2)` do with an error from the file, given what
@@ -3668,8 +3570,8 @@ pub(super) struct DrmModeCreateLease {
 
 /// The two syncobj-fd ioctls, the `sync_file` merge, and their UABI structs.
 mod syncobj_fd;
-pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 use syncobj_fd::*;
+pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 
 #[cfg(test)]
 mod sync_file_ioctl_tests;
@@ -3711,91 +3613,6 @@ pub(crate) fn fadvise_advice_known(advice: usize) -> bool {
             | POSIX_FADV_DONTNEED
             | POSIX_FADV_NOREUSE
     )
-}
-
-/// How many zero bytes `fallocate` hands the file per write.
-const FALLOCATE_ZERO_CHUNK: usize = 64 * 1024;
-
-/// `fallocate(2)` modes (`include/uapi/linux/falloc.h`).
-const FALLOC_FL_KEEP_SIZE: usize = 0x01;
-const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
-const FALLOC_FL_COLLAPSE_RANGE: usize = 0x08;
-const FALLOC_FL_ZERO_RANGE: usize = 0x10;
-const FALLOC_FL_INSERT_RANGE: usize = 0x20;
-const FALLOC_FL_UNSHARE_RANGE: usize = 0x40;
-
-/// `FALLOC_FL_SUPPORTED_MASK` (`fs/open.c`). `FALLOC_FL_NO_HIDE_STALE` (0x04)
-/// is deliberately NOT in it: no upstream filesystem implements it, so Linux
-/// turns it away like any bit it does not know.
-const FALLOC_FL_SUPPORTED_MASK: usize = FALLOC_FL_KEEP_SIZE
-    | FALLOC_FL_PUNCH_HOLE
-    | FALLOC_FL_COLLAPSE_RANGE
-    | FALLOC_FL_ZERO_RANGE
-    | FALLOC_FL_INSERT_RANGE
-    | FALLOC_FL_UNSHARE_RANGE;
-
-/// What a `fallocate(2)` `mode` word is asking for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FallocateOp {
-    /// Make sure `[offset, offset + len)` is backed, growing the file to reach
-    /// it unless `keep_size`.
-    Allocate {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length must not change.
-        keep_size: bool,
-    },
-    /// The range must read back as zeros afterwards. `FALLOC_FL_PUNCH_HOLE`
-    /// (which Linux requires to carry `KEEP_SIZE`) and `FALLOC_FL_ZERO_RANGE`
-    /// both land here; only the second may grow the file.
-    ZeroRange {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length must not change.
-        keep_size: bool,
-    },
-}
-
-/// Read a `fallocate(2)` `mode` word, as `vfs_fallocate` does.
-///
-/// The three refusals that carry `EOPNOTSUPP` rather than `EINVAL` are not a
-/// slip of the pen upstream: they say "this kernel could define that
-/// combination and does not", which is what a caller probing for a feature
-/// needs to hear, while `EINVAL` says "that combination will never mean
-/// anything".
-pub(crate) fn fallocate_op(mode: usize) -> Result<FallocateOp, LxError> {
-    if mode & !FALLOC_FL_SUPPORTED_MASK != 0 {
-        return Err(LxError::EOPNOTSUPP);
-    }
-    let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        // Punching and zeroing the same range are two different orders, and a
-        // punch that is allowed to change the size is not a punch.
-        if mode & FALLOC_FL_ZERO_RANGE != 0 || !keep_size {
-            return Err(LxError::EOPNOTSUPP);
-        }
-    }
-    // Collapse and insert must each be the only flag in the word; unshare
-    // admits `KEEP_SIZE` beside it and nothing else.
-    if mode & FALLOC_FL_COLLAPSE_RANGE != 0 && mode & !FALLOC_FL_COLLAPSE_RANGE != 0 {
-        return Err(LxError::EINVAL);
-    }
-    if mode & FALLOC_FL_INSERT_RANGE != 0 && mode & !FALLOC_FL_INSERT_RANGE != 0 {
-        return Err(LxError::EINVAL);
-    }
-    if mode & FALLOC_FL_UNSHARE_RANGE != 0
-        && mode & !(FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE) != 0
-    {
-        return Err(LxError::EINVAL);
-    }
-    // Shifting every byte after `offset` is not something these filesystems
-    // can do, and `EOPNOTSUPP` is exactly what a Linux filesystem without
-    // support for it answers -- which is most of them.
-    if mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE) != 0 {
-        return Err(LxError::EOPNOTSUPP);
-    }
-    if mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
-        return Ok(FallocateOp::ZeroRange { keep_size });
-    }
-    // `UNSHARE_RANGE` asks for the range to stop being shared with a snapshot.
-    // Nothing here shares extents, so plain allocation is the whole of it.
-    Ok(FallocateOp::Allocate { keep_size })
 }
 
 /// The `flags` word of `copy_file_range(2)`, which defines none.
@@ -3919,8 +3736,10 @@ mod benches;
 mod copy_range_tests;
 
 /// `pwritev2` flags (`include/uapi/linux/fs.h`).
+const RWF_HIPRI: usize = 0x1;
 const RWF_DSYNC: usize = 0x2;
 const RWF_SYNC: usize = 0x4;
+const RWF_NOWAIT: usize = 0x8;
 const RWF_ATOMIC: usize = 0x40;
 
 /// `generic_atomic_write_valid`: a power-of-two length within the unit,

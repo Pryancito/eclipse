@@ -623,6 +623,16 @@ impl SockName {
         Ok(self.len as u32)
     }
 
+    /// The name's bytes, `len` of them (`getsockopt(SO_PEERNAME)`).
+    pub fn to_bytes(&self) -> alloc::vec::Vec<u8> {
+        let n = min(self.len, size_of::<SockAddr>());
+        // Every byte of the union is initialised, as in `write_bytes`.
+        #[allow(unsafe_code)]
+        let source =
+            unsafe { core::slice::from_raw_parts(&self.addr as *const SockAddr as *const u8, n) };
+        source.to_vec()
+    }
+
     fn write_bytes(&self, name: &mut UserOutPtr<u8>, max: usize) -> LxResult<()> {
         let n = min(min(max, self.len), size_of::<SockAddr>());
         if n > 0 {

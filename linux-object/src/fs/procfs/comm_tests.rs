@@ -19,10 +19,7 @@ fn writing_proc_pid_comm_renames_the_leader_and_only_it() {
     .unwrap();
     let leader = Thread::create_linux(&proc).unwrap();
     let other = Thread::create_linux(&proc).unwrap();
-    let comm = ProcPidFileINode {
-        pid: proc.id(),
-        kind: ProcPidFileKind::Comm,
-    };
+    let comm = ProcPidFileINode::new(proc.id(), ProcPidFileKind::Comm);
     assert_eq!(comm.metadata().unwrap().mode, 0o644);
     assert!(comm.poll().unwrap().write);
     // `fopen(.., "w")` truncates first.
@@ -41,10 +38,7 @@ fn writing_proc_pid_comm_renames_the_leader_and_only_it() {
 
 #[test]
 fn the_other_files_take_no_writes() {
-    let stat = ProcPidFileINode {
-        pid: 45_442,
-        kind: ProcPidFileKind::Stat,
-    };
+    let stat = ProcPidFileINode::new(45_442, ProcPidFileKind::Stat);
     // No `->write`: `EINVAL` from `vfs_write`, as Linux says.
     assert_eq!(stat.write_at(0, b"x"), Err(FsError::InvalidParam));
     assert_eq!(stat.resize(0), Err(FsError::NotSupported));

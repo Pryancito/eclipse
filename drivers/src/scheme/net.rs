@@ -90,6 +90,17 @@ pub trait NetScheme: Scheme {
     /// none any more: where a [virtual](Self::is_virtual) card asks for
     /// its addresses and routes from then on.
     fn adopt(&self, _said: Option<Arc<dyn NetScheme>>) {}
+    /// The network namespace the interface is in, by its number in
+    /// `/proc/<pid>/ns/net`: 0 for the machine's, which every card the
+    /// kernel drives is in for good.
+    fn netns(&self) -> u64 {
+        0
+    }
+    /// Move the interface to the namespace `netns` (`IFLA_NET_NS_FD`):
+    /// only a virtual card that can be lent moves.
+    fn set_netns(&self, _netns: u64) -> DeviceResult {
+        Err(DeviceError::NotSupported)
+    }
     /// Whether the interface is up (`IFF_UP`), as `ip link set up` or
     /// `SIOCSIFFLAGS` left it. A real card is, from its probe on.
     fn is_up(&self) -> bool {

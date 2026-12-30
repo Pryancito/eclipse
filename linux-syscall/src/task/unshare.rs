@@ -175,12 +175,14 @@ impl Syscall<'_> {
         // `unshare_fs` and `unshare_fd`: what another process shares, the
         // caller now has to itself. A mount namespace or a user namespace of
         // its own takes a filesystem context of its own with it.
+        // The descriptors first: the copy is the step that can fail
+        // (`EMFILE` past `fs.nr_open`), and then nothing else is changed.
+        if flags & CloneFlags::FILES.bits() != 0 {
+            lp.unshare_files()?;
+        }
         let fs_bits = CloneFlags::FS | CloneFlags::NEWNS | CloneFlags::NEWUSER;
         if flags & fs_bits.bits() != 0 {
             lp.leave_fs_group();
-        }
-        if flags & CloneFlags::FILES.bits() != 0 {
-            lp.unshare_files();
         }
         if let Some(ns) = user_ns {
             lp.enter_user_ns(ns);
@@ -201,7 +203,7 @@ impl Syscall<'_> {
             let mut copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
             // `unshare(CLONE_NEWTIME)` moves its children, not the caller.
             if new_time {
-                copy = copy.with_new_time_for_children();
+                copy = copy.with_new_time_for_children(&lp.user_ns());
             }
             if sharing.threads {
                 thread.lock_linux().nsproxy = Some(copy);

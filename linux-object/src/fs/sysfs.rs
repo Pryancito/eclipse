@@ -153,6 +153,13 @@ mod ino {
     pub const KERNEL_NOTES: usize = 31;
     /// `/sys/bus/event_source`, then its `devices`, `uprobe` and `format`.
     pub const BUS_EVENT_SOURCE: usize = 32;
+    /// `/sys/fs`, its `fuse`, `fs/btrfs`, `fs/btrfs/features` and its
+    /// `verity`.
+    pub const FS: usize = 36;
+    pub const FS_FUSE: usize = 37;
+    pub const FS_BTRFS: usize = 38;
+    pub const FS_BTRFS_FEATURES: usize = 39;
+    pub const FS_BTRFS_VERITY: usize = 40;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -193,10 +200,19 @@ mod ino {
     /// `queue/` and its `loop/`), for up to `loopdev::MAX_DEVICES`.
     pub const LOOP_DEV: usize = 0x20000;
     pub const DEV_BLOCK: usize = 29;
+    /// Plus four times the mapped device's minor (`/sys/block/dm-N`, its
+    /// `queue/`, `dm/`, `holders/`), for up to `dm::MAX_DEVICES`; past
+    /// `LOOP_DEV + 3 * loopdev::MAX_DEVICES`.
+    pub const DM_DEV: usize = 0x24000;
 }
 
+/// `/sys/block/dm-N`.
+mod dm;
 /// `/sys/block/loopN`.
 mod loopdev;
+
+/// `/sys/fs`.
+mod fs_dir;
 
 /// `/sys/bus/event_source`, the `uprobe` PMU.
 mod event_source;
@@ -369,9 +385,10 @@ fn cpumap_text(cpu_count: usize) -> String {
 struct SysRootINode;
 
 impl SysRootINode {
-    fn entries() -> [&'static str; 9] {
+    fn entries() -> [&'static str; 10] {
         [
             "class", "block", "bus", "dev", "devices", "power", "firmware", "kernel", "module",
+            "fs",
         ]
     }
 }
@@ -418,12 +435,82 @@ impl INode for SysRootINode {
             "firmware" => Ok(Arc::new(SysFirmwareDirINode)),
             "kernel" => Ok(Arc::new(SysKernelDirINode)),
             "module" => Ok(Arc::new(module::ModuleDirINode(module::ModuleDir::Root))),
+            "fs" => Ok(Arc::new(fs_dir::SysFsDir::Fs)),
             _ => Err(FsError::EntryNotFound),
         }
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
         nth_entry(id, &Self::entries())
+    }
+}
+
+/// `/sys/fs/btrfs` (`/sys/fs` itself is [`fs_dir::SysFsDir`]): what btrfs
+/// says of itself. Only `features/verity` (`BTRFS_FEAT_ATTR_COMPAT_RO(verity, VERITY)`), whose
+/// presence is how a program learns that this kernel's btrfs has fs-verity.
+#[derive(Clone, Copy)]
+enum SysFsDirINode {
+    Btrfs,
+    BtrfsFeatures,
+}
+
+impl SysFsDirINode {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            SysFsDirINode::Btrfs => &["features"],
+            SysFsDirINode::BtrfsFeatures => &["verity"],
+        }
+    }
+
+    fn ino(self) -> usize {
+        match self {
+            SysFsDirINode::Btrfs => ino::FS_BTRFS,
+            SysFsDirINode::BtrfsFeatures => ino::FS_BTRFS_FEATURES,
+        }
+    }
+}
+
+impl INode for SysFsDirINode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(self.ino()))
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        crate::fs::sysfs::sys_fs()
+    }
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        use SysFsDirINode::*;
+        match (*self, name) {
+            (_, ".") => Ok(Arc::new(*self)),
+            (Btrfs, "..") => Ok(Arc::new(fs_dir::SysFsDir::Fs)),
+            (BtrfsFeatures, "..") => Ok(Arc::new(Btrfs)),
+            (Btrfs, "features") => Ok(Arc::new(BtrfsFeatures)),
+            // Linux's feature files read "0": the kernel can, the volume
+            // need not.
+            (BtrfsFeatures, "verity") => Ok(Arc::new(
+                Pseudo::new("0\n", FileType::File).numbered(ino::FS_BTRFS_VERITY),
+            )),
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+    fn get_entry(&self, id: usize) -> Result<String> {
+        nth_entry(id, self.names())
     }
 }
 
@@ -690,7 +777,7 @@ impl INode for SysBlockDirINode {
             _ => {
                 if let Some(index) = block_index_by_name(name) {
                     Ok(Arc::new(SysBlockDevINode { index }))
-                } else if let Some(dir) = loopdev::find(name) {
+                } else if let Some(dir) = loopdev::find(name).or_else(|| dm::find(name)) {
                     Ok(dir)
                 } else {
                     Err(FsError::EntryNotFound)
@@ -904,7 +991,10 @@ impl INode for SysClassBlockDirINode {
             "." => Ok(Arc::new(SysClassBlockDirINode)),
             ".." => Ok(Arc::new(SysClassINode)),
             _ => {
-                if block_index_by_name(name).is_some() || loopdev::find(name).is_some() {
+                if block_index_by_name(name).is_some()
+                    || loopdev::find(name).is_some()
+                    || dm::find(name).is_some()
+                {
                     Ok(Arc::new(Pseudo::new(
                         &format!("../../block/{}", name),
                         FileType::SymLink,
@@ -925,6 +1015,7 @@ impl INode for SysClassBlockDirINode {
 fn block_and_loop_names() -> Vec<String> {
     let mut names = list_block_devices();
     names.extend(loopdev::names());
+    names.extend(dm::names());
     names
 }
 

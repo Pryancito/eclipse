@@ -87,7 +87,7 @@ impl Syscall<'_> {
 
     /// `seccomp_notify_addfd`.
     async fn notif_addfd(&self, l: &Listener, arg: usize, size: usize) -> SysResult {
-        if size < ADDFD_SIZE || size >= 4096 {
+        if !(ADDFD_SIZE..4096).contains(&size) {
             return Err(LxError::EINVAL);
         }
         // `copy_struct_from_user`: what the caller has past the fields this
@@ -119,7 +119,7 @@ impl Syscall<'_> {
             newfd_flags & O_CLOEXEC != 0,
             flags & ADDFD_FLAG_SEND != 0,
         );
-        Ok(l.notifier().addfd(id, req).await?)
+        l.notifier().addfd(id, req).await
     }
 }
 

@@ -34,6 +34,28 @@ pub(super) fn fs_flags_ioctl(
         (0x40, FS_NOATIME_FL),
         (0x80, FS_NODUMP_FL),
     ];
+    if let Some(r) = linux_object::fs::btrfs_fiemap_ioctl(file, cmd, arg) {
+        return Some(r);
+    }
+    // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
+    if cmd == 0x8004_587d {
+        return Some(shutdown(proc, file, arg));
+    }
+    // FITRIM (`_IOWR('X', 121, struct fstrim_range)`): `CAP_SYS_ADMIN`.
+    if cmd == 0xc018_5879 {
+        return trim(proc, file, arg);
+    }
+    // FIFREEZE and FITHAW (`_IOWR('X', 119/120, int)`): `CAP_SYS_ADMIN`.
+    if cmd == 0xc004_5877 || cmd == 0xc004_5878 {
+        if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+            return Some(Err(LxError::EPERM));
+        }
+        let fs = file.inode().fs();
+        return Some(match cmd {
+            0xc004_5877 => linux_object::fs::freeze::freeze(&fs).map(|()| 0),
+            _ => linux_object::fs::freeze::thaw(&fs).map(|()| 0),
+        });
+    }
     if ![
         FS_IOC_GETFLAGS,
         FS_IOC_SETFLAGS,
@@ -129,5 +151,39 @@ pub(super) fn utimes_allowed(inode: &Arc<dyn INode>, explicit: bool) -> LxResult
     match inode.fs_flags() {
         Some(fl) if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) => Err(LxError::EPERM),
         _ => Ok(()),
+    }
+}
+
+/// `FITRIM` (`fstrim`), on a filesystem that has it; `None` elsewhere.
+fn trim(proc: &LinuxProcess, file: &File, arg: usize) -> Option<LxResult<usize>> {
+    let range = match UserInPtr::<[u64; 3]>::from(arg).read() {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let [start, len, minlen] = range;
+    if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+        return Some(Err(LxError::EPERM));
+    }
+    let trimmed = match linux_object::fs::btrfs_trim(file, start, len, minlen)? {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    let out = UserOutPtr::<[u64; 3]>::from(arg).write([start, trimmed, minlen]);
+    Some(out.map(|()| 0).map_err(Into::into))
+}
+
+/// `FS_IOC_SHUTDOWN`: take the file's filesystem down (`CAP_SYS_ADMIN`).
+fn shutdown(proc: &LinuxProcess, file: &File, arg: usize) -> LxResult<usize> {
+    if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+        return Err(LxError::EPERM);
+    }
+    let flags = UserInPtr::<u32>::from(arg).read()?;
+    if flags > 2 {
+        return Err(LxError::EINVAL);
+    }
+    match file.inode().fs().shutdown(flags) {
+        Ok(()) => Ok(0),
+        Err(rcore_fs::vfs::FsError::NotSupported) => Err(LxError::ENOTTY),
+        Err(e) => Err(e.into()),
     }
 }

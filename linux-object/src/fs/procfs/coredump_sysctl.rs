@@ -71,6 +71,9 @@ const FILES: [Knob; 5] = [
     ),
 ];
 
+/// How many files [`name`] lists.
+pub(super) const COUNT: usize = FILES.len() + 1;
+
 /// The names, `core_modes` first.
 pub(super) fn name(i: usize) -> Option<&'static str> {
     match i {

@@ -38,7 +38,7 @@ fn the_files_of_a_process_but_cmdline_and_environ_have_no_end() {
     let proc = a_process(45_571, "seq");
     let thread = Thread::create_linux(&proc).unwrap();
     let (pid, tid) = (proc.id(), thread.id());
-    let dir = ProcPidDirINode { pid };
+    let dir = ProcPidDirINode::new(pid);
     for name in [
         "stat", "status", "statm", "maps", "comm", "limits", "threads",
     ] {
@@ -100,7 +100,7 @@ fn the_files_of_proc_have_no_end_and_the_values_of_proc_sys_end_at_0() {
 fn stat_read_in_pieces_is_of_one_moment() {
     let proc = a_process(45_572, "before");
     let leader = Thread::create_linux(&proc).unwrap();
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     let stat = open(dir.find("stat").unwrap());
     let mut text = alloc::vec![0u8; 1];
     assert_eq!(block_on(FileLike::read(&*stat, &mut text)).unwrap(), 1);

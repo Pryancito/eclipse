@@ -290,6 +290,14 @@ pub trait INode: Any + Sync + Send {
         Some((at, ino))
     }
 
+    /// The node of another filesystem that this one's file reads and
+    /// writes go to, if it has one (an overlay's real file): watches on that
+    /// node hear of what its files do (`backing_file_open` with events, as
+    /// overlayfs opens it on Linux). Wrappers answer what they wrap.
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        None
+    }
+
     /// This is used to implement dynamics cast.
     /// Simply return self in the implement of the function.
     fn as_any_ref(&self) -> &dyn Any;
@@ -1038,6 +1046,13 @@ pub enum FsError {
     /// E_OVERFLOW (75): an id the mount cannot store -- a file created or
     /// given an owner through an idmapped mount that has no mapping for it.
     ValueOverflow,
+    /// An `errno` no other variant names, as the process that serves a
+    /// filesystem said it (FUSE): `ENOTCONN`, `ECONNABORTED`, ... (positive).
+    Errno(i32),
+    /// E_DQUOT (122): a quota of the filesystem would be exceeded -- a btrfs
+    /// write past its qgroup's limit. Distinct from `NoDeviceSpace`
+    /// (ENOSPC): the disk has room, this caller's share has not.
+    QuotaExceeded,
 }
 
 impl fmt::Display for FsError {
@@ -1075,6 +1090,27 @@ pub trait FileSystem: Sync + Send {
     /// times until it says it does; a wrapper forwards the question.
     fn updates_atime(&self) -> bool {
         false
+    }
+
+    /// `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`): from now on every operation
+    /// on the filesystem fails `EIO` until it is unmounted. `flags` is
+    /// 0 (flush first), 1 (flush the log) or 2 (flush nothing).
+    /// `NotSupported` (the default) for one that cannot.
+    fn shutdown(&self, _flags: u32) -> Result<()> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Whether [`Self::shutdown`] took it down: its unmount drops what
+    /// cannot be written any more.
+    fn is_shut_down(&self) -> bool {
+        false
+    }
+
+    /// `mount -o remount,rw` of a filesystem opened read-only: start taking
+    /// writes (`reconfigure_super` clearing `SB_RDONLY`). `NotSupported`
+    /// for one that cannot, which stays read-only (`EROFS`).
+    fn make_writable(&self) -> Result<()> {
+        Err(FsError::NotSupported)
     }
 
     /// The filesystem as `Any`, for a wrapper that has to find itself among
