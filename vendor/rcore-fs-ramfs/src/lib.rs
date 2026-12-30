@@ -1182,6 +1182,21 @@ impl INode for LockedINode {
         Ok(())
     }
 
+    fn grow(&self, len: usize) -> Option<Result<()>> {
+        let mut file = self.0.write();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        if file.locked() {
+            return Some(Err(FsError::NotPermitted));
+        }
+        if len > file.content.len() {
+            file.content.resize(len);
+            modified(&mut file.extra, now());
+        }
+        Some(Ok(()))
+    }
+
     fn resize(&self, len: usize) -> Result<()> {
         let mut file = self.0.write();
         if file.locked() {
@@ -1920,6 +1935,21 @@ mod tests {
             Some(FsError::NotPermitted)
         );
         assert_eq!(d.unlink("in"), Err(FsError::NotPermitted));
+    }
+
+    #[test]
+    fn grow_only_lengthens() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let f = file_at(&fs.root_inode(), "f");
+        f.write_at(0, &[1; 8192]).unwrap();
+        // A fallocate of the first block after a write made the file longer
+        // leaves the write's length (generic/586).
+        assert_eq!(f.grow(4096), Some(Ok(())));
+        assert_eq!(f.metadata().unwrap().size, 8192);
+        assert_eq!(f.grow(10000), Some(Ok(())));
+        assert_eq!(f.metadata().unwrap().size, 10000);
+        assert_eq!(fs.root_inode().grow(1 << 20), None);
     }
 
     #[test]

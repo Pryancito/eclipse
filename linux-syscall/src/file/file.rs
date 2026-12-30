@@ -1293,6 +1293,10 @@ impl Syscall<'_> {
             }
         }
         fs_flags::fallocate_allowed(&file.inode(), mode)?;
+        // `file_modified`: an fallocate of any mode takes the set-user-ID,
+        // set-group-ID and file-capability marks as a write does (xfstests
+        // generic/683-688).
+        linux_object::fs::setid::remove_privs_of(self.linux_process(), &file.inode(), &meta)?;
         // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
@@ -1301,8 +1305,13 @@ impl Syscall<'_> {
                 res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }
         }
+        // Judged again by the filesystem when it can: an `O_APPEND` or AIO
+        // write that grew the file since `meta` was read must not be cut
+        // back to `end` (xfstests generic/586).
         if grows && end > meta.size {
-            file.set_len(end as u64)?;
+            let inode = file.inode();
+            linux_object::fs::grow_cached(&inode, end)
+                .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
         }
         // A punch gives the blocks back where the filesystem can (a tmpfs):
         // zeros written over the range kept them, so it was still data to
@@ -3620,35 +3629,6 @@ mod durability_tests;
 #[cfg(test)]
 mod fallocate_wiring_tests;
 
-/// `SYNC_IOC_MERGE` is `_IOWR('>', 3, struct sync_merge_data)`: type `'>'`
-/// (0x3e), nr 3, 48 bytes. Matched on type and nr, like the DRM syncobj fd
-/// ioctls: the struct is UABI-frozen, and a size-pinned constant is how this
-/// tree has lost ioctls before.
-pub(crate) fn is_sync_ioc_merge(cmd: u32) -> bool {
-    (cmd >> 8) & 0xff == 0x3e && cmd & 0xff == 3
-}
-
-/// `struct sync_merge_data` (`<linux/sync_file.h>`), what `SYNC_IOC_MERGE`
-/// reads and writes back: `char name[32]; __s32 fd2; __s32 fence;
-/// __u32 flags; __u32 pad;`.
-///
-/// It lives here, and not inside `Syscall::sys_sync_file_merge` where it was
-/// declared, because the order of these fields is the ABI and a struct local
-/// to a function body cannot be named by a test. The layout is pinned in
-/// `drm_ioctl_layout_tests`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SyncMergeData {
-    /// The name Linux gives the merged fence, cut at 31 bytes and
-    /// NUL-terminated by `sync_file_merge_op` before it is used and written
-    /// back, as `data.name[sizeof(data.name) - 1] = '\0'` does.
-    pub name: [u8; 32],
-    pub fd2: i32,
-    pub fence: i32,
-    pub flags: u32,
-    pub pad: u32,
-}
-
 /// `struct drm_mode_create_lease` (`drm.h`), the argument of
 /// `DRM_IOCTL_MODE_CREATE_LEASE`: `__u64 object_ids; __u32 object_count;
 /// __u32 flags; __u32 lessee_id; __s32 fd;`.
@@ -3668,6 +3648,7 @@ pub(super) struct DrmModeCreateLease {
 
 /// The two syncobj-fd ioctls, the `sync_file` merge, and their UABI structs.
 mod syncobj_fd;
+pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 use syncobj_fd::*;
 
 #[cfg(test)]

@@ -547,3 +547,20 @@ fn unlinking_an_unmapped_file_releases_its_cache() {
         "the unlinked inode outlived its unlink"
     );
 }
+
+/// fsx `-e` (generic/363): a store through a shared mapping past the end
+/// of the file is gone once the file grows over it.
+#[test]
+fn growing_a_file_zeroes_what_its_mapping_stored_past_the_end() {
+    use rcore_fs::vfs::{FileSystem, FileType};
+    use rcore_fs_ramfs::RamFS;
+
+    let fs = RamFS::new();
+    let file = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+    file.resize(100).unwrap();
+    let (vmo, _lock) = super::store_through_mapping(&file, 200, b"junk");
+    super::resize_cached(&file, 300).unwrap();
+    let mut back = [1u8; 4];
+    vmo.read(200, &mut back).unwrap();
+    assert_eq!(back, [0; 4], "the bytes stored past the end came back");
+}

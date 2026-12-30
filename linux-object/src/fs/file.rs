@@ -24,7 +24,8 @@ pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{
-    flush_before_stat, punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo,
+    flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
+    sync_shared_file_vmo,
 };
 
 bitflags::bitflags! {
@@ -1177,6 +1178,7 @@ fn take_prunable(registry: &writeback::Registry) -> EvictedVmos {
             // Private caches fail the `ever_shared` test and stay.
             *ever_shared && Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1
         })
+        .filter(|(key, _)| !writeback::backing_off(**key))
         .map(|(key, (vmo, _, _))| (*key, vmo.clone()))
         .collect()
 }
@@ -1269,15 +1271,15 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             if let Some(inode) = inode_weak.upgrade() {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
-                    *wrote = Some(
-                        writeback::writeback_shared_vmo(
-                            *key,
-                            vmo,
-                            &inode,
-                            writeback::WriteBack::Changed,
-                        )
-                        .is_ok(),
-                    );
+                    let ok = writeback::writeback_shared_vmo(
+                        *key,
+                        vmo,
+                        &inode,
+                        writeback::WriteBack::Changed,
+                    )
+                    .is_ok();
+                    writeback::note_eviction_writeback(*key, ok);
+                    *wrote = Some(ok);
                 }
             }
         }
@@ -1322,6 +1324,9 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
     // dropping it is what frees the frames -- lock-free.
     drop(work);
     drop(taken);
+    for key in &removed {
+        writeback::forget_backoff(*key);
+    }
     removed
 }
 
