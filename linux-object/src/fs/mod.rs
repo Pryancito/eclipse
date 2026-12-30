@@ -2154,6 +2154,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             warn!("failed to mknod /dev/{}: {:?}", &fname, e);
         } else {
             eclipsefs_mount::register_block_device(&fname, block.clone());
+            devfs::nvme::add_generic_node(&devfs_root, &fname, block, i);
             if devfs::blockdev::is_removable_disk(name) {
                 removable_nodes.push(fname.clone());
             }

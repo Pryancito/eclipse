@@ -98,6 +98,11 @@ impl BlockDev {
         dev.discard(start, len)
     }
 
+    /// The disk this node reads and writes.
+    pub fn block(&self) -> &Arc<dyn BlockScheme> {
+        &self.block
+    }
+
     /// The loop device behind this node, if it is one.
     pub fn loop_device(&self) -> Option<Arc<LoopBlock>> {
         self.looped.clone()
