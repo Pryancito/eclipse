@@ -193,6 +193,10 @@ impl INode for FlaggedINode {
         self.inner.node_identity()
     }
 
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        self.inner.notify_backing()
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(

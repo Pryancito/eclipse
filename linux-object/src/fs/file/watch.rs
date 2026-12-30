@@ -273,6 +273,10 @@ impl File {
                 ..Default::default()
             },
         );
+        // The real file under an overlay's is opened, read and closed too.
+        if let Some(real) = inode.notify_backing() {
+            registry::inode_event(&*real, mask);
+        }
     }
 
     /// The last close: its `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`

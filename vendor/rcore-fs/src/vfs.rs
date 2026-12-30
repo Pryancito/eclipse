@@ -276,6 +276,14 @@ pub trait INode: Any + Sync + Send {
         Some((at, ino))
     }
 
+    /// The node of another filesystem that this one's file reads and
+    /// writes go to, if it has one (an overlay's real file): watches on that
+    /// node hear of what its files do (`backing_file_open` with events, as
+    /// overlayfs opens it on Linux). Wrappers answer what they wrap.
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        None
+    }
+
     /// This is used to implement dynamics cast.
     /// Simply return self in the implement of the function.
     fn as_any_ref(&self) -> &dyn Any;
