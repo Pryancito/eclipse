@@ -75,5 +75,9 @@ hal_fn_impl! {
         fn kernel_heap_report() -> alloc::string::String {
             crate::KHANDLER.kernel_heap_report()
         }
+
+        fn kernel_heap_brief() -> alloc::string::String {
+            crate::KHANDLER.kernel_heap_brief()
+        }
     }
 }
