@@ -688,6 +688,14 @@ impl BtrfsMountFs {
     /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
     /// not-yet-flushed writes without forcing a flush).
     /// The end and time of `ino`'s buffered tail, if it has one.
+    /// Where the write buffered for `ino` starts.
+    fn buffered_start(&self, ino: u64) -> Option<u64> {
+        match &*self.write_buf.lock() {
+            Some(pw) if pw.ino == ino => Some(pw.start),
+            _ => None,
+        }
+    }
+
     fn buffered(&self, ino: u64) -> Option<(u64, (u64, u32))> {
         let wb = self.write_buf.lock();
         match &*wb {
@@ -1409,8 +1417,12 @@ impl INode for BtrfsMountINode {
         // forcing a flush (keeps buffering effective when callers `fstat`).
         if let Some((end, at)) = self.fs.buffered(self.ino) {
             if end > st.size {
+                // What the write adds past the old end, not the whole file:
+                // a write far past it leaves a hole (`du`,
+                // `_require_sparse_files`).
+                let start = self.fs.buffered_start(self.ino).unwrap_or(st.size);
+                st.nbytes += (end - start.max(st.size)).next_multiple_of(4096);
                 st.size = end;
-                st.nbytes = st.nbytes.max(end);
             }
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);
