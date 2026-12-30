@@ -69,14 +69,16 @@ const FST_MAX_ROUNDS: u32 = 64;
 
 pub struct Btrfs {
     pub(crate) vol: Volume,
-    roots: RootCache,
+    pub(crate) roots: RootCache,
     pub(crate) alloc: FreeSpace,
     /// The volume has a free space tree and this mount keeps it in step
     /// (see `crate::fst`).
     pub(crate) fst_enabled: bool,
     next_ino: u64,
-    generation: u64,
-    read_only: bool,
+    pub(crate) generation: u64,
+    pub(crate) read_only: bool,
+    /// Quota groups, when quotas are on (`crate::qgroup`).
+    pub(crate) quota: Option<alloc::boxed::Box<crate::qgroup::Quota>>,
     sb_dirty: bool,
     deferred_sb_commits: u32,
     /// The changes a superblock commit is put off for:
@@ -204,6 +206,7 @@ impl Btrfs {
             next_ino: FIRST_FREE_OBJECTID,
             generation,
             read_only,
+            quota: None,
             fst_enabled: false,
             sb_dirty: false,
             deferred_sb_commits: 0,
@@ -217,6 +220,7 @@ impl Btrfs {
         fs.load_space_info()?;
         fs.load_next_ino()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
+        fs.load_quota()?;
         Ok(fs)
     }
 
@@ -485,7 +489,7 @@ impl Btrfs {
         self.vol.sb.incompat_flags() & INCOMPAT_SKINNY_METADATA != 0
     }
 
-    fn apply_pending(&mut self) -> Result<()> {
+    pub(crate) fn apply_pending(&mut self) -> Result<()> {
         // Applying ops can enqueue more (tree splits inside the extent tree).
         for _ in 0..64 {
             let ops = self.alloc.take_pending();
@@ -503,6 +507,15 @@ impl Btrfs {
         let nodesize = self.vol.nodesize as u64;
         let generation = self.generation;
         let skinny = self.skinny_metadata();
+        if self.quota.is_some() {
+            let bytenr = match op {
+                PendingOp::AddMeta { bytenr, .. }
+                | PendingOp::DelMeta { bytenr, .. }
+                | PendingOp::AddData { bytenr, .. }
+                | PendingOp::DelData { bytenr, .. } => bytenr,
+            };
+            self.note_extent_touched(bytenr)?;
+        }
         let mut t = self.tree();
         match op {
             PendingOp::AddMeta {
@@ -584,8 +597,9 @@ impl Btrfs {
     }
 
     /// Flush dirty block-group items and (when needed) the superblock.
-    fn commit(&mut self, force_sb: bool) -> Result<()> {
+    pub(crate) fn commit(&mut self, force_sb: bool) -> Result<()> {
         self.apply_pending()?;
+        self.qgroup_commit()?;
         let mut rounds = 0u32;
         loop {
             // Free space tree edits allocate and free blocks of their own:
@@ -815,7 +829,7 @@ impl Btrfs {
     }
 
     /// Reserve space ahead of a mutating operation.
-    fn prepare_mutation(&mut self) -> Result<()> {
+    pub(crate) fn prepare_mutation(&mut self) -> Result<()> {
         self.begin_write()?;
         self.ensure_system_space()?;
         self.ensure_metadata_space()?;
@@ -1875,6 +1889,9 @@ impl Btrfs {
             // reserve the whole replacement up front, and only then drop the
             // inline item.
             target = target.max((inline_len as u64).div_ceil(sector) * sector);
+            if self.qgroup_would_exceed(FS_TREE, target) {
+                return Err(Error::QuotaExceeded);
+            }
             let _ = self.ensure_data_space(target);
             let mut reserved: Vec<(u64, u64)> = Vec::new();
             let mut got_total = 0u64;
@@ -1948,10 +1965,20 @@ impl Btrfs {
         // it, so reads and `btrfs check` stay correct.
         const MAX_PREALLOC: u64 = 1024 * 1024;
         let prealloc = covered.min(MAX_PREALLOC);
-        let alloc_target = {
+        let mut alloc_target = {
             let want = covered.saturating_add((target - covered).max(prealloc));
             (want.div_ceil(sector) * sector).max(target)
         };
+        // A qgroup limit: allocate only what it leaves room for (no
+        // speculative tail past it). Nothing at all is `EDQUOT`; a short run
+        // is a short write, and the next one gets `EDQUOT`.
+        if let Some(room) = self.qgroup_room(FS_TREE) {
+            let room = room / sector * sector;
+            if room == 0 {
+                return Err(Error::QuotaExceeded);
+            }
+            alloc_target = alloc_target.min(covered.saturating_add(room));
+        }
         let _ = self.ensure_data_space(alloc_target.saturating_sub(covered));
         let mut pos = covered;
         while pos < alloc_target {

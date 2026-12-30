@@ -2,6 +2,7 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_ioctl;
 mod btrfs_mount;
 pub mod cgroupfs;
 pub mod ctty;
@@ -268,6 +269,7 @@ pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_ioctl::btrfs_ioctl;
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,

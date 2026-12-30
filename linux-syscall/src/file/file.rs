@@ -2221,6 +2221,9 @@ impl Syscall<'_> {
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
                 return res;
             }
+            if let Some(res) = linux_object::fs::btrfs_ioctl(file, request as u32, arg1, &ctx) {
+                return res;
+            }
             if let Some(res) = fs_flags_ioctl(proc, file, request as u32, arg1) {
                 return res;
             }

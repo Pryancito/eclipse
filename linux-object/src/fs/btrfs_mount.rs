@@ -246,6 +246,9 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Invalid => FsError::InvalidParam,
         // The VFS's `EROFS`.
         BtrfsError::ReadOnly => FsError::ReadOnly,
+        BtrfsError::NotConfigured => FsError::NotSupported,
+        BtrfsError::Busy => FsError::Busy,
+        BtrfsError::QuotaExceeded => FsError::QuotaExceeded,
     }
 }
 
@@ -313,6 +316,9 @@ fn worth_buffering(len: usize) -> bool {
 /// space with a margin for what the flush itself allocates.
 fn has_room_for(fs: &Btrfs, len: usize) -> bool {
     fs.data_room() >= len as u64 + 2 * WRITE_BUF_FLUSH as u64
+        // And within the subvolume's quota: a write past it is EDQUOT from
+        // write(2) itself, as on Linux, not from a later flush.
+        && !fs.qgroup_would_exceed(btrfs::structs::FS_TREE, len as u64)
 }
 
 /// Serve `buf` from a fixed run of bytes starting at `offset`, the way
@@ -870,6 +876,16 @@ impl INode for BtrfsMountINode {
 /// command, which is why `File` queues them first (`disk_read_gate`).
 pub(super) fn owns(inode: &dyn INode) -> bool {
     inode.downcast_ref::<BtrfsMountINode>().is_some()
+}
+
+/// Run `f` on the volume behind `inode` (a file of a btrfs mount), with
+/// the mount's buffered writes flushed first: `None` for any other inode or
+/// when that flush fails.
+pub(super) fn with_volume<R>(inode: &dyn INode, f: impl FnOnce(&mut Btrfs) -> R) -> Option<R> {
+    let node = inode.downcast_ref::<BtrfsMountINode>()?;
+    let mut fs = node.fs.inner.lock();
+    node.fs.flush_any(&mut fs).ok()?;
+    Some(f(&mut fs))
 }
 
 /// Open a mount backend as a btrfs filesystem.

@@ -1021,6 +1021,10 @@ pub enum FsError {
     /// E_SRCH (3): the process the request names is not there -- a pid
     /// written to a cgroup's `cgroup.procs` that no live process has.
     NoSuchProcess,
+    /// E_DQUOT (122): a quota of the filesystem would be exceeded -- a btrfs
+    /// write past its qgroup's limit. Distinct from `NoDeviceSpace`
+    /// (ENOSPC): the disk has room, this caller's share has not.
+    QuotaExceeded,
 }
 
 impl fmt::Display for FsError {

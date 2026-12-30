@@ -472,6 +472,7 @@ impl From<&FsError> for LxError {
             FsError::StaleHandle => LxError::ESTALE,
             FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
             FsError::NoSuchProcess => LxError::ESRCH,
+            FsError::QuotaExceeded => LxError::EDQUOT,
         }
     }
 }
@@ -746,6 +747,7 @@ mod errno_tests {
             (FsError::OutOfRange, LxError::ERANGE),
             (FsError::ProtocolNotAvailable, LxError::ENOPROTOOPT),
             (FsError::NoSuchProcess, LxError::ESRCH),
+            (FsError::QuotaExceeded, LxError::EDQUOT),
         ] {
             let name = alloc::format!("{:?}", fs);
             // Both impls, on the same value: the borrowing one is what an

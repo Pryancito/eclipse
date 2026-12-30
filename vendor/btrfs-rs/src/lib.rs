@@ -24,7 +24,9 @@ pub mod crc;
 pub mod device;
 pub mod fs;
 pub mod fst;
+pub mod ioctl;
 pub mod mkfs;
+pub mod qgroup;
 pub mod structs;
 pub mod tree;
 pub mod volume;
@@ -66,6 +68,13 @@ pub enum Error {
     /// `mnt_want_write` answers. It used to be `Unsupported`, which the
     /// kernel turns into `ENOSYS` ("Function not implemented").
     ReadOnly,
+    /// A quota operation with quotas off: Linux's `ENOTCONN`.
+    NotConfigured,
+    /// The object is in use (a qgroup with members, or of a live
+    /// subvolume): `EBUSY`.
+    Busy,
+    /// A write past the limit of a qgroup it counts in: `EDQUOT`.
+    QuotaExceeded,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
