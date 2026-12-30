@@ -206,3 +206,34 @@ fn a_cut_inside_a_sector_does_not_bring_back_old_bytes() {
     }
     check(&img.0);
 }
+
+#[test]
+fn seek_finds_the_holes_and_the_data() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("seek", 256 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    // Data in [8K, 16K) and [32K, 36K), file 64K long.
+    fs.write(a, 8192, &[1u8; 8192]).unwrap();
+    fs.write(a, 32768, &[1u8; 4096]).unwrap();
+    fs.truncate(a, 65536).unwrap();
+    assert_eq!(fs.seek_data_hole(a, true, 0).unwrap(), Some(8192));
+    assert_eq!(fs.seek_data_hole(a, false, 0).unwrap(), Some(0));
+    assert_eq!(fs.seek_data_hole(a, false, 9000).unwrap(), Some(16384));
+    assert_eq!(fs.seek_data_hole(a, true, 16384).unwrap(), Some(32768));
+    assert_eq!(fs.seek_data_hole(a, true, 36864).unwrap(), None);
+    assert_eq!(fs.seek_data_hole(a, false, 36000).unwrap(), Some(36864));
+    assert_eq!(fs.seek_data_hole(a, false, 65536).unwrap(), None);
+    // A small file is inline: data from 0, the hole at its end.
+    let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(b, 0, b"hello").unwrap();
+    assert_eq!(fs.seek_data_hole(b, true, 0).unwrap(), Some(0));
+    assert_eq!(fs.seek_data_hole(b, false, 0).unwrap(), Some(5));
+    fs.sync().unwrap();
+    drop(fs);
+    check(&img.0);
+}

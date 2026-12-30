@@ -1572,6 +1572,100 @@ impl Btrfs {
 
     /// All file extents of `ino` overlapping `[start, end)` as
     /// (file_offset, extent).
+    /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`:
+    /// where the next data or hole starts, or `None` (`ENXIO`) at or past
+    /// the end. Data is what an extent with bytes maps (inline included);
+    /// the end of the file is always a hole.
+    pub fn seek_data_hole(&mut self, ino: u64, data: bool, offset: u64) -> Result<Option<u64>> {
+        let size = self.read_inode(ino)?.size;
+        if offset >= size {
+            return Ok(None);
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (start, ext, _) in self.extents_in_range(ino, offset, size)? {
+            let end = match ext {
+                FileExtent::Inline { ram_bytes, .. } => start + ram_bytes,
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    ..
+                } if disk_bytenr != 0 => start + num_bytes,
+                _ => continue,
+            };
+            let end = end.min(size);
+            if end <= offset || start >= end {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => ranges.push((start, end)),
+            }
+        }
+        if data {
+            return Ok(ranges.first().map(|&(start, _)| start.max(offset)));
+        }
+        let mut pos = offset;
+        for &(start, end) in &ranges {
+            if start > pos {
+                break;
+            }
+            pos = pos.max(end);
+        }
+        Ok(Some(pos.min(size)))
+    }
+
+    /// Give room to the holes a write of `[start, end)` lands in (the gaps a
+    /// sparse write left, below the last extent): each gets an extent of
+    /// its own, zeroed outside the write.
+    fn fill_holes(&mut self, ino: u64, inode: &mut InodeItem, start: u64, end: u64) -> Result<()> {
+        let sector = self.vol.sectorsize as u64;
+        let lo = start / sector * sector;
+        let hi = end.div_ceil(sector) * sector;
+        let mut gaps = Vec::new();
+        let mut pos = lo;
+        for (file_off, ext, _) in self.extents_in_range(ino, lo, hi)? {
+            let ext_end = match ext {
+                FileExtent::Inline { ram_bytes, .. } => file_off + ram_bytes,
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    ..
+                } if disk_bytenr != 0 => file_off + num_bytes,
+                _ => continue,
+            };
+            if file_off > pos {
+                gaps.push((pos, file_off.min(hi)));
+            }
+            pos = pos.max(ext_end);
+            if pos >= hi {
+                break;
+            }
+        }
+        if pos < hi {
+            gaps.push((pos, hi));
+        }
+        if gaps.is_empty() {
+            return Ok(());
+        }
+        self.set_nodatasum(ino, inode)?;
+        for (g0, g1) in gaps {
+            let mut at = g0;
+            while at < g1 {
+                let (bytenr, got) = self.alloc.alloc_data(g1 - at)?;
+                let got = if got > g1 - at {
+                    self.alloc
+                        .unreserve_data(bytenr + (g1 - at), got - (g1 - at))?;
+                    g1 - at
+                } else {
+                    got
+                };
+                self.install_data_extent(ino, inode, at, bytenr, got, &[(start, end)])?;
+                at += got;
+            }
+        }
+        self.apply_pending()
+    }
+
     /// Whether a regular extent with bytes on disk maps file offset `off`
     /// (a hole or an inline extent does not).
     fn has_disk_bytes_at(&mut self, ino: u64, off: u64) -> Result<bool> {
@@ -2081,8 +2175,17 @@ impl Btrfs {
             let want = covered.saturating_add((target - covered).max(prealloc));
             (want.div_ceil(sector) * sector).max(target)
         };
-        let _ = self.ensure_data_space(alloc_target.saturating_sub(covered));
-        let mut pos = covered;
+        // A write past the end of the data leaves what lies between as a
+        // hole, as Linux does: a NO_HOLES volume needs no item for it, so
+        // `SEEK_HOLE` finds it and it costs no space (generic/285). Older
+        // layouts keep every byte up to the end mapped.
+        let from = if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES != 0 {
+            covered.max(write_start / sector * sector)
+        } else {
+            covered
+        };
+        let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
+        let mut pos = from;
         while pos < alloc_target {
             match self.alloc.alloc_data(alloc_target - pos) {
                 Ok((bytenr, got)) => {
@@ -2232,6 +2335,11 @@ impl Btrfs {
             self.write_inode(ino, &inode)?;
             self.commit(false)?;
             return Err(Error::NoSpace);
+        }
+        if let Err(e) = self.fill_holes(ino, &mut inode, offset, write_end) {
+            let _ = self.write_inode(ino, &inode);
+            let _ = self.commit(false);
+            return Err(e);
         }
         if let Err(e) = self.write_extents(ino, offset, &data[..(write_end - offset) as usize]) {
             warn!(

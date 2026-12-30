@@ -675,6 +675,19 @@ impl INode for BtrfsMountINode {
         }
     }
 
+    /// btrfs knows its holes: `SEEK_DATA`/`SEEK_HOLE` answer from the
+    /// extents (generic/285).
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.flush_inode(&mut fs, self.ino).ok()?;
+        if !matches!(fs.stat(self.ino).ok()?.kind, FileKind::Regular) {
+            return None;
+        }
+        let found = fs.seek_data_hole(self.ino, data, offset as u64).ok()?;
+        Some(found.map(|at| at as usize))
+    }
+
     /// A device node opens the device its number names (generic/306).
     fn device_number(&self) -> Option<usize> {
         let mut fs = self.fs.inner.lock();
