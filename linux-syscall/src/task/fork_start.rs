@@ -26,6 +26,36 @@
 
 use super::*;
 
+/// What a `clone` without `CLONE_THREAD` shares with its caller instead of
+/// copying: the memory (`CLONE_VM`), the descriptor table (`CLONE_FILES`),
+/// the root, working directory and umask (`CLONE_FS`) and the signal
+/// handlers (`CLONE_SIGHAND`). A plain `fork` shares none of them, and a
+/// `vfork` the memory.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CloneShare {
+    pub(super) vm: bool,
+    files: bool,
+    fs: bool,
+    sighand: bool,
+    /// `CLONE_SYSVSEM`: the `SEM_UNDO` list.
+    sysvsem: bool,
+    /// `CLONE_CLEAR_SIGHAND`: the copy's caught signals go back to default.
+    clear_sighand: bool,
+}
+
+impl CloneShare {
+    pub(super) fn of(f: CloneFlags) -> Self {
+        CloneShare {
+            vm: f.contains(CloneFlags::VM),
+            files: f.contains(CloneFlags::FILES),
+            fs: f.contains(CloneFlags::FS),
+            sighand: f.contains(CloneFlags::SIGHAND),
+            sysvsem: f.contains(CloneFlags::SYSVSEM),
+            clear_sighand: f.contains(CloneFlags::CLEAR_SIGHAND),
+        }
+    }
+}
+
 impl Syscall<'_> {
     /// The child process of a `fork` or `vfork` (`shares_memory`), in the
     /// places `reserved` took for it, inside the namespaces `words` asked
@@ -36,12 +66,25 @@ impl Syscall<'_> {
         words: &mut ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
     ) -> LxResult<Arc<Process>> {
+        if !words.set_tid.is_empty() {
+            let ns = match &words.pid_ns {
+                Some(ns) => ns.clone(),
+                None => self.linux_process().pid_ns_for_children(),
+            };
+            super::set_tid::check(self.linux_process(), &ns, &words.set_tid)?;
+            reserved.set_tid = core::mem::take(&mut words.set_tid);
+        }
+        // `cgroup_can_fork`: counted where the child goes, `EAGAIN` past
+        // a `pids.max`.
+        let into = super::clone_into::take(self.thread.id());
+        let charge = linux_object::cgroup::charge_fork(self.zircon_process(), into)?;
         let new_proc = Process::fork_reserved(
             self.zircon_process(),
             shares_memory,
             words.pid_ns.take(),
             reserved,
         )?;
+        charge.commit(&new_proc);
         if let Some(ns) = words.user_ns.take() {
             new_proc.linux().enter_user_ns(ns);
         }
@@ -49,7 +92,24 @@ impl Syscall<'_> {
             new_proc.linux().enter_mnt_ns(copy);
         }
         if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns);
+            new_proc.linux().set_nsproxy(ns.forked());
+        }
+        // Before the child's first thread exists: it runs with them shared
+        // from its first instruction.
+        let parent = self.linux_process();
+        if words.share.files {
+            new_proc.linux().share_files_of(parent);
+        }
+        if words.share.sighand {
+            new_proc.linux().share_signal_actions_of(parent);
+        } else if words.share.clear_sighand {
+            new_proc.linux().clear_signal_handlers();
+        }
+        if words.share.sysvsem {
+            new_proc.linux().share_undo_list_of(parent);
+        }
+        if words.share.fs {
+            LinuxProcess::join_fs_of(self.zircon_process(), &new_proc);
         }
         Ok(new_proc)
     }
@@ -81,6 +141,7 @@ impl Syscall<'_> {
         child_of: ChildOf,
         words: ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
+        trace_flags: u64,
     ) -> LxResult<KoID> {
         // What the child thread takes from this one -- the signal mask above
         // all, which a `fork` inherits (sigprocmask(2)). `false`: a fork does
@@ -164,6 +225,15 @@ impl Syscall<'_> {
             if let Some(mut slot) = words.parent_tid {
                 let vtid = self.linux_process().pid_vnr(new_thread.id());
                 let _ = slot.write_if_not_null(vtid as i32);
+            }
+            // A tracer that follows forks has the child from its first
+            // instruction (`ptrace_init_task`, in `copy_process`).
+            if linux_object::process::ptrace::any_traced() {
+                linux_object::process::ptrace::on_clone(
+                    &self.thread.inner(),
+                    &new_thread,
+                    trace_flags,
+                );
             }
             new_thread.start(self.thread_fn).inspect_err(|_| {
                 if let Ok(Some(fd)) = pidfd {

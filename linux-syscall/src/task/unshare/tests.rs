@@ -6,14 +6,20 @@ use super::*;
 const ALONE: Sharing = Sharing {
     threads: false,
     memory: false,
+    undo_list: false,
+    sighand: false,
 };
 const THREADED: Sharing = Sharing {
     threads: true,
     memory: false,
+    undo_list: false,
+    sighand: false,
 };
 const VFORKED: Sharing = Sharing {
     threads: false,
     memory: true,
+    undo_list: false,
+    sighand: false,
 };
 
 #[test]
@@ -46,33 +52,33 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
     }
 }
 
-/// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): the network and time namespaces are still `ENOSYS`, alone
-/// or with other flags.
+/// A time namespace of its own is the one the children will have
+/// (`timens_on_fork`), which a thread of several may ask for too, alone or
+/// with other flags.
 #[test]
-fn a_namespace_is_still_enosys() {
+fn a_time_namespace_is_granted() {
     for bits in [
-        CloneFlags::NEWNS.bits() | CloneFlags::NEWNET.bits(),
-        CloneFlags::NEWUSER.bits() | CloneFlags::NEWNET.bits(),
-        CloneFlags::NEWCGROUP.bits() | CloneFlags::NEWNET.bits(),
         CloneFlags::NEWUTS.bits() | 0x80,
-        CloneFlags::NEWPID.bits() | 0x80,
-        CloneFlags::NEWNET.bits(),
+        CloneFlags::NEWNET.bits() | 0x80,
         0x80,
-        CloneFlags::NEWIPC.bits() | CloneFlags::NEWNET.bits(),
     ] {
-        assert_eq!(
-            unshare_plan(bits, ALONE),
-            Err(LxError::ENOSYS),
-            "{:#x}",
-            bits
-        );
-        assert_eq!(
-            unshare_plan(bits, THREADED),
-            Err(LxError::ENOSYS),
-            "{:#x}",
-            bits
-        );
+        for sharing in [ALONE, THREADED] {
+            assert!(unshare_plan(bits, sharing).is_ok(), "{:#x}", bits);
+        }
+    }
+}
+
+/// A network namespace of its own is one a thread of several may have too
+/// (`unshare_nsproxy_namespaces`, which asks nothing of the other threads).
+#[test]
+fn a_network_namespace_is_granted() {
+    for sharing in [ALONE, THREADED, VFORKED] {
+        assert!(unshare_plan(CloneFlags::NEWNET.bits(), sharing).is_ok());
+        assert!(unshare_plan(
+            CloneFlags::NEWNET.bits() | CloneFlags::NEWUTS.bits(),
+            sharing
+        )
+        .is_ok());
     }
 }
 
@@ -103,12 +109,17 @@ fn the_cwd_and_the_descriptors_of_one_thread_are_0_and_nothing_to_do() {
 }
 
 /// Linux gives the one thread its own; here they are the process's, so a 0
-/// would leave that thread's `chdir` and `close` moving every other thread.
+/// would leave that thread's `chdir` and `close` moving every other thread
+/// (the undo list only once there is one).
 #[test]
 fn a_thread_of_several_cannot_have_its_own_cwd_descriptors_or_undo_list() {
+    let with_undo = Sharing {
+        undo_list: true,
+        ..THREADED
+    };
     for flag in [CloneFlags::FS, CloneFlags::FILES, CloneFlags::SYSVSEM] {
         assert_eq!(
-            unshare_plan(flag.bits(), THREADED),
+            unshare_plan(flag.bits(), with_undo),
             Err(LxError::EINVAL),
             "{:?}",
             flag
@@ -190,7 +201,7 @@ mod through_the_syscall {
     }
 
     #[test]
-    fn the_table_reaches_it_and_a_namespace_is_still_enosys() {
+    fn the_table_reaches_it_and_a_time_namespace_is_made() {
         let proc = a_process(44_421);
         on_a_thread(&proc, move |sys| {
             Box::pin(async move {
@@ -199,10 +210,7 @@ mod through_the_syscall {
                     unshare(sys, CloneFlags::FS.bits() | CloneFlags::FILES.bits()).await,
                     0
                 );
-                assert_eq!(
-                    unshare(sys, CloneFlags::NEWNET.bits()).await,
-                    -(LxError::ENOSYS as isize)
-                );
+                assert_eq!(unshare(sys, 0x80).await, 0);
                 assert_eq!(unshare(sys, 0x8000_0000).await, -(LxError::EINVAL as isize));
             })
         });
@@ -291,14 +299,27 @@ fn a_pid_namespace_is_for_a_process_with_one_thread() {
     assert_eq!(unshare_plan(pid, THREADED), Err(LxError::EINVAL));
 }
 
-/// The UTS and IPC namespaces are the process's: one thread only; and an
-/// IPC namespace of its own ends its undo list.
+/// The UTS and IPC namespaces are the thread's: any thread may take its
+/// own (gVisor `SemOpNamespace`). An IPC namespace of its own ends the
+/// undo list, which is the process's: a thread of several can only leave
+/// it while it does not exist.
 #[test]
-fn uts_and_ipc_namespaces_are_for_a_process_with_one_thread() {
+fn uts_and_ipc_namespaces_are_for_any_thread() {
     let uts = CloneFlags::NEWUTS.bits();
     let ipc = CloneFlags::NEWIPC.bits();
+    let with_undo = Sharing {
+        undo_list: true,
+        ..THREADED
+    };
     assert_eq!(unshare_plan(uts, ALONE), Ok(false));
     assert_eq!(unshare_plan(ipc, ALONE), Ok(true), "SEM_UNDO list goes");
-    assert_eq!(unshare_plan(uts, THREADED), Err(LxError::EINVAL));
-    assert_eq!(unshare_plan(ipc, THREADED), Err(LxError::EINVAL));
+    assert_eq!(unshare_plan(uts, THREADED), Ok(false));
+    assert_eq!(unshare_plan(ipc, THREADED), Ok(false));
+    assert_eq!(unshare_plan(uts, with_undo), Ok(false));
+    assert_eq!(unshare_plan(ipc, with_undo), Err(LxError::EINVAL));
+    assert_eq!(
+        unshare_plan(CloneFlags::SYSVSEM.bits(), THREADED),
+        Ok(false),
+        "no list, nothing to leave"
+    );
 }

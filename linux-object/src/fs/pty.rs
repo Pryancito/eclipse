@@ -77,6 +77,9 @@ const VEOL2: usize = 16;
 
 /// Mutable, lock-protected state shared by a master/slave pair.
 struct PtyInner {
+    /// Bytes the master wrote that the line discipline has not taken yet,
+    /// for want of room (the tty flip buffer): taken as the slave reads.
+    pending: VecDeque<u8>,
     /// Bytes available to the slave's `read` (cooked input from the master).
     input: VecDeque<u8>,
     /// Canonical-mode line being assembled before it is committed to `input`.
@@ -145,6 +148,13 @@ impl PtyInner {
         let flow =
             |t: &Termios| t.c_iflag & IXON != 0 && t.c_cc[VSTOP] == 0o23 && t.c_cc[VSTART] == 0o21;
         let (old, new) = (flow(&self.termios), flow(&t));
+        // Out of canonical mode, the line being edited is input like any
+        // other (`n_tty_set_termios` makes it readable at once).
+        if self.termios.c_lflag & ICANON != 0 && t.c_lflag & ICANON == 0 {
+            while let Some(b) = self.canon.pop_front() {
+                self.input.push_back(b);
+            }
+        }
         self.termios = t;
         if old == new {
             return false;
@@ -160,6 +170,7 @@ impl PtyInner {
     /// counter honest is what made it worth a name, because a flush leaves
     /// positions behind that no byte will ever occupy.
     fn flush_input(&mut self) {
+        self.pending.clear();
         self.input_consumed += self.input.len();
         self.input.clear();
         self.canon.clear();
@@ -168,10 +179,17 @@ impl PtyInner {
     }
 }
 
+/// How many bytes written to a master may wait for the line discipline
+/// (the pty's flip buffer, `tty_buffer_set_limit`).
+const PTY_FLIP_CAP: usize = 64 * 1024;
+
 /// One pseudo-terminal pair.
 pub struct Pty {
     id: u32,
     inner: Mutex<PtyInner>,
+    /// Held by whoever feeds the line discipline from `pending`, so the
+    /// bytes go in in the order they were written.
+    feed: Mutex<()>,
     /// Readable-on-master signalling (output non-empty, or slave hung up).
     master_bus: Arc<Mutex<EventBus>>,
     /// Readable-on-slave signalling (input non-empty, or master closed).
@@ -249,17 +267,18 @@ impl Pty {
 
     /// Master read side is satisfiable now (data ready, or hangup → `EIO`).
     fn master_readable(&self) -> bool {
+        self.master_has_input() || self.slave_hung_up()
+    }
+
+    /// Whether the master has a byte (or a packet status) to read.
+    fn master_has_input(&self) -> bool {
         let inner = self.inner.lock();
         // A packet-mode status byte is readable even while output is held.
         if inner.packet && inner.pktstatus != 0 {
             return true;
         }
         // Output paused by flow control (Ctrl-S) is withheld from the master.
-        if !inner.stopped && !inner.output.is_empty() {
-            return true;
-        }
-        drop(inner);
-        self.slave_hung_up()
+        !inner.stopped && !inner.output.is_empty()
     }
 
     /// Slave read side is satisfiable now (data ready, or master closed → EOF).
@@ -280,12 +299,7 @@ impl Pty {
     /// the same answer as [`Pty::master_write`] -- including the case where
     /// the queue is full and the discipline keeps taking bytes anyway.
     fn master_writable(&self) -> bool {
-        let inner = self.inner.lock();
-        input_room(
-            inner.input.len(),
-            inner.canon.len(),
-            inner.termios.c_lflag & ICANON != 0,
-        ) != InputRoom::Full
+        self.inner.lock().pending.len() < PTY_FLIP_CAP
     }
 
     /// Whether a write to the slave would store anything.
@@ -358,6 +372,42 @@ impl Pty {
     /// offered: the input queue is bounded, and a short write is how the
     /// writer is told to stop.
     fn master_write(&self, data: &[u8]) -> usize {
+        let _feeding = self.feed.lock();
+        let queued: Option<alloc::vec::Vec<u8>> = {
+            let mut inner = self.inner.lock();
+            (!inner.pending.is_empty()).then(|| {
+                let mut all: alloc::vec::Vec<u8> = inner.pending.drain(..).collect();
+                all.extend_from_slice(data);
+                all
+            })
+        };
+        let before = queued.as_ref().map_or(0, |q| q.len() - data.len());
+        let bytes = queued.as_deref().unwrap_or(data);
+        let done = self.receive(bytes);
+        // What the discipline did not take waits, as far as there is room:
+        // the bytes that waited before come first, so they always fit.
+        let keep = (bytes.len() - done).min(PTY_FLIP_CAP.max(before));
+        if keep > 0 {
+            let mut inner = self.inner.lock();
+            inner
+                .pending
+                .extend(bytes[done..done + keep].iter().copied());
+        }
+        (done + keep).saturating_sub(before)
+    }
+
+    /// Feed the line discipline what `pending` holds, now that it may have
+    /// room: after a read of the slave or a change of mode.
+    fn feed_pending(&self) {
+        if self.inner.lock().pending.is_empty() {
+            return;
+        }
+        self.master_write(&[]);
+    }
+
+    /// The line discipline's receive (`n_tty_receive_buf`): how many of
+    /// `data` it took before its buffer was full.
+    fn receive(&self, data: &[u8]) -> usize {
         let mut consumed = data.len();
         let mut wake_slave = false;
         let mut wake_master = false;
@@ -904,6 +954,10 @@ impl Pty {
                 None => break,
             }
         }
+        drop(inner);
+        // Room in the line discipline: take what waits behind it.
+        self.feed_pending();
+        let inner = self.inner.lock();
         if inner.input.is_empty() && !inner.eof_pending {
             drop(inner);
             if !self.master_closed.load(Ordering::Relaxed) {
@@ -1030,6 +1084,10 @@ impl Pty {
                 if self.inner.lock().set_termios(t) {
                     self.wake_master();
                 }
+                // A switch of mode moves the line to the reader, and makes
+                // room for what waits.
+                self.feed_pending();
+                self.wake_slave();
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 => {
@@ -1037,6 +1095,10 @@ impl Pty {
                 if self.inner.lock().set_termios(t2.into()) {
                     self.wake_master();
                 }
+                // A switch of mode moves the line to the reader, and makes
+                // room for what waits.
+                self.feed_pending();
+                self.wake_slave();
                 Ok(0)
             }
             TCSETSF => {
@@ -1403,9 +1465,16 @@ static NEXT_PTY: AtomicU32 = AtomicU32::new(0);
 /// path when a process opens `/dev/ptmx`; `uid` is its fsuid, and the slave
 /// belongs to it (`devpts_pty_new`).
 pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
+    alloc_ptmx_owned(devpts::Owner::of(uid))
+}
+
+/// [`alloc_ptmx`] for a pair whose slave starts as `owner` says, which also
+/// names its devpts instance.
+fn alloc_ptmx_owned(owner: devpts::Owner) -> Arc<dyn INode> {
     let id = NEXT_PTY.fetch_add(1, Ordering::Relaxed);
     let pty = Arc::new(Pty {
         id,
+        feed: Mutex::new(()),
         inner: Mutex::new(PtyInner {
             input: VecDeque::new(),
             canon: VecDeque::new(),
@@ -1415,12 +1484,15 @@ pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
             eof_pending: false,
             input_consumed: 0,
             eof_marks: VecDeque::new(),
+            pending: VecDeque::new(),
             output: VecDeque::new(),
             out_column: 0,
-            termios: Termios::default_tty(),
+            termios: Termios::default_pty(),
+            // A new pty has no size until its master says (`tty_init_dev`
+            // zeroes `winsize`); 0x0 is what a program falls back from.
             winsize: ConsoleWinSize {
-                ws_row: 24,
-                ws_col: 80,
+                ws_row: 0,
+                ws_col: 0,
                 ws_xpixel: 0,
                 ws_ypixel: 0,
             },
@@ -1438,7 +1510,7 @@ pub fn alloc_ptmx(uid: u32) -> Arc<dyn INode> {
         locked: AtomicBool::new(true),
         vtime_deadline_ns: AtomicU64::new(0),
         slave_need: AtomicUsize::new(0),
-        owner: Mutex::new(devpts::Owner::of(uid)),
+        owner: Mutex::new(owner),
     });
     PTYS.lock().insert(id, pty.clone());
     Arc::new(PtyMaster { pty })
@@ -1748,6 +1820,40 @@ fn readable_future<'a>(
     })
 }
 
+/// The inode of the pty master `file` is, if it is one.
+pub fn master_inode(file: &dyn crate::fs::FileLike) -> Option<Arc<dyn INode>> {
+    let inode = file.downcast_ref::<crate::fs::File>()?.inode();
+    inode.downcast_ref::<PtyMaster>().is_some().then_some(inode)
+}
+
+/// Wait until a write to the pty master `file` would take a byte
+/// (`n_tty_write`'s sleep on `write_wait`), or a signal.
+pub async fn wait_master_writable(file: &dyn crate::fs::FileLike) -> crate::error::LxResult<()> {
+    let Some(inode) = master_inode(file) else {
+        return Ok(());
+    };
+    let Some(master) = inode.downcast_ref::<PtyMaster>() else {
+        return Ok(());
+    };
+    readable_future(
+        &master.pty,
+        master.pty.master_bus.clone(),
+        Pty::master_writable,
+        false,
+    )
+    .await
+    .map(|_| ())
+    .map_err(Into::into)
+}
+
+impl PtyMaster {
+    /// A packet-mode status byte waits to be read (`POLLPRI`).
+    pub(crate) fn packet_status_pending(&self) -> bool {
+        let inner = self.pty.inner.lock();
+        inner.packet && inner.pktstatus != 0
+    }
+}
+
 impl INode for PtyMaster {
     fn read_at(&self, _offset: usize, buf: &mut [u8]) -> Result<usize> {
         self.pty.master_read(buf)
@@ -1765,7 +1871,9 @@ impl INode for PtyMaster {
     }
     fn poll(&self) -> Result<PollStatus> {
         Ok(PollStatus {
-            read: self.pty.master_readable(),
+            // A hangup is `POLLHUP`, not `POLLIN` (`n_tty_poll`); `select`
+            // counts it readable all the same.
+            read: self.pty.master_has_input(),
             write: self.pty.master_writable(),
             error: false,
             // `n_tty_poll`: `TTY_OTHER_CLOSED` is `POLLHUP`.
@@ -1840,7 +1948,7 @@ impl INode for PtySlave {
         devpts::set_slave_metadata(&self.pty, metadata)
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(devpts::DevPtsFs)
+        crate::fs::pty::devpts::devpts_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -1856,7 +1964,8 @@ fn pty_metadata(rdev: usize) -> Metadata {
         dev: 1,
         inode: 0,
         size: 0,
-        blk_size: 0,
+        // The block size of the devtmpfs it is on, as the global `ptmx`'s.
+        blk_size: 4096,
         blocks: 0,
         atime: Timespec { sec: 0, nsec: 0 },
         mtime: Timespec { sec: 0, nsec: 0 },

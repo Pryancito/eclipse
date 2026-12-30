@@ -136,3 +136,30 @@ fn a_zero_offset_is_always_fine() {
     assert_eq!(validate_mmap_offset(0, usize::MAX, false).unwrap(), 0);
     assert_eq!(validate_mmap_offset(0, PAGE, true).unwrap(), 0);
 }
+
+/// gVisor's `MapLastPositivePage`, `MapFirstNegativePage` and
+/// `MapSecondToLastNegativePage`: a window of a regular file that ends past
+/// `LLONG_MAX` is `EOVERFLOW`, though its sum does not wrap; a character
+/// device keeps the whole unsigned range.
+#[test]
+fn a_regular_file_ends_at_llong_max() {
+    use rcore_fs::vfs::FileType;
+    let last = (i64::MAX as usize) & !(PAGE - 1);
+    let first_negative = i64::MIN as u64 as usize;
+    let second_to_last_negative = (-(2 * PAGE as i64)) as u64 as usize;
+    for offset in [last, first_negative, second_to_last_negative] {
+        assert_eq!(
+            super::file_mmap_ok(FileType::File, offset, PAGE),
+            Err(LxError::EOVERFLOW),
+            "{offset:#x}"
+        );
+        assert_eq!(
+            super::file_mmap_ok(FileType::CharDevice, offset, PAGE),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        super::file_mmap_ok(FileType::File, last - PAGE, PAGE),
+        Ok(())
+    );
+}

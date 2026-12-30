@@ -10,8 +10,8 @@
 //! read every user's files, and one that asked to keep its capabilities across
 //! `setuid` was left with none.
 //!
-//! The ambient set is not here: there is no `PR_CAP_AMBIENT`, so it is always
-//! empty, which is what a process that never asked for one has on Linux.
+//! The ambient set (`PR_CAP_AMBIENT`) and the securebits
+//! (`PR_SET_SECUREBITS`) are here too, with the rules that move them.
 
 use super::{Credentials, IdKind, UserNamespace, ROOT_UID};
 use crate::error::LxResult;
@@ -63,6 +63,8 @@ pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_IPC_OWNER: u32 = 15;
 /// `CAP_SYS_CHROOT`: use `chroot(2)`.
 pub const CAP_SYS_CHROOT: u32 = 18;
+/// `CAP_SYS_RAWIO`: raw I/O, and a mapping below `vm.mmap_min_addr`.
+pub const CAP_SYS_RAWIO: u32 = 17;
 /// `CAP_SYS_PTRACE`: trace, inspect or reach into the innards of a process
 /// that is not yours -- `pidfd_getfd(2)` included.
 pub const CAP_SYS_PTRACE: u32 = 19;
@@ -126,6 +128,10 @@ pub struct Capabilities {
     /// The most an exec gives a root image. `PR_CAPBSET_DROP` shrinks it,
     /// nothing grows it, and it does not touch the permitted set.
     pub bounding: u64,
+    /// What an exec of an ordinary image keeps (`PR_CAP_AMBIENT`): always
+    /// inside both `permitted` and `inheritable`, emptied by a `set*uid`
+    /// that leaves root and by a set-id exec.
+    pub ambient: u64,
 }
 
 impl Capabilities {
@@ -136,6 +142,7 @@ impl Capabilities {
         permitted: CAP_FULL_SET,
         inheritable: 0,
         bounding: CAP_FULL_SET,
+        ambient: 0,
     };
 
     /// The sets a process started as root holds once `set*uid` calls have
@@ -185,9 +192,14 @@ impl Capabilities {
     /// that moves no user id changes nothing, so the group setters may run it
     /// too.
     pub fn follow_setuid(&mut self, old: [u32; 3], new: [u32; 3], keep_caps: bool) {
-        if old.contains(&ROOT_UID) && !new.contains(&ROOT_UID) && !keep_caps {
-            self.permitted = 0;
-            self.effective = 0;
+        if old.contains(&ROOT_UID) && !new.contains(&ROOT_UID) {
+            if !keep_caps {
+                self.permitted = 0;
+                self.effective = 0;
+            }
+            // "Pre-ambient programs expect setresuid to nonroot followed by
+            // exec to drop capabilities": cleared whatever KEEP_CAPS says.
+            self.ambient = 0;
         }
         let (old_euid, new_euid) = (old[1], new[1]);
         if old_euid == ROOT_UID && new_euid != ROOT_UID {
@@ -224,15 +236,41 @@ impl Capabilities {
     ///
     /// The inheritable and bounding sets cross the exec as they are.
     pub fn follow_exec(&mut self, ruid: u32, euid: u32, no_new_privs: bool) {
+        self.follow_exec_with(ruid, euid, no_new_privs, false, ruid != euid);
+    }
+
+    /// [`Self::follow_exec`] with the rest of what `cap_bprm_creds_from_file`
+    /// asks: `noroot` is `SECBIT_NOROOT` (root gets nothing for being root),
+    /// and `setid` is `is_setid`, an image running with an effective id that
+    /// is not the real one, which cancels the ambient set. Then
+    /// `pP' |= pA'` and `pE' = fE ? pP' : pA'`.
+    pub fn follow_exec_with(
+        &mut self,
+        ruid: u32,
+        euid: u32,
+        no_new_privs: bool,
+        noroot: bool,
+        setid: bool,
+    ) {
         let old_permitted = self.permitted;
         self.permitted = 0;
-        if ruid == ROOT_UID || euid == ROOT_UID {
+        let mut effective = false;
+        if !noroot && (ruid == ROOT_UID || euid == ROOT_UID) {
             self.permitted = self.bounding | self.inheritable;
+            effective = euid == ROOT_UID;
         }
         if no_new_privs {
             self.permitted &= old_permitted;
         }
-        self.effective = if euid == ROOT_UID { self.permitted } else { 0 };
+        if setid {
+            self.ambient = 0;
+        }
+        self.permitted |= self.ambient;
+        self.effective = if effective {
+            self.permitted
+        } else {
+            self.ambient
+        };
     }
 
     /// `access_override_creds()`: `access(2)` checks as the real uid, and so
@@ -244,24 +282,95 @@ impl Capabilities {
     }
 }
 
+/// `SECBIT_NOROOT`: uid 0 gets no capabilities for being uid 0 at exec.
+pub const SECBIT_NOROOT: u32 = 1 << 0;
+/// `SECBIT_NO_SETUID_FIXUP`: `set*uid` leaves the capability sets alone.
+pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
+/// `SECBIT_KEEP_CAPS`, the bit `PR_SET_KEEPCAPS` sets.
+pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
+/// `SECBIT_KEEP_CAPS_LOCKED`.
+pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
+/// `SECBIT_NO_CAP_AMBIENT_RAISE`: `PR_CAP_AMBIENT_RAISE` is refused.
+pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+/// `SECURE_ALL_BITS`: the five settable bits (with the two `EXEC_*` bits of
+/// Linux 6.14, stored and read back).
+pub const SECURE_ALL_BITS: u32 = 0x555;
+/// `SECURE_ALL_LOCKS`: each bit's lock, the bit above it.
+pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
+/// `SECURE_ALL_UNPRIVILEGED`: `SECBIT_EXEC_RESTRICT_FILE` and
+/// `SECBIT_EXEC_DENY_INTERACTIVE`, which a program sets on itself.
+pub const SECURE_ALL_UNPRIVILEGED: u32 = (1 << 8) | (1 << 10);
+
+/// `cap_task_prctl(PR_SET_SECUREBITS)`: `EPERM` when a locked bit would
+/// move, a lock would be released, an unknown bit is asked for, or the
+/// caller lacks `CAP_SETPCAP`.
+///
+/// `CAP_SETPCAP` is asked (`may_setpcap`, called at most once) only when the
+/// change needs it: the `SECURE_ALL_UNPRIVILEGED` bits and their locks are
+/// the caller's own business, but no change at all is refused without it,
+/// for legacy reasons. So a change of those bits alone neither needs nor
+/// asks for the capability, and leaves no denial for anyone to log.
+pub fn securebits_verdict(old: u32, new: u64, may_setpcap: impl FnOnce() -> bool) -> LxResult {
+    let locked_moved = ((old & SECURE_ALL_LOCKS) >> 1) as u64 & (old as u64 ^ new) != 0;
+    let lock_released = (old & SECURE_ALL_LOCKS) as u64 & !new != 0;
+    let unknown = new & !((SECURE_ALL_LOCKS | SECURE_ALL_BITS) as u64) != 0;
+    if locked_moved || lock_released || unknown {
+        return Err(crate::error::LxError::EPERM);
+    }
+    let unpriv_and_locks = (SECURE_ALL_UNPRIVILEGED | SECURE_ALL_UNPRIVILEGED << 1) as u64;
+    let changed = old as u64 ^ new;
+    let privileged = changed == 0 || changed & !unpriv_and_locks != 0;
+    if privileged && !may_setpcap() {
+        return Err(crate::error::LxError::EPERM);
+    }
+    Ok(())
+}
+
+impl Capabilities {
+    /// `PR_CAP_AMBIENT_RAISE`: only a capability both permitted and
+    /// inheritable, and not under `SECBIT_NO_CAP_AMBIENT_RAISE`.
+    pub fn ambient_raise(&mut self, cap: u32, securebits: u32) -> LxResult {
+        let bit = 1u64 << cap;
+        if self.permitted & bit == 0
+            || self.inheritable & bit == 0
+            || securebits & SECBIT_NO_CAP_AMBIENT_RAISE != 0
+        {
+            return Err(crate::error::LxError::EPERM);
+        }
+        self.ambient |= bit;
+        Ok(())
+    }
+
+    /// What `capset` keeps of the ambient set: `pA &= pP & pI`.
+    pub fn trim_ambient(&mut self) {
+        self.ambient &= self.permitted & self.inheritable;
+    }
+}
+
 impl Credentials {
     /// `capable(cap)` for whoever holds these credentials: whether they hold
     /// `cap` over the machine, which is `cap` in their effective set in the
     /// initial user namespace. A process in another one never does.
     pub fn capable(&self, cap: u32) -> bool {
-        self.user_ns.is_initial() && self.caps.has(cap)
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed(cap)
+    }
+
+    /// [`Self::capable`] with `CAP_OPT_NOAUDIT`: a probe that leaves no
+    /// record of a refusal.
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed_noaudit(cap)
     }
 
     /// `ns_capable(ns, cap)`: whether they hold `cap` over what the user
     /// namespace `ns` owns ([`UserNamespace::grants`]).
     pub fn ns_capable(&self, ns: &Arc<UserNamespace>, cap: u32) -> bool {
-        ns.grants(&self.user_ns, self.euid, self.caps.has(cap))
+        ns.grants(&self.user_ns, self.euid, self.caps.has(cap)) && crate::landlock::cap_allowed(cap)
     }
 
     /// `cap` in their own user namespace: what moving between the ids it
     /// maps (`setuid`, `setgroups`) and dropping capabilities ask for.
     pub fn own_capable(&self, cap: u32) -> bool {
-        self.caps.has(cap)
+        self.caps.has(cap) && crate::landlock::cap_allowed(cap)
     }
 
     /// The sets a permission check on an inode may override with

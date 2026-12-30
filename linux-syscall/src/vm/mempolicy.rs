@@ -19,7 +19,9 @@
 //! mask, and this does not.
 
 use super::*;
+use linux_object::process::vm_attrs::MemPolicy;
 use linux_object::process::CAP_SYS_NICE;
+use linux_object::thread::ThreadExt;
 
 /// `MPOL_DEFAULT`, the mode `default_policy` reports.
 const MPOL_DEFAULT: i32 = 0;
@@ -35,11 +37,14 @@ const NR_NODE_IDS: usize = 1;
 const NODE0: u64 = 1;
 
 /// `do_get_mempolicy`: the policy word and the node mask for `flags`, where
-/// `mapped` says whether an address lies in one of the caller's mappings.
+/// `task` is the calling thread's policy and `mapped` answers, for an
+/// address, the policy of the mapping it lies in (`MPOL_DEFAULT` for one
+/// `mbind` never set) or `None` when it lies in none.
 fn get_mempolicy(
     addr: usize,
     flags: usize,
-    mapped: impl FnOnce(usize) -> bool,
+    task: MemPolicy,
+    mapped: impl FnOnce(usize) -> Option<MemPolicy>,
 ) -> LxResult<(i32, u64)> {
     if flags & !(MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED) != 0 {
         return Err(LxError::EINVAL);
@@ -50,20 +55,24 @@ fn get_mempolicy(
         }
         return Ok((0, NODE0));
     }
-    if flags & MPOL_F_ADDR != 0 {
-        if !mapped(addr) {
-            return Err(LxError::EFAULT);
-        }
+    let policy = if flags & MPOL_F_ADDR != 0 {
+        mapped(addr).ok_or(LxError::EFAULT)?
     } else if addr != 0 {
         return Err(LxError::EINVAL);
-    }
-    // `default_policy` writes an empty mask (`get_policy_nodemask`).
+    } else {
+        task
+    };
     match (flags & MPOL_F_NODE != 0, flags & MPOL_F_ADDR != 0) {
         // The node the page at `addr` is on: every page is on node 0.
         (true, true) => Ok((0, 0)),
-        // The next node of an interleave policy, which no task has.
-        (true, false) => Err(LxError::EINVAL),
-        (false, _) => Ok((MPOL_DEFAULT, 0)),
+        // The next node an interleave policy allocates on, node 0 with one
+        // node; any other policy has no next node.
+        (true, false) => match policy.mode & !MPOL_MODE_FLAGS {
+            MPOL_INTERLEAVE | MPOL_WEIGHTED_INTERLEAVE => Ok((0, 0)),
+            _ => Err(LxError::EINVAL),
+        },
+        // `default_policy` writes an empty mask (`get_policy_nodemask`).
+        (false, _) => Ok((policy.mode as i32, policy.nodes)),
     }
 }
 
@@ -90,8 +99,12 @@ const MPOL_DEFAULT_MODE: u32 = MPOL_DEFAULT as u32;
 const MPOL_PREFERRED: u32 = 1;
 /// `MPOL_BIND`: allocate on the mask's nodes only.
 const MPOL_BIND: u32 = 2;
+/// `MPOL_INTERLEAVE`: allocate round the mask's nodes.
+const MPOL_INTERLEAVE: u32 = 3;
 /// `MPOL_LOCAL`: allocate on the node of the allocating CPU.
 const MPOL_LOCAL: u32 = 4;
+/// `MPOL_WEIGHTED_INTERLEAVE`: interleave by the nodes' weights.
+const MPOL_WEIGHTED_INTERLEAVE: u32 = 6;
 /// `MPOL_PREFERRED_MANY`: prefer the mask's nodes.
 const MPOL_PREFERRED_MANY: u32 = 5;
 /// `MPOL_MAX`, one past `MPOL_WEIGHTED_INTERLEAVE`.
@@ -125,6 +138,37 @@ struct Nodes {
     node0: bool,
     /// A node this kernel does not have is in it.
     other: bool,
+    /// The mask's first 64 nodes as the caller gave them, which
+    /// `MPOL_F_STATIC_NODES` and `MPOL_F_RELATIVE_NODES` report back
+    /// (`w.user_nodemask`).
+    first: u64,
+}
+
+/// `mpol_new`: the policy `mode` with `flags` over `nodes` is, once
+/// [`check_policy`] has taken it. `MPOL_DEFAULT` is no policy at all, and
+/// `MPOL_PREFERRED` with no node is `MPOL_LOCAL`. The mask reported is the
+/// caller's own with a mode flag that keeps it, else the nodes the policy
+/// really has, which with one node is node 0.
+fn stored_policy(mode: u32, flags: u32, nodes: Nodes) -> MemPolicy {
+    match mode {
+        MPOL_DEFAULT_MODE => MemPolicy::default(),
+        MPOL_LOCAL => MemPolicy {
+            mode: MPOL_LOCAL,
+            nodes: 0,
+        },
+        MPOL_PREFERRED if nodes.is_empty() => MemPolicy {
+            mode: MPOL_LOCAL,
+            nodes: 0,
+        },
+        _ => MemPolicy {
+            mode: mode | flags,
+            nodes: if flags & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES) != 0 {
+                nodes.first
+            } else {
+                NODE0
+            },
+        },
+    }
 }
 
 impl Nodes {
@@ -182,6 +226,9 @@ fn nodes_in(words: &[u64], bits: usize) -> LxResult<Nodes> {
         }
         if first >= MAX_NUMNODES {
             return Err(LxError::EINVAL);
+        }
+        if first == 0 {
+            nodes.first = word;
         }
         nodes.node0 |= first == 0 && word & 1 != 0;
         nodes.other |= first != 0 || word & !1 != 0;
@@ -259,6 +306,7 @@ impl Syscall<'_> {
         let (mode, flags) = sanitize_mpol_flags(mode)?;
         let nodes = self.get_nodes(nmask, maxnode)?;
         check_policy(mode, flags, nodes)?;
+        self.thread.lock_linux().mempolicy = stored_policy(mode, flags, nodes);
         Ok(0)
     }
 
@@ -289,6 +337,12 @@ impl Syscall<'_> {
         if !self.zircon_process().vmar().range_is_mapped(start, len) {
             return Err(LxError::EFAULT);
         }
+        // `mbind_range`: the VMAs of the range take the policy, which
+        // `MPOL_DEFAULT` takes away.
+        let policy = stored_policy(mode, mode_flags, nodes);
+        let policy = (policy != MemPolicy::default()).then_some(policy);
+        self.linux_process()
+            .with_mm_attrs(|a| a.policy.set(start, start + len, policy));
         Ok(0)
     }
 
@@ -310,7 +364,12 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let vmar = self.zircon_process().vmar();
-        let (mode, nodes) = get_mempolicy(addr, flags, |addr| vmar.find_mapping(addr).is_some())?;
+        let task = self.thread.lock_linux().mempolicy;
+        let lp = self.linux_process();
+        let (mode, nodes) = get_mempolicy(addr, flags, task, |addr| {
+            vmar.find_mapping(addr)?;
+            Some(lp.with_mm_attrs(|a| a.policy.get(addr)).unwrap_or_default())
+        })?;
         if !policy.is_null() {
             policy.write(mode)?;
         }
@@ -325,32 +384,34 @@ impl Syscall<'_> {
 mod tests {
     use super::*;
 
-    fn mapped(_: usize) -> bool {
-        true
+    fn mapped(_: usize) -> Option<MemPolicy> {
+        Some(MemPolicy::default())
     }
 
-    fn unmapped(_: usize) -> bool {
-        false
+    fn unmapped(_: usize) -> Option<MemPolicy> {
+        None
     }
+
+    const NONE: MemPolicy = MemPolicy { mode: 0, nodes: 0 };
 
     /// What libcuda asks in `cuInit`: `get_mempolicy(&mode, mask, 4, NULL, 0)`,
     /// which Linux answers MPOL_DEFAULT with an empty mask.
     #[test]
     fn the_task_policy_is_the_default_one_with_no_nodes() {
-        assert_eq!(get_mempolicy(0, 0, unmapped), Ok((MPOL_DEFAULT, 0)));
+        assert_eq!(get_mempolicy(0, 0, NONE, unmapped), Ok((MPOL_DEFAULT, 0)));
         assert_eq!(node_mask_bytes(4, 0), Ok(vec![0; 8]));
     }
 
     #[test]
     fn the_nodes_a_task_may_use_are_node_0() {
         assert_eq!(
-            get_mempolicy(0, MPOL_F_MEMS_ALLOWED, unmapped),
+            get_mempolicy(0, MPOL_F_MEMS_ALLOWED, NONE, unmapped),
             Ok((0, NODE0))
         );
         assert_eq!(node_mask_bytes(64, NODE0), Ok(vec![1, 0, 0, 0, 0, 0, 0, 0]));
         for with in [MPOL_F_NODE, MPOL_F_ADDR] {
             assert_eq!(
-                get_mempolicy(0, MPOL_F_MEMS_ALLOWED | with, mapped),
+                get_mempolicy(0, MPOL_F_MEMS_ALLOWED | with, NONE, mapped),
                 Err(LxError::EINVAL)
             );
         }
@@ -358,20 +419,20 @@ mod tests {
 
     #[test]
     fn an_unknown_flag_is_einval() {
-        assert_eq!(get_mempolicy(0, 1 << 3, mapped), Err(LxError::EINVAL));
+        assert_eq!(get_mempolicy(0, 1 << 3, NONE, mapped), Err(LxError::EINVAL));
     }
 
     /// An address is only looked at with MPOL_F_ADDR, and then it must be
     /// mapped.
     #[test]
     fn an_address_needs_mpol_f_addr_and_a_mapping() {
-        assert_eq!(get_mempolicy(0x1000, 0, mapped), Err(LxError::EINVAL));
+        assert_eq!(get_mempolicy(0x1000, 0, NONE, mapped), Err(LxError::EINVAL));
         assert_eq!(
-            get_mempolicy(0x1000, MPOL_F_ADDR, unmapped),
+            get_mempolicy(0x1000, MPOL_F_ADDR, NONE, unmapped),
             Err(LxError::EFAULT)
         );
         assert_eq!(
-            get_mempolicy(0x1000, MPOL_F_ADDR, mapped),
+            get_mempolicy(0x1000, MPOL_F_ADDR, NONE, mapped),
             Ok((MPOL_DEFAULT, 0))
         );
     }
@@ -382,10 +443,13 @@ mod tests {
     #[test]
     fn a_page_is_on_node_0_and_no_task_interleaves() {
         assert_eq!(
-            get_mempolicy(0x1000, MPOL_F_NODE | MPOL_F_ADDR, mapped),
+            get_mempolicy(0x1000, MPOL_F_NODE | MPOL_F_ADDR, NONE, mapped),
             Ok((0, 0))
         );
-        assert_eq!(get_mempolicy(0, MPOL_F_NODE, mapped), Err(LxError::EINVAL));
+        assert_eq!(
+            get_mempolicy(0, MPOL_F_NODE, NONE, mapped),
+            Err(LxError::EINVAL)
+        );
     }
 
     /// `ALIGN(maxnode - 1, 64) / 8` bytes: none for one node, one `long`
@@ -505,14 +569,92 @@ mod tests {
     const NODE0_ONLY: Nodes = Nodes {
         node0: true,
         other: false,
+        first: 0,
     };
     const OTHER_ONLY: Nodes = Nodes {
         node0: false,
         other: true,
+        first: 0,
     };
 
     /// Only the bits the caller gave count; a node this kernel lacks is
     /// still a node up to MAX_NUMNODES, and past it EINVAL.
+    /// [`nodes_in`] without the caller's own first word, which
+    /// [`the_first_word_is_kept_as_given`] checks.
+    fn nodes_in(words: &[u64], bits: usize) -> LxResult<Nodes> {
+        super::nodes_in(words, bits).map(|n| Nodes { first: 0, ..n })
+    }
+
+    #[test]
+    fn the_first_word_is_kept_as_given() {
+        assert_eq!(super::nodes_in(&[0b101], 64).unwrap().first, 0b101);
+        assert_eq!(super::nodes_in(&[0b101], 1).unwrap().first, 1, "masked");
+        assert_eq!(super::nodes_in(&[0, 1], 128).unwrap().first, 0);
+    }
+
+    /// What `get_mempolicy` reports after `set_mempolicy` or `mbind`.
+    #[test]
+    fn a_stored_policy_reports_its_mode_and_nodes() {
+        let n = |first| Nodes {
+            node0: first & 1 != 0,
+            other: first & !1 != 0,
+            first,
+        };
+        assert_eq!(
+            stored_policy(MPOL_DEFAULT_MODE, 0, n(0)),
+            MemPolicy::default()
+        );
+        let local = MemPolicy {
+            mode: MPOL_LOCAL,
+            nodes: 0,
+        };
+        assert_eq!(stored_policy(MPOL_PREFERRED, 0, n(0)), local);
+        assert_eq!(stored_policy(MPOL_LOCAL, 0, n(0)), local);
+        assert_eq!(
+            stored_policy(MPOL_BIND, 0, n(0b11)),
+            MemPolicy {
+                mode: MPOL_BIND,
+                nodes: NODE0
+            },
+            "only the node it can use"
+        );
+        assert_eq!(
+            stored_policy(MPOL_INTERLEAVE, MPOL_F_STATIC_NODES, n(0b11)),
+            MemPolicy {
+                mode: MPOL_INTERLEAVE | MPOL_F_STATIC_NODES,
+                nodes: 0b11
+            },
+            "the caller's mask"
+        );
+        let bind = MemPolicy {
+            mode: MPOL_BIND,
+            nodes: NODE0,
+        };
+        assert_eq!(
+            get_mempolicy(0, 0, bind, unmapped),
+            Ok((MPOL_BIND as i32, NODE0))
+        );
+        assert_eq!(
+            get_mempolicy(0x1000, MPOL_F_ADDR, NONE, |_| Some(bind)),
+            Ok((MPOL_BIND as i32, NODE0)),
+            "the mapping's, not the task's"
+        );
+        assert_eq!(
+            get_mempolicy(0x1000, MPOL_F_ADDR, bind, mapped),
+            Ok((MPOL_DEFAULT, 0))
+        );
+        // The next interleave node needs an interleave task policy.
+        assert_eq!(
+            get_mempolicy(0, MPOL_F_NODE, bind, unmapped),
+            Err(LxError::EINVAL)
+        );
+        let il = MemPolicy {
+            mode: MPOL_INTERLEAVE,
+            nodes: NODE0,
+        };
+        assert_eq!(get_mempolicy(0, MPOL_F_NODE, il, unmapped), Ok((0, 0)));
+    }
+
     #[test]
     fn the_nodes_are_read_from_the_bits_given() {
         assert_eq!(nodes_in(&[1], 1), Ok(NODE0_ONLY));
@@ -524,7 +666,8 @@ mod tests {
             nodes_in(&[3], 64),
             Ok(Nodes {
                 node0: true,
-                other: true
+                other: true,
+                first: 0,
             })
         );
         let mut words = [0u64; 17];
@@ -548,6 +691,7 @@ mod tests {
         let both = Nodes {
             node0: true,
             other: true,
+            first: 0,
         };
         let r = MPOL_F_RELATIVE_NODES;
         let s = MPOL_F_STATIC_NODES;

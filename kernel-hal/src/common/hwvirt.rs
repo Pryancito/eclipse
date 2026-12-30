@@ -413,15 +413,11 @@ pub fn cr4_write_ok(old: u64, new: u64, f: Cr4Features, long_mode: bool, cr3: u6
     if needs.iter().any(|&(bit, ok)| new & (1 << bit) != 0 && !ok) {
         return false;
     }
-    if long_mode {
-        if new & (1 << 5) == 0 || (old ^ new) & (1 << 12) != 0 {
-            return false;
-        }
-    }
-    if old & (1 << 17) == 0 && new & (1 << 17) != 0 && (!long_mode || cr3 & 0xfff != 0) {
+    if long_mode && (new & (1 << 5) == 0 || (old ^ new) & (1 << 12) != 0) {
         return false;
     }
-    true
+    // Encender PCIDE (17) pide modo largo y los doce bits bajos de CR3 a cero.
+    !(old & (1 << 17) == 0 && new & (1 << 17) != 0 && (!long_mode || cr3 & 0xfff != 0))
 }
 
 /// CR4 bits whose change flushes the TLB (`kvm_post_set_cr4`).

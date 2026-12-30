@@ -13,7 +13,9 @@ use std::{fs, path::Path};
 /// (the violet original, what the image ships), `kde` (KDE Breeze Dark),
 /// `win11` (Windows 11 dark), `gnome` (`labAdwaita-dark-xbm`, straight from
 /// labwc's own theme repository, see [`super::upstream`]) and `tecno` (the
-/// instrument panel, see [`super::tecno`]) -- persisted in
+/// instrument panel, see [`super::tecno`]) and `corona` (the default: the
+/// same panel in the palette `lunacolor` computes, see [`super::corona`]) --
+/// persisted in
 /// `/etc/eclipse/look` like `eclipse-kbd`/`eclipse-locale`/`eclipse-tz` do
 /// with their own settings. `--boot` is what eclipse-init runs before the
 /// compositor starts; `look=` on the kernel cmdline wins over the file.
@@ -36,15 +38,16 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
         b"#!/bin/sh\n\
           # Eclipse OS: desktop look (win11 = Windows 11 dark, kde = KDE\n\
           # Breeze Dark, gnome = labAdwaita-dark-xbm, from labwc's own theme\n\
-          # repository, tecno = the instrument panel, eclipse = the\n\
-          # violet original).\n\
+          # repository, tecno = the instrument panel, corona = the same\n\
+          # panel in the computed Corona palette and the default, eclipse =\n\
+          # the violet original).\n\
           CONF=/etc/eclipse/look\n\
           CFG=\"${HOME:-/root}/.config\"\n\
           RC=\"$CFG/labwc/rc.xml\"\n\
           LOG=\"${HOME:-/root}/.eclipse-look.log\"\n\
           \n\
           look_ok() {\n\
-          \x20 case \"$1\" in win11|kde|eclipse|gnome|tecno) return 0 ;; *) return 1 ;; esac\n\
+          \x20 case \"$1\" in win11|kde|eclipse|gnome|tecno|corona) return 0 ;; *) return 1 ;; esac\n\
           }\n\
           \n\
           theme_for() {\n\
@@ -53,6 +56,7 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
           \x20 kde) echo Breeze-Dark ;;\n\
           \x20 gnome) echo labAdwaita-dark-xbm ;;\n\
           \x20 tecno) echo Tecno-Dark ;;\n\
+          \x20 corona) echo Corona-Dark ;;\n\
           \x20 *) echo Eclipse-Dark ;;\n\
           \x20 esac\n\
           }\n\
@@ -79,7 +83,7 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
           current() {\n\
           \x20 f=$(file_look)\n\
           \x20 if look_ok \"$f\"; then echo \"$f\"; return; fi\n\
-          \x20 echo tecno\n\
+          \x20 echo corona\n\
           }\n\
           \n\
           resolve_boot() {\n\
@@ -107,13 +111,14 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
           \x20       -e \"s|<name>labAdwaita-dark-xbm</name>|<name>$theme</name>|\" \\\n\
           \x20       -e \"s|<name>labAdwaita-dark</name>|<name>$theme</name>|\" \\\n\
           \x20       -e \"s|<name>Tecno-Dark</name>|<name>$theme</name>|\" \\\n\
+          \x20       -e \"s|<name>Corona-Dark</name>|<name>$theme</name>|\" \\\n\
           \x20       -e \"s|<name>Abyss-Dark</name>|<name>$theme</name>|\" \\\n\
           \x20       \"$RC\" > \"$RC.new\" 2>/dev/null && mv \"$RC.new\" \"$RC\"\n\
-          # Titlebar, menu and OSD face: tecno is a monospace readout, every\n\
-          # other look the proportional DejaVu. Mono first, so Sans -> Mono\n\
+          # Titlebar, menu and OSD face: tecno and corona are a monospace\n\
+          # readout, every other look the proportional DejaVu. Mono first, so Sans -> Mono\n\
           # cannot be matched a second time.\n\
           \x20   face=\"DejaVu Sans\"\n\
-          \x20   [ \"$look\" = tecno ] && face=\"DejaVu Sans Mono\"\n\
+          \x20   case \"$look\" in tecno|corona) face=\"DejaVu Sans Mono\" ;; esac\n\
           \x20   sed -e \"s|<name>DejaVu Sans Mono</name>|<name>$face</name>|\" \\\n\
           \x20       -e \"s|<name>DejaVu Sans</name>|<name>$face</name>|\" \\\n\
           \x20       \"$RC\" > \"$RC.new\" 2>/dev/null && mv \"$RC.new\" \"$RC\"\n\
@@ -146,7 +151,7 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
           }\n\
           \n\
           usage() {\n\
-          \x20 echo \"usage: eclipse-look [win11|kde|eclipse|gnome|tecno|--boot]\" >&2\n\
+          \x20 echo \"usage: eclipse-look [win11|kde|eclipse|gnome|tecno|corona|--boot]\" >&2\n\
           \x20 exit 2\n\
           }\n\
           \n\
@@ -158,7 +163,7 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
           \x20 current\n\
           \x20 exit 0\n\
           \x20 ;;\n\
-          win11|kde|eclipse|gnome|tecno)\n\
+          win11|kde|eclipse|gnome|tecno|corona)\n\
           \x20 apply \"$1\"\n\
           \x20 echo \"$1\"\n\
           \x20 ;;\n\
@@ -172,5 +177,5 @@ pub(super) fn write_eclipse_look(rootfs: &Path) {
     }
     let etc = rootfs.join("etc/eclipse");
     let _ = fs::create_dir_all(&etc);
-    fs::write(etc.join("look"), b"look=tecno\n").unwrap();
+    fs::write(etc.join("look"), b"look=corona\n").unwrap();
 }

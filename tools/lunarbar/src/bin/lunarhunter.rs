@@ -121,10 +121,17 @@ struct Palette {
     sel_text: Rgb,
     on_accent: Rgb,
     border: Rgb,
+    /// "Careful", "bad" and "fine", and the ink on a careful or bad plate.
+    /// The same three in the hand-picked looks; in Corona they are three
+    /// points of its load scale (see [`PAL_CORONA`]).
+    warn: Rgb,
+    crit: Rgb,
+    ok: Rgb,
+    on_warn: Rgb,
 }
 
-/// The same three in every look: they mean "careful", "bad" and "fine", and
-/// have to read as that against all three grounds.
+/// The same three in every hand-picked look: they mean "careful", "bad" and
+/// "fine", and have to read as that against all three grounds.
 const WARN: Rgb = (0xe0, 0xa8, 0x5e);
 const CRIT: Rgb = (0xe8, 0x6a, 0x6a);
 const OK: Rgb = (0x6c, 0xc8, 0x8a);
@@ -141,6 +148,10 @@ const PAL_KDE: Palette = Palette {
     sel_text: (0x0d, 0x14, 0x18),
     on_accent: (0x0d, 0x14, 0x18),
     border: (0x4d, 0x4d, 0x4d),
+    warn: WARN,
+    crit: CRIT,
+    ok: OK,
+    on_warn: ON_WARN,
 };
 
 const PAL_ECLIPSE: Palette = Palette {
@@ -154,6 +165,10 @@ const PAL_ECLIPSE: Palette = Palette {
     sel_text: (0xff, 0xff, 0xff),
     on_accent: (0x0b, 0x12, 0x20),
     border: (0x27, 0x5a, 0x9e),
+    warn: WARN,
+    crit: CRIT,
+    ok: OK,
+    on_warn: ON_WARN,
 };
 
 /// Eclipse `tecno`: the instrument-panel look. Same cold family as
@@ -171,6 +186,10 @@ const PAL_TECNO: Palette = Palette {
     sel_text: (0xe6, 0xf1, 0xff),
     on_accent: (0x04, 0x07, 0x0d),
     border: (0x1d, 0x35, 0x50),
+    warn: WARN,
+    crit: CRIT,
+    ok: OK,
+    on_warn: ON_WARN,
 };
 
 const PAL_WIN11: Palette = Palette {
@@ -184,7 +203,52 @@ const PAL_WIN11: Palette = Palette {
     sel_text: (0xff, 0xff, 0xff),
     on_accent: (0x00, 0x1a, 0x2e),
     border: (0x3d, 0x3d, 0x3d),
+    warn: WARN,
+    crit: CRIT,
+    ok: OK,
+    on_warn: ON_WARN,
 };
+
+/// Corona, the computed look: every colour from `lunacolor::corona`, none
+/// written here. Severity is not a separate set of three colours any more but
+/// three points of the one load scale every Corona client shares
+/// ([`lunarbar::corona::color_de_carga`]): fine is no load (the accent),
+/// careful is the bend of the scale, bad is full load. So a threat and a
+/// saturated core read the same on this desktop.
+///
+/// The ground sits between the window ground and the plate, 1/phi^2 of the
+/// way, so the rail (the true ground) still reads as a darker strip beside it,
+/// as in the other looks.
+fn pal_corona() -> Palette {
+    use lunarbar::corona::*;
+    let phi = (1.0 + 5f64.sqrt()) / 2.0;
+    Palette {
+        bg: mezclar(FONDO, PLACA, 1.0 / (phi * phi)),
+        rail: FONDO,
+        field: PLACA,
+        text: TEXTO,
+        dim: TEXTO_TENUE,
+        accent: ACENTO,
+        sel: SELECCION,
+        sel_text: TEXTO,
+        on_accent: FONDO,
+        border: BORDE,
+        ok: color_de_carga(0.0),
+        warn: color_de_carga(lunacolor::CODO),
+        crit: color_de_carga(1.0),
+        on_warn: FONDO,
+    }
+}
+
+/// The largest corner a look draws: tecno's straight plates, Corona's one
+/// step of the grid (`corona.claves`: `radio`), or whatever each call asks.
+fn radio_max(look: Look) -> Option<i32> {
+    match look {
+        Look::Tecno => Some(0),
+        Look::Corona => Some(lunarbar::corona::PALETA.radio.round() as i32),
+        Look::Win11 | Look::Kde | Look::Eclipse => None,
+    }
+}
 
 fn palette(look: Look) -> &'static Palette {
     match look {
@@ -194,6 +258,17 @@ fn palette(look: Look) -> &'static Palette {
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+        Look::Corona => {
+            // The accent chosen in the panel takes the place of Corona's
+            // cyan, exactly as in tecno, and with it the "fine" end of the
+            // scale, which is that cyan. Careful and bad stay put.
+            static B: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            static C: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            lunarbar::acento::tenida(&C, B.get_or_init(pal_corona), |p| {
+                p.accent = lunarbar::acento::tinta(p.accent);
+                p.ok = p.accent;
+            })
         }
     }
 }
@@ -601,6 +676,8 @@ struct State {
     configured: bool,
 
     pal: &'static Palette,
+    /// The look `pal` belongs to: it also decides the corners and the caps.
+    look: Look,
     lang: Lang,
     root: bool,
     tab: Tab,
@@ -670,6 +747,7 @@ impl State {
             generation: 0,
             configured: false,
             pal: palette(look),
+            look,
             lang,
             root: unsafe { libc::geteuid() } == 0,
             tab,
@@ -1366,11 +1444,11 @@ impl Paint<'_> {
         let p = self.p;
         let (bg, fg, a) = match (act.is_some(), armed, look) {
             (false, _, _) => (p.field, p.dim, 0.6),
-            (true, true, _) => (WARN, ON_WARN, 1.0),
+            (true, true, _) => (p.warn, p.on_warn, 1.0),
             (true, false, Style::Primary) => {
                 (p.accent, p.on_accent, if hovered { 0.85 } else { 1.0 })
             }
-            (true, false, Style::Danger) => (CRIT, ON_WARN, if hovered { 0.85 } else { 1.0 }),
+            (true, false, Style::Danger) => (p.crit, p.on_warn, if hovered { 0.85 } else { 1.0 }),
             (true, false, Style::Normal) => (if hovered { p.sel } else { p.field }, p.text, 1.0),
         };
         self.cv.round_rect_a(x, y, w, BTN_H, 6, bg, a);
@@ -1439,14 +1517,14 @@ impl Paint<'_> {
     fn stat(&mut self, x: i32, y: i32, w: i32, caption: &str, value: &str, c: Rgb) {
         let p = self.p;
         self.cv.round_rect(x, y, w, 58, 8, p.field);
-        let caption = if std::ptr::eq(p, palette(Look::Tecno)) { caption.to_uppercase() } else { caption.to_string() };
+        let caption = if self.st.look.instrumento() { caption.to_uppercase() } else { caption.to_string() };
         self.text(&fit(&caption, w - 20), x + 10, y + 8, p.dim);
         self.bold(&fit(value, w - 20), x + 10, y + 32, c);
     }
 
     fn section(&mut self, x: i32, y: i32, w: i32, title: &str) {
         let p = self.p;
-        if std::ptr::eq(p, palette(Look::Tecno)) {
+        if self.st.look.instrumento() {
             self.bold(&title.to_uppercase(), x, y, p.dim);
         } else {
             self.bold(title, x, y, p.text);
@@ -1465,7 +1543,7 @@ impl Paint<'_> {
         let mut ly = y + 6;
         for l in &lines[start..] {
             let c = if l.contains("FOUND") || l.contains("FAILED") || l.contains("NO ") {
-                CRIT
+                p.crit
             } else {
                 p.dim
             };
@@ -1490,13 +1568,13 @@ fn stance(st: &State, r: &Report) -> (String, Rgb) {
                 st.lang.s(Key::hunt_exposed),
                 st.lang.s(Key::hunt_domain_s_off)
             ),
-            CRIT,
+            st.pal.crit,
         )
     } else if enforcing == DOMAINS.len() {
         (
             st.lang.s(Key::hunt_protected_everything_enforces)
                 .into(),
-            OK,
+            st.pal.ok,
         )
     } else {
         (
@@ -1506,7 +1584,7 @@ fn stance(st: &State, r: &Report) -> (String, Rgb) {
                 DOMAINS.len() - enforcing,
                 st.lang.s(Key::hunt_domain_s_only_report)
             ),
-            WARN,
+            st.pal.warn,
         )
     }
 }
@@ -1514,9 +1592,10 @@ fn stance(st: &State, r: &Report) -> (String, Rgb) {
 /// Paint a whole frame of a `w` x `h` window.
 fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
     let p = st.pal;
-    // Tecno: mockup A's straight plates and caps headings.
-    let hud = std::ptr::eq(p, palette(Look::Tecno));
-    cv.set_square(hud);
+    // Tecno and Corona: instrument caps headings; tecno's straight plates,
+    // Corona's corners of one grid step.
+    let hud = st.look.instrumento();
+    cv.set_radio_max(radio_max(st.look));
     cv.fill_rect_a(0, 0, w, h, p.bg, 1.0);
     let mut g = Paint {
         cv,
@@ -1532,9 +1611,9 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
         .as_ref()
         .map(|r| r.status.shield(r.status.criticals));
     let (scol, solid) = match shield {
-        Some(Shield::Guarded) => (OK, true),
-        Some(Shield::Open) => (CRIT, false),
-        Some(Shield::Alert) => (WARN, true),
+        Some(Shield::Guarded) => (p.ok, true),
+        Some(Shield::Open) => (p.crit, false),
+        Some(Shield::Alert) => (p.warn, true),
         None => (p.dim, false),
     };
     g.cv.shield_icon(PAD, 16, 24, scol, solid);
@@ -1584,12 +1663,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
         g.text(&label, 22, ty + (TAB_H - 4 - GLYPH_H) / 2, fg);
         if let Some(b) = badge {
             let bw = Canvas::text_width(&b) + 10;
-            g.cv.round_rect(RAIL_W - 16 - bw - 4, ty + 7, bw, TAB_H - 18, 8, CRIT);
+            g.cv.round_rect(RAIL_W - 16 - bw - 4, ty + 7, bw, TAB_H - 18, 8, p.crit);
             g.text(
                 &b,
                 RAIL_W - 16 - bw + 1,
                 ty + (TAB_H - 4 - GLYPH_H) / 2,
-                ON_WARN,
+                p.on_warn,
             );
         }
         g.hits.push(((8, ty, RAIL_W - 16, TAB_H - 4), act));
@@ -1608,9 +1687,9 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
     if st.report.as_ref().is_some_and(|r| r.status.sealed) {
         let s = st.lang.s(Key::hunt_sealed);
         hx -= Canvas::text_width(s);
-        g.text(s, hx, 20, WARN);
+        g.text(s, hx, 20, p.warn);
         hx -= 20;
-        g.cv.lock_icon(hx, 20, 14, WARN);
+        g.cv.lock_icon(hx, 20, 14, p.warn);
         hx -= 16;
     }
     if !st.root {
@@ -1628,7 +1707,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
                 st.lang.s(Key::hunt_this_kernel_has_no_hunter),
                 body.0,
                 body.1,
-                CRIT,
+                p.crit,
             );
             g.text(
                 st.lang.s(Key::hunt_no_hunter_proc_file),
@@ -1659,7 +1738,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
     let fy = h - FOOT_H;
     g.cv.hline(RAIL_W, fy, w - RAIL_W, p.border, 0.6);
     if !st.note.is_empty() {
-        let c = if st.note_bad { WARN } else { OK };
+        let c = if st.note_bad { p.warn } else { p.ok };
         g.text(&fit(&st.note, cw), cx, fy + (FOOT_H - GLYPH_H) / 2, c);
     }
     Frame {
@@ -1694,7 +1773,7 @@ fn tab_overview(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
     // Two rows of four cards.
     let gap = 10;
     let cw = (w - 3 * gap) / 4;
-    let crit = if s.criticals > 0 { CRIT } else { p.text };
+    let crit = if s.criticals > 0 { g.p.crit } else { p.text };
     let cards: [(&str, String, Rgb); 8] = [
         (st.lang.s(Key::hunt_events), r.total.to_string(), p.text),
         (st.lang.s(Key::hunt_blocked), s.blocked.to_string(), p.text),
@@ -1708,7 +1787,7 @@ fn tab_overview(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
         (
             st.lang.s(Key::hunt_detections),
             s.detections.to_string(),
-            if s.detections > 0 { CRIT } else { p.text },
+            if s.detections > 0 { g.p.crit } else { p.text },
         ),
         (
             st.lang.s(Key::hunt_pinned_programs),
@@ -1834,8 +1913,8 @@ fn media_section(
     // The newest three: one stick is the usual case, three is already a lot.
     for d in devs.iter().rev().take(3) {
         let c = match d.state {
-            MediaState::Infected | MediaState::Failed => CRIT,
-            MediaState::Clean => OK,
+            MediaState::Infected | MediaState::Failed => g.p.crit,
+            MediaState::Clean => g.p.ok,
             MediaState::Skipped => p.dim,
             MediaState::Pending | MediaState::Scanning => p.accent,
         };
@@ -1861,7 +1940,7 @@ fn media_section(
         cy += ROW_H + 6;
         if d.state == MediaState::Infected {
             for f in media::findings(d.id).iter().take(3) {
-                g.text(&fit_left(f, w - 16), x + 16, cy, CRIT);
+                g.text(&fit_left(f, w - 16), x + 16, cy, g.p.crit);
                 cy += GLYPH_H + 4;
             }
         }
@@ -1873,8 +1952,8 @@ fn media_section(
 fn event_row(g: &mut Paint, x: i32, y: i32, w: i32, e: &report::RingEvent) {
     let p = g.p;
     let c = match e.sev {
-        Severity::Crit => CRIT,
-        Severity::Warn => WARN,
+        Severity::Crit => g.p.crit,
+        Severity::Warn => g.p.warn,
         Severity::Notice => p.accent,
         Severity::Info => p.dim,
     };
@@ -1882,7 +1961,7 @@ fn event_row(g: &mut Paint, x: i32, y: i32, w: i32, e: &report::RingEvent) {
     g.text(&ts, x, y, p.dim);
     let sx = x + 11 * GLYPH_W;
     g.cv.round_rect(sx, y - 1, 6 * GLYPH_W + 8, GLYPH_H + 2, 4, c);
-    g.text(e.sev.as_str(), sx + 4, y, ON_WARN);
+    g.text(e.sev.as_str(), sx + 4, y, g.p.on_warn);
     let catx = sx + 7 * GLYPH_W + 8;
     g.bold(&fit(&e.category, 10 * GLYPH_W), catx, y, p.text);
     let tx = catx + 11 * GLYPH_W;
@@ -2134,7 +2213,7 @@ fn tab_scan(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
                 fw.max(10),
                 10,
                 5,
-                if pr.found.is_empty() { p.accent } else { CRIT },
+                if pr.found.is_empty() { p.accent } else { g.p.crit },
             );
         }
         cy += 18;
@@ -2156,7 +2235,7 @@ fn tab_scan(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             &line,
             x,
             cy + (BTN_H - GLYPH_H) / 2,
-            if pr.found.is_empty() { p.text } else { CRIT },
+            if pr.found.is_empty() { p.text } else { g.p.crit },
         );
         let pending = pr
             .found
@@ -2187,7 +2266,7 @@ fn tab_scan(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     for (i, f) in found.iter().enumerate().skip(top).take(rows) {
         let ry = cy + (i - top) as i32 * (ROW_H + 8);
         g.cv.round_rect(x, ry, w, ROW_H + 4, 6, p.field);
-        g.bold(&fit(&f.name, 26 * GLYPH_W), x + 8, ry + 5, CRIT);
+        g.bold(&fit(&f.name, 26 * GLYPH_W), x + 8, ry + 5, g.p.crit);
         let done = st.quarantined.contains(&f.path);
         let bw = 16 * GLYPH_W;
         g.text(
@@ -2197,7 +2276,7 @@ fn tab_scan(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             p.text,
         );
         if done {
-            g.text(st.lang.s(Key::hunt_quarantined), x + w - bw, ry + 5, OK);
+            g.text(st.lang.s(Key::hunt_quarantined), x + w - bw, ry + 5, g.p.ok);
         } else {
             let act = (!busy && st.root).then_some(Act::QuarantineFound(i));
             g.button(
@@ -2320,7 +2399,7 @@ fn tab_signatures(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
         p.text,
     );
     let dc = if r.status.detections > 0 {
-        CRIT
+        g.p.crit
     } else {
         p.text
     };
@@ -2516,7 +2595,7 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             st.lang.s(Key::hunt_this_kernel_has_no_firewall),
             x,
             y,
-            CRIT,
+            g.p.crit,
         );
         g.text(
             st.lang.s(Key::hunt_no_firewall_proc_file),
@@ -2563,7 +2642,7 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     for &i in newest.iter().take(room) {
         let q = &f.questions[i];
         g.cv.round_rect(x, cy, w, card_h, 8, p.field);
-        g.cv.round_rect(x, cy + 8, 3, card_h - 16, 1, WARN);
+        g.cv.round_rect(x, cy + 8, 3, card_h - 16, 1, g.p.warn);
         let ask = match q.dir {
             Dir::Out => format!(
                 "{} {} {}",
@@ -2662,9 +2741,9 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
         let ry = cy + (k - top) as i32 * row_h;
         let ty = ry + (BTN_H - GLYPH_H) / 2;
         let (word, c) = if r.allow {
-            (st.lang.s(Key::hunt_allowed), OK)
+            (st.lang.s(Key::hunt_allowed), g.p.ok)
         } else {
-            (st.lang.s(Key::hunt_blocked_2), CRIT)
+            (st.lang.s(Key::hunt_blocked_2), g.p.crit)
         };
         g.bold(word, x, ty, c);
         let dir = match r.dir {
@@ -3310,6 +3389,34 @@ fn sample(st: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corona_severity_is_three_points_of_the_load_scale() {
+        // Not three colours of its own: fine, careful and bad are no load,
+        // the bend and full load of the scale the wallpaper and the monitor
+        // paint with, so a threat reads like a saturated core.
+        let p = pal_corona();
+        assert_eq!(p.ok, lunarbar::corona::ACENTO);
+        assert_eq!(p.warn, lunarbar::corona::AVISO);
+        assert_eq!(p.crit, lunarbar::corona::PELIGRO);
+        assert_eq!(p.rail, lunarbar::corona::FONDO);
+        assert_eq!(p.field, lunarbar::corona::PLACA);
+        // The ground sits between the rail and the plates, so both still read.
+        let lum = |c: Rgb| c.0 as u32 + c.1 as u32 + c.2 as u32;
+        assert!(lum(p.rail) < lum(p.bg) && lum(p.bg) < lum(p.field));
+        // The hand-picked looks keep their own three.
+        for l in [Look::Win11, Look::Kde, Look::Eclipse] {
+            assert_eq!((palette(l).warn, palette(l).crit, palette(l).ok), (WARN, CRIT, OK));
+        }
+    }
+
+    #[test]
+    fn each_look_draws_its_own_corners() {
+        assert_eq!(radio_max(Look::Tecno), Some(0));
+        assert_eq!(radio_max(Look::Corona), Some(4));
+        assert_eq!(radio_max(Look::Kde), None);
+        assert!(Look::Corona.instrumento() && Look::Tecno.instrumento());
+    }
 
     fn cli(args: &[&str]) -> Result<Cli, String> {
         parse_args_from(args.iter().map(|s| s.to_string()))

@@ -28,6 +28,8 @@ linux-vdso = { path = "../linux-vdso" }
 downcast-rs = { version = "2", default-features = false, features = ["sync"] }
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 hunter = { path = "../hunter" }
+# bpf(2): the verifier, the interpreter and the maps.
+ebpf = { path = "../ebpf" }
 rcore-fs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 rcore-fs-sfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 rcore-fs-ramfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }

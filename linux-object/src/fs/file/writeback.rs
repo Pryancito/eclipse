@@ -105,6 +105,55 @@ impl DerefMut for Registry {
     }
 }
 
+/// The entries whose eviction writeback failed (`ENOSPC` on a full tmpfs,
+/// `EIO`): when each may be tried again, and how many times in a row it
+/// failed. Every `mmap` prunes, and an entry whose pages cannot reach its
+/// full filesystem stayed prunable, so each `mmap` of every process
+/// compared and rewrote every such cache again: 128 `fsstress` workers on
+/// a full tmpfs kept both CPUs in that loop for good (xfstests
+/// generic/269). The pages stay (they are the only copy); only the retry
+/// from `take_prunable` waits, from 250 ms doubling to 30 s. `msync`,
+/// `fsync` and `sync` still write at once.
+static BACKOFF: SpinMutex<alloc::collections::BTreeMap<Key, (u64, u32)>> =
+    SpinMutex::new(alloc::collections::BTreeMap::new());
+static BACKOFF_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn now_ns() -> u64 {
+    kernel_hal::timer::timer_now().as_nanos() as u64
+}
+
+/// The eviction writeback of `key` succeeded (`ok`) or failed.
+pub(super) fn note_eviction_writeback(key: Key, ok: bool) {
+    if ok && BACKOFF_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut map = BACKOFF.lock();
+    if ok {
+        map.remove(&key);
+    } else {
+        let fails = map.get(&key).map_or(0, |(_, n)| *n).saturating_add(1);
+        let wait = (250_000_000u64 << fails.min(7)).min(30_000_000_000);
+        map.insert(key, (now_ns() + wait, fails));
+    }
+    BACKOFF_LEN.store(map.len(), Ordering::Release);
+}
+
+/// `key` left the registry: nothing to retry.
+pub(super) fn forget_backoff(key: Key) {
+    if BACKOFF_LEN.load(Ordering::Acquire) != 0 {
+        note_eviction_writeback(key, true);
+    }
+}
+
+/// Whether `take_prunable` should leave `key` alone for now.
+pub(super) fn backing_off(key: Key) -> bool {
+    if BACKOFF_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let until = BACKOFF.lock().get(&key).map(|(until, _)| *until);
+    until.is_some_and(|until| now_ns() < until)
+}
+
 /// How many keys the shared set holds, read with no lock: `fsync`, `sync`
 /// and `syncfs` of a machine with no `MAP_SHARED` file mapping (most of the
 /// time) skip the registry, and the question of the file's key, altogether.
@@ -182,6 +231,21 @@ pub(super) fn lock(key: Key) -> Held {
     })
 }
 
+/// Zero the cache from `eof` to the end of its page: bytes a `MAP_SHARED`
+/// mapping stored past the end of the file never were the file's, and the
+/// file growing over them must read zeros there (Linux zeroes that tail
+/// as `i_size` moves: fsx `-e`, xfstests generic/363). Only a committed
+/// page holds anything to zero.
+pub(super) fn zero_past_eof(vmo: &VmObject, eof: usize) {
+    let page = eof / PAGE_SIZE;
+    let end = ((page + 1) * PAGE_SIZE).min(vmo.len());
+    if eof.is_multiple_of(PAGE_SIZE) || eof >= end || vmo.committed_paddr(page).is_none() {
+        return;
+    }
+    let zeros = [0u8; PAGE_SIZE];
+    let _ = vmo.write(eof, &zeros[..end - eof]);
+}
+
 /// Copy `buf`, just written to the file at `offset`, into every page of
 /// `vmo` that is committed, so mappings that faulted those pages see it.
 /// Pages not yet committed fill from the inode on their first fault.
@@ -246,6 +310,11 @@ pub(super) fn write_mirrored(
     };
     if let Some(vmo) = cache {
         let _held = held.unwrap_or_else(|| lock(key));
+        if let Some(old) = md.as_ref().map(|m| m.size) {
+            if offset + n > old {
+                zero_past_eof(&vmo, old);
+            }
+        }
         copy_into(&vmo, offset, &buf[..n]);
     }
     Ok(n)
@@ -266,9 +335,76 @@ pub fn resize_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> 
     inode.resize(len)?;
     forget_exec_image(md.as_ref());
     if let Some(vmo) = cached {
+        if let Some(old) = md.as_ref().map(|m| m.size) {
+            zero_past_eof(&vmo, old.min(len));
+        }
         super::truncate_cache_vmo(&vmo, len);
     }
     Ok(())
+}
+
+/// `fallocate(2)` growing `inode` to `len` when it is shorter, and its
+/// cache with it: [`INode::grow`] where the filesystem judges and sets the
+/// length in one step, else a compare and [`resize_cached`].
+pub fn grow_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> {
+    let md = inode.metadata().ok();
+    let key = cache_key_from(&**inode, md.as_ref());
+    let cached = lookup(key);
+    let _held = cached.as_ref().map(|_| lock(key));
+    match inode.grow(len) {
+        Some(res) => res?,
+        None => {
+            drop(_held);
+            if md.is_none_or(|m| len > m.size) {
+                return resize_cached(inode, len);
+            }
+            return Ok(());
+        }
+    }
+    if let Some(vmo) = cached {
+        if let Some(old) = md.as_ref().map(|m| m.size) {
+            if old < len {
+                zero_past_eof(&vmo, old);
+            }
+        }
+        // To the length the file has now: a write may have grown it further.
+        let now = inode.metadata().map_or(len, |m| m.size.max(len));
+        super::truncate_cache_vmo(&vmo, now);
+    }
+    Ok(())
+}
+
+/// `fallocate(FALLOC_FL_PUNCH_HOLE)` of `inode` and of its cache with it:
+/// the cached pages of the range read as zeros too, or a read through
+/// the cache (and a writeback) brought the punched bytes back (xfstests
+/// generic/075, 091: fsx `PUNCH` then `READ BAD DATA`). `None` where the
+/// filesystem does not punch.
+pub fn punch_cached(inode: &Arc<dyn INode>, offset: usize, len: usize) -> Option<LxResult> {
+    let md = inode.metadata().ok();
+    let key = cache_key_from(&**inode, md.as_ref());
+    let cached = lookup(key);
+    let _held = cached.as_ref().map(|_| lock(key));
+    let _writing = crate::fs::exec_content::writing(md.as_ref());
+    if let Err(e) = inode.punch_hole(offset, len)? {
+        return Some(Err(e.into()));
+    }
+    forget_exec_image(md.as_ref());
+    if let Some(vmo) = cached {
+        let end = offset.saturating_add(len).min(vmo.len());
+        let zeros = [0u8; PAGE_SIZE];
+        let mut at = offset;
+        while at < end {
+            let page_end = (at / PAGE_SIZE + 1) * PAGE_SIZE;
+            let n = page_end.min(end) - at;
+            // Only a page that is in the cache: one that is not is read
+            // from the file, which has the hole now.
+            if vmo.committed_paddr(at / PAGE_SIZE).is_some() {
+                let _ = vmo.write(at, &zeros[..n]);
+            }
+            at += n;
+        }
+    }
+    Some(Ok(()))
 }
 
 /// Read `buf.len()` bytes of `inode` at `offset`, zeros past its end.
@@ -412,6 +548,16 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
     }
 }
 
+/// `stat` of a file mapped `MAP_SHARED`: the stores made through the mapping
+/// reach the file first, so its size, blocks and (through the write)
+/// `mtime`/`ctime` say they happened. Linux stamps the times at the first
+/// write fault (`file_update_time` from `page_mkwrite`); this kernel has no
+/// such fault, and a `stat` is the first place anyone can look (generic/080).
+/// Cheap when nothing is mapped shared; an error is left for `msync`/`fsync`.
+pub fn flush_before_stat(inode: &Arc<dyn INode>) {
+    let _ = flush_inode(inode);
+}
+
 /// `fsync`/`fdatasync`: the stores made through `MAP_SHARED` mappings of
 /// `inode` go to it first (`lld` writes its output so).
 pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {
@@ -500,7 +646,22 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     let ptrs: Vec<usize> = fss.iter().map(fs_ptr).collect();
     let ours = |key: &Key| key.1 != usize::MAX && ptrs.contains(&key.0);
     let flushed = flush_where(&ours);
-    if flushed.is_err() && !force {
+    // A tmpfs that a store cannot be written back to is full (a fill test
+    // ran it to `ENOSPC`): on Linux those pages are the file and nothing
+    // can fail here, so a store that does not fit must not keep the mount
+    // up for good, which made every later test's `umount` `ENOSPC`.
+    let tmpfs = fss
+        .iter()
+        .any(|fs| fs.info().ftype == rcore_fs::vfs::TMPFS_MAGIC);
+    // Nor does a full disk: Linux reserved the room at write(2) and its
+    // writeback cannot fail ENOSPC, so its umount never does (generic/013 on
+    // a btrfs fsstress filled). What does not fit is lost, as the write that
+    // Linux would have refused; an I/O error still keeps the mount.
+    let full = matches!(flushed, Err(LxError::ENOSPC));
+    if full {
+        warn!("umount: writeback found the filesystem full; dropping what did not fit");
+    }
+    if flushed.is_err() && !force && !tmpfs && !full {
         return flushed;
     }
     // The caches of its files that nothing maps, by key: asking each

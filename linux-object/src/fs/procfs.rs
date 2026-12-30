@@ -60,12 +60,23 @@ mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
+pub use ns::{namespaces_of, nsfs_target, NsRef};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod coredump_sysctl;
+mod ipc_sysctl;
 mod locks;
+mod maps;
 mod mqueue_sysctl;
+use maps::{proc_pid_maps, MAPS_ROW_FIXED};
+mod mem;
+mod pagemap;
+mod view;
+pub(crate) use mem::is_pid_mem;
+pub use view::{ProcViewFS, ViewOptions};
+mod net_sysctl;
 mod oom;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -82,8 +93,10 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
+mod syscall;
 #[cfg(test)]
 mod sys_tests;
+mod yama_sysctl;
 
 mod fixed_files;
 use fixed_files::*;
@@ -96,7 +109,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 67] = [
+const PROC_ROOT_STATIC: [&str; 68] = [
     "net",
     "devices",
     "hung",
@@ -120,6 +133,7 @@ const PROC_ROOT_STATIC: [&str; 67] = [
     "loadavg",
     "locks",
     "diskstats",
+    "partitions",
     "interrupts",
     "sys",
     "version",
@@ -268,7 +282,7 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
         &target_linux.credentials(),
         false,
         target_linux.dumpable(),
-    )
+    ) && crate::landlock::may_ptrace_process(target)
 }
 
 /// A name as `/proc` carries it once it is a name: cut to what Linux stores,
@@ -372,10 +386,13 @@ fn thread_state_char(state: ThreadState) -> char {
 /// makes `T` (`TASK_STOPPED`) while it is not on its way out. A stopped
 /// thread is parked in the run loop, not in a syscall, so it read as `R`,
 /// and `ps` showed a Ctrl-Z'd job as running.
-fn task_state_char(proc: &Process, state: ThreadState) -> char {
-    match thread_state_char(state) {
+/// And `D` while it waits killably for a seccomp supervisor's answer.
+fn task_state_char(proc: &Process, t: &Thread) -> char {
+    use crate::thread::ThreadExt;
+    match thread_state_char(t.state()) {
         'Z' => 'Z',
         _ if proc.try_linux().is_some_and(|lp| lp.is_job_stopped()) => 'T',
+        'S' if t.linux_ext().is_some_and(|e| e.in_killable_wait()) => 'D',
         letter => letter,
     }
 }
@@ -391,8 +408,8 @@ fn proc_state_char(proc: &Process) -> char {
     if let Status::Exited(_) = proc.status() {
         return 'Z';
     }
-    match proc_first_thread(proc).map(|t| t.state()) {
-        Some(state) => task_state_char(proc, state),
+    match proc_first_thread(proc) {
+        Some(t) => task_state_char(proc, &t),
         // No leader thread yet: created, not started.
         None => 'S',
     }
@@ -416,7 +433,7 @@ fn proc_pid_threads(proc: &Process) -> String {
     let mut out = String::from("# tid state (name) syscall\n");
     for thread in proc.threads() {
         let tid = thread.id();
-        let state = task_state_char(proc, thread.state());
+        let state = task_state_char(proc, &thread);
         // try_lock: a thread tearing down may hold its own lock, and a /proc
         // read must never block on it.
         let name = thread
@@ -446,7 +463,7 @@ fn proc_pid_threads(proc: &Process) -> String {
     out
 }
 
-fn proc_comm(proc: &Process) -> String {
+pub(crate) fn proc_comm(proc: &Process) -> String {
     // A name set through `prctl(PR_SET_NAME)` on the leader thread wins — that
     // is what Linux reports in `/proc/<pid>/comm` — and threads that never set
     // one fall back to the executable's basename below.
@@ -504,8 +521,27 @@ fn exe_basename_comm(proc: &Process) -> String {
     }
 }
 
+/// [`thread_comm`] without the process's lock (the executable's path from
+/// its leaf copy): for an audit record, which can be written under it.
+pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> String {
+    use crate::thread::ThreadExt;
+    thread
+        .try_lock_linux()
+        .map(|lt| lt.comm.clone())
+        .filter(|c| !c.is_empty())
+        .map(|c| set_comm(&c))
+        .unwrap_or_else(|| {
+            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
+            if path.is_empty() {
+                exec_comm(&proc.name())
+            } else {
+                exec_comm(&path)
+            }
+        })
+}
+
 /// A thread's own name, or the executable's basename if it never set one.
-fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
+pub(crate) fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
     use crate::thread::ThreadExt;
     // try_lock: a thread tearing down may hold its own lock, and a /proc read
     // must never block on it.
@@ -543,7 +579,7 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
         None => proc_comm(proc),
     };
     let state = match thread {
-        Some(t) => task_state_char(proc, t.state()),
+        Some(t) => task_state_char(proc, t),
         None => proc_state_char(proc),
     };
     let ppid = proc_ppid(proc);
@@ -689,6 +725,12 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[40 - 5] = rt_priority;
     rest[41 - 5] = policy;
     layout::fill_stat(&mut rest, layout::Mm::of(proc), may_read_innards_of(proc));
+    // `kstkesp`/`kstkeip`, which Linux shows only for a task in a core dump.
+    let held = proc.try_linux().and_then(|l| l.core.stack_of(pid));
+    if let Some((sp, pc)) = held.filter(|_| may_read_innards_of(proc)) {
+        rest[29 - 5] = sp as i64;
+        rest[30 - 5] = pc as i64;
+    }
 
     // `do_task_stat` calls `proc_task_name(m, task, false)`: field 2 is the
     // name as it is, unescaped (only `status` escapes it). A reader splits
@@ -791,6 +833,18 @@ fn proc_pid_cmdline(proc: &Process) -> Vec<u8> {
     let mut out = path.into_bytes();
     out.push(0);
     out
+}
+
+lazy_static! {
+    static ref PROC_FS: Arc<ProcFS> = Arc::new(ProcFS);
+}
+
+/// The one procfs object every node answers for `fs()`: a fresh `Arc` of the
+/// unit struct each time named a node by an allocation that came and went,
+/// so a Landlock rule on a /proc node (keyed by its filesystem and number)
+/// never met the same node reached again.
+pub fn proc_fs() -> Arc<dyn FileSystem> {
+    PROC_FS.clone()
 }
 
 /// A minimal `procfs` with a few common files.
@@ -935,7 +989,7 @@ impl INode for ProcRootINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -965,6 +1019,10 @@ impl INode for ProcRootINode {
                 generate: locks::content,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
+            "partitions" => Ok(Arc::new(ProcSeqINode {
+                inode: 187,
+                generate: diskstats::proc_partitions_content,
+            })),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
@@ -1121,7 +1179,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 31] {
+    fn entries() -> [&'static str; 37] {
         [
             ".",
             "..",
@@ -1134,9 +1192,11 @@ impl ProcPidDirINode {
             "fdinfo",
             "comm",
             "environ",
+            "mem",
             "statm",
             "exe",
             "threads",
+            "syscall",
             "task",
             "cwd",
             "root",
@@ -1147,6 +1207,7 @@ impl ProcPidDirINode {
             "oom_score",
             "mounts",
             "mountinfo",
+            "cgroup",
             "kmem",
             "kmem_limit",
             "ns",
@@ -1154,6 +1215,9 @@ impl ProcPidDirINode {
             "gid_map",
             "setgroups",
             "io",
+            "coredump_filter",
+            "smaps",
+            "pagemap",
         ]
     }
 }
@@ -1205,7 +1269,7 @@ impl INode for ProcPidDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1235,6 +1299,10 @@ impl INode for ProcPidDirINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Maps,
             })),
+            "smaps" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Smaps,
+            })),
             // Reuse the /proc/self/fd directory for any pid: it resolves the
             // fd table of the process it is handed at lookup time.
             "fd" => {
@@ -1259,6 +1327,8 @@ impl INode for ProcPidDirINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Environ,
             })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Statm,
@@ -1266,6 +1336,10 @@ impl INode for ProcPidDirINode {
             "threads" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Threads,
+            })),
+            "syscall" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Syscall,
             })),
             "limits" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1285,6 +1359,10 @@ impl INode for ProcPidDirINode {
                     "kmem" => ProcPidFileKind::Kmem,
                     _ => ProcPidFileKind::KmemLimit,
                 },
+            })),
+            "coredump_filter" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::CoredumpFilter,
             })),
             "oom_score_adj" | "oom_adj" | "oom_score" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1311,6 +1389,10 @@ impl INode for ProcPidDirINode {
                     },
                 }))
             }
+            "cgroup" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Cgroup,
+            })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
@@ -1433,7 +1515,7 @@ impl INode for ProcPidTaskDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1486,10 +1568,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 13] {
+    fn entries() -> [&'static str; 14] {
         [
             ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-            "maps", "ns",
+            "maps", "ns", "mem",
         ]
     }
 
@@ -1526,7 +1608,7 @@ impl INode for ProcTidDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1537,6 +1619,8 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
             })),
             ".." => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            // One address space for every thread: the process's.
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
             "comm" => Ok(Arc::new(ProcTidCommINode {
                 pid: self.pid,
                 tid: self.tid,
@@ -1644,7 +1728,7 @@ impl INode for ProcTidFileINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -1764,7 +1848,7 @@ impl INode for ProcTidCommINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -1812,7 +1896,7 @@ impl INode for ProcNetDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1875,7 +1959,7 @@ impl INode for ProcSysvipcDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1916,13 +2000,13 @@ impl INode for ProcSysDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(40, 3))
+        Ok(dir_metadata(40, 4))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1931,6 +2015,7 @@ impl INode for ProcSysDirINode {
             "kernel" => Ok(PROC_SYS_KERNEL_DIR.clone()),
             "vm" => Ok(PROC_SYS_VM_DIR.clone()),
             "fs" => Ok(PROC_SYS_FS_DIR.clone()),
+            "net" => Ok(Arc::new(net_sysctl::ProcSysNetDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -1941,6 +2026,7 @@ impl INode for ProcSysDirINode {
             2 => Ok("kernel".into()),
             3 => Ok("vm".into()),
             4 => Ok("fs".into()),
+            5 => Ok("net".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -1973,7 +2059,7 @@ impl INode for ProcSysKernelDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1996,7 +2082,23 @@ impl INode for ProcSysKernelDirINode {
             "seccomp" => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
             "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
             "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
-            _ => Err(FsError::EntryNotFound),
+            "yama" => Ok(Arc::new(yama_sysctl::ProcSysKernelYamaDirINode)),
+            "unprivileged_bpf_disabled" => Ok(Arc::new(ProcSysWritableINode {
+                inode: 320,
+                generate: || format!("{}\n", crate::bpf::unprivileged_disabled()),
+                store: |t| {
+                    let v = t.trim().parse().map_err(|_| FsError::InvalidParam)?;
+                    crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
+                },
+            })),
+            // No taint source exists here: LTP reads it to catch kernel warnings.
+            "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
+                inode: 321,
+                generate: || "0\n".into(),
+            }))),
+            _ => ipc_sysctl::find(name)
+                .or_else(|| coredump_sysctl::find(name))
+                .ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2019,7 +2121,15 @@ impl INode for ProcSysKernelDirINode {
             15 => Ok("seccomp".into()),
             16 => Ok("cap_last_cap".into()),
             17 => Ok("randomize_va_space".into()),
-            _ => Err(FsError::EntryNotFound),
+            18 => Ok("yama".into()),
+            19 => Ok("unprivileged_bpf_disabled".into()),
+            20 => Ok("tainted".into()),
+            _ => ipc_sysctl::FILES
+                .get(id - 21)
+                .map(|(n, _)| *n)
+                .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
+                .map(String::from)
+                .ok_or(FsError::EntryNotFound),
         }
     }
 }
@@ -2050,7 +2160,7 @@ impl INode for ProcSysKernelRandomDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2098,7 +2208,7 @@ impl INode for ProcSysKernelSeccompDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2143,7 +2253,7 @@ impl INode for ProcSysVmDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2194,7 +2304,7 @@ impl INode for ProcSysFsDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2264,7 +2374,7 @@ impl INode for ProcSysFsInotifyDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2466,7 +2576,7 @@ impl INode for ProcPerfDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2812,7 +2922,7 @@ impl INode for ProcSeqINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -2897,7 +3007,7 @@ impl INode for ProcSysWritableINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -2993,7 +3103,7 @@ impl INode for ProcSelfSymINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -3004,10 +3114,12 @@ enum ProcPidFileKind {
     Status,
     Perf,
     Maps,
+    Smaps,
     Comm,
     Environ,
     Statm,
     Threads,
+    Syscall,
     Limits,
     Auxv,
     OomScoreAdj,
@@ -3018,6 +3130,8 @@ enum ProcPidFileKind {
     Kmem,
     KmemLimit,
     Io,
+    CoredumpFilter,
+    Cgroup,
 }
 
 impl ProcPidFileKind {
@@ -3046,6 +3160,10 @@ impl ProcPidFileKind {
             Self::Kmem => 23,
             Self::KmemLimit => 24,
             Self::Io => io::PID_IO_SLOT,
+            Self::CoredumpFilter => 41,
+            Self::Smaps => 42,
+            Self::Cgroup => 43,
+            Self::Syscall => syscall::PID_SYSCALL_SLOT,
         }
     }
 
@@ -3053,7 +3171,7 @@ impl ProcPidFileKind {
     fn writable(self) -> bool {
         matches!(
             self,
-            Self::Comm | Self::OomScoreAdj | Self::OomAdj | Self::KmemLimit
+            Self::Comm | Self::OomScoreAdj | Self::OomAdj | Self::KmemLimit | Self::CoredumpFilter
         )
     }
 
@@ -3066,7 +3184,13 @@ impl ProcPidFileKind {
     fn guarded(self) -> bool {
         matches!(
             self,
-            Self::Maps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
+            Self::Maps
+                | Self::Smaps
+                | Self::Environ
+                | Self::Auxv
+                | Self::Perf
+                | Self::Threads
+                | Self::Syscall
         )
     }
 }
@@ -3095,57 +3219,154 @@ pub fn open_check(inode: &dyn INode) -> crate::error::LxResult {
     }
 }
 
-/// `/proc/<pid>/maps` in the format of Documentation/filesystems/proc.rst:
-/// `address perms offset dev inode pathname`. Consumers (gdb, GC runtimes,
-/// address-sanitizer, `pmap`) split on whitespace, so the columns matter more
-/// than their exact widths. The backing VMO's koid stands in for the inode and
-/// its kernel-object name for the pathname (empty for anonymous memory, like
-/// Linux prints anonymous VMAs).
+/// `/proc/<pid>/smaps`: each `maps` row followed by what `show_smap` says
+/// of it, in its order and widths.
 ///
-/// Built whole on every read, so every allocation in it is asked for
-/// fallibly and a process with more mappings than the heap can describe gets
-/// ENOMEM, not a kernel panic: both the row count and the name lengths are
-/// the process's to choose (see `VmAddressRegion::try_mappings_dump`).
-fn proc_pid_maps(proc: &Arc<Process>) -> Result<String> {
-    use zircon_object::vm::MMUFlags;
+/// What a page costs is told from its page-table entry: a page with one is
+/// resident, all of it this process's own (a fork copies, so no frame of a
+/// private mapping has a second mapper here), dirty when the row is
+/// anonymous or writable, clean otherwise. `Anonymous` is the resident part
+/// of a private mapping of no file; `Locked` the resident part of an
+/// `mlock`ed row. `VmFlags` is built from the row's protection, its ceiling
+/// (`VM_MAY*`: a shared mapping of a file open read-only is neither `mw`
+/// nor `sh`) and the advice recorded for it (`dd`, `lo`).
+fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
+    use zircon_object::vm::{MMUFlags, PAGE_SIZE};
     let mut s = String::new();
+    // A zombie has no `mm`, as in `maps`.
+    if let Status::Exited(_) = proc.status() {
+        return Ok(s);
+    }
     let mm = layout::Mm::of(proc);
     let mut last = None;
-    for m in proc.vmar().try_mappings_dump().ok_or(FsError::NoMemory)? {
-        let r = if m.flags.contains(MMUFlags::READ) {
-            'r'
-        } else {
-            '-'
-        };
-        let w = if m.flags.contains(MMUFlags::WRITE) {
-            'w'
-        } else {
-            '-'
-        };
-        let x = if m.flags.contains(MMUFlags::EXECUTE) {
-            'x'
-        } else {
-            '-'
-        };
+    let vmar = proc.vmar();
+    let lp = proc.try_linux();
+    for m in vmar.try_mappings_dump().ok_or(FsError::NoMemory)? {
+        let flag = |f: MMUFlags, c: char| if m.flags.contains(f) { c } else { '-' };
         let p = if m.shared { 's' } else { 'p' };
         let name = layout::row_name(&m, mm.as_ref());
         let (major, minor, ino) = layout::row_device(proc, name, &mut last);
-        // The fixed columns are at most 95 bytes; the name is the rest.
-        s.try_reserve(MAPS_ROW_FIXED + name.len())
+        s.try_reserve(MAPS_ROW_FIXED + name.len() + SMAPS_ROW_FIXED)
             .map_err(|_| FsError::NoMemory)?;
+        let row = s.len();
+        let _ = write!(
+            s,
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
+            m.start,
+            m.end,
+            flag(MMUFlags::READ, 'r'),
+            flag(MMUFlags::WRITE, 'w'),
+            flag(MMUFlags::EXECUTE, 'x'),
+            p,
+            m.file_offset,
+            major,
+            minor,
+            ino,
+        );
+        maps::end_row(&mut s, row, name);
+        let mapping = vmar.find_mapping(m.start);
+        // Resident pages, those of them another process holds too (a flat
+        // copy-on-write fork), and the proportional set in bytes.
+        let (mut resident, mut shared, mut pss) = (0, 0, 0);
+        for a in (m.start..m.end).step_by(PAGE_SIZE) {
+            let Some(x) = mapping.as_ref().filter(|x| x.query_vaddr(a).is_ok()) else {
+                continue;
+            };
+            resident += 1;
+            let holders = x
+                .vmo_and_offset(a)
+                .map_or(1, |(vmo, off)| vmo.frame_holders(off / PAGE_SIZE).max(1));
+            if holders > 1 {
+                shared += 1;
+            }
+            pss += PAGE_SIZE / holders;
+        }
+        let kb = |pages: usize| pages * PAGE_SIZE / 1024;
+        let file = ino != 0;
+        let dirty = !file || m.flags.contains(MMUFlags::WRITE);
+        let own = resident - shared;
+        let (clean, dirty, shared_clean, shared_dirty) = if dirty {
+            (0, own, 0, shared)
+        } else {
+            (own, 0, shared, 0)
+        };
+        let anon = if !file && !m.shared { resident } else { 0 };
+        let (locked, dontdump) = lp.map_or((false, false), |lp| {
+            lp.with_mm_attrs(|a| {
+                (
+                    a.locked.any_in(m.start, m.end),
+                    a.dontdump.any_in(m.start, m.end),
+                )
+            })
+        });
+        let size = kb((m.end - m.start) / PAGE_SIZE);
+        let rows: [(&str, usize); 19] = [
+            ("Size:", size),
+            ("KernelPageSize:", 4),
+            ("MMUPageSize:", 4),
+            ("Rss:", kb(resident)),
+            ("Pss:", pss / 1024),
+            (
+                "Pss_Dirty:",
+                if dirty + shared_dirty > 0 {
+                    pss / 1024
+                } else {
+                    0
+                },
+            ),
+            ("Shared_Clean:", kb(shared_clean)),
+            ("Shared_Dirty:", kb(shared_dirty)),
+            ("Private_Clean:", kb(clean)),
+            ("Private_Dirty:", kb(dirty)),
+            ("Referenced:", kb(resident)),
+            ("Anonymous:", kb(anon)),
+            ("KSM:", 0),
+            ("LazyFree:", 0),
+            ("AnonHugePages:", 0),
+            ("Shared_Hugetlb:", 0),
+            ("Private_Hugetlb:", 0),
+            ("Swap:", 0),
+            ("SwapPss:", 0),
+        ];
+        for (key, value) in rows {
+            let _ = writeln!(s, "{:<16}{:>8} kB", key, value);
+        }
         let _ = writeln!(
             s,
-            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {:<10} {}",
-            m.start, m.end, r, w, x, p, m.file_offset, major, minor, ino, name
+            "{:<16}{:>8} kB",
+            "Locked:",
+            if locked { pss / 1024 } else { 0 }
         );
+        let _ = writeln!(s, "THPeligible:    0");
+        let may_write = m.ceiling.contains(MMUFlags::WRITE);
+        let mut vm_flags = String::new();
+        for (on, mnemonic) in [
+            (m.flags.contains(MMUFlags::READ), "rd"),
+            (m.flags.contains(MMUFlags::WRITE), "wr"),
+            (m.flags.contains(MMUFlags::EXECUTE), "ex"),
+            (m.shared && may_write, "sh"),
+            (m.ceiling.contains(MMUFlags::READ), "mr"),
+            (may_write || !m.shared, "mw"),
+            (m.ceiling.contains(MMUFlags::EXECUTE), "me"),
+            (m.shared, "ms"),
+            (name == "[stack]", "gd"),
+            (locked, "lo"),
+            (!m.shared && m.flags.contains(MMUFlags::WRITE), "ac"),
+            (dontdump, "dd"),
+        ] {
+            if on {
+                vm_flags.push_str(mnemonic);
+                vm_flags.push(' ');
+            }
+        }
+        let _ = writeln!(s, "VmFlags: {}", vm_flags);
     }
     Ok(s)
 }
 
-/// The most a `maps` row takes besides its name: two 16-digit addresses, the
-/// perms, a 16-digit offset, two 8-digit device numbers, a 20-digit inode
-/// and the separators and newline.
-const MAPS_ROW_FIXED: usize = 16 + 1 + 16 + 1 + 4 + 1 + 16 + 1 + 8 + 1 + 8 + 1 + 20 + 1 + 1;
+/// What the lines of one `smaps` entry after its `maps` row take: 21 of
+/// at most 32 bytes, and `VmFlags` with every mnemonic.
+const SMAPS_ROW_FIXED: usize = 21 * 32 + 64;
 
 /// `/proc/<pid>/{stat,cmdline,status}` without snapshotting at lookup time.
 struct ProcPidFileINode {
@@ -3170,6 +3391,7 @@ impl ProcPidFileINode {
                 None => Vec::new(),
             },
             ProcPidFileKind::Maps => proc_pid_maps(&proc)?.into_bytes(),
+            ProcPidFileKind::Smaps => proc_pid_smaps(&proc)?.into_bytes(),
             ProcPidFileKind::Comm => alloc::format!("{}\n", proc_comm(&proc)).into_bytes(),
             // NUL-separated KEY=VALUE list, exactly like cmdline's encoding.
             ProcPidFileKind::Environ => arg_area::read(&proc, true).unwrap_or_else(|| {
@@ -3187,22 +3409,58 @@ impl ProcPidFileINode {
             }),
             ProcPidFileKind::Statm => proc_pid_statm(&proc).into_bytes(),
             ProcPidFileKind::Threads => proc_pid_threads(&proc).into_bytes(),
+            ProcPidFileKind::Syscall => syscall::proc_pid_syscall(&proc).into_bytes(),
             ProcPidFileKind::Limits => proc
                 .try_linux()
                 .map(|lp| limits::proc_pid_limits(lp).into_bytes())
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
+            ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
             ProcPidFileKind::Kmem => kmem::text(&proc).into_bytes(),
             ProcPidFileKind::KmemLimit => kmem::limit_text(&proc).into_bytes(),
             ProcPidFileKind::Io => io::process_text(&proc).into_bytes(),
+            ProcPidFileKind::CoredumpFilter => format!(
+                "{:08x}\n",
+                proc.try_linux().map(|lp| lp.coredump_filter()).unwrap_or(0)
+            )
+            .into_bytes(),
             // One namespace: every process's is the machine's.
             ProcPidFileKind::Mounts => super::proc_mounts_content().into_bytes(),
             ProcPidFileKind::MountInfo => super::mountinfo::content(proc.try_linux()).into_bytes(),
         })
     }
+}
+
+/// `proc_coredump_filter_write`: the written text, stripped of white space
+/// and of the NUL a C string carries, as `kstrtouint(buf, 0)` reads it --
+/// `0x` hexadecimal, a leading `0` octal, decimal otherwise.
+fn parse_coredump_filter(buf: &[u8]) -> Option<u32> {
+    let text = core::str::from_utf8(buf).ok()?;
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let (digits, radix) = if let Some(hex) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        (hex, 16)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (&text[1..], 8)
+    } else {
+        (text, 10)
+    };
+    u32::from_str_radix(digits, radix).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn coredump_filter_writes_parse_as_kstrtouint_base_0() {
+    assert_eq!(parse_coredump_filter(b"7"), Some(7));
+    assert_eq!(parse_coredump_filter(b"7\0"), Some(7));
+    assert_eq!(parse_coredump_filter(b"100\n"), Some(100));
+    assert_eq!(parse_coredump_filter(b"0x33"), Some(0x33));
+    assert_eq!(parse_coredump_filter(b"017"), Some(0o17));
+    assert_eq!(parse_coredump_filter(b"0"), Some(0));
+    assert_eq!(parse_coredump_filter(b"-1"), None);
+    assert_eq!(parse_coredump_filter(b""), None);
 }
 
 /// The publication counter of `/proc/<pid>/mounts` and `mountinfo`, for an
@@ -3258,6 +3516,12 @@ impl INode for ProcPidFileINode {
         if matches!(self.kind, ProcPidFileKind::KmemLimit) {
             return kmem::write(&proc, buf);
         }
+        if matches!(self.kind, ProcPidFileKind::CoredumpFilter) {
+            let value = parse_coredump_filter(buf).ok_or(FsError::InvalidParam)?;
+            let lp = proc.try_linux().ok_or(FsError::EntryNotFound)?;
+            lp.set_coredump_filter(value);
+            return Ok(buf.len());
+        }
         if !matches!(self.kind, ProcPidFileKind::Comm) {
             return oom::write(&proc, buf, matches!(self.kind, ProcPidFileKind::OomAdj));
         }
@@ -3300,7 +3564,7 @@ impl INode for ProcPidFileINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -3459,7 +3723,7 @@ fn uptime_text(uptime_ns: u64, idle_ns: u64) -> String {
 fn proc_stat_content() -> String {
     let running = crate::loadavg::runnable_count();
     let btime = boot_time_secs(
-        kernel_hal::timer::timer_now_realtime(),
+        kernel_hal::timer::wall_clock_now(),
         kernel_hal::timer::timer_now(),
     );
     let intr = kernel_hal::kstats::snapshot().irq_total;
@@ -5383,12 +5647,12 @@ mod stat_file_tests {
         );
         // And the file carries it: what the two clocks say around the read.
         let before = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         let btime = line_value(&proc_stat_content(), "btime");
         let after = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         assert!(
@@ -5570,7 +5834,7 @@ mod dir_shape_tests {
     }
 
     /// And a directory that holds directories says so: `/proc/sys` has
-    /// `kernel`, `vm` and `fs` under it, so 2 + 3.
+    /// `kernel`, `vm`, `fs` and `net` under it, so 2 + 4.
     /// `0o555`, not `0o755`: nothing creates a file in `/proc`, and the write
     /// bit is what makes `cp -r`, `rsync` and `rm -r` try before being told
     /// no by the directory itself.
@@ -5585,7 +5849,7 @@ mod dir_shape_tests {
 
     #[test]
     fn a_directory_counts_its_subdirectories_in_its_links() {
-        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 5);
+        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 6);
         assert_eq!(
             PROC_SYS_DIR
                 .find("kernel")
@@ -5764,332 +6028,7 @@ mod sysctl_tests {
 /// difference visible at all -- see [`meminfo_text`], [`uptime_text`],
 /// [`loadavg_text`], [`cpu_times_text`] and [`route_row`].
 #[cfg(test)]
-mod proc_numbers_tests {
-    use super::*;
-
-    /// The kilobytes on a `/proc/meminfo` line, checking the unit as it goes.
-    fn mem_kb(text: &str, key: &str) -> u64 {
-        let line = text
-            .lines()
-            .find(|l| l.starts_with(key))
-            .unwrap_or_else(|| panic!("{} en {:?}", key, text));
-        let rest = line[key.len()..].trim();
-        let (n, unit) = rest.split_once(' ').unwrap_or((rest, ""));
-        assert_eq!(unit, "kB", "{:?} no esta en kB", line);
-        n.parse().unwrap()
-    }
-
-    fn column(line: &str, n: usize) -> &str {
-        line.split_whitespace()
-            .nth(n)
-            .unwrap_or_else(|| panic!("columna {} en {:?}", n, line))
-    }
-
-    fn route_fields(row: &str) -> Vec<&str> {
-        assert!(row.ends_with('\n'), "una fila es una linea: {:?}", row);
-        row.trim_end().split('\t').collect()
-    }
-
-    // ---------------- el paginador de todo /proc ----------------
-
-    /// The second `read(2)` has to carry on from where the first stopped.
-    ///
-    /// This is the whole of `cat /proc/meminfo` on a file bigger than the
-    /// buffer, and of a shell's `read` line by line: ignoring the offset
-    /// repeats the first chunk for ever, and nothing noticed because a test
-    /// reads a `/proc` file in one call.
-    #[test]
-    fn a_reader_that_comes_back_for_more_gets_the_rest_not_the_start() {
-        let whole = b"MemTotal:     16384 kB\nMemFree:      12288 kB\n";
-        let mut got = Vec::new();
-        let mut offset = 0;
-        loop {
-            let mut buf = [0u8; 7];
-            let n = slice_read_at(whole, offset, &mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            got.extend_from_slice(&buf[..n]);
-            offset += n;
-        }
-        assert_eq!(got, whole);
-    }
-
-    #[test]
-    fn a_read_takes_what_is_left_and_not_what_the_buffer_would_hold() {
-        let whole = b"0.00 0.00\n";
-        let mut buf = [0u8; 64];
-        assert_eq!(slice_read_at(whole, 6, &mut buf).unwrap(), 4);
-        assert_eq!(&buf[..4], b".00\n");
-    }
-
-    #[test]
-    fn the_end_of_a_proc_file_is_the_end_however_far_past_it_you_ask() {
-        let whole = b"1\n";
-        let mut buf = [0u8; 8];
-        assert_eq!(slice_read_at(whole, 2, &mut buf).unwrap(), 0);
-        assert_eq!(slice_read_at(whole, 3, &mut buf).unwrap(), 0);
-        assert_eq!(slice_read_at(whole, usize::MAX, &mut buf).unwrap(), 0);
-        // A file with nothing in it is at its end from the first read.
-        assert_eq!(slice_read_at(&[], 0, &mut buf).unwrap(), 0);
-    }
-
-    /// And the same through a real `/proc/<pid>/stat`, which is the caller
-    /// that had its own copy of the rule.
-    #[test]
-    fn a_pid_file_read_from_the_middle_carries_on_from_there() {
-        use crate::process::LinuxProcess;
-        use rcore_fs_ramfs::RamFS;
-
-        let proc = Process::create_with_fixed_id_ext(
-            &ROOT_JOB,
-            9_000_019,
-            "pager",
-            LinuxProcess::new(RamFS::new(), 0),
-        )
-        .unwrap();
-        let inode = ProcPidFileINode {
-            pid: 9_000_019,
-            kind: ProcPidFileKind::Stat,
-        };
-        // "9000019 (pager) ..." -- the head of the line is the pid and the
-        // name, which do not move between two reads; the counters further
-        // along do.
-        let line = proc_pid_stat(&proc);
-        let head = line.as_bytes();
-        let mut buf = [0u8; 7];
-        assert_eq!(inode.read_at(8, &mut buf).unwrap(), 7);
-        assert_eq!(&buf, &head[8..15]);
-        assert_eq!(&buf, b"(pager)");
-        // Past the end there is nothing to read, not the start again.
-        let mut end = [0u8; 8];
-        assert_eq!(inode.read_at(100_000, &mut end).unwrap(), 0);
-    }
-
-    /// `/proc/self` is a symlink whose target is read like a file, so the
-    /// same rule holds there: a reader that already has the pid asks past the
-    /// end and has to be told there is nothing more, or `readlink` never
-    /// stops.
-    #[test]
-    fn proc_self_read_past_its_target_is_the_end() {
-        let inode = ProcSelfSymINode { thread: false };
-        let mut buf = [0u8; 16];
-        let n = inode.read_at(0, &mut buf).unwrap();
-        let text = core::str::from_utf8(&buf[..n]).unwrap();
-        assert!(text.parse::<u64>().is_ok(), "{:?} no es un pid", text);
-        assert_eq!(inode.read_at(n, &mut buf).unwrap(), 0);
-    }
-
-    // ---------------- /proc/meminfo ----------------
-
-    #[test]
-    fn meminfo_counts_in_kilobytes_and_says_so_on_every_line() {
-        let text = meminfo_text(4 * 1024 * 1024, 16 * 1024 * 1024, 0, 0, 0, 0);
-        assert_eq!(mem_kb(&text, "MemTotal:"), 16 * 1024);
-        assert_eq!(mem_kb(&text, "MemFree:"), 12 * 1024);
-        assert_eq!(mem_kb(&text, "MemAvailable:"), 12 * 1024);
-        // No swap device: the keys are there, and zero.
-        for key in ["SwapCached:", "SwapTotal:", "SwapFree:"] {
-            assert_eq!(mem_kb(&text, key), 0, "{}", key);
-        }
-        // `free` divides by 1024 again to show MiB: bytes printed here are a
-        // machine claiming a thousand times the memory it has.
-        for line in text.lines() {
-            assert!(line.ends_with(" kB"), "{:?}", line);
-        }
-    }
-
-    #[test]
-    fn free_memory_is_what_is_left_of_the_total_not_the_other_way_round() {
-        let text = meminfo_text(1024 * 1024, 4 * 1024 * 1024, 0, 0, 0, 0);
-        assert_eq!(mem_kb(&text, "MemFree:"), 3 * 1024);
-    }
-
-    #[test]
-    fn more_used_than_there_is_means_nothing_free_and_not_a_wrap() {
-        let text = meminfo_text(8 * 1024 * 1024, 1024 * 1024, 0, 0, 0, 0);
-        assert_eq!(mem_kb(&text, "MemFree:"), 0);
-        assert_eq!(mem_kb(&text, "MemAvailable:"), 0);
-    }
-
-    /// Cache a closed program left behind is used memory that is available:
-    /// `Cached:` says how much, and `MemAvailable:` counts it, as on Linux.
-    #[test]
-    fn a_cache_is_used_but_available() {
-        const MIB: usize = 1024 * 1024;
-        let text = meminfo_text(6 * MIB, 16 * MIB, 0, 0, 4 * MIB, 0);
-        assert_eq!(mem_kb(&text, "MemFree:"), 10 * 1024);
-        assert_eq!(mem_kb(&text, "Cached:"), 4 * 1024);
-        assert_eq!(mem_kb(&text, "MemAvailable:"), 14 * 1024);
-        // A cache that claims more than is in use is clamped to what is used.
-        let over = meminfo_text(2 * MIB, 16 * MIB, 0, 0, 9 * MIB, 0);
-        assert_eq!(mem_kb(&over, "Cached:"), 2 * 1024);
-        assert_eq!(mem_kb(&over, "MemAvailable:"), 16 * 1024);
-    }
-
-    /// The kernel's frame reserve is free RAM but not available RAM: user
-    /// allocations are refused once free RAM is down to it.
-    #[test]
-    fn the_kernels_reserve_is_free_but_not_available() {
-        const MIB: usize = 1024 * 1024;
-        let text = meminfo_text(6 * MIB, 16 * MIB, 0, 0, 4 * MIB, 3 * MIB);
-        assert_eq!(mem_kb(&text, "MemFree:"), 10 * 1024);
-        assert_eq!(mem_kb(&text, "MemAvailable:"), 11 * 1024);
-        // A machine already inside its reserve has only its caches to offer.
-        let low = meminfo_text(15 * MIB, 16 * MIB, 0, 0, 2 * MIB, 3 * MIB);
-        assert_eq!(mem_kb(&low, "MemFree:"), 1024);
-        assert_eq!(mem_kb(&low, "MemAvailable:"), 2 * 1024);
-    }
-
-    /// The kernel heap is a separate arena and its lines only make sense when
-    /// there is one, so the test is `> 0`: a heap of any size at all is a heap.
-    #[test]
-    fn the_kernel_heap_lines_are_there_when_there_is_a_heap_and_not_when_there_is_none() {
-        let none = meminfo_text(0, 1024 * 1024, 0, 0, 0, 0);
-        assert!(!none.contains("KernelHeap"), "{}", none);
-        assert!(meminfo_text(0, 0, 0, 1, 0, 0).contains("KernelHeapTotal:"));
-
-        let some = meminfo_text(0, 1024 * 1024, 3 * 1024 * 1024, 8 * 1024 * 1024, 0, 0);
-        assert_eq!(mem_kb(&some, "KernelHeapTotal:"), 8 * 1024);
-        assert_eq!(mem_kb(&some, "KernelHeapUsed:"), 3 * 1024);
-        assert_eq!(mem_kb(&some, "KernelHeapFree:"), 5 * 1024);
-    }
-
-    // ---------------- /proc/uptime ----------------
-
-    /// Four CPUs halted for two seconds each is eight seconds idle, as
-    /// Linux sums it, even ten seconds after boot.
-    #[test]
-    fn the_idle_seconds_of_uptime_are_the_sum_over_the_cpus() {
-        assert_eq!(uptime_text(10_000_000_000, 8_000_000_000), "10.00 8.00\n");
-        assert_eq!(uptime_text(1_000_000_000, 3_000_000_000), "1.00 3.00\n");
-    }
-
-    /// `%lu.%02lu`: hundredths are cut, not rounded, in both numbers.
-    #[test]
-    fn uptime_is_two_numbers_two_truncated_decimals_and_a_newline() {
-        assert_eq!(uptime_text(1_234_567_800_000, 0), "1234.56 0.00\n");
-        assert_eq!(uptime_text(999_999_999, 5_009_999_999), "0.99 5.00\n");
-    }
-
-    // ---------------- /proc/loadavg ----------------
-
-    /// The fourth field is `runnable/total` in that order: `uptime` and every
-    /// monitoring agent read the half before the slash as the run queue, so
-    /// swapped it turns an idle machine with many threads into a run queue of
-    /// hundreds, which is what a pager fires on.
-    #[test]
-    fn the_run_queue_of_loadavg_comes_before_the_total() {
-        let text = loadavg_text([0.5, 1.25, 2.0], 3, 41, 1234);
-        assert_eq!(text, "0.50 1.25 2.00 3/41 1234\n");
-    }
-
-    /// KoIDs are handed out in increasing order, so the last field is the
-    /// biggest live one. The smallest is whatever has been up longest, which
-    /// would date every new shell to boot time.
-    #[test]
-    fn the_last_pid_of_loadavg_is_the_newest_process_not_the_oldest() {
-        use crate::process::LinuxProcess;
-        use rcore_fs_ramfs::RamFS;
-
-        let _newest = Process::create_with_fixed_id_ext(
-            &ROOT_JOB,
-            9_000_017,
-            "loadavg",
-            LinuxProcess::new(RamFS::new(), 0),
-        )
-        .unwrap();
-        let text = proc_loadavg_content();
-        let last: u64 = column(text.trim_end(), 4).parse().unwrap();
-        assert!(last >= 9_000_017, "{:?}", text);
-    }
-
-    // ---------------- las lineas de cpu de /proc/stat ----------------
-
-    #[test]
-    fn the_cpu_summary_adds_the_columns_up_one_by_one() {
-        let text = cpu_times_text(&[(0, (10, 20, 30)), (1, (1, 2, 3))]);
-        let summary = text.lines().next().unwrap();
-        assert_eq!(column(summary, 0), "cpu");
-        assert_eq!(column(summary, 1), "11"); // user
-        assert_eq!(column(summary, 3), "22"); // system
-        assert_eq!(column(summary, 4), "33"); // idle
-    }
-
-    /// `top`, `vmstat` and `mpstat` index into the line by position, so a
-    /// column out of place is a busy machine reading as an idle one.
-    #[test]
-    fn each_cpu_line_puts_its_time_in_the_column_its_readers_index() {
-        let text = cpu_times_text(&[(0, (7, 0, 0)), (1, (0, 9, 0)), (2, (0, 0, 11))]);
-        let lines: Vec<&str> = text.lines().skip(1).collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(column(lines[0], 0), "cpu0");
-        assert_eq!(column(lines[0], 1), "7"); // user
-        assert_eq!(column(lines[1], 3), "9"); // system
-        assert_eq!(column(lines[2], 4), "11"); // idle
-                                               // Name plus the ten counters `top` expects, on every line.
-        for line in text.lines() {
-            assert_eq!(line.split_whitespace().count(), 11, "{:?}", line);
-        }
-    }
-
-    /// The row names are the cpus' own logical ids, so a partial SMP bring-up
-    /// does not rename the cores it did bring up. With `(0..popcount)` the
-    /// online set {0, 1, 3} printed `cpu0 cpu1 cpu2`: CPU 3's time was lost and
-    /// CPU 2 — a core that never came online — was reported as a live, idle one.
-    #[test]
-    fn a_partial_bring_up_names_each_row_after_the_cpu_whose_time_it_carries() {
-        let text = cpu_times_text(&[(0, (5, 0, 0)), (1, (6, 0, 0)), (3, (7, 0, 0))]);
-        let lines: Vec<&str> = text.lines().skip(1).collect();
-        assert_eq!(lines.len(), 3);
-        assert_eq!(column(lines[2], 0), "cpu3");
-        assert_eq!(column(lines[2], 1), "7");
-        // And the summary still adds up every row it printed.
-        assert_eq!(column(text.lines().next().unwrap(), 1), "18");
-    }
-
-    #[test]
-    fn a_machine_that_counted_no_cpus_still_has_its_summary_line() {
-        assert_eq!(cpu_times_text(&[]), "cpu  0 0 0 0 0 0 0 0 0 0\n");
-    }
-
-    // ---------------- /proc/net/route ----------------
-
-    #[test]
-    fn a_route_with_a_gateway_is_the_one_flagged_as_one() {
-        let with = route_row("eth0", 0, u32::from_ne_bytes([192, 168, 1, 1]), 0);
-        assert_eq!(route_fields(&with)[3], "0003"); // RTF_UP | RTF_GATEWAY
-        let without = route_row("eth0", u32::from_ne_bytes([10, 0, 0, 0]), 0, 8);
-        assert_eq!(route_fields(&without)[3], "0001"); // RTF_UP
-    }
-
-    #[test]
-    fn the_mask_of_a_row_is_its_prefix_length_written_out() {
-        let slash24 = route_row("eth0", u32::from_ne_bytes([10, 1, 2, 0]), 0, 24);
-        assert_eq!(
-            route_fields(&slash24)[7],
-            alloc::format!("{:08X}", u32::from_ne_bytes([255, 255, 255, 0]))
-        );
-        let host = route_row("eth0", 0, 0, 32);
-        assert_eq!(
-            route_fields(&host)[7],
-            alloc::format!("{:08X}", u32::from_ne_bytes([255, 255, 255, 255]))
-        );
-    }
-
-    /// `route -n` reads the table by column, so the default route's `0` has to
-    /// be written as eight digits like every other address.
-    #[test]
-    fn every_address_in_the_table_is_eight_hex_digits() {
-        let row = route_row("eth0", 0, 0, 0);
-        let fields = route_fields(&row);
-        assert_eq!(fields.len(), 11);
-        assert_eq!(fields[0], "eth0");
-        assert_eq!(fields[1].len(), 8); // destination
-        assert_eq!(fields[2].len(), 8); // gateway
-        assert_eq!(fields[7].len(), 8); // mask
-    }
-}
+mod proc_numbers_tests;
 
 #[cfg(test)]
 mod pid_task_dir_tests {
@@ -6196,7 +6135,7 @@ mod pid_task_dir_tests {
             names_of(&dir),
             alloc::vec![
                 ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-                "maps", "ns"
+                "maps", "ns", "mem"
             ]
         );
         for name in ["comm", "stat", "status"] {
@@ -6481,3 +6420,78 @@ mod pid_task_dir_tests {
 
 #[cfg(test)]
 mod sys_fs_inotify_tests;
+
+#[cfg(test)]
+mod smaps_tests {
+    use super::*;
+    use crate::process::LinuxProcess;
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::vm::{MMUFlags, VmObject, PAGE_SIZE};
+
+    /// Each `maps` row gets its entry: the sizes in kB in `show_smap`'s
+    /// widths, nothing resident before a touch, and `VmFlags` from the
+    /// row's protection and ceiling -- a private mapping of no file is
+    /// `mr mw me` whatever its protection, never `sh` nor `ms` -- and
+    /// `dd` once `MADV_DONTDUMP` marked it.
+    #[test]
+    fn an_anonymous_row_has_its_sizes_and_flags() {
+        let proc = Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            9_100_042,
+            "smaps",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap();
+        let vmo = VmObject::new_paged(2);
+        // Where a real `mmap` puts it, the way `mmap` maps it: see the
+        // mapping tests of `status`.
+        let at = proc
+            .vmar()
+            .map_ext(
+                Some(0x3_7800_0000),
+                vmo,
+                0,
+                2 * PAGE_SIZE,
+                MMUFlags::RXW | MMUFlags::USER,
+                MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        let entry = |text: &str| -> Vec<String> {
+            let head = alloc::format!("{:08x}-", at);
+            let mut lines = text.lines().skip_while(|l| !l.starts_with(&head));
+            let mut out = alloc::vec![String::from(lines.next().unwrap())];
+            for l in lines {
+                if l.contains('-') && !l.contains(':') {
+                    break;
+                }
+                out.push(String::from(l));
+                if l.starts_with("VmFlags:") {
+                    break;
+                }
+            }
+            out
+        };
+        let rows = entry(&proc_pid_smaps(&proc).unwrap());
+        assert!(rows[0].contains(" rw-p "), "{:?}", rows);
+        assert!(
+            rows.contains(&String::from("Size:                  8 kB")),
+            "{:?}",
+            rows
+        );
+        assert!(
+            rows.contains(&String::from("Rss:                   0 kB")),
+            "{:?}",
+            rows
+        );
+        let flags = rows.last().unwrap();
+        assert_eq!(flags, "VmFlags: rd wr mr mw me ac ");
+        proc.linux()
+            .with_mm_attrs(|a| a.dontdump.set(at, at + PAGE_SIZE, Some(())));
+        let rows = entry(&proc_pid_smaps(&proc).unwrap());
+        assert_eq!(rows.last().unwrap(), "VmFlags: rd wr mr mw me ac dd ");
+        proc.exit(0);
+    }
+}

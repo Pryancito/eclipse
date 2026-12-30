@@ -23,6 +23,7 @@ pub mod alloc_ext;
 pub mod crc;
 pub mod device;
 pub mod fs;
+pub mod fst;
 pub mod mkfs;
 pub mod structs;
 pub mod tree;

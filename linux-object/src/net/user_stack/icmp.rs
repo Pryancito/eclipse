@@ -635,7 +635,7 @@ impl FileLike for ServedIcmpSocket {
     /// `FIONREAD`: the size of what is read next, 0 when there is nothing.
     fn readable_bytes(&self) -> Option<usize> {
         let inner = self.shared.inner.lock();
-        Some(inner.queue.front().map_or(0, |(_, d, _)| d.len()))
+        Some(inner.queue.front().map_or(0, |(_, d, ..)| d.len()))
     }
 
     fn as_socket(&self) -> LxResult<&dyn Socket> {

@@ -50,7 +50,9 @@ use self::file::{XattrOp, XattrTarget};
 pub use self::restart::{
     restart_number, restarts_after_handler, restarts_after_stop, restarts_whatever_the_handler,
 };
+pub use self::rseq::{rseq_before_user, RseqResume};
 pub use self::time::run_cpu_timers;
+pub use self::task::ExecArrays;
 
 mod consts {
     // generated from syscall.h.in
@@ -444,6 +446,7 @@ mod net;
 mod on_a_thread;
 mod outparams;
 mod restart;
+mod rseq;
 mod signal;
 #[cfg(test)]
 mod table_tests;
@@ -637,7 +640,7 @@ impl Syscall<'_> {
             Sys::FLOCK => self.sys_flock(a0.into(), a1).await,
             Sys::FSYNC => self.sys_fsync(a0.into()).await,
             Sys::FDATASYNC => self.sys_fdatasync(a0.into()).await,
-            Sys::TRUNCATE => self.sys_truncate(a0.into(), a1),
+            Sys::TRUNCATE => self.sys_truncate_waiting(a0.into(), a1).await,
             Sys::FTRUNCATE => self.sys_ftruncate(a0.into(), a1),
             Sys::FADVISE64 => self.sys_fadvise64(a0.into(), a1, a2, a3),
             // `sys_readahead` has the man page's checks (EBADF for a
@@ -722,6 +725,18 @@ impl Syscall<'_> {
                     .await
             }
             Sys::EVENTFD2 => self.sys_eventfd2(a0 as u32, a1),
+            Sys::IO_SETUP => self.sys_io_setup(a0 as u32, a1.into()),
+            Sys::IO_DESTROY => self.sys_io_destroy(a0),
+            Sys::IO_SUBMIT => self.sys_io_submit(a0, a1 as isize, a2).await,
+            Sys::IO_CANCEL => self.sys_io_cancel(a0, a1, a2),
+            Sys::IO_GETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
+            Sys::IO_PGETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
             // Legacy `inotify_init` exists only in the x86_64 table; the generic
             // ABI (aarch64/riscv64) provides only `inotify_init1`.
             #[cfg(target_arch = "x86_64")]
@@ -744,6 +759,7 @@ impl Syscall<'_> {
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
             Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::ACCT => self.sys_acct(a0.into()),
             Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {
@@ -763,6 +779,8 @@ impl Syscall<'_> {
             Sys::MINCORE => self.sys_mincore(a0, a1, a2.into()),
             Sys::MLOCK => self.sys_mlock(a0, a1),
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
+            Sys::MSEAL => self.sys_mseal(a0, a1, a2),
+            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),
@@ -826,7 +844,10 @@ impl Syscall<'_> {
             Sys::GETSOCKNAME => self.sys_getsockname(a0, a1.into(), a2.into()),
             Sys::GETPEERNAME => self.sys_getpeername(a0, a1.into(), a2.into()),
             Sys::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3.into(), a4),
-            Sys::GETSOCKOPT => self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into()),
+            Sys::GETSOCKOPT => {
+                self.tcp_refresh(a0, a1, a2).await;
+                self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into())
+            }
 
             // process
             Sys::EXECVE => self.sys_execve(a0.into(), a1.into(), a2.into()).await,
@@ -877,6 +898,7 @@ impl Syscall<'_> {
                 self.sys_process_vm_writev(a0, a1.into(), a2, a3.into(), a4, a5)
             }
             Sys::KCMP => self.sys_kcmp(a0, a1, a2, a3, a4),
+            Sys::PTRACE => self.sys_ptrace(a0, a1, a2, a3),
 
             // time
             Sys::NANOSLEEP => self.sys_nanosleep(a0.into(), a1.into()).await,
@@ -991,17 +1013,25 @@ impl Syscall<'_> {
             Sys::GETPRIORITY => self.sys_getpriority(a0, a1),
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
+            Sys::LANDLOCK_CREATE_RULESET => self.sys_landlock_create_ruleset(a0, a1, a2),
+            Sys::FSOPEN => self.sys_fsopen(a0.into(), a1),
+            Sys::FSCONFIG => self.sys_fsconfig(a0.into(), a1, a2.into(), a3.into(), a4),
+            Sys::FSMOUNT => self.sys_fsmount(a0.into(), a1, a2),
+            Sys::OPEN_TREE => self.sys_open_tree(a0.into(), a1.into(), a2),
+            Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
+            Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
+            Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,
+            // eBPF maps and programs: see `misc/bpf.rs`.
+            Sys::BPF => self.sys_bpf(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
-            // `rseq` (restartable sequences) is optional: glibc probes it on
-            // every thread start and silently falls back when it is missing.
-            // Return ENOSYS quietly so we don't (a) advertise a feature we don't
-            // implement, nor (b) flood the log with "unknown syscall: RSEQ" on
-            // every process spawn (very visible under `perf`/exec-heavy loads).
-            Sys::RSEQ => Err(LxError::ENOSYS),
+            // Restartable sequences: see `rseq.rs`. Native callers only; the
+            // 32-bit table leaves `rseq` out and answers `ENOSYS`.
+            Sys::RSEQ => self.sys_rseq(a0, a1 as u32, a2 as u32, a3 as u32),
             // Same treatment: glibc/util-linux/wlroots stacks probe
             // name_to_handle_at on hotplug/device paths and handle ENOSYS
             // fine; the loud per-call ERROR line was pure log noise.
-            Sys::NAME_TO_HANDLE_AT => Err(LxError::ENOSYS),
+            Sys::NAME_TO_HANDLE_AT => self.sys_name_to_handle_at(a0.into(), a1.into(), a2, a3, a4),
+            Sys::OPEN_BY_HANDLE_AT => self.sys_open_by_handle_at(a0.into(), a1, a2),
             // Disk quotas are not compiled in. udisks, PAM and util-linux
             // probe `quotactl` once per mount and read ENOSYS as "this kernel
             // has no quotas" — the answer Linux gives with `CONFIG_QUOTA`
@@ -1028,6 +1058,7 @@ impl Syscall<'_> {
             // (`CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM` and the rest) is what
             // Linux answers: see `task/unshare.rs`.
             Sys::UNSHARE => self.sys_unshare(a0),
+            Sys::SETNS => self.sys_setns(a0.into(), a1),
             Sys::PIVOT_ROOT => self.sys_pivot_root(a0.into(), a1.into()),
             Sys::MEMBARRIER => self.sys_membarrier(a0 as i32, a1 as u32, a2 as i32),
             #[cfg(target_arch = "riscv64")]
@@ -1158,8 +1189,15 @@ impl Syscall<'_> {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
         self.check_ext_intact("after", num);
+        // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
+        // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
+        // `copy_file_range` towards 8 EiB), which comes without one.
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
+            && self
+                .linux_process()
+                .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)
+                .is_ok_and(|l| l.cur != linux_object::process::RLIM_INFINITY)
         {
             self.raise_sigxfsz();
         }

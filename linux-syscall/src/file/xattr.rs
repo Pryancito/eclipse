@@ -13,6 +13,8 @@
 
 use super::*;
 use alloc::string::String;
+use alloc::vec::Vec;
+use linux_object::fs::vfs::INode;
 use linux_object::fs::{XattrReply, XattrRequest};
 
 /// `XATTR_NAME_MAX` (`include/uapi/linux/limits.h`): the longest attribute
@@ -141,9 +143,9 @@ impl Syscall<'_> {
             _ => XattrRequest::List,
         };
         let euid = proc.euid();
-        let admin = proc.capable(CAP_SYS_ADMIN);
+        let admin = xattr_admin(proc, &request);
         match linux_object::fs::eclipsefs_xattr(&inode, &path, request, euid, admin) {
-            None => xattr_answer(op),
+            None => self.stored_xattr(&inode, &path, request, buf, size),
             Some(reply) => match reply? {
                 XattrReply::Value(bytes) | XattrReply::Names(bytes) => {
                     xattr_copy_out(&bytes, buf, size)
@@ -153,6 +155,292 @@ impl Syscall<'_> {
         }
     }
 }
+
+/// Whether the caller has `CAP_SYS_ADMIN` for `request`, asked only when
+/// the request needs it: a `trusted.*` attribute, or a change to a
+/// `security.*` one. A list asks quietly (`simple_xattr_list` uses
+/// `ns_capable_noaudit`): it only chooses which names to show.
+fn xattr_admin(proc: &linux_object::process::LinuxProcess, request: &XattrRequest) -> bool {
+    let name = match request {
+        XattrRequest::List => return proc.capable_noaudit(CAP_SYS_ADMIN),
+        XattrRequest::Get(n) | XattrRequest::Remove(n) | XattrRequest::Set { name: n, .. } => n,
+    };
+    let write = !matches!(request, XattrRequest::Get(_));
+    (name.starts_with("trusted.") || (write && name.starts_with("security.")))
+        && proc.capable(CAP_SYS_ADMIN)
+}
+
+/// The namespaces a filesystem that keeps its own attributes (a tmpfs)
+/// takes, as `shmem_xattr_handlers` lists them: `user.`, `trusted.` and
+/// `security.`, and the two POSIX ACLs of `system.`. Any other name is
+/// `EOPNOTSUPP`, before any permission.
+pub(crate) fn stored_namespace(name: &str) -> Option<&'static str> {
+    if name == ACL_ACCESS || name == ACL_DEFAULT {
+        return Some("system.");
+    }
+    ["user.", "trusted.", "security."]
+        .iter()
+        .copied()
+        .find(|p| name.starts_with(*p) && name.len() > p.len())
+}
+
+/// `xattr_permission()` and `cap_inode_setxattr()` for `name` on a file of
+/// type `kind`, in their order: `Some(Err)` ends the call, `Some(Ok)` is
+/// allowed without the mode bits, `None` leaves them to be asked
+/// (`inode_permission`, only for `user.*`).
+pub(crate) fn stored_precheck(
+    name: &str,
+    write: bool,
+    kind: FileType,
+    sticky_dir_not_owner: bool,
+    admin: bool,
+) -> Option<LxResult<()>> {
+    if name.starts_with("security.") || name.starts_with("system.") {
+        // No restriction from the VFS; the capability module asks
+        // `CAP_SYS_ADMIN` to change a `security.*` one.
+        if write && name.starts_with("security.") && !admin {
+            return Some(Err(LxError::EPERM));
+        }
+        return Some(Ok(()));
+    }
+    if name.starts_with("trusted.") {
+        if !admin {
+            return Some(Err(if write {
+                LxError::EPERM
+            } else {
+                LxError::ENODATA
+            }));
+        }
+        return Some(Ok(()));
+    }
+    if !matches!(kind, FileType::File | FileType::Dir) {
+        return Some(Err(if write {
+            LxError::EPERM
+        } else {
+            LxError::ENODATA
+        }));
+    }
+    if write && sticky_dir_not_owner {
+        return Some(Err(LxError::EPERM));
+    }
+    None
+}
+
+impl Syscall<'_> {
+    /// The attributes of a filesystem that keeps them itself
+    /// ([`INode::xattr`]): the namespace, `EROFS`, `xattr_permission()` and
+    /// the mode bits are judged here, the store only stores. A filesystem
+    /// without a store answers as before. The two ACL names are POSIX ACLs
+    /// (`linux_object::fs::acl`).
+    fn stored_xattr(
+        &self,
+        inode: &Arc<dyn INode>,
+        path: &str,
+        request: XattrRequest<'_>,
+        buf: usize,
+        size: usize,
+    ) -> SysResult {
+        use linux_object::fs::vfs::{XattrCall, XattrOut};
+        let op = match request {
+            XattrRequest::Get(_) => XattrOp::Get,
+            XattrRequest::Set { value, flags, .. } => XattrOp::Set {
+                size: value.len(),
+                flags: flags as usize,
+            },
+            XattrRequest::List => XattrOp::List,
+            XattrRequest::Remove(_) => XattrOp::Remove,
+        };
+        // Whether the filesystem keeps attributes at all: a list costs nothing.
+        let Some(listed) = inode.xattr(XattrCall::List) else {
+            return xattr_answer(op);
+        };
+        let proc = self.linux_process();
+        let admin = xattr_admin(proc, &request);
+        let name = match request {
+            XattrRequest::Get(n) | XattrRequest::Set { name: n, .. } | XattrRequest::Remove(n) => n,
+            XattrRequest::List => {
+                let XattrOut::Names(all) = listed? else {
+                    return Ok(0);
+                };
+                let mut out = Vec::new();
+                for n in all.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+                    if n.starts_with(b"trusted.") && !admin {
+                        continue;
+                    }
+                    out.extend_from_slice(n);
+                    out.push(0);
+                }
+                return xattr_copy_out(&out, buf, size);
+            }
+        };
+        if stored_namespace(name).is_none() {
+            // `xattr_resolve_name()`: a known prefix with nothing after it
+            // is `EINVAL`, an unknown one `EOPNOTSUPP`.
+            let bare = ["user.", "trusted.", "security."].contains(&name);
+            return Err(if bare {
+                LxError::EINVAL
+            } else {
+                LxError::EOPNOTSUPP
+            });
+        }
+        let write = request.changes();
+        if write && linux_object::fs::path_is_read_only(path) {
+            return Err(LxError::EROFS);
+        }
+        let meta = inode.metadata()?;
+        let owner = proc.credentials().fsuid == meta.uid as u32 || proc.capable(CAP_FOWNER);
+        let sticky_dir_not_owner = meta.type_ == FileType::Dir && meta.mode & 0o1000 != 0 && !owner;
+        match stored_precheck(name, write, meta.type_, sticky_dir_not_owner, admin) {
+            Some(r) => r?,
+            None => proc.check_access(&meta, if write { 0o2 } else { 0o4 }, true)?,
+        }
+        if name == ACL_ACCESS || name == ACL_DEFAULT {
+            return self.stored_acl(inode, &meta, name, request, owner, buf, size);
+        }
+        let call = match request {
+            XattrRequest::Get(n) => XattrCall::Get(n),
+            XattrRequest::Set { name, value, flags } => XattrCall::Set { name, value, flags },
+            XattrRequest::Remove(n) => XattrCall::Remove(n),
+            XattrRequest::List => XattrCall::List,
+        };
+        match inode
+            .xattr(call)
+            .unwrap_or(Err(FsError::NotSupported))
+            .map_err(absent)?
+        {
+            XattrOut::Value(v) | XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
+            XattrOut::Done => Ok(0),
+        }
+    }
+
+    /// `posix_acl_xattr_get` / `set_posix_acl` on a tmpfs file.
+    #[allow(clippy::too_many_arguments)]
+    fn stored_acl(
+        &self,
+        inode: &Arc<dyn INode>,
+        meta: &Metadata,
+        name: &str,
+        request: XattrRequest<'_>,
+        owner: bool,
+        buf: usize,
+        size: usize,
+    ) -> SysResult {
+        use linux_object::fs::acl::{self, Acl, AclError};
+        use linux_object::fs::vfs::{XattrCall, XattrOut};
+        let access = name == ACL_ACCESS;
+        let value = match request {
+            XattrRequest::Get(_) => {
+                let v = match inode.xattr(XattrCall::Get(name)) {
+                    Some(Ok(XattrOut::Value(v))) => v,
+                    Some(Err(e)) => return Err(absent(e)),
+                    _ => return Err(LxError::ENODATA),
+                };
+                // The owner, mask and other entries are the mode's bits, and
+                // the named ids are the caller's namespace's.
+                let proc = self.linux_process();
+                let up = |tag, id| {
+                    let kind = if tag == acl::USER {
+                        IdKind::Uid
+                    } else {
+                        IdKind::Gid
+                    };
+                    proc.id_up(kind, id)
+                };
+                let v = match Acl::parse(&v) {
+                    Ok(Some(a)) if access => a.with_mode(meta.mode & 0o777).to_xattr_mapped(up),
+                    Ok(Some(a)) => a.to_xattr_mapped(up),
+                    _ => v,
+                };
+                return xattr_copy_out(&v, buf, size);
+            }
+            XattrRequest::Set { value, flags, .. } => {
+                // `XATTR_CREATE` and `XATTR_REPLACE` mean nothing to an ACL.
+                let _ = flags;
+                Some(value)
+            }
+            _ => None,
+        };
+        // `set_posix_acl`: only the owner (or `CAP_FOWNER`).
+        if !owner {
+            return Err(LxError::EPERM);
+        }
+        let acl = match value {
+            None => {
+                let had = matches!(inode.xattr(XattrCall::Get(name)), Some(Ok(_)));
+                if !had {
+                    return Err(LxError::ENODATA);
+                }
+                None
+            }
+            Some(v) => {
+                let proc = self.linux_process();
+                let down = |tag, id| {
+                    let kind = if tag == acl::USER {
+                        IdKind::Uid
+                    } else {
+                        IdKind::Gid
+                    };
+                    proc.id_down(kind, id).ok()
+                };
+                Acl::parse_mapped(v, down)
+            }
+            .map_err(|e| match e {
+                AclError::Invalid => LxError::EINVAL,
+                AclError::Version => LxError::EOPNOTSUPP,
+            })?,
+        };
+        if !access && meta.type_ != FileType::Dir {
+            // A default ACL only means something on a directory.
+            return if acl.is_some() {
+                Err(LxError::EACCES)
+            } else {
+                Ok(0)
+            };
+        }
+        if !access {
+            acl::store(inode, meta, name, acl)?;
+            return Ok(0);
+        }
+        let Some(a) = acl else {
+            acl::store(inode, meta, name, None)?;
+            return Ok(0);
+        };
+        // `posix_acl_update_mode`: the mode follows the ACL, and an ACL a
+        // mode can say is not kept. The ACL is stored first: when there is
+        // no room for it, nothing changes, the mode included.
+        let mut meta = meta.clone();
+        let mut mode = (meta.mode & !0o777) | a.mode_bits();
+        let proc = self.linux_process();
+        if !proc.in_group(meta.gid as u32) && !proc.capable(linux_object::process::CAP_FSETID) {
+            mode &= !0o2000;
+        }
+        acl::store(inode, &meta, name, a.equiv_mode().is_none().then_some(a))?;
+        meta.mode = mode;
+        let now = linux_object::time::TimeSpec::now();
+        meta.ctime = linux_object::fs::vfs::Timespec {
+            sec: now.sec as i64,
+            nsec: now.nsec as i32,
+        };
+        inode.set_metadata(&meta)?;
+        Ok(0)
+    }
+}
+
+/// A missing attribute is `ENODATA`, not `ENOENT`.
+fn absent(e: FsError) -> LxError {
+    match e {
+        FsError::EntryNotFound => LxError::ENODATA,
+        e => LxError::from(e),
+    }
+}
+
+use linux_object::fs::acl::{ACL_ACCESS, ACL_DEFAULT};
+use linux_object::fs::vfs::Metadata;
+use linux_object::process::IdKind;
+
+/// `CAP_FOWNER`, which lets a caller set `user.*` attributes on another's
+/// directory in a sticky one, and any file's ACL.
+const CAP_FOWNER: u32 = 3;
 
 /// `CAP_SYS_ADMIN`, which `trusted.*` attributes need.
 const CAP_SYS_ADMIN: u32 = 21;

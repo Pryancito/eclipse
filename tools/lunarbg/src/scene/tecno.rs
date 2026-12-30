@@ -188,13 +188,18 @@ pub(super) const REACH: f32 = 340.0;
 
 /// Which wallpaper a look gets: `$ECLIPSE_LOOK` (a launcher override) wins,
 /// then the `look=` line of `/etc/eclipse/look`, then the image default,
-/// which is tecno. Only `tecno` gets this face; every other look keeps the
+/// which is Corona (since 2026-12-29; tecno before). `tecno` gets this face,
+/// Corona its live eclipse (`scene::corona`); every other look keeps the
 /// cosmic original. A name that is no look at all is ignored, as lunarbar
 /// ignores it, so a typo cannot switch the wallpaper on its own.
 pub fn style_from(env: Option<&str>, file: Option<&str>) -> Style {
     let known = |n: &str| {
         let n = n.trim().to_ascii_lowercase();
-        matches!(n.as_str(), "eclipse" | "kde" | "win11" | "gnome" | "tecno").then_some(n)
+        matches!(
+            n.as_str(),
+            "eclipse" | "kde" | "win11" | "gnome" | "tecno" | "corona"
+        )
+        .then_some(n)
     };
     let from_file = || {
         file?.lines().find_map(|l| {
@@ -207,7 +212,8 @@ pub fn style_from(env: Option<&str>, file: Option<&str>) -> Style {
         })
     };
     match env.and_then(known).or_else(from_file).as_deref() {
-        Some("tecno") | None => Style::Tecno,
+        Some("corona") | None => Style::Corona,
+        Some("tecno") => Style::Tecno,
         Some(_) => Style::Cosmic,
     }
 }
@@ -450,17 +456,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_look_picks_the_face_and_tecno_is_the_default() {
-        assert_eq!(style_from(None, None), Style::Tecno);
+    fn the_look_picks_the_face_and_corona_is_the_default() {
+        assert_eq!(style_from(None, None), Style::Corona);
+        assert_eq!(style_from(None, Some("look=corona\n")), Style::Corona);
+        assert_eq!(
+            style_from(Some("Corona"), Some("look=tecno")),
+            Style::Corona
+        );
+        assert_eq!(style_from(Some("tecno"), Some("look=corona")), Style::Tecno);
         // The Abyss session's look is gone: what it left behind is no look.
-        assert_eq!(style_from(None, Some("look=abyss\n")), Style::Tecno);
+        assert_eq!(style_from(None, Some("look=abyss\n")), Style::Corona);
         assert_eq!(style_from(None, Some("look=eclipse\n")), Style::Cosmic);
         assert_eq!(style_from(None, Some("# x\nlook = tecno\n")), Style::Tecno);
         assert_eq!(style_from(Some("KDE"), Some("look=tecno")), Style::Cosmic);
         assert_eq!(style_from(Some("tecno"), Some("look=win11")), Style::Tecno);
         // Not a look: ignored, the file still decides.
         assert_eq!(style_from(Some("nope"), Some("look=gnome")), Style::Cosmic);
-        assert_eq!(style_from(None, Some("look=nope")), Style::Tecno);
+        assert_eq!(style_from(None, Some("look=nope")), Style::Corona);
     }
 
     fn pixel(buf: &[u8], w: usize, x: usize, y: usize) -> (u8, u8, u8) {

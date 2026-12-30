@@ -175,10 +175,14 @@ impl EventFd {
 /// That is POLLOUT for everything but an eventfd, whose POLLOUT does not say
 /// whether the value being written fits ([`EventFd::wait_for_room`]).
 pub async fn wait_for_write_room(file_like: &Arc<dyn FileLike>) -> LxResult<()> {
-    match file_like.downcast_ref::<EventFd>() {
-        Some(efd) => efd.wait_for_room().await,
-        None => file_like.async_poll(PollEvents::OUT).await.map(|_| ()),
+    if let Some(efd) = file_like.downcast_ref::<EventFd>() {
+        return efd.wait_for_room().await;
     }
+    // A pty master's `async_poll` waits for something to read.
+    if super::pty::master_inode(&**file_like).is_some() {
+        return super::pty::wait_master_writable(&**file_like).await;
+    }
+    file_like.async_poll(PollEvents::OUT).await.map(|_| ())
 }
 
 #[async_trait]

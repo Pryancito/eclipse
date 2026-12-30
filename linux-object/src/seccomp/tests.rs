@@ -147,8 +147,8 @@ fn each_answer_is_what_linux_does_with_it() {
         (RET_ERRNO, Verdict::Errno(0)),
         (RET_ERRNO | 0xffff, Verdict::Errno(4095)),
         (RET_TRAP | 0xffff, Verdict::Trap(0xffff)),
-        (RET_TRACE | 1, Verdict::NobodyToAsk),
-        (RET_USER_NOTIF, Verdict::NobodyToAsk),
+        (RET_TRACE | 1, Verdict::Trace(1)),
+        (RET_USER_NOTIF, Verdict::UserNotif),
         (RET_KILL_THREAD | 5, Verdict::KillThread),
         (RET_KILL_PROCESS, Verdict::KillProcess),
         // Not an action of Linux's.

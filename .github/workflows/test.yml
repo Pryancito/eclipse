@@ -498,8 +498,14 @@ jobs:
           # en vez de tres tests saltados en silencio, que es como estos
           # agujeros se quedan abiertos. En serie, porque los tests ponen
           # `WAYLAND_DISPLAY` en el entorno del proceso.
-          sudo apt-get install -y sway wl-clipboard fonts-dejavu-core \
-            || (sudo apt-get update && sudo apt-get install -y sway wl-clipboard fonts-dejavu-core)
+          # `grim` takes a photo of the headless output through the
+          # wlr-screencopy protocol: it is the ONLY way to look at the pixels of
+          # another client's window from a test, and lunarterm-gl is a separate
+          # process (`bloques_en_sway`, which checks that the header of a block
+          # really is painted on the theme's plate). Without it that test
+          # cannot run, so it belongs next to sway.
+          sudo apt-get install -y sway grim wl-clipboard fonts-dejavu-core \
+            || (sudo apt-get update && sudo apt-get install -y sway grim wl-clipboard fonts-dejavu-core)
           # lunacolor, los colores de los temas: la crate SIN DEPENDENCIAS de
           # la que salen las dos paletas (tecno y Corona) y la escala de color
           # de la carga. Vive aparte porque la leen a la vez `lunui`, que
@@ -547,6 +553,45 @@ jobs:
             -- --test-threads=1
           cargo build --manifest-path tools/lunarterm/Cargo.toml \
             --target x86_64-unknown-linux-musl
+          # lunarterm-gl (29-dic): the terminal Moebius asked for, now STARTING
+          # FROM ALACRITTY ITSELF -- `tools/lunarterm-gl` is a fork of the
+          # alacritty 0.17.0 application (Apache-2.0, authors kept), not just
+          # its engine. It replaces the LunUI window above once it carries the
+          # blocks and gemma4; until then both live here on purpose.
+          #
+          # Two things are worth a job. Its own unit tests (79 of them, mostly
+          # the key bindings and the config), and `abre_en_sway`, which is the
+          # one that answers the question this fork was chosen on: Alacritty
+          # paints with OPENGL of its own (3.3 core, through EGL), so the test
+          # starts the real binary inside sway, with `-e`, and checks that the
+          # program it was given ran in the pty. Without a GL context the
+          # terminal exits with an error and the test says so with the
+          # terminal's own stderr. Mesa answers here by software; on Moebius's
+          # machine it is NVK through zink.
+          #
+          # NO musl line, and that is the trade of this fork: crossfont binds
+          # FreeType and fontconfig, which are C, so this binary is dynamic and
+          # needs them in the image. The engine stays the same `alacritty_terminal`
+          # 0.26 as before.
+          # And from the second batch on it also carries the BLOCKS: the pty
+          # goes through a reader of the OSC 133 marks (`pty_marcado.rs`, which
+          # the engine knows nothing about) and the header of each block is
+          # painted on the theme's plate, with a bar on the one that failed.
+          # `bloques_en_sway` is what closes that path, and it closes it with
+          # PIXELS: a photo of the compositor taken with grim, because a struct
+          # that says "plate" proves nothing if the colour never reaches the
+          # drawing. That test is also what caught a real bug: with the engine
+          # holding the grid, the wrapper had nothing to hand over and the
+          # screen stopped in the middle of a command; it now wakes itself.
+          # `LUNARTERM_EXIGE_BASH` for the same reason as the other lunarterm:
+          # one of these tests runs REAL bash, with no `-e` and with nothing
+          # installed on the machine, and checks that the block header gets
+          # painted -- that is, that the terminal handed bash its own OSC 133
+          # startup file. A test that skips itself in silence is how these
+          # holes stay open.
+          LUNUI_EXIGE_COMPOSITOR=1 LUNARTERM_EXIGE_BASH=1 \
+            cargo test --manifest-path tools/lunarterm-gl/Cargo.toml \
+            -- --test-threads=1
           # lunarpagina (29-dic): a page written as a XAML file, in its own
           # window, with the system's data; the panel opens the devices page
           # with it. The page itself is tested in lunui (pagina_en_sway, with

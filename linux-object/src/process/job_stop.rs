@@ -5,6 +5,13 @@ use super::*;
 
 /// Park the current task until this process leaves a job-control stop (or dies).
 pub async fn wait_while_job_stopped(proc: &Arc<Process>) {
+    wait_while_job_stopped_as(proc, None).await
+}
+
+/// [`wait_while_job_stopped`] for thread `me` of `proc`, which also leaves
+/// the wait when it is traced and owes its tracer the stop as a group-stop
+/// ([`ptrace::group_stop_owed`]).
+pub async fn wait_while_job_stopped_as(proc: &Arc<Process>, me: Option<KoID>) {
     loop {
         let stopped = proc
             .try_linux()
@@ -19,6 +26,10 @@ pub async fn wait_while_job_stopped(proc: &Arc<Process>) {
             .map(|lp| lp.is_job_stopped())
             .unwrap_or(false);
         if !stopped || matches!(proc.status(), Status::Exited(_)) {
+            return;
+        }
+        // A tracee owes its tracer the stop as a group-stop it can see.
+        if me.is_some_and(ptrace::group_stop_owed) {
             return;
         }
         let obj: Arc<dyn KernelObject> = proc.clone();
@@ -48,6 +59,8 @@ pub fn complete_signal_for_job_control(process: &Arc<Process>, signal: LinuxSign
 /// After the queueing, as Linux does it, so the thread that wakes already has
 /// the signal to act on.
 pub(super) fn wake_for_job_control(process: &Arc<Process>, signal: LinuxSignal) {
+    // A frozen process lets a signal that kills it run (`cgroup.freeze`).
+    crate::cgroup::freezer::signal_sent(process, signal);
     let lp = match process.try_linux() {
         Some(lp) => lp,
         None => return,

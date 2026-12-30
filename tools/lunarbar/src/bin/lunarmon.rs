@@ -37,6 +37,7 @@ use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
 use lunarbar::fill_guard;
 use lunarbar::glass::{self, ink};
 use lunarbar::i18n::{Key, Lang};
+use lunarbar::look::Look;
 use lunarbar::keys::{
     key_char, KEY_BACKSPACE_WL, KEY_DOWN_WL, KEY_ESC_WL, KEY_HOME_WL, KEY_PGDN_WL, KEY_PGUP_WL,
     KEY_TAB_WL, KEY_UP_WL,
@@ -61,6 +62,46 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 // ── look ─────────────────────────────────────────────────────────────────────
 
+/// Whether this process wears Corona. Read ONCE: see [`Look::current`].
+fn corona() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| Look::current() == Look::Corona)
+}
+
+/// The colour of a reading from 0 to 1. In Corona that is its load scale, the
+/// same one the wallpaper paints the corona with, so a core at 90 % is the
+/// same red here as its ray behind the window. In tecno, the accent.
+fn carga(frac: f32) -> Rgb {
+    if corona() {
+        lunarbar::corona::color_de_carga(frac as f64)
+    } else {
+        ink().cyan
+    }
+}
+
+/// The colour of something that asks for care: a retry, a restart, a cut
+/// session, the button that ends a process. tecno's gold; in Corona its amber,
+/// which there is for warnings alone (focus and highlight go in the accent).
+fn aviso() -> Rgb {
+    if corona() {
+        ink().amber
+    } else {
+        ink().gold
+    }
+}
+
+/// A control's plate: filled `fill` at `a`, edged `edge`. Square in tecno;
+/// in Corona with its corner of one grid step (`corona.claves`: `radio`).
+fn plate(cv: &mut Canvas, r: Rect, fill: Rgb, a: f32, edge: Rgb) {
+    if corona() {
+        let rad = lunarbar::corona::PALETA.radio.round() as i32;
+        cv.round_rect_a(r.0, r.1, r.2, r.3, rad, fill, a);
+        cv.round_frame(r.0, r.1, r.2, r.3, rad, edge);
+    } else {
+        glass::cell(cv, r.0, r.1, r.2, r.3, fill, a);
+        frame(cv, r, edge);
+    }
+}
 
 const DEFAULT_W: u32 = 1180;
 const DEFAULT_H: u32 = 760;
@@ -693,14 +734,42 @@ fn text_right(cv: &mut Canvas, s: &str, right: i32, y: i32, c: Rgb) {
 }
 
 fn button(cv: &mut Canvas, r: Rect, label: &str, col: Rgb, lit: bool) {
-    glass::cell(cv, r.0, r.1, r.2, r.3, if lit { col } else { ink().well }, if lit { 0.14 } else { 1.0 });
-    frame(cv, r, if lit || col != ink().muted { col } else { ink().hairline });
+    plate(
+        cv,
+        r,
+        if lit { col } else { ink().well },
+        if lit { 0.14 } else { 1.0 },
+        if lit || col != ink().muted { col } else { ink().hairline },
+    );
     let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
     let ty = r.1 + (r.3 - GLYPH_H) / 2;
     if lit {
         cv.text_bold(label, tx, ty, col);
     } else {
         cv.text(label, tx, ty, col);
+    }
+}
+
+/// A process's CPU share as text: plain until it passes half a core, then
+/// the warning colour, which in Corona is its point on the load scale.
+fn cpu_ink(cpu: f32) -> Rgb {
+    if cpu < 50.0 {
+        ink().text
+    } else if corona() {
+        carga(cpu / 100.0)
+    } else {
+        ink().gold
+    }
+}
+
+/// One cell per core in `w` pixels, a pixel apart: each a small bar of its
+/// own, filled to its load and coloured by it.
+fn core_cells(cv: &mut Canvas, x: i32, y: i32, w: i32, cores: &[f32]) {
+    let n = cores.len().max(1) as i32;
+    let cw = ((w + 1) / n - 1).max(3);
+    for (k, &c) in cores.iter().enumerate() {
+        let frac = c / 100.0;
+        bar(cv, x + k as i32 * (cw + 1), y, cw, frac, carga(frac));
     }
 }
 
@@ -727,8 +796,13 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     ];
     for ((r, label), tab) in tabs(w).iter().zip(labels).zip(Tab::ALL) {
         let on = tab == m.tab;
-        glass::cell(cv, r.0, r.1, r.2, r.3, if on { ink().cyan } else { ink().well }, if on { 0.16 } else { 1.0 });
-        frame(cv, *r, if on { ink().cyan } else { ink().hairline });
+        plate(
+            cv,
+            *r,
+            if on { ink().cyan } else { ink().well },
+            if on { 0.16 } else { 1.0 },
+            if on { ink().cyan } else { ink().hairline },
+        );
         let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
         let ty = r.1 + (r.3 - GLYPH_H) / 2;
         if on {
@@ -843,7 +917,7 @@ fn draw_accesos(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             "entra" => (l.s(Key::mon_access_in), ink().ok),
             "sale" => (l.s(Key::mon_access_out), ink().muted),
             "rechazada" => (l.s(Key::mon_access_refused), ink().warn),
-            "cortada" => (l.s(Key::mon_access_cut), ink().gold),
+            "cortada" => (l.s(Key::mon_access_cut), aviso()),
             q => (q, ink().muted),
         };
         let rest = if s.resto.is_empty() { ago(s.cuando) } else { format!("{} · {}", s.resto, ago(s.cuando)) };
@@ -884,7 +958,7 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     // In use.
     plate_head(cv, xs[0], top, pw, l.s(Key::mon_heap_in_use), &format!("{} / {}", kib(k.used), kib(k.total)));
     let frac = if k.total > 0 { k.used as f32 / k.total as f32 } else { 0.0 };
-    bar(cv, xs[0], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
+    bar(cv, xs[0], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, carga(frac));
     let rounded = match k.rounded {
         Some(r) => format!("{} {} ({} %)", l.s(Key::mon_heap_rounded), kib(r), k.rounding_pct()),
         None => format!("{} —", l.s(Key::mon_heap_rounded)),
@@ -895,7 +969,7 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     // Growth.
     plate_head(cv, xs[1], top, pw, l.s(Key::mon_heap_growth), &kib(k.grown));
     let frac = if k.limit > 0 { k.total as f32 / k.limit as f32 } else { 0.0 };
-    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
+    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, carga(frac));
     cv.text(&fit(&format!("{} {} · {} {}", l.s(Key::mon_heap_limit), kib(k.limit), l.s(Key::mon_heap_given_back), kib(k.given_back)), pw), xs[1], top + 2 * line, ink().muted);
     // The kernel's reason is English; none to give when nothing was refused.
     let refusals = if k.grow_refusals.starts_with("0 ") { "0" } else { k.grow_refusals.as_str() };
@@ -1042,16 +1116,29 @@ fn draw_strip(cv: &mut Canvas, w: i32, m: &Mon) {
         let avg = cores.iter().sum::<f32>() / cores.len() as f32;
         let label = if per == 1 { format!("c{}", r) } else { format!("c{}-{}", r * per, r * per + cores.len() - 1) };
         cv.text(&label, xs[0], y, ink().muted);
-        let lw = 6 * GLYPH_W;
-        bar(cv, xs[0] + lw, y + (GLYPH_H - BAR_H) / 2, pw - lw - 6 * GLYPH_W, avg / 100.0, ink().cyan);
-        text_right(cv, &format!("{} %", avg.round() as u32), xs[0] + pw, y, ink().muted);
+        // Wide enough for the longest label ("c12-15" is six characters) and
+        // a space, so the last rows' labels do not run into their bars.
+        let n = m.m.cores.len();
+        let widest = if per == 1 { format!("c{}", n - 1) } else { format!("c{}-{}", n.saturating_sub(per), n - 1) };
+        let lw = (widest.chars().count() as i32 + 1).max(6) * GLYPH_W;
+        let (bx, by, bw) = (xs[0] + lw, y + (GLYPH_H - BAR_H) / 2, pw - lw - 6 * GLYPH_W);
+        if corona() && cores.len() > 1 {
+            // Corona hides no thread: the cores that share a row each get a
+            // cell of it, filled and coloured by their own load, instead of
+            // one bar of their average. One hot thread among idle ones is
+            // what the average used to swallow.
+            core_cells(cv, bx, by, bw, &cores);
+        } else {
+            bar(cv, bx, by, bw, avg / 100.0, carga(avg / 100.0));
+        }
+        text_right(cv, &format!("{} %", avg.round() as u32), xs[0] + pw, y, if corona() { carga(avg / 100.0) } else { ink().muted });
     }
 
     // Memory.
     let mem = &m.m.mem;
     plate_head(cv, xs[1], top, pw, m.lang.s(Key::mon_memory), &format!("{} / {}", sysmon::fmt_kib(mem.used(), m.lang), sysmon::fmt_kib(mem.total, m.lang)));
     let frac = if mem.total > 0 { mem.used() as f32 / mem.total as f32 } else { 0.0 };
-    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
+    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, carga(frac));
     cv.text(&fit(&format!("{} {} · {} {}", m.lang.s(Key::mon_cached), sysmon::fmt_kib(mem.cached, m.lang), m.lang.s(Key::mon_free), sysmon::fmt_kib(mem.free, m.lang)), pw), xs[1], top + 2 * line, ink().muted);
     let swap = if mem.swap_total > 0 {
         format!("{} {} / {}", m.lang.s(Key::mon_swap), sysmon::fmt_kib(mem.swap_total - mem.swap_free, m.lang), sysmon::fmt_kib(mem.swap_total, m.lang))
@@ -1150,7 +1237,7 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
                     }
                 }
                 let cpu = pct(r.cpu, m.lang);
-                text_right(cv, &cpu, c[4], ty, if r.cpu >= 50.0 { ink().gold } else { ink().text });
+                text_right(cv, &cpu, c[4], ty, cpu_ink(r.cpu));
                 text_right(cv, &sysmon::fmt_kib(r.mem_kib, m.lang), c[3], ty, ink().text);
                 text_right(cv, &r.threads.to_string(), c[2], ty, ink().muted);
                 text_right(cv, &r.state.to_string(), c[1], ty, if r.state == 'Z' || r.state == 'D' { ink().warn } else { ink().muted });
@@ -1174,7 +1261,7 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let col = if m.status.is_empty() { ink().muted } else if m.bad { ink().warn } else { ink().cyan };
     cv.text(&fit(&text, b[0].0 - 2 * PAD), PAD, fy + (FOOT_H - GLYPH_H) / 2, col);
     let sel = m.selected_row().is_some();
-    button(cv, b[1], m.lang.s(Key::mon_end), if sel { ink().gold } else { ink().muted }, sel);
+    button(cv, b[1], m.lang.s(Key::mon_end), if sel { aviso() } else { ink().muted }, sel);
     button(cv, b[2], m.lang.s(Key::mon_kill), if sel { ink().warn } else { ink().muted }, false);
 }
 
@@ -1290,7 +1377,7 @@ fn service_buttons(cv: &mut Canvas, b: [Rect; 3], m: &Mon) {
     let ctl = s.is_some_and(|s| s.kind == "respawn");
     let running = s.is_some_and(|s| s.pid.is_some());
     button(cv, b[0], m.lang.s(Key::mon_start), if ctl && !running { ink().cyan } else { ink().muted }, false);
-    button(cv, b[1], m.lang.s(Key::mon_restart), if ctl { ink().gold } else { ink().muted }, ctl);
+    button(cv, b[1], m.lang.s(Key::mon_restart), if ctl { aviso() } else { ink().muted }, ctl);
     button(cv, b[2], m.lang.s(Key::mon_stop), if ctl && running { ink().warn } else { ink().muted }, false);
 }
 
@@ -1361,7 +1448,7 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         cv.fill_rect_a(cols[3], ty + (GLYPH_H - 6) / 2, 6, 6, col, 1.0);
         cv.text(word, cols[3] + 12, ty, col);
         let r = s.restarts();
-        text_right(cv, &r.to_string(), cols[4], ty, if r > 0 { ink().gold } else { ink().muted });
+        text_right(cv, &r.to_string(), cols[4], ty, if r > 0 { aviso() } else { ink().muted });
     }
 
     // Detail.
@@ -1442,7 +1529,7 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
 fn state_col(state: &str, bad: bool) -> Rgb {
     match state {
         "running" => ink().cyan,
-        "waiting" => ink().gold,
+        "waiting" => aviso(),
         _ if bad => ink().warn,
         "idle" => ink().ok,
         _ => ink().muted,

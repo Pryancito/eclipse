@@ -7,8 +7,7 @@ use crate::{
     fs::FileLike,
     net::{
         AddressFamily, Endpoint, Socket, SocketType, SysResult, ARPHRD_ETHER, ARPHRD_LOOPBACK,
-        IFF_BROADCAST, IFF_CHANGE_ALL, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_RUNNING,
-        IFF_UP,
+        IFF_CHANGE_ALL, IFF_UP,
     },
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -100,6 +99,9 @@ pub struct NetlinkSocketState {
     /// Whether whoever opened it held `CAP_NET_ADMIN`: without it the
     /// socket asks and is told, and changes nothing (`EPERM`).
     admin: bool,
+    /// `NETLINK_GENERIC` and not `NETLINK_ROUTE`: its messages go to
+    /// [`genl`].
+    generic: bool,
 }
 
 impl Default for NetlinkSocketState {
@@ -118,12 +120,21 @@ impl NetlinkSocketState {
     pub fn new_of(sock_type: SocketType, admin: bool) -> Self {
         Self {
             admin,
+            generic: false,
             base: zircon_object::object::KObjectBase::new(),
             data: Arc::new(Mutex::new(Vec::new())),
             local_endpoint: Arc::new(Mutex::new(None)),
             flags: Arc::new(Mutex::new(OpenFlags::RDWR)),
             sock_type,
             last_msg_flags: Mutex::new(0),
+        }
+    }
+
+    /// A `NETLINK_GENERIC` socket ([`genl`]).
+    pub fn new_generic(sock_type: SocketType) -> Self {
+        Self {
+            generic: true,
+            ..Self::new_of(sock_type, false)
         }
     }
 
@@ -149,20 +160,15 @@ impl NetlinkSocketState {
     }
 }
 
-/// `nlmsg_pid` echoed in dump replies must match what userland put in the request
-/// (fastfetch/musl filter on this field; falls back to process pid if getsockname fails).
-fn reply_nl_pid(req: &NetlinkMessageHeader, local_port: u32) -> u32 {
-    if req.nlmsg_pid != 0 {
-        req.nlmsg_pid
-    } else {
-        local_port
-    }
-}
-
-#[async_trait]
-impl Socket for NetlinkSocketState {
-    /// missing documentation
-    async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+impl NetlinkSocketState {
+    /// One message off the queue (`consume`) or a look at it, answering
+    /// what was copied, or the whole message's length (`full`).
+    async fn receive(
+        &self,
+        data: &mut [u8],
+        consume: bool,
+        full: bool,
+    ) -> (LxResult<usize>, Endpoint) {
         let endpoint = Endpoint::Netlink(NetlinkEndpoint::new(0, 0));
         let non_block = self.flags.lock().contains(OpenFlags::NON_BLOCK);
 
@@ -172,7 +178,11 @@ impl Socket for NetlinkSocketState {
                 if buffer.is_empty() {
                     None
                 } else {
-                    let msg = buffer.remove(0);
+                    let msg = if consume {
+                        buffer.remove(0)
+                    } else {
+                        buffer[0].clone()
+                    };
                     // Guard the header index: a short/partial buffer would panic
                     // on `msg[4]`/`msg[5]`.
                     let msg_type = if msg.len() >= 6 {
@@ -198,7 +208,7 @@ impl Socket for NetlinkSocketState {
                     // Report MSG_TRUNC (0x20) so recvmsg callers see the cut.
                     *self.last_msg_flags.lock() = if msg.len() > data.len() { 0x20 } else { 0 };
                     info!("[netlink] read hex: {:?}", &msg[..n]);
-                    return (Ok(n), endpoint);
+                    return (Ok(if full { msg.len() } else { n }), endpoint);
                 }
                 None if non_block => return (Err(LxError::EAGAIN), endpoint),
                 None => {
@@ -215,6 +225,45 @@ impl Socket for NetlinkSocketState {
                 }
             }
         }
+    }
+}
+
+/// `nlmsg_pid` echoed in dump replies must match what userland put in the request
+/// (fastfetch/musl filter on this field; falls back to process pid if getsockname fails).
+fn reply_nl_pid(req: &NetlinkMessageHeader, local_port: u32) -> u32 {
+    if req.nlmsg_pid != 0 {
+        req.nlmsg_pid
+    } else {
+        local_port
+    }
+}
+
+#[async_trait]
+impl Socket for NetlinkSocketState {
+    /// missing documentation
+    async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+        self.receive(data, true, false).await
+    }
+
+    async fn peek(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+        self.receive(data, false, false).await
+    }
+
+    /// `netlink_recvmsg`: `MSG_PEEK` leaves the message queued, and
+    /// `MSG_TRUNC` answers its whole length however short the buffer. That
+    /// is how iproute2 sizes a reply (`rtnl_recvmsg` peeks with no buffer
+    /// at all), and the 0 it got here was "EOF on netlink".
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        flags: crate::net::RecvFlags,
+    ) -> (SysResult, Endpoint, Vec<Arc<dyn FileLike>>) {
+        if flags.dontwait && self.data.lock().is_empty() {
+            let none = Endpoint::Netlink(NetlinkEndpoint::new(0, 0));
+            return (Err(LxError::EAGAIN), none, Vec::new());
+        }
+        let (r, from) = self.receive(data, !flags.peek, flags.trunc).await;
+        (r, from, Vec::new())
     }
 
     /// One `write` can carry SEVERAL netlink messages back to back — that is how
@@ -287,6 +336,10 @@ impl Socket for NetlinkSocketState {
             let local_port = self.local_port_id();
             let reply_pid = reply_nl_pid(header, local_port);
             let mut buffer = self.data.lock();
+            if self.generic {
+                genl::handle(header, data, reply_pid, &mut buffer);
+                continue;
+            }
             // `rtnetlink_rcv_msg`: everything that is not a `GET` is for
             // `CAP_NET_ADMIN`.
             let changes = matches!(
@@ -305,9 +358,22 @@ impl Socket for NetlinkSocketState {
                 push_ack(&mut buffer, header, reply_pid, errno::EPERM);
                 continue;
             }
+            // A network namespace of its own has only its `lo`, whose
+            // addresses and routes are fixed: what is asked of them there is
+            // taken as done and changes nothing of the machine's.
+            if changes
+                && !matches!(
+                    message_type,
+                    NetlinkMessageType::NewLink | NetlinkMessageType::SetLink
+                )
+                && !crate::net::netns::current().is_initial()
+            {
+                push_ack(&mut buffer, header, reply_pid, 0);
+                continue;
+            }
             match message_type {
                 NetlinkMessageType::GetLink => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     info!("Netlink GetLink: found {} interfaces", ifaces.len());
                     for (i, iface) in ifaces.iter().enumerate() {
                         let mut msg = Vec::new();
@@ -324,19 +390,24 @@ impl Socket for NetlinkSocketState {
                         let ifi_type = if is_loopback {
                             ARPHRD_LOOPBACK
                         } else {
-                            ARPHRD_ETHER
+                            iface.hw_type()
                         };
-                        let ifi_flags = if is_loopback {
-                            // `loopback_setup`: `dev->flags = IFF_LOOPBACK`, no
-                            // NOARP, so `ip link` shows `<LOOPBACK,UP,LOWER_UP>`.
-                            IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP
+                        // `loopback_setup`: `dev->flags = IFF_LOOPBACK`, no
+                        // NOARP, so `ip link` shows `<LOOPBACK,UP,LOWER_UP>`.
+                        // A real card always reports RUNNING like v0.5.0:
+                        // gating on STATUS.LU made `ip link` show NO-CARRIER
+                        // while the PHY was still coming up, so udhcpc/`ip`
+                        // skipped the NIC that DHCP needs.
+                        let ifi_flags = crate::net::iface_flags(&**iface, true);
+                        let wanted = if header.nlmsg_flags.contains(NetlinkMessageFlags::ROOT) {
+                            0
                         } else {
-                            // Always report RUNNING like v0.5.0. Gating on
-                            // STATUS.LU made `ip link` show NO-CARRIER while
-                            // the PHY was still coming up, so udhcpc/`ip`
-                            // skipped the NIC that DHCP needs.
-                            IFF_UP | IFF_BROADCAST | IFF_MULTICAST | IFF_RUNNING | IFF_LOWER_UP
+                            read_struct::<IfaceInfoMsg>(data, size_of::<NetlinkMessageHeader>())
+                                .map_or(0, |m| m.ifi_index)
                         };
+                        if wanted > 0 && wanted != (i as i32) + 1 {
+                            continue;
+                        }
 
                         let if_info = IfaceInfoMsg {
                             ifi_family: (u16::from(AddressFamily::Unspecified)) as u8,
@@ -352,17 +423,20 @@ impl Socket for NetlinkSocketState {
                         let mut attrs = Vec::new();
 
                         let mac_addr = iface.get_mac();
-                        push_rtattr_bytes(
-                            &mut attrs,
-                            RouteAttrTypes::Address.into(),
-                            if is_loopback {
-                                &[0; 6]
-                            } else {
-                                mac_addr.as_bytes()
-                            },
-                        );
+                        let has_l2 = is_loopback || ifi_type == ARPHRD_ETHER;
+                        if has_l2 {
+                            push_rtattr_bytes(
+                                &mut attrs,
+                                RouteAttrTypes::Address.into(),
+                                if is_loopback {
+                                    &[0; 6]
+                                } else {
+                                    mac_addr.as_bytes()
+                                },
+                            );
+                        }
 
-                        if !is_loopback {
+                        if !is_loopback && has_l2 {
                             // Broadcast MAC for Ethernet.
                             push_rtattr_bytes(
                                 &mut attrs,
@@ -400,8 +474,23 @@ impl Socket for NetlinkSocketState {
                         push_netlink_rx(&mut buffer, msg);
                     }
                 }
+                NetlinkMessageType::NewLink | NetlinkMessageType::SetLink => {
+                    let errno =
+                        change_link(data, header, message_type == NetlinkMessageType::NewLink);
+                    push_ack(&mut buffer, header, reply_pid, errno);
+                }
+                NetlinkMessageType::DelLink => {
+                    let errno = match find_link(data) {
+                        Err(e) => e,
+                        Ok(iface) => match iface.delete() {
+                            Ok(()) => 0,
+                            Err(e) => errno_del_driver(e),
+                        },
+                    };
+                    push_ack(&mut buffer, header, reply_pid, errno);
+                }
                 NetlinkMessageType::GetAddr => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for iface in &ifaces {
                         crate::net::ensure_ipv6_link_local(iface.as_ref());
                     }
@@ -725,7 +814,7 @@ impl Socket for NetlinkSocketState {
                     push_ack(&mut buffer, header, reply_pid, errno);
                 }
                 NetlinkMessageType::GetRoute => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for (i, iface) in ifaces.iter().enumerate() {
                         let ifindex = (i + 1) as u32;
                         for route in iface.get_routes() {
@@ -771,7 +860,7 @@ impl Socket for NetlinkSocketState {
                     // behind the header.
                     let family = data.get(size_of::<NetlinkMessageHeader>()).copied();
                     let now = kernel_hal::timer::timer_now().as_millis() as u64;
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for (i, iface) in ifaces.iter().enumerate() {
                         for neighbour in iface.get_neighbours() {
                             let msg = neigh_dump_entry(
@@ -865,7 +954,7 @@ impl Socket for NetlinkSocketState {
                             errno::EINVAL
                         }
                         Some((_rtm, dst_cidr, gw_ip, oif)) => {
-                            let ifaces = get_net_device();
+                            let ifaces = ns_net_devices();
                             let iface = if oif != 0 {
                                 crate::net::iface_by_linux_ifindex(oif).ok()
                             } else {
@@ -1069,9 +1158,8 @@ impl Socket for NetlinkSocketState {
     }
 
     fn so_protocol(&self) -> Option<u32> {
-        // Netlink family/protocol is chosen at socket(); we do not track the
-        // NETLINK_* number yet — report 0 (generic), same default as unbound.
-        Some(0)
+        // `NETLINK_GENERIC` (16) or `NETLINK_ROUTE` (0), as `socket` asked.
+        Some(if self.generic { 16 } else { 0 })
     }
 
     fn take_msg_flags(&self) -> i32 {
@@ -1429,6 +1517,145 @@ fn cidr_from_parts(addr: IpAddress, prefix_len: u8) -> Option<IpCidr> {
     }
 }
 
+/// `IFLA_ADDRESS`, `IFLA_IFNAME`, `IFLA_MTU`.
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+
+/// The interface a link request names: by `ifi_index`, or by `IFLA_IFNAME`
+/// when that is 0. The errno when there is none.
+fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::NetScheme>, i32> {
+    let off = size_of::<NetlinkMessageHeader>();
+    let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
+    if msg.ifi_index > 0 {
+        let iface =
+            crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV)?;
+        if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
+            return Err(errno::ENODEV);
+        }
+        return Ok(iface);
+    }
+    let mut name: Option<alloc::string::String> = None;
+    for_each_rtattr(data, off + size_of::<IfaceInfoMsg>(), |t, payload| {
+        if t == IFLA_IFNAME {
+            let end = payload
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(payload.len());
+            name = core::str::from_utf8(&payload[..end]).ok().map(Into::into);
+        }
+    });
+    let name = name.ok_or(errno::ENODEV)?;
+    let iface = crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)?;
+    if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
+        return Err(errno::ENODEV);
+    }
+    Ok(iface)
+}
+
+/// The interfaces the caller's network namespace has: every one of the
+/// machine's in its own, only `lo` in another ([`crate::net::netns`]).
+fn ns_net_devices() -> Vec<Arc<dyn zcore_drivers::scheme::NetScheme>> {
+    let all = get_net_device();
+    if crate::net::netns::current().is_initial() {
+        all
+    } else {
+        all.into_iter().filter(|i| i.is_loopback()).collect()
+    }
+}
+
+/// `RTM_NEWLINK` and `RTM_SETLINK` on an interface the machine has
+/// (`do_setlink`): its flags (`IFF_UP`), its MTU and its hardware address.
+/// A new link of a kind (`IFLA_LINKINFO`) is not something this kernel
+/// makes (`EOPNOTSUPP`).
+fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
+    let off = size_of::<NetlinkMessageHeader>();
+    let Some(msg) = read_struct::<IfaceInfoMsg>(data, off) else {
+        return errno::EINVAL;
+    };
+    let iface = match find_link(data) {
+        Ok(iface) => iface,
+        Err(e) if new && header.nlmsg_flags.contains(NetlinkMessageFlags::CREATE) => {
+            let _ = e;
+            return errno::EOPNOTSUPP;
+        }
+        Err(e) => return e,
+    };
+    if new
+        && header.nlmsg_flags.contains(NetlinkMessageFlags::CREATE)
+        && header.nlmsg_flags.contains(NetlinkMessageFlags::EXCL)
+    {
+        return errno::EEXIST;
+    }
+    // The `lo` of a namespace of its own is only its `IFF_UP`.
+    let ns = crate::net::netns::current();
+    if !ns.is_initial() {
+        if msg.ifi_flags != 0 || msg.ifi_change != 0 {
+            let now = crate::net::iface_flags(&*iface, false);
+            let wanted = if msg.ifi_change != 0 {
+                (msg.ifi_flags & msg.ifi_change) | (now & !msg.ifi_change)
+            } else {
+                msg.ifi_flags
+            };
+            ns.set_lo_up(wanted & IFF_UP != 0);
+        }
+        return 0;
+    }
+    let mut mtu = None;
+    let mut mac = None;
+    let mut bad = false;
+    for_each_rtattr(
+        data,
+        off + size_of::<IfaceInfoMsg>(),
+        |t, payload| match t {
+            IFLA_MTU => match payload.get(..4) {
+                Some(b) => mtu = Some(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+                None => bad = true,
+            },
+            IFLA_ADDRESS => match payload.get(..6) {
+                Some(b) if payload.len() == 6 => {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(b);
+                    mac = Some(m);
+                }
+                _ => bad = true,
+            },
+            _ => {}
+        },
+    );
+    if bad {
+        return errno::EINVAL;
+    }
+    if let Some(mtu) = mtu {
+        if mtu as usize != iface.get_mtu() {
+            if let Err(e) = iface.set_mtu(mtu as usize) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    if let Some(mac) = mac {
+        if mac != *iface.get_mac().as_bytes() {
+            if let Err(e) = iface.set_mac(mac) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    if msg.ifi_flags != 0 || msg.ifi_change != 0 {
+        let now = crate::net::iface_flags(&*iface, false);
+        let wanted = if msg.ifi_change != 0 {
+            (msg.ifi_flags & msg.ifi_change) | (now & !msg.ifi_change)
+        } else {
+            msg.ifi_flags
+        };
+        if (wanted ^ now) & IFF_UP != 0 {
+            if let Err(e) = iface.set_up(wanted & IFF_UP != 0) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    0
+}
+
 fn parse_ifaddr_cidr(data: &[u8]) -> Option<(u32, IpCidr)> {
     let ifa_off = size_of::<NetlinkMessageHeader>();
     let ifa: IfaceAddrMsg = read_struct(data, ifa_off)?;
@@ -1776,7 +2003,7 @@ fn neigh_dump_entry(
 /// no `RTA_OIF`: la primera que tenga una direccion de la familia de la
 /// pasarela.
 fn iface_de_la_pasarela(gw: &IpAddress) -> Option<Arc<dyn zcore_drivers::scheme::NetScheme>> {
-    get_net_device().into_iter().find(|i| {
+    ns_net_devices().into_iter().find(|i| {
         i.get_ip_address().iter().any(|a| {
             matches!((a, gw), (IpCidr::Ipv4(_), IpAddress::Ipv4(_)))
                 || matches!((a, gw), (IpCidr::Ipv6(_), IpAddress::Ipv6(_)))
@@ -2862,3 +3089,4 @@ mod connect_tests {
 /// The dumps and the changes, asked of a machine with cards in it.
 #[cfg(test)]
 mod dump_tests;
+mod genl;

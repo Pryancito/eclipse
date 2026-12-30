@@ -34,6 +34,7 @@ fn status_state_text(letter: char) -> &'static str {
     match letter {
         'R' => "R (running)",
         'T' => "T (stopped)",
+        'D' => "D (disk sleep)",
         'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     }
@@ -61,7 +62,7 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         None => proc_comm(proc),
     });
     let state = status_state_text(match thread {
-        Some(t) => task_state_char(proc, t.state()),
+        Some(t) => task_state_char(proc, t),
         None => proc_state_char(proc),
     });
     // A zombie has given up its `fs_struct`, its descriptor table and its
@@ -137,11 +138,16 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         let sizes = layout::Sizes::of(&rows, layout::Mm::of(proc).as_ref());
         let _ = write!(
             out,
-            "VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\n\
+            "VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t{:8} kB\n\
+             VmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\n\
              VmData:\t{:8} kB\nVmStk:\t{:8} kB\nVmExe:\t{:8} kB\nVmLib:\t{:8} kB\n\
              VmPTE:\t{:8} kB\nVmSwap:\t{:8} kB\n",
             vm_peak_kb,
             vm_size_kb,
+            // `mm->locked_vm`: what `mlock`, `MAP_LOCKED` and `mlockall`
+            // locked; nothing pins pages (`pinned_vm`) here.
+            lp.map_or(0, |lp| lp.with_mm_attrs(|a| a.locked.total())) / 1024,
+            0,
             vm_hwm_kb,
             vm_rss_kb,
             sizes.data / 1024,
@@ -261,13 +267,12 @@ fn signal_lines(out: &mut String, lp: &LinuxProcess, task: Option<&Arc<Thread>>,
 }
 
 /// `CapInh:` to `CapAmb:`: the sets the process keeps, the ones `capget(2)`
-/// publishes and `prctl(PR_CAPBSET_READ)` reads. The ambient set is always
-/// empty (there is no `PR_CAP_AMBIENT`).
+/// publishes, `prctl(PR_CAPBSET_READ)` and `PR_CAP_AMBIENT_IS_SET` read.
 fn capability_lines(out: &mut String, caps: &crate::process::Capabilities) {
     let _ = write!(
         out,
         "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n",
-        caps.inheritable, caps.permitted, caps.effective, caps.bounding, 0
+        caps.inheritable, caps.permitted, caps.effective, caps.bounding, caps.ambient
     );
 }
 

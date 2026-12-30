@@ -32,6 +32,7 @@ use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_STACK_PAGES};
 
 /// What an exec hands the new program, and when that is too much.
 mod exec_args;
+pub use exec_args::ExecArrays;
 /// `execveat(2)`, and how both execs find what they run.
 mod execveat;
 use execveat::exec_target;
@@ -45,16 +46,29 @@ use de_thread::kill_siblings;
 mod kcmp;
 /// `process_vm_readv(2)` and `process_vm_writev(2)`.
 mod process_vm;
+/// `ptrace(2)`.
+mod ptrace;
 /// `struct sched_attr` in and out.
 mod sched_attr;
 mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
+mod clone_into;
 mod fork_start;
+mod set_tid;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 /// `seccomp(2)`.
+mod landlock;
 mod seccomp;
+/// `PR_SET_SYSCALL_USER_DISPATCH` and its `ptrace` requests.
+mod sud;
+use sud::PR_SET_SYSCALL_USER_DISPATCH;
 /// `unshare(2)` without namespaces.
+mod setns;
+mod thread_start;
 mod unshare;
+use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
 const P_ALL: i32 = 0;
@@ -94,6 +108,8 @@ const PR_SET_PDEATHSIG: i32 = 1;
 const PR_GET_PDEATHSIG: i32 = 2;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_DUMPABLE: i32 = 3;
+/// Yama: who may trace this process (`PR_SET_PTRACER`).
+const PR_SET_PTRACER: i32 = 0x5961_6d61;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_SET_DUMPABLE: i32 = 4;
 /// See [`PR_SET_PDEATHSIG`].
@@ -117,6 +133,8 @@ const PR_SET_TIMERSLACK: i32 = 29;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_TIMERSLACK: i32 = 30;
 /// See [`PR_SET_PDEATHSIG`].
+const PR_SET_MM: i32 = 35;
+/// See [`PR_SET_PDEATHSIG`].
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
@@ -130,6 +148,45 @@ const PR_GET_TID_ADDRESS: i32 = 40;
 const PR_SET_THP_DISABLE: i32 = 41;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_THP_DISABLE: i32 = 42;
+
+/// `PR_SET_MM_MAP`, the checkpoint/restore form that sets every field at
+/// once from a `struct prctl_mm_map`.
+const PR_SET_MM_MAP: usize = 14;
+/// `PR_SET_MM_MAP_SIZE`: the size of that structure.
+const PR_SET_MM_MAP_SIZE: usize = 15;
+/// `PR_SET_MM_AUXV`, the one other option with a fourth argument.
+const PR_SET_MM_AUXV: usize = 12;
+/// `sizeof(struct prctl_mm_map)`: thirteen `__u64`s, a `__u64 *`, a
+/// `__u32` and a `__u32` padded to eight.
+const PRCTL_MM_MAP_SIZE: u32 = 104;
+
+/// What `prctl_set_mm` does once its checks pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SetMm {
+    /// `PR_SET_MM_MAP_SIZE`: write the structure's size.
+    MapSize,
+}
+
+/// `prctl_set_mm`: the checks in Linux's order. A fifth argument, or a
+/// fourth on an option that takes none, is `EINVAL`; the size query needs
+/// no privilege; everything else needs `CAP_SYS_RESOURCE` over the machine
+/// (`EPERM`, whatever user namespace the caller holds capabilities in).
+/// This kernel does not let a process rewrite where its own code, data,
+/// stack, arguments or auxiliary vector are, so what a privileged caller
+/// asks after that is `EINVAL`, which is what Linux answers for an option
+/// or an address it will not take.
+fn prctl_set_mm_verdict(opt: usize, a4: usize, a5: usize, capable: bool) -> LxResult<SetMm> {
+    if a5 != 0 || (a4 != 0 && !matches!(opt, PR_SET_MM_AUXV | PR_SET_MM_MAP | PR_SET_MM_MAP_SIZE)) {
+        return Err(LxError::EINVAL);
+    }
+    if opt == PR_SET_MM_MAP_SIZE {
+        return Ok(SetMm::MapSize);
+    }
+    if !capable {
+        return Err(LxError::EPERM);
+    }
+    Err(LxError::EINVAL)
+}
 
 /// Linux's default timer slack, 50 us (`init_task`'s `timer_slack_ns`), which
 /// is what `PR_SET_TIMERSLACK` restores for a non-positive argument and what
@@ -488,6 +545,17 @@ enum ChildOf {
     CallersParent,
 }
 
+impl ChildOf {
+    /// The clone flags `ptrace` tells a fork from a clone by: the exit
+    /// signal (`CSIGNAL`).
+    fn trace_flags(&self) -> u64 {
+        match *self {
+            ChildOf::Caller(sig) => sig as u64,
+            ChildOf::CallersParent => linux_object::signal::Signal::SIGCHLD as u64,
+        }
+    }
+}
+
 /// The words a fork-like clone writes into the caller's memory: the pidfd's
 /// number (`CLONE_PIDFD`) and the child's tid (`CLONE_PARENT_SETTID`).
 /// Linux writes both once the child exists and before it runs, in
@@ -507,6 +575,10 @@ struct ParentWords {
     pid_ns: Option<Arc<linux_object::process::PidNamespace>>,
     /// The UTS and IPC namespaces of a `CLONE_NEWUTS`/`CLONE_NEWIPC` child.
     nsproxy: Option<linux_object::process::NsProxy>,
+    /// What the child shares with the caller instead of copying.
+    share: fork_start::CloneShare,
+    /// `clone3`'s `set_tid`, not yet checked ([`set_tid::check`]).
+    set_tid: Vec<u32>,
 }
 
 impl ParentWords {
@@ -583,6 +655,8 @@ pub(crate) struct WaitOptions {
     pub interest: (bool, bool, bool),
     /// Which children are seen at all: `__WCLONE` and `__WALL`.
     pub children: WaitChildren,
+    /// `__WNOTHREAD`: only the children the calling thread forked.
+    pub nothread: bool,
 }
 
 /// `__WCLONE` and `__WALL`, which `eligible_child` reads before it looks at
@@ -624,6 +698,7 @@ pub(crate) fn wait4_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WCONTINUED != 0,
         ),
         children: wait_children(options),
+        nothread: options & wait_opts::WNOTHREAD != 0,
     })
 }
 
@@ -645,6 +720,7 @@ pub(crate) fn waitid_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WCONTINUED != 0,
         ),
         children: wait_children(options),
+        nothread: options & wait_opts::WNOTHREAD != 0,
     })
 }
 
@@ -730,7 +806,8 @@ impl Syscall<'_> {
         info!("fork: newsp={:#x} newtls={:#x}", newsp, newtls);
         let mut reserved = self.linux_process().reserve_task(NewTask::Process)?;
         words.check(self.linux_process())?;
-        let new_proc = self.new_child_process(false, &mut words, &mut reserved)?;
+        let shares_memory = words.share.vm;
+        let new_proc = self.new_child_process(shares_memory, &mut words, &mut reserved)?;
         let path = new_proc.linux().execute_path();
         if !path.is_empty() {
             new_proc.set_name(comm_from_path(&path));
@@ -743,6 +820,7 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags(),
         )?;
         info!("fork: {} -> {}", self.zircon_process().id(), new_proc.id());
         Ok((new_proc, tid))
@@ -778,8 +856,14 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags() | CloneFlags::VFORK.bits() as u64,
         )?;
         drop(reserved);
+        // The tracer hears of the child before this thread waits for it.
+        let traced = linux_object::process::ptrace::any_traced();
+        if traced {
+            linux_object::process::ptrace::clone_event_stop(&self.thread.inner()).await;
+        }
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
         info!(
@@ -796,11 +880,20 @@ impl Syscall<'_> {
         // The child goes on by itself, in an address space it keeps mapped
         // for as long as it runs there, and the pid comes back as in Linux;
         // the run loop carries the death out.
-        let _ = killable_on(
-            &self.thread.inner(),
-            new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
-        )
-        .await;
+        let ends = Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED;
+        let on_file = LinuxProcess::vfork_wait(
+            self.zircon_process(),
+            self.thread.id(),
+            new_proc_obj.clone(),
+            ends,
+        );
+        let _ = killable_on(&self.thread.inner(), new_proc_obj.wait_signal(ends)).await;
+        drop(on_file);
+        if traced {
+            let vpid = self.linux_process().pid_vnr(new_proc.id());
+            linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID)
+                .await;
+        }
         Ok((new_proc, tid))
     }
 
@@ -854,12 +947,13 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let pidfd_slot = UserOutPtr::from(parent_tid.as_addr());
-        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid)
+        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid, Vec::new())
             .await
     }
 
     /// [`Self::sys_clone`] with the pidfd's word apart from `parent_tid`, as
     /// `clone3` gives it.
+    #[allow(clippy::too_many_arguments)]
     async fn clone_with(
         &self,
         flags: usize,
@@ -868,6 +962,7 @@ impl Syscall<'_> {
         pidfd_slot: UserOutPtr<i32>,
         newtls: usize,
         child_tid: UserOutPtr<i32>,
+        mut set_tid: Vec<u32>,
     ) -> SysResult {
         let clone_flags = clone_flags_from_word(flags)?;
         info!(
@@ -892,6 +987,18 @@ impl Syscall<'_> {
         // The mount namespace is here now (`CLONE_NEWNS`, see `mnt_ns`); the
         // rest still are not.
         let refused_ns = clone_namespaces_refused(clone_flags);
+        // `copy_namespaces` asks for the right before it makes anything: a
+        // caller without `CAP_SYS_ADMIN` hears `EPERM` for a namespace this
+        // kernel could not have made anyway.
+        if !refused_ns.is_empty()
+            && !clone_flags.contains(CloneFlags::NEWUSER)
+            && !self.linux_process().credentials().ns_capable(
+                &self.linux_process().user_ns(),
+                linux_object::process::CAP_SYS_ADMIN,
+            )
+        {
+            return Err(LxError::EPERM);
+        }
         if !refused_ns.is_empty() {
             warn!(
                 "clone: rejecting unsupported namespace flags {:#x}",
@@ -937,8 +1044,16 @@ impl Syscall<'_> {
         if clone_shares_without_thread(clone_flags) {
             warn!(
                 "clone: rejecting unimplemented share flags {:#x}",
-                (clone_flags & (UNSUPPORTED_CLONE_SHARE | CloneFlags::VM)).bits()
+                (clone_flags & UNSUPPORTED_CLONE_SHARE).bits()
             );
+            return Err(LxError::EINVAL);
+        }
+        // `copy_process`: shared signal handlers need shared memory, as the
+        // handlers' addresses mean something only there; and handlers cannot
+        // be both shared and cleared (`clone3_args_valid`).
+        if (clone_flags.contains(CloneFlags::SIGHAND) && !clone_flags.contains(CloneFlags::VM))
+            || clone_flags.contains(CloneFlags::SIGHAND | CloneFlags::CLEAR_SIGHAND)
+        {
             return Err(LxError::EINVAL);
         }
         // Linux: CLONE_THREAD requires CLONE_SIGHAND, which requires CLONE_VM.
@@ -1014,6 +1129,10 @@ impl Syscall<'_> {
             // `copy_creds`: a user namespace of its own first, which any
             // process may make; the child holds every capability in it.
             let proc = self.linux_process();
+            // `hook_namespace_init`, for each namespace the child gets.
+            let ns_bits = (clone_flags - CloneFlags::NEWTIME - CloneFlags::CSIGNAL).bits() as u64
+                | if clone_flags.contains(CloneFlags::NEWTIME) { 0x80 } else { 0 };
+            linux_object::landlock::check_ns_flags(ns_bits)?;
             let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
                 Some(proc.new_user_ns()?)
             } else {
@@ -1063,16 +1182,29 @@ impl Syscall<'_> {
                 {
                     return Err(LxError::EPERM);
                 }
-                Some(proc.nsproxy().copied(
+                let now: &Thread = self.thread;
+                let now =
+                    linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
+                let copy = now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
                         clone_flags.contains(CloneFlags::NEWCGROUP),
+                        clone_flags.contains(CloneFlags::NEWNET),
                     ),
                     &in_ns,
-                ))
+                );
+                // `copy_time_ns`: the child's own, as it is forked into
+                // the one for children (`timens_on_fork`).
+                Some(if clone_flags.contains(CloneFlags::NEWTIME) {
+                    copy.with_new_time_for_children()
+                } else {
+                    copy
+                })
             } else {
-                None
+                // A thread that unshared its own namespaces forks into
+                // them.
+                self.thread.lock_linux().nsproxy.clone()
             };
             let words = ParentWords {
                 pidfd: clone_flags
@@ -1085,6 +1217,8 @@ impl Syscall<'_> {
                 user_ns,
                 pid_ns,
                 nsproxy,
+                share: fork_start::CloneShare::of(clone_flags),
+                set_tid: core::mem::take(&mut set_tid),
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -1096,6 +1230,10 @@ impl Syscall<'_> {
                 self.fork_impl(newsp, tls, ctid, child_of, words)?
             };
             return Ok(self.linux_process().pid_vnr(process.id()));
+        }
+        // A thread's own tid asked for is not supported (yet).
+        if !set_tid.is_empty() {
+            return Err(LxError::EINVAL);
         }
         // Thread creation. Accept any CLONE_THREAD combination instead of the
         // two exact musl flag values: glibc's pthread_create passes 0x3d0f00
@@ -1117,6 +1255,10 @@ impl Syscall<'_> {
         // put every thread in a sandbox between the copy above and here.
         self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
+        // `copy_creds`: the new thread starts with this thread's own
+        // credentials, which may not be the process's (`thread_creds`).
+        self.linux_process()
+            .thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of
@@ -1144,6 +1286,25 @@ impl Syscall<'_> {
             pidfd_slot,
             child_tid,
         ) {
+            Ok(tid) if clone_flags.contains(CloneFlags::VFORK) => {
+                // `CLONE_THREAD | CLONE_VFORK`: the caller sleeps until the
+                // new thread ends (or its `execve` ends every other thread),
+                // killably, as `wait_for_vfork_done()` does for a process.
+                let obj: Arc<dyn KernelObject> = new_thread.clone();
+                let on_file = LinuxProcess::vfork_wait(
+                    self.zircon_process(),
+                    self.thread.id(),
+                    obj.clone(),
+                    Signal::THREAD_TERMINATED,
+                );
+                let _ = killable_on(
+                    &self.thread.inner(),
+                    obj.wait_signal(Signal::THREAD_TERMINATED),
+                )
+                .await;
+                drop(on_file);
+                Ok(tid)
+            }
             Ok(tid) => Ok(tid),
             Err(e) => {
                 new_thread.terminate_abandoned();
@@ -1156,73 +1317,6 @@ impl Syscall<'_> {
     /// context, honour the TID bookkeeping flags, and start it.
     ///
     /// Split out so that every `?` in it is a failure the caller can undo --
-    /// Give the child the thread pointer its ABI means by `newtls`.
-    ///
-    /// For a native process that word **is** the thread pointer, and this is
-    /// the `set_field` it always was. For a **32-bit** one it is a pointer to
-    /// a `struct user_desc`, because i386 keeps its thread pointer in a
-    /// segment base and not in an MSR: the sixteen bytes have to be read and
-    /// turned into a descriptor in the child's own slots. Writing the word
-    /// itself there would give the thread a `%gs` base of whatever address
-    /// the descriptor happened to live at.
-    ///
-    /// Linux draws the same line in the same place: `copy_thread` calls the
-    /// architecture's `set_new_tls`, which for a 32-bit task is
-    /// `do_set_thread_area`. See [`crate::compat32::tls`].
-    fn set_child_thread_pointer(
-        &self,
-        new_ctx: &mut kernel_hal::context::UserContext,
-        newtls: usize,
-    ) -> LxResult<()> {
-        #[cfg(target_arch = "x86_64")]
-        if self.linux_process().abi().is_32bit() {
-            return crate::compat32::tls::install_child_compat_tls(new_ctx, newtls);
-        }
-        new_ctx.set_field(UserContextField::ThreadPointer, newtls);
-        Ok(())
-    }
-
-    /// The context a new thread starts with: this thread's, with the stack,
-    /// the thread pointer and the return value its ABI asks for.
-    ///
-    /// Its own function so that a test can ask what a thread WOULD start
-    /// with without starting one. A started thread runs the caller's context
-    /// on the host's executor, which in a test is the test harness itself:
-    /// the only honest unit claim about a thread is the context it is handed,
-    /// and the end-to-end claim belongs to the probe (`tools/i386-hello`,
-    /// step 91, where a 32-bit thread really runs on a stack of its own).
-    ///
-    /// Everything a thread inherits is in `context_cloned`, and for a 32-bit
-    /// process that includes the one bit that decides how it comes back:
-    /// `compat32`, which is what `iret` reads to enter compatibility mode.
-    /// A thread of a 32-bit process whose context lost it would return to
-    /// ring 3 in 64-bit mode and decode its own first instruction as
-    /// something else.
-    pub(crate) fn thread_start_context(
-        &self,
-        clone_flags: CloneFlags,
-        newsp: usize,
-        newtls: usize,
-    ) -> LxResult<kernel_hal::context::UserContext> {
-        let mut new_ctx = self.thread.context_cloned()?;
-        new_ctx.set_field(UserContextField::StackPointer, newsp);
-        if clone_flags.contains(CloneFlags::SETTLS) {
-            self.set_child_thread_pointer(&mut new_ctx, newtls)?;
-        }
-        new_ctx.set_field(UserContextField::ReturnValue, 0);
-        // A FreeBSD child returns 0 in %rax, 1 in %rdx and a clear carry flag
-        // (cpu_fork, sys/amd64/amd64/vm_machdep.c). libc's fork() stub branches
-        // on carry, so a stale CF inherited from the parent's context would make
-        // the child believe fork() failed. Linux needs only %rax = 0.
-        #[cfg(target_arch = "x86_64")]
-        if self.linux_process().abi() == linux_object::process::Abi::Freebsd {
-            let g = new_ctx.general_mut();
-            g.rdx = 1;
-            g.rflags &= !1;
-        }
-        Ok(new_ctx)
-    }
-
     /// see there for what a created-but-never-started thread costs.
     #[allow(clippy::too_many_arguments)]
     fn clone_start(
@@ -1273,6 +1367,15 @@ impl Syscall<'_> {
         if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
             new_thread.set_tid_address(child_tid);
         }
+        // A tracer that follows clones has the new thread from its first
+        // instruction.
+        if linux_object::process::ptrace::any_traced() {
+            linux_object::process::ptrace::on_clone(
+                &self.thread.inner(),
+                new_thread,
+                clone_flags.bits() as u64,
+            );
+        }
         new_thread.start(self.thread_fn).inspect_err(|_| {
             if let Some(fd) = pidfd {
                 let _ = self.linux_process().close_file(fd);
@@ -1322,29 +1425,39 @@ impl Syscall<'_> {
         // Anything the caller put past version 0 is a field this kernel has
         // never heard of. Dropping it silently handed back a child that was
         // not the one asked for; `copy_struct_from_user` answers E2BIG.
-        if size > CLONE_ARGS_SIZE_VER0 {
-            let tail = UserInPtr::<u8>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0)
-                .read_array(size - CLONE_ARGS_SIZE_VER0)?;
-            if !extensible_tail_is_empty(&tail) {
-                return Err(LxError::E2BIG);
+        // Version 1 adds `set_tid` and `set_tid_size`.
+        let v1 = size.min(CLONE_ARGS_SIZE_VER1);
+        let set_tid = match v1 > CLONE_ARGS_SIZE_VER0 {
+            true => {
+                let n = (v1 - CLONE_ARGS_SIZE_VER0) / 8;
+                let mut w = UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
+                w.resize(2, 0);
+                set_tid::read_set_tid(w[0], w[1])?
             }
-        }
+            false => Vec::new(),
+        };
         let words = uargs.read_array(CLONE_ARGS_SIZE_VER0 / 8)?;
-        let words = <[u64; 8]>::try_from(words).unwrap();
-        let args = clone3_to_clone(words)?;
+        let mut words = <[u64; 8]>::try_from(words).unwrap();
+        // Past version 1: `cgroup` is read, anything after it must be zero.
+        self.clone3_tail(uargs.as_addr(), size, &mut words[0])?;
+        let args = clone3_to_clone(words).inspect_err(|_| self.clone3_done())?;
         info!(
             "clone3: flags={:#x} exit_signal={} stack={:#x} stack_size={:#x}",
             words[0], words[4], words[5], words[6]
         );
-        self.clone_with(
-            args.flags,
-            args.newsp,
-            args.parent_tid.into(),
-            args.pidfd.into(),
-            args.tls,
-            args.child_tid.into(),
-        )
-        .await
+        let done = self
+            .clone_with(
+                args.flags,
+                args.newsp,
+                args.parent_tid.into(),
+                args.pidfd.into(),
+                args.tls,
+                args.child_tid.into(),
+                set_tid,
+            )
+            .await;
+        self.clone3_done();
+        done
     }
 
     /// `sys_wait4` suspends execution of the calling thread
@@ -1416,12 +1529,14 @@ impl Syscall<'_> {
             reap,
             interest: (exited, stopped, continued),
             children,
+            nothread,
         } = opts;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
             children,
+            thread: nothread.then(|| self.thread.id()),
         };
         // Hot path (shells, fork+exec, sysbench worker reaping): keep at debug
         // so a default `LOG=warn` boot doesn't pay a synchronous serial write
@@ -1481,12 +1596,14 @@ impl Syscall<'_> {
             reap,
             interest: (exited, stopped, continued),
             children,
+            nothread,
         } = waitid_options(options)?;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
             children,
+            thread: nothread.then(|| self.thread.id()),
         };
         let caller = self.zircon_process();
 
@@ -1633,14 +1750,26 @@ impl Syscall<'_> {
         envp: UserInPtr<UserInPtr<u8>>,
         flags: usize,
     ) -> SysResult {
+        let path_str = path.as_c_path().inspect_err(|&e| {
+            error!("execve: path.as_c_path() failed: {:?}", e);
+        })?;
+        self.exec_path(dirfd, &path_str, ExecArrays::User(argv, envp), flags)
+            .await
+    }
+
+    /// [`Self::exec_at`] past reading the name: the arrays from the caller's
+    /// memory, or given by the kernel (the core dump helper).
+    pub async fn exec_path(
+        &mut self,
+        dirfd: FileDesc,
+        path_str: &str,
+        arrays: ExecArrays,
+        flags: usize,
+    ) -> SysResult {
         // Stage by stage, for `/proc/perf/kernel` (`exec_stats`).
         use linux_object::loader::exec_stats::{self, Lap, Stage};
         let started = exec_stats::now();
         let mut lap = Lap::start();
-        let path_str = path.as_c_path().inspect_err(|&e| {
-            error!("execve: path.as_c_path() failed: {:?}", e);
-        })?;
-        let path_str: &str = &path_str;
         // Normal program launch — keep at debug so shells / fork+exec loops
         // don't pay a synchronous serial write per exec at the default LOG=warn.
         debug!("EXECVE: path={:?}", path_str);
@@ -1706,6 +1835,16 @@ impl Syscall<'_> {
         if linux_object::fs::path_is_noexec(&target.mount_at) {
             return Err(LxError::EACCES);
         }
+        // `do_open_execat` opens the program for reading and to execute:
+        // Landlock's `hook_file_open` sees `READ_FILE | EXECUTE`.
+        linux_object::landlock::fs::open_check(
+            &proc.root_inode(),
+            &target.mount_at,
+            inode,
+            None,
+            linux_object::landlock::access_fs::EXECUTE | linux_object::landlock::access_fs::READ_FILE,
+            false,
+        )?;
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
         let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
@@ -1725,16 +1864,23 @@ impl Syscall<'_> {
             self.read_cstring_array(array, &mut budget)
                 .inspect_err(|&e| error!("execve: reading {} failed: {:?}", what, e))
         };
-        let args = exec_args::argv_or_empty(if argv.is_null() {
-            Vec::new()
-        } else {
-            read(argv, "argv")?
-        });
-        let envs: Vec<String> = if envp.is_null() {
-            Vec::new()
-        } else {
-            read(envp, "envp")?
+        let (args, envs) = match arrays {
+            ExecArrays::User(argv, envp) => {
+                let a = if argv.is_null() {
+                    Vec::new()
+                } else {
+                    read(argv, "argv")?
+                };
+                let e = if envp.is_null() {
+                    Vec::new()
+                } else {
+                    read(envp, "envp")?
+                };
+                (a, e)
+            }
+            ExecArrays::Kernel(a, e) => (a, e),
         };
+        let args = exec_args::argv_or_empty(args);
         // Bound argv+envp so a huge argument list -- a glob like `rm dir/*`
         // expanding to thousands of paths -- fails with E2BIG instead of
         // overrunning the initial stack image the loader builds. Without this
@@ -1742,6 +1888,12 @@ impl Syscall<'_> {
         // ordinary userspace command.
         exec_args::check_exec_args(self.linux_process(), path_str, &args, &envs)
             .inspect_err(|_| warn!("execve: argv+envp too large for {:?} -> E2BIG", path_str))?;
+        // `bprm_execve`: `if (bprm->is_check) goto out_unmark;`, once the
+        // file is open and the arguments copied, before any loader looks at
+        // what the file is.
+        if flags & execveat::AT_EXECVE_CHECK != 0 {
+            return Ok(0);
+        }
         info!(
             "execve: path: {:?}, args: {:?}, envs: {:?}",
             path_str, args, envs
@@ -1868,12 +2020,16 @@ impl Syscall<'_> {
         // parent while that child has not exec'd: the new image goes into one
         // of this process's own, which leaves the other its program.
         let vmar = self.zircon_process().try_own_address_space()?;
+        // And its `mm_struct` with it (`exec_mmap`): the mmap lock, futexes
+        // and break of the memory it leaves stay with whoever still runs there.
+        proc.unshare_mm();
         let (load, privileged) = {
             // mmap_lock across the whole swap: tearing down the old image and
             // loading the new one is one layout mutation — a sibling thread's
             // concurrent fork must never clone the half-empty in-between state
             // (see LinuxProcess::aspace_lock).
-            let _aspace = proc.aspace_lock().lock();
+            let mm = proc.aspace_lock();
+            let _aspace = mm.lock();
             vmar.clear()?;
             // `bprm->secureexec`: whether the image about to run is more
             // privileged than whoever asked for it. It has to be decided
@@ -1941,6 +2097,7 @@ impl Syscall<'_> {
             }
         });
         proc.set_execute_path(&execute_path);
+        proc.set_exe_node(Some(target.inode.clone()));
         proc.set_cmdline(args);
         proc.set_environ(envs);
         proc.set_arg_area(arg_area);
@@ -2021,6 +2178,19 @@ impl Syscall<'_> {
         if self.thread.id() != self.zircon_process().id() {
             match self.thread.successor_as_leader() {
                 Ok(leader) => {
+                    // A tracer follows the image to the thread it runs in,
+                    // which goes by the pid (`de_thread`'s `exchange_tids`).
+                    if linux_object::process::ptrace::any_traced() {
+                        linux_object::process::ptrace::exec_successor(
+                            &self.thread.inner(),
+                            &leader,
+                        );
+                    }
+                    linux_object::process::ptrace::yama::leader_replaced(
+                        self.zircon_process().id(),
+                        &self.thread.inner(),
+                        &leader,
+                    );
                     match leader.start_with(
                         |ctx| {
                             ctx.setup_uspace(entry, start_sp, &[arg0, 0, 0]);
@@ -2796,7 +2966,9 @@ impl Syscall<'_> {
             &target.credentials(),
             task.proc().id() == self.zircon_process().id(),
             target.dumpable(),
-        ) {
+        ) || (task.proc().id() != self.zircon_process().id()
+            && !linux_object::landlock::may_ptrace_process(task.proc()))
+        {
             return Err(LxError::EPERM);
         }
         Ok(task)
@@ -2841,7 +3013,7 @@ impl Syscall<'_> {
 
     /// `umask` updates and returns the previous creation mask.
     pub fn sys_umask(&self, mask: usize) -> SysResult {
-        Ok(self.linux_process().set_umask(mask as u16) as usize)
+        Ok(self.linux_process().set_umask_shared(mask as u16) as usize)
     }
 
     /// `setuid` changes the calling process user identity.
@@ -2943,17 +3115,33 @@ impl Syscall<'_> {
     /// into its own process group so a Ctrl-C reaches the job, not the shell.
     pub fn sys_setpgid(&self, pid: i32, pgid: i32) -> SysResult {
         debug!("setpgid: pid={}, pgid={}", pid, pgid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
+        let pgid = self.vpid_arg(pgid, LxError::EPERM)?;
         let (target, new_pgid) = setpgid_args(self.zircon_process().id(), pid, pgid)?;
         linux_object::process::set_process_pgid(self.zircon_process(), target, new_pgid)?;
         Ok(0)
     }
 
+    /// A positive pid argument, as the caller's PID namespace numbers it,
+    /// turned into the kernel's number (`find_vpid`); `missing` for one it
+    /// does not name. 0 and negative values are left as they are.
+    fn vpid_arg(&self, nr: i32, missing: LxError) -> LxResult<i32> {
+        let lp = self.linux_process();
+        if nr <= 0 || lp.pid_ns().is_initial() {
+            return Ok(nr);
+        }
+        lp.find_vpid(nr as u32)
+            .map(|koid| koid as i32)
+            .ok_or(missing)
+    }
+
     /// `getpgid` returns the PGID of the process specified by pid.
     pub fn sys_getpgid(&self, pid: i32) -> SysResult {
         debug!("getpgid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let pgid = linux_object::process::get_process_pgid(target)?;
-        Ok(pgid as usize)
+        Ok(self.linux_process().pid_vnr(pgid))
     }
 
     /// `setsid` creates a new session if the calling process is not a process
@@ -2968,16 +3156,17 @@ impl Syscall<'_> {
         linux_object::process::setsid_verdict(pid, &linux_object::process::live_effective_pgids())?;
         proc.become_session_leader(pid);
         info!("setsid: pid {} starts a new session", pid);
-        Ok(pid as usize)
+        Ok(proc.pid_vnr(pid))
     }
 
     /// `getsid` returns the session ID of the process specified by pid
     /// (0 = the calling process); see getsid(2).
     pub fn sys_getsid(&self, pid: i32) -> SysResult {
         debug!("getsid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let sid = linux_object::process::get_process_sid(target)?;
-        Ok(sid as usize)
+        Ok(self.linux_process().pid_vnr(sid))
     }
 
     /// Operations on a process or thread (see prctl(2) and, for
@@ -3004,6 +3193,21 @@ impl Syscall<'_> {
             PR_GET_PDEATHSIG => {
                 let mut out: UserOutPtr<i32> = a2.into();
                 out.write(proc.pdeathsig() as i32)?;
+                Ok(0)
+            }
+            PR_SET_PTRACER => {
+                use linux_object::process::ptrace::yama;
+                let arg = match a2 {
+                    0 | yama::PR_SET_PTRACER_ANY => a2,
+                    pid => {
+                        let nr = self.vpid(pid as i32 as KoID);
+                        if nr == 0 {
+                            return Err(LxError::EINVAL);
+                        }
+                        nr as usize
+                    }
+                };
+                yama::set_ptracer(self.zircon_process().id(), arg)?;
                 Ok(0)
             }
             PR_GET_DUMPABLE => Ok(proc.dumpable() as usize),
@@ -3121,11 +3325,20 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
-            PR_SET_KEEPCAPS => {
-                proc.set_keep_caps(keepcaps_arg(a2)?);
+            PR_SET_SYSCALL_USER_DISPATCH => self.prctl_sud(a2, a3, a4, a5),
+            PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+            | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
+            PR_SET_MM => {
+                let SetMm::MapSize = prctl_set_mm_verdict(
+                    a2,
+                    a4,
+                    a5,
+                    proc.capable(linux_object::process::CAP_SYS_RESOURCE),
+                )?;
+                let mut out: UserOutPtr<u32> = a3.into();
+                out.write(PRCTL_MM_MAP_SIZE)?;
                 Ok(0)
             }
-            PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)
@@ -3267,11 +3480,18 @@ bitflags! {
         const NEWNET =          1 << 30;
         /// the new process shares an I/O context with the calling process.
         const IO =              1 << 31;
+        /// `clone3` only: the child's caught signals start at their default
+        /// (ignored ones stay ignored), as after an `execve`.
+        const CLEAR_SIGHAND =   1 << 32;
+        /// `clone3` only: `CLONE_NEWTIME`, whose own bit (0x80) is in the
+        /// signal byte of a legacy word. Moved up here so that the word
+        /// `clone_with` takes can carry it beside an exit signal.
+        const NEWTIME =         1 << 40;
     }
 }
 
 /// Decode a legacy `clone`/`clone3` flag word, or `EINVAL` for any bit this
-/// kernel does not name (e.g. `CLONE_CLEAR_SIGHAND`). Truncating used to
+/// kernel does not name (e.g. `CLONE_INTO_CGROUP`). Truncating used to
 /// answer success while leaving the requested work undone.
 fn clone_flags_from_word(flags: usize) -> Result<CloneFlags, LxError> {
     if flags & !CloneFlags::all().bits() != 0 {
@@ -3295,6 +3515,8 @@ fn legacy_clone_word(flags: usize) -> usize {
 /// low byte happened to name a signal was latched as that signal.
 /// Size of `struct clone_args` version 0 (Linux `CLONE_ARGS_SIZE_VER0`).
 pub(crate) const CLONE_ARGS_SIZE_VER0: usize = 64;
+/// Version 1 adds `set_tid` and `set_tid_size` (`CLONE_ARGS_SIZE_VER1`).
+pub(crate) const CLONE_ARGS_SIZE_VER1: usize = 80;
 
 use crate::extensible_tail_is_empty;
 use kernel_hal::PAGE_SIZE;
@@ -3497,77 +3719,8 @@ pub(crate) fn publish_child_tid(thread: &Arc<Thread>, ctid: ChildTidRequest) {
     }
 }
 
-/// Pulled out of [`Syscall::sys_clone3`] because it is the whole of what
-/// `clone3` does differently, and because until this batch **none of it ran**:
-/// the dispatch table carried `Sys::CLONE3 => Err(LxError::ENOSYS)` above the
-/// arm that called the implementation, with `#[allow(unreachable_patterns)]`
-/// on the live arm to keep the build quiet under `deny(warnings)`. The stub
-/// answered every `clone3`, and the implementation below it was decoration.
-///
-/// Which mattered, because it carried a way for any process to take the kernel
-/// down: the child's stack pointer is `stack + stack_size`, both read straight
-/// out of userspace, and a plain `+` on a debug build panics on overflow.
-/// `clone3` with `stack = u64::MAX` and `stack_size = 1` was a kernel panic
-/// waiting for the day someone deleted the stub.
-pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
-    let [flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = words;
-    // The exit signal lives in its own field; flags carrying low-byte bits
-    // is invalid here, as is an out-of-range signal number.
-    if flags & 0xff != 0 || exit_signal > 64 {
-        return Err(LxError::EINVAL);
-    }
-    // Linux's `clone3_stack_valid`: both zero, or neither.
-    if (stack == 0) != (stack_size == 0) {
-        return Err(LxError::EINVAL);
-    }
-    // ... and `access_ok(stack, stack_size)`: the whole range must lie in
-    // the user half. A pair that only avoids overflowing `u64` (a stack
-    // ending at 2^64 - 1) is still EINVAL on Linux, and taking it would hand
-    // the child a stack pointer that faults on its first push.
-    let newsp = if stack != 0 {
-        let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
-        match stack.checked_add(stack_size) {
-            Some(end) if end <= top => end,
-            _ => return Err(LxError::EINVAL),
-        }
-    } else {
-        0
-    };
-    // Unknown flag bits (CLONE_CLEAR_SIGHAND = 1<<32, CLONE_INTO_CGROUP, …)
-    // must be EINVAL so callers like glibc/`posix_spawn` fall back and do
-    // the work in userspace. `from_bits_truncate` used to drop them and
-    // answer success — a silent lie that left signal handlers uncleared.
-    // Checked on the `u64` before the `usize` cast so a high bit cannot
-    // vanish on a narrow pointer width.
-    if flags & !(CloneFlags::all().bits() as u64) != 0 {
-        return Err(LxError::EINVAL);
-    }
-    let clone_flags = CloneFlags::from_bits_truncate(flags as usize);
-    // `clone3_args_valid()` (kernel/fork.c):
-    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
-    //         kargs->exit_signal)
-    //             return false;
-    // A thread never signals anyone when it exits, and a CLONE_PARENT child
-    // inherits its parent's exit signal, so naming one is a caller error
-    // that clone3 reports -- unlike legacy clone, which drops it silently.
-    if clone_flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) && exit_signal != 0 {
-        return Err(LxError::EINVAL);
-    }
-    // Legacy clone reports the pidfd through the parent_tid slot; clone3
-    // gives it a field of its own, so both can be asked for -- only not at
-    // one word, where one would land on the other (`kernel_clone`).
-    if clone_flags.contains(CloneFlags::PIDFD | CloneFlags::PARENT_SETTID) && pidfd == parent_tid {
-        return Err(LxError::EINVAL);
-    }
-    Ok(Clone3Args {
-        flags: flags as usize | exit_signal as usize,
-        newsp: newsp as usize,
-        parent_tid: parent_tid as usize,
-        pidfd: pidfd as usize,
-        tls: tls as usize,
-        child_tid: child_tid as usize,
-    })
-}
+mod clone3;
+pub(crate) use clone3::clone3_to_clone;
 
 #[cfg(test)]
 mod abi_tests;
@@ -3671,101 +3824,13 @@ mod exit_wiring_tests;
 mod clone3_wiring_tests;
 
 #[cfg(test)]
-mod comm_from_path_tests {
-    //! `comm` after an `execve`: the last component of the path, which is
-    //! what `ps`, `top` and `/proc/<pid>/comm` show. It had no test at all --
-    //! turning the `rsplit` into a `split` passed green, and that answers the
-    //! **first** component, so every absolute path would have named the
-    //! process the empty string.
-
-    use super::comm_from_path;
-
-    #[test]
-    fn the_name_is_the_last_component_of_the_path() {
-        assert_eq!(comm_from_path("/bin/ls"), "ls");
-        assert_eq!(comm_from_path("/usr/lib/firefox/firefox"), "firefox");
-        // A bare name is already the name.
-        assert_eq!(comm_from_path("ls"), "ls");
-        // A relative path is the same question.
-        assert_eq!(comm_from_path("./a.out"), "a.out");
-        assert_eq!(comm_from_path("../bin/sh"), "sh");
-    }
-
-    #[test]
-    fn the_odd_shapes_answer_something_rather_than_panicking() {
-        // These are paths `execve` would refuse, but this runs on whatever
-        // reached it, so none of them may be a panic.
-        assert_eq!(comm_from_path(""), "");
-        assert_eq!(comm_from_path("/"), "");
-        assert_eq!(comm_from_path("/bin/"), "");
-    }
-}
+mod comm_from_path_tests;
 
 #[cfg(test)]
 mod keepcaps_tests;
 
 #[cfg(test)]
-mod wait4_finish_tests {
-    //! `wait4(2)`'s out-pointers when `WNOHANG` finds nothing.
-
-    use super::*;
-    use linux_object::process::ChildCpu;
-
-    /// Nothing found is 0 and both out-pointers untouched: the status the
-    /// caller kept there stays.
-    #[test]
-    fn nothing_found_leaves_the_status_and_the_rusage_alone() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        rusage.utime.sec = 9;
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        assert_eq!(wait4_finish(ws, ru, None, false), Ok(0));
-        assert_eq!(status, 0x1234, "the status the caller kept");
-        assert_eq!(rusage.utime.sec, 9);
-        // Null pointers are fine either way.
-        assert_eq!(
-            wait4_finish(UserOutPtr::from(0), UserOutPtr::from(0), None, false),
-            Ok(0)
-        );
-    }
-
-    /// A child found is its pid, its status and its CPU time.
-    #[test]
-    fn a_child_found_is_its_pid_with_status_and_cpu_time_written() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        let cpu = ChildCpu {
-            utime_ns: 1_500_000_000,
-            stime_ns: 250_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(ws, ru, Some((4242, 7 << 8, cpu)), false),
-            Ok(4242)
-        );
-        assert_eq!(status, 7 << 8);
-        assert_eq!((rusage.utime.sec, rusage.utime.usec), (1, 500_000));
-        assert_eq!((rusage.stime.sec, rusage.stime.usec), (0, 250));
-        // With null pointers the pid still comes back.
-        let cpu = ChildCpu {
-            utime_ns: 0,
-            stime_ns: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(
-                UserOutPtr::from(0),
-                UserOutPtr::from(0),
-                Some((5, 0, cpu)),
-                false
-            ),
-            Ok(5)
-        );
-    }
-}
+mod wait4_finish_tests;
 
 #[cfg(test)]
 mod waitid_report_tests;
@@ -3783,22 +3848,7 @@ mod sched_attr_tests;
 mod setpgid_argument_tests;
 
 #[cfg(test)]
-mod failed_exec_exit_tests {
-    //! A process whose `execve` failed after its address space was gone
-    //! finished with the literal `139`: `WIFEXITED` with status 139, the
-    //! shell's number, instead of the death by SIGSEGV Linux gives it.
-
-    use super::exit_code_after_failed_exec;
-    use linux_object::process::wait_status_exited;
-
-    #[test]
-    fn a_failed_exec_is_a_death_by_sigsegv_not_an_exit_139() {
-        let status = wait_status_exited(exit_code_after_failed_exec());
-        let wifsignaled = (status & 0x7f) != 0 && (status & 0x7f) != 0x7f;
-        assert!(wifsignaled, "status {:#x} says WIFEXITED", status);
-        assert_eq!(status & 0x7f, 11, "WTERMSIG");
-    }
-}
+mod failed_exec_exit_tests;
 
 #[cfg(test)]
 mod nanosleep_rem_tests;
@@ -3827,26 +3877,26 @@ mod sched_attr_layout_tests;
 /// and run its image loaders directly. It also matches the `ENOSYS` this
 /// kernel answers from `unshare` -- the two entry points to the same feature
 /// must not disagree.
-const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::NEWNET;
+///
+/// Empty since network namespaces exist (`linux_object::net::netns`).
+const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::empty();
 
 /// The namespaces kept in a process's [`linux_object::process::NsProxy`].
 pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::NEWUTS.bits() | CloneFlags::NEWIPC.bits() | CloneFlags::NEWCGROUP.bits(),
+    CloneFlags::NEWUTS.bits()
+        | CloneFlags::NEWIPC.bits()
+        | CloneFlags::NEWCGROUP.bits()
+        | CloneFlags::NEWNET.bits()
+        | CloneFlags::NEWTIME.bits(),
 );
 
-/// The sharing flags that are only implemented together with `CLONE_THREAD`.
-///
-/// Accepting them as a plain fork lied about sharing the descriptor table,
-/// the filesystem information, the signal handlers and the `SEM_UNDO`
-/// list: a child's `semop(.., SEM_UNDO)` was undone when the child exited,
-/// where Linux keeps it until the last of the two does. (`CLONE_PARENT` is
-/// implemented, see [`ChildOf`].)
-const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::FILES.bits()
-        | CloneFlags::FS.bits()
-        | CloneFlags::SIGHAND.bits()
-        | CloneFlags::SYSVSEM.bits(),
-);
+/// The sharing flags that are only implemented together with `CLONE_THREAD`:
+/// none now. The memory, the descriptor table, the filesystem information,
+/// the signal handlers and the `SEM_UNDO` list are shared by a process too
+/// ([`fork_start::CloneShare`]); `CLONE_PARENT` is implemented, see
+/// [`ChildOf`]. A flag added here is refused with `EINVAL` without
+/// `CLONE_THREAD` rather than accepted and then not shared.
+const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::empty();
 
 /// Which of `f`'s namespace flags this kernel refuses, if any.
 ///
@@ -3860,14 +3910,8 @@ fn clone_namespaces_refused(f: CloneFlags) -> CloneFlags {
 }
 
 /// Does `f` ask to share state that is only implemented for a thread?
-///
-/// `CLONE_VM` is the exception that needs the other half of the rule:
-/// together with `CLONE_VFORK` it is an ordinary `vfork`, which is
-/// implemented, and on its own it is not.
 fn clone_shares_without_thread(f: CloneFlags) -> bool {
-    !f.contains(CloneFlags::THREAD)
-        && (f.intersects(UNSUPPORTED_CLONE_SHARE)
-            || (f.contains(CloneFlags::VM) && !f.contains(CloneFlags::VFORK)))
+    !f.contains(CloneFlags::THREAD) && f.intersects(UNSUPPORTED_CLONE_SHARE)
 }
 
 /// `CLONE_PARENT` from init: `EINVAL`, as for Linux's `SIGNAL_UNKILLABLE`

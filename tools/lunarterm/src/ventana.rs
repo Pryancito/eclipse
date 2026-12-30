@@ -68,6 +68,7 @@ use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
 use lunui::tema::de;
 
 use crate::cajetin::{Cajetin, Hacer};
+use crate::medida::{Celda, Muestra};
 use crate::motor::{Ajustes, Motor};
 use crate::pintura::{self, Trozo};
 use crate::teclado::{self, Atajo};
@@ -188,6 +189,13 @@ pub struct Terminal {
     /// que hace es apuntar aqui el bloque. Quien lo pliega es la vuelta del
     /// bucle, un paso despues.
     pulsados: Rc<RefCell<Vec<usize>>>,
+    /// Lo que mide una celda, **medido** sobre el texto ya puesto, y con que
+    /// escala se midio. Se guarda porque no cambia mientras no cambie la letra
+    /// ni la pantalla, y medirla es mirar la caja de cada control.
+    celda: Option<(Celda, i32)>,
+    /// La ultima medida de ventana con la que se repartio la rejilla, para no
+    /// rehacer la cuenta en cada vuelta.
+    ultima_ventana: Option<(u32, u32, i32)>,
 }
 
 impl Terminal {
@@ -253,6 +261,8 @@ impl Terminal {
             ultimo_cajetin: Vec::new(),
             contenedores: Vec::new(),
             pulsados: Rc::new(RefCell::new(Vec::new())),
+            celda: None,
+            ultima_ventana: None,
         })
     }
 
@@ -310,6 +320,9 @@ impl Terminal {
         // viejos, asi que va cuando ya nadie los necesita.
         self.refrescar();
         Dispatcher::ui_thread().run_jobs(None);
+        // Con las cajas ya medidas: la rejilla sigue a la ventana, y lo que
+        // salga de aqui se pinta en la vuelta siguiente.
+        self.ajustar_la_rejilla();
         self.montada.presentar()?;
         Ok(Vuelta::Sigue)
     }
@@ -408,6 +421,95 @@ impl Terminal {
     }
 
     /// Pone en la pantalla lo que diga la vista, si ha cambiado.
+    /// Escribe bytes en la pty, como si los hubiera tecleado alguien.
+    ///
+    /// Es la misma puerta por la que el cajetin acepta una propuesta, abierta
+    /// para quien empotre el terminal y para un test que quiera mandarle una
+    /// orden a bash sin depender de que teclas hacen falta para escribirla.
+    pub fn escribir_en_la_pty(&mut self, bytes: &[u8]) -> Result<(), Fallo> {
+        self.motor.escribir(bytes)?;
+        Ok(())
+    }
+
+    /// Lo que mide una celda de la rejilla, si ya se ha podido medir.
+    ///
+    /// `None` mientras FerroUI no haya medido ningun texto, que es lo que pasa
+    /// antes del primer fotograma.
+    pub fn medida_de_la_celda(&self) -> Option<Celda> {
+        self.celda.map(|(celda, _)| celda)
+    }
+
+    /// Las muestras de texto ya puesto que sirven para medir una celda.
+    ///
+    /// **Solo texto de un solo ancho**: un emoji o un ideograma ocupan dos
+    /// celdas, asi que dividir su caja entre sus letras daria una celda del
+    /// doble de ancha y la rejilla saldria con la mitad de columnas. Lo de
+    /// ASCII es la forma barata y segura de decir eso.
+    fn muestras(&self) -> Vec<Muestra> {
+        let mut muestras = Vec::new();
+        for fila in &self.puestos {
+            for texto in fila {
+                let Some(letra) = texto.text() else { continue };
+                if letra.is_empty() || !letra.is_ascii() {
+                    continue;
+                }
+                let Some(caja) = texto.get_transformed_bounds() else {
+                    continue;
+                };
+                let r = caja.bounds.transform_to_aabb(caja.transform);
+                muestras.push(Muestra {
+                    letras: letra.chars().count(),
+                    ancho: f64::from(r.width),
+                    alto: f64::from(r.height),
+                });
+            }
+        }
+        muestras
+    }
+
+    /// Reparte la ventana en celdas y, si sale otra rejilla, se la dice al
+    /// motor y a la pty.
+    ///
+    /// Va **despues** de que FerroUI haya trabajado, que es cuando las cajas
+    /// estan medidas: antes del primer fotograma no hay ni una, y repartir con
+    /// una celda inventada daria una rejilla que no cuadra con lo que se ve.
+    ///
+    /// Y no hay realimentacion que temer: la medida de la ventana la manda el
+    /// compositor (`xdg_toplevel.configure`), no el contenido, asi que cambiar
+    /// la rejilla no cambia lo que mide la ventana. Si la mandara el contenido,
+    /// esto seria un bucle de crecer y encoger.
+    fn ajustar_la_rejilla(&mut self) {
+        let (medida, escala) = {
+            let ventana = self.montada.ventana().borrow();
+            (ventana.medida(), ventana.escala())
+        };
+
+        // La letra se mide una vez: no cambia mientras no cambie la escala de
+        // la pantalla, y recorrer las cajas de cientos de trozos cada vuelta
+        // seria trabajo por nada.
+        if self.celda.map(|(_, e)| e) != Some(escala) {
+            if let Some(celda) = Celda::de(&self.muestras()) {
+                self.celda = Some((celda, escala));
+                // Con otra letra, la rejilla de antes ya no vale.
+                self.ultima_ventana = None;
+            }
+        }
+        let Some((celda, _)) = self.celda else { return };
+
+        if self.ultima_ventana == Some((medida.0, medida.1, escala)) {
+            return;
+        }
+        self.ultima_ventana = Some((medida.0, medida.1, escala));
+
+        let (ancho, alto) = crate::medida::en_logicos(medida, escala);
+        let rejilla = celda.rejilla(ancho, alto);
+        if rejilla.filas != self.motor.tamano().filas
+            || rejilla.columnas != self.motor.tamano().columnas
+        {
+            self.motor.redimensionar(rejilla);
+        }
+    }
+
     fn refrescar(&mut self) {
         let nuevo = self.en_color();
         let caja = self.cajetin.trozos();

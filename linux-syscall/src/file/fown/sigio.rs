@@ -289,6 +289,10 @@ fn reasons(file: &dyn FileLike, (moved_in, moved_out): (bool, bool)) -> Vec<Sign
 
 /// `send_sigio`: the owner is one thread, one process, or every process of
 /// a group, each passed through `sigio_perm` on its own.
+pub(super) fn send(fown: &Fown, fd: i32, code: SignalCode) {
+    send_sigio(fown, fd, code)
+}
+
 fn send_sigio(fown: &Fown, fd: i32, code: SignalCode) {
     let id = fown.id as u64;
     match fown.kind {
@@ -323,6 +327,17 @@ fn send_sigio(fown: &Fown, fd: i32, code: SignalCode) {
 }
 
 fn permitted(fown: &Fown, process: &Arc<Process>) -> bool {
+    // `hook_file_send_sigiotask`: a domain that scoped signals when the
+    // owner was set reaches only processes in it.
+    if let Some(sub) = fown
+        .landlock
+        .as_ref()
+        .filter(|_| process.id() != fown.setter_pid)
+    {
+        if !linux_object::landlock::may_signal(sub, process) {
+            return false;
+        }
+    }
     match process.try_linux() {
         Some(linux) => sigio_perm(fown.uid, fown.euid, &linux.credentials()),
         None => false,

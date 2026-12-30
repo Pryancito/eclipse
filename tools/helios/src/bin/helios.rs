@@ -142,7 +142,7 @@ const PAL_KDE: Paleta = Paleta {
 fn paleta() -> &'static Paleta {
     match Look::current() {
         Look::Kde => &PAL_KDE,
-        Look::Tecno => &PAL_TECNO,
+        Look::Tecno | Look::Corona => &PAL_TECNO,
         _ => &PAL_ECLIPSE,
     }
 }

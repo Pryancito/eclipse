@@ -1427,6 +1427,30 @@ const PAL_TECNO: Palette = Palette {
     border: (0x1d, 0x35, 0x50),
 };
 
+/// Eclipse **Corona**: ningun color escrito aqui, todos de `lunacolor::corona`
+/// (calculados desde `corona.claves`), los mismos que el lanzador, para que el
+/// selector y el lanzador sigan siendo visiblemente el mismo escritorio.
+///
+/// El campo y el panel de vista previa van un plano MAS HONDO que la placa, y
+/// el velo es el negro de la luna, lo mas oscuro que dan las claves.
+const PAL_CORONA: Palette = {
+    use lunacolor::corona as c;
+    Palette {
+        scrim: c::LUNA.tupla(),
+        scrim_a: 0.45,
+        panel: c::PLACA.tupla(),
+        field: c::FONDO.tupla(),
+        text: c::TEXTO.tupla(),
+        dim: c::TEXTO_TENUE.tupla(),
+        accent: c::ACENTO.tupla(),
+        sel: c::SELECCION.tupla(),
+        border: c::BORDE.tupla(),
+    }
+};
+
+/// El radio de Corona en pixeles: un paso de la rejilla, de `corona.claves`.
+const CORONA_RADIO: i32 = lunacolor::corona::RADIO as i32;
+
 const PAL_WIN11: Palette = Palette {
     scrim: (0, 0, 0),
     scrim_a: 0.35,
@@ -1447,6 +1471,10 @@ fn palette(look: Look) -> &'static Palette {
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+        Look::Corona => {
+            static C: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            lunarbar::acento::tenida(&C, &PAL_CORONA, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -1938,8 +1966,13 @@ fn draw_picker(
 
     let pane = pane_height(st, h as i32);
     let (px, py, pw, ph) = panel_rect(w as i32, h as i32, st.rows.len(), pane);
-    let r = 8;
-    cv.round_rect_a(px - 1, py - 1, pw + 2, ph + 2, r + 1, p.border, 0.9);
+    // Corona: the grid's radius on every shape, a full `borde` edge (its
+    // contrast is computed for exactly this), and the selected row framed in
+    // the accent like a chosen option, as in the launcher.
+    let corona = st.look == Look::Corona;
+    let rr = |n: i32| if corona { CORONA_RADIO.min(n) } else { n };
+    let r = rr(8);
+    cv.round_rect_a(px - 1, py - 1, pw + 2, ph + 2, r + 1, p.border, if corona { 1.0 } else { 0.9 });
     let panel_a = if st.look == Look::Win11 { 0.92 } else { 0.97 };
     cv.round_rect_a(px, py, pw, ph, r, p.panel, panel_a);
 
@@ -1962,7 +1995,12 @@ fn draw_picker(
 
     // The filter field.
     let fy = py + PAD + HEAD_H;
-    cv.round_rect(px + PAD, fy, pw - 2 * PAD, FIELD_BOX, 6, p.field);
+    cv.round_rect(px + PAD, fy, pw - 2 * PAD, FIELD_BOX, rr(6), p.field);
+    if corona {
+        // The well's edge lights while there is a filter in it.
+        let edge = if st.field.is_empty() { p.border } else { p.accent };
+        cv.round_frame(px + PAD, fy, pw - 2 * PAD, FIELD_BOX, rr(6), edge);
+    }
     let ty = fy + (FIELD_BOX - GLYPH_H) / 2;
     if st.field.is_empty() {
         cv.text(st.lang.s(Key::clip_filter), px + PAD + 10, ty, p.dim);
@@ -1991,10 +2029,14 @@ fn draw_picker(
         let ry = row0 + (n as i32) * ROW_H;
         let absolute = st.top + n;
         if absolute == st.sel {
-            cv.round_rect(px + PAD, ry, pw - 2 * PAD, ROW_H - 2, 5, p.sel);
-            cv.active_line(px + PAD + 2, ry + 4, ROW_H - 10, p.accent);
+            cv.round_rect(px + PAD, ry, pw - 2 * PAD, ROW_H - 2, rr(5), p.sel);
+            if corona {
+                cv.round_frame(px + PAD, ry, pw - 2 * PAD, ROW_H - 2, rr(5), p.accent);
+            } else {
+                cv.active_line(px + PAD + 2, ry + 4, ROW_H - 10, p.accent);
+            }
         } else if st.hover == Some(absolute) {
-            cv.round_rect_a(px + PAD, ry, pw - 2 * PAD, ROW_H - 2, 5, p.sel, 0.45);
+            cv.round_rect_a(px + PAD, ry, pw - 2 * PAD, ROW_H - 2, rr(5), p.sel, 0.45);
         }
         let ly = ry + (ROW_H - 2 - GLYPH_H) / 2;
         let entry = st
@@ -2053,12 +2095,10 @@ fn draw_picker(
     if st.live {
         cv.text(st.lang.s(Key::clip_keys), px + PAD + 4, foot_y, p.dim);
     } else {
-        cv.text(
-            st.lang.s(Key::clip_read_only),
-            px + PAD + 4,
-            foot_y,
-            p.accent,
-        );
+        // A warning, and Corona has a colour computed for warnings: the
+        // amber of its load scale. The accent would read as "all is well".
+        let warn = if corona { lunacolor::corona::AVISO.tupla() } else { p.accent };
+        cv.text(st.lang.s(Key::clip_read_only), px + PAD + 4, foot_y, warn);
     }
     ((px, py, pw, ph), row0, fits)
 }
@@ -2493,6 +2533,24 @@ fn dump(spec: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    /// Corona is the theme lunacolor computes, colour for colour: a key moved
+    /// in corona.claves moves the picker with the rest of the desktop. And it
+    /// is the launcher's palette, so the two overlays stay one desktop.
+    #[test]
+    fn corona_is_the_computed_theme() {
+        use lunacolor::corona as c;
+        let p = &PAL_CORONA;
+        assert_eq!(p.panel, c::PLACA.tupla());
+        assert_eq!(p.field, c::FONDO.tupla());
+        assert_eq!(p.text, c::TEXTO.tupla());
+        assert_eq!(p.dim, c::TEXTO_TENUE.tupla());
+        assert_eq!(p.accent, c::ACENTO.tupla());
+        assert_eq!(p.sel, c::SELECCION.tupla());
+        assert_eq!(p.border, c::BORDE.tupla());
+        assert!(p.scrim_a > 0.0 && p.scrim_a < 0.5, "a scrim dims, it does not hide");
+        assert_eq!(CORONA_RADIO % 4, 0, "the radius is a step of the 4 px grid");
+    }
+
     use super::*;
 
     fn cli(args: &[&str]) -> Result<Cli, String> {

@@ -11,7 +11,7 @@ use super::*;
 /// so a field the fork forgets shows up as the default and a field it
 /// copies shows up as this.
 fn a_configured_parent() -> LinuxProcessInner {
-    let mut p = LinuxProcessInner {
+    let p = LinuxProcessInner {
         execute_path: String::from("/usr/bin/labwc"),
         cmdline: alloc::vec![String::from("labwc"), String::from("-s")].into(),
         environ: alloc::vec![String::from("WAYLAND_DISPLAY=wayland-0")].into(),
@@ -45,8 +45,6 @@ fn a_configured_parent() -> LinuxProcessInner {
                 .unwrap();
             limits
         },
-        brk: 0x5555_0010_0000,
-        mapped_brk: 0x5555_0020_0000,
         pgid: 41,
         sid: 42,
         no_new_privs: true,
@@ -72,8 +70,8 @@ fn a_configured_parent() -> LinuxProcessInner {
         sugid: true,
         ..Default::default()
     };
-    p.cloexec_fds.insert(7.into());
-    p.files.insert(
+    p.fds.lock().cloexec_fds.insert(7.into());
+    p.fds.lock().files.insert(
         7.into(),
         crate::fs::Inotify::new(crate::fs::OpenFlags::empty()) as Arc<dyn FileLike>,
     );
@@ -128,19 +126,6 @@ fn the_file_descriptor_limit_survives_the_fork() {
     let child = fork_of(&a_configured_parent());
     assert_eq!(child.limits.get(RLIMIT_NOFILE).unwrap().cur, 65536);
     assert_eq!(child.limits.get(RLIMIT_NOFILE).unwrap().max, 65536);
-}
-
-#[test]
-fn the_heap_bookkeeping_survives_the_fork() {
-    // `fork` copies the address space, so the heap is in the child. The
-    // numbers that say where it ends were starting from zero, and
-    // `sys_brk` returns the old break unchanged for anything below the
-    // heap base -- so in a forked child `brk` could not move at all and
-    // `sbrk(0)` answered 0. A child that never execs (a subshell, a
-    // zygote) had its allocator pushed onto mmap for good.
-    let child = fork_of(&a_configured_parent());
-    assert_eq!(child.brk, 0x5555_0010_0000);
-    assert_eq!(child.mapped_brk, 0x5555_0020_0000);
 }
 
 #[test]
@@ -209,11 +194,11 @@ fn the_close_on_exec_set_is_copied_and_not_shared() {
     // POSIX: the child gets its own copy of each fd's FD_CLOEXEC flag, so
     // a later `fcntl(F_SETFD)` in either process must not reach the other.
     let parent = a_configured_parent();
-    let mut child = fork_of(&parent);
-    assert!(child.cloexec_fds.contains(&7.into()));
-    child.cloexec_fds.remove(&7.into());
+    let child = fork_of(&parent);
+    assert!(child.fds.lock().cloexec_fds.contains(&7.into()));
+    child.fds.lock().cloexec_fds.remove(&7.into());
     assert!(
-        parent.cloexec_fds.contains(&7.into()),
+        parent.fds.lock().cloexec_fds.contains(&7.into()),
         "the child's copy must be its own"
     );
 }
@@ -249,7 +234,7 @@ fn the_open_files_survive_the_fork() {
     // The one thing everybody knows a fork does. It is here so the
     // exhaustive list above cannot lose it while nobody is looking.
     let child = fork_of(&a_configured_parent());
-    assert!(child.files.contains_key(&7.into()));
+    assert!(child.fds.lock().files.contains_key(&7.into()));
 }
 
 #[test]
@@ -263,6 +248,8 @@ fn a_child_starts_with_no_children_of_its_own() {
             pgid: 0,
             ruid: 0,
             clone_child: false,
+            traced: false,
+            forker: 0,
             _wears_pid: None,
         },
     );
@@ -407,20 +394,21 @@ fn the_kernel_side_futex_objects_are_not_inherited() {
     // threads of the parent that are waiting on their own memory.
     //
     // The table hangs off the PROCESS now rather than the inner state a
-    // fork clones (see `LinuxProcess::futexes`), so there is no
+    // fork clones (see `mm_share::Mm::futexes`), so there is no
     // inheritance step left to get wrong. What is left to pin is the
     // consequence: `fork` builds a fresh `LinuxProcess`, and a fresh one
     // starts with an empty table however full the process it came from is.
     static WORD: AtomicI32 = AtomicI32::new(0);
     let parent = super::dup_fd_tests::a_process();
     parent
+        .mm()
         .futexes
         .lock()
         .get_or_create_dropping_swept(0x1000, || Futex::new(&WORD));
-    assert_eq!(parent.futexes.lock().len(), 1);
+    assert_eq!(parent.mm().futexes.lock().len(), 1);
 
     let child = super::dup_fd_tests::a_process();
-    assert!(child.futexes.lock().is_empty());
+    assert!(child.mm().futexes.lock().is_empty());
 }
 
 #[test]
@@ -433,7 +421,8 @@ fn a_futex_lookup_and_the_big_process_lock_do_not_wait_for_each_other() {
     static WORD: AtomicI32 = AtomicI32::new(0);
     let proc = super::dup_fd_tests::a_process();
 
-    let futexes = proc.futexes.lock();
+    let mm = proc.mm();
+    let futexes = mm.futexes.lock();
     assert!(
         proc.inner.try_lock().is_some(),
         "a futex lookup must not hold the big process lock"
@@ -442,14 +431,14 @@ fn a_futex_lookup_and_the_big_process_lock_do_not_wait_for_each_other() {
 
     let inner = proc.inner.lock();
     assert!(
-        proc.futexes.try_lock().is_some(),
+        mm.futexes.try_lock().is_some(),
         "a futex lookup must not wait for the big process lock"
     );
     // And it really does complete with that lock held, rather than merely
     // finding the table's own lock free.
-    proc.futexes
+    mm.futexes
         .lock()
         .get_or_create_dropping_swept(0x2000, || Futex::new(&WORD));
-    assert_eq!(proc.futexes.lock().len(), 1);
+    assert_eq!(mm.futexes.lock().len(), 1);
     drop(inner);
 }

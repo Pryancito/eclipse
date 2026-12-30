@@ -28,8 +28,11 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_SET_SECCOMP", 22),
     ("PR_CAPBSET_READ", 23),
     ("PR_CAPBSET_DROP", 24),
+    ("PR_GET_SECUREBITS", 27),
+    ("PR_SET_SECUREBITS", 28),
     ("PR_SET_TIMERSLACK", 29),
     ("PR_GET_TIMERSLACK", 30),
+    ("PR_SET_MM", 35),
     ("PR_SET_CHILD_SUBREAPER", 36),
     ("PR_GET_CHILD_SUBREAPER", 37),
     ("PR_SET_NO_NEW_PRIVS", 38),
@@ -37,6 +40,8 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_GET_TID_ADDRESS", 40),
     ("PR_SET_THP_DISABLE", 41),
     ("PR_GET_THP_DISABLE", 42),
+    ("PR_CAP_AMBIENT", 47),
+    ("PR_SET_SYSCALL_USER_DISPATCH", 59),
 ];
 
 /// Every option code `<linux/prctl.h>` has ever handed out, with the name
@@ -146,8 +151,11 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_SET_SECCOMP", PR_SET_SECCOMP),
         ("PR_CAPBSET_READ", PR_CAPBSET_READ),
         ("PR_CAPBSET_DROP", PR_CAPBSET_DROP),
+        ("PR_GET_SECUREBITS", PR_GET_SECUREBITS),
+        ("PR_SET_SECUREBITS", PR_SET_SECUREBITS),
         ("PR_SET_TIMERSLACK", PR_SET_TIMERSLACK),
         ("PR_GET_TIMERSLACK", PR_GET_TIMERSLACK),
+        ("PR_SET_MM", PR_SET_MM),
         ("PR_SET_CHILD_SUBREAPER", PR_SET_CHILD_SUBREAPER),
         ("PR_GET_CHILD_SUBREAPER", PR_GET_CHILD_SUBREAPER),
         ("PR_SET_NO_NEW_PRIVS", PR_SET_NO_NEW_PRIVS),
@@ -155,6 +163,8 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_GET_TID_ADDRESS", PR_GET_TID_ADDRESS),
         ("PR_SET_THP_DISABLE", PR_SET_THP_DISABLE),
         ("PR_GET_THP_DISABLE", PR_GET_THP_DISABLE),
+        ("PR_CAP_AMBIENT", PR_CAP_AMBIENT),
+        ("PR_SET_SYSCALL_USER_DISPATCH", PR_SET_SYSCALL_USER_DISPATCH),
     ]
 }
 
@@ -188,7 +198,7 @@ fn no_two_prctl_options_share_a_number() {
 /// option, checked against the whole UAPI table rather than a handful of it.
 ///
 /// `every_prctl_option_is_the_number_linux_prctl_h_gives` above says each of
-/// the 21 equals the literal written beside it; this says the same thing from
+/// each equals the literal written beside it; this says the same thing from
 /// the other side, so a new option added here on a number Linux already gave
 /// to something else is caught at the number instead of at the name. A
 /// `prctl` that answers for an option it never implemented is worse than one
@@ -252,5 +262,24 @@ fn the_argument_cap_stays_under_the_stack_and_over_one_long_argument() {
         ARG_MAX >= 32 * PAGE_SIZE,
         "{} leaves no room for one MAX_ARG_STRLEN argument",
         ARG_MAX
+    );
+}
+
+/// gVisor's `InvalidPrSetMM` and `UnshareCapTest/PR_SET_MM`: without
+/// `CAP_SYS_RESOURCE` over the machine `PR_SET_MM` is `EPERM`; the argument
+/// checks come first, and the size query needs no privilege.
+#[test]
+fn pr_set_mm_needs_cap_sys_resource_after_its_argument_checks() {
+    assert_eq!(prctl_set_mm_verdict(0, 0, 0, false), Err(LxError::EPERM));
+    assert_eq!(prctl_set_mm_verdict(0, 0, 0, true), Err(LxError::EINVAL));
+    assert_eq!(prctl_set_mm_verdict(0, 0, 1, false), Err(LxError::EINVAL));
+    assert_eq!(prctl_set_mm_verdict(1, 1, 0, false), Err(LxError::EINVAL));
+    assert_eq!(
+        prctl_set_mm_verdict(PR_SET_MM_AUXV, 1, 0, false),
+        Err(LxError::EPERM)
+    );
+    assert_eq!(
+        prctl_set_mm_verdict(PR_SET_MM_MAP_SIZE, 0, 0, false),
+        Ok(SetMm::MapSize)
     );
 }

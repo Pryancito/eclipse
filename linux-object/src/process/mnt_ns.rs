@@ -59,4 +59,22 @@ impl LinuxProcess {
         *self.mnt_ns.write() = ns;
         crate::fs::dcache_invalidate();
     }
+
+    /// Move into the mount namespace `ns`, another process's
+    /// (`setns(CLONE_NEWNS)`): its root and working directory are the
+    /// namespace's root.
+    pub fn join_mnt_ns(&self, ns: Arc<crate::fs::MountNamespace>) -> crate::error::LxResult<()> {
+        let root: Arc<dyn INode> = match ns.root() {
+            Some(root) => root,
+            // The machine's namespace keeps no root of its own: init's is.
+            None => find_task(1)
+                .and_then(|p| p.try_linux().map(|lp| lp.root_inode()))
+                .ok_or(crate::error::LxError::EINVAL)?,
+        };
+        self.set_root_inode(root.clone());
+        self.enter_directory(root, "/");
+        *self.mnt_ns.write() = ns;
+        crate::fs::dcache_invalidate();
+        Ok(())
+    }
 }

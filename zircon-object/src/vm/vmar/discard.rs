@@ -83,6 +83,28 @@ impl VmMapping {
 /// A new demand-paged object of `pages` pages that stands for memory of
 /// `source`'s kind: an `mremap` tail or a fork copy of private anonymous
 /// memory is private anonymous memory too, and may give its frames back.
+/// The object an `mremap` that grows past `source`'s end maps the new
+/// part with: the file going on, for a private file mapping
+/// ([`VmObject::borrowing_continuation`]), demand-zero memory like
+/// [`paged_like`] otherwise. `source_ends_here`: the grown part starts
+/// where `source` ends, and is not a hole cut out of its middle.
+///
+/// Shared anonymous memory is one object of a fixed size (Linux's shmem
+/// file): a mapping grown past it shows no page there, and a touch is
+/// `SIGBUS`. Its tail is an empty object, whose every fault is
+/// `OUT_OF_RANGE`.
+pub(super) fn tail_like(source: &VmObject, source_ends_here: bool, pages: usize) -> Arc<VmObject> {
+    if source.is_share_on_fork() && !source.is_file_backed_or_borrower() {
+        let none = VmObject::new_paged(0);
+        none.set_share_on_fork();
+        return none;
+    }
+    source_ends_here
+        .then(|| source.borrowing_continuation(pages))
+        .flatten()
+        .unwrap_or_else(|| paged_like(source, pages))
+}
+
 pub(super) fn paged_like(source: &VmObject, pages: usize) -> Arc<VmObject> {
     let vmo = VmObject::new_paged(pages);
     if source.is_anon_private() {

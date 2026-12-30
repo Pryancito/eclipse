@@ -1301,6 +1301,7 @@ impl VmAddressRegion {
                         vmo_offset: m.vmo_offset + offset,
                         file_offset: file_base + offset,
                         shared,
+                        ceiling: map.permissions,
                         vmo_id,
                         name: row_name,
                     });
@@ -2467,6 +2468,10 @@ pub struct MappingDump {
     /// Whether the mapping is `MAP_SHARED`: the backing VMO is shared with
     /// every child rather than copied.
     pub shared: bool,
+    /// The most the row may ever be made (`VM_MAY*`): what `mprotect` is
+    /// held to, without `WRITE` for a shared mapping of a file not open for
+    /// writing.
+    pub ceiling: MMUFlags,
     /// Koid of the backing VMO.
     pub vmo_id: u64,
     /// Kernel-object name of the backing VMO; empty for plain anonymous memory.
@@ -3480,6 +3485,11 @@ impl VmMapping {
         // Write faults get it too: relocations walk a library's data pages
         // one write fault each, and each of those was a 4 KiB command.
         if self.vmo.is_file_backed_or_borrower() {
+            // A page wholly past the end of the file it maps is no page:
+            // `SIGBUS` (`OUT_OF_RANGE`), as from Linux's `filemap_fault`.
+            if self.vmo.fault_past_eof(vmo_offset / PAGE_SIZE) {
+                return Err(ZxError::OUT_OF_RANGE);
+            }
             self.vmo.prefill(vmo_offset / PAGE_SIZE, FAULT_AROUND_PAGES);
         }
         let paddr = self.vmo.commit_page(vmo_offset / PAGE_SIZE, access_flags)?;
@@ -3667,7 +3677,13 @@ impl VmMapping {
         // the parent without forcing a copy, exactly like a read fault.
         let mut committed = [(0usize, 0usize, MMUFlags::empty()); FAULT_AROUND_PAGES - 1];
         let mut m = 0;
+        let file = self.vmo.is_file_backed_or_borrower();
         for &(va, vmo_page, flags) in &targets[..n] {
+            // Not past the end of the file: those pages fault on their own
+            // and are `SIGBUS`.
+            if file && self.vmo.fault_past_eof(vmo_page) {
+                break;
+            }
             match self.vmo.commit_page(vmo_page, MMUFlags::READ) {
                 Ok(paddr) => {
                     committed[m] = (va, paddr, flags);

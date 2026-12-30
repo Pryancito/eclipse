@@ -25,7 +25,11 @@ extern crate test;
 extern crate log;
 
 // layer 0
+pub mod aio;
 pub mod boot_trace;
+pub mod bpf;
+pub mod cgroup;
+pub mod coredump;
 pub mod error;
 
 // layer 1
@@ -35,6 +39,7 @@ pub mod fs;
 pub mod ipc;
 pub mod kmem;
 mod kmem_zircon;
+pub mod landlock;
 pub mod loadavg;
 pub mod loader;
 pub mod net;
@@ -42,9 +47,11 @@ pub mod perf;
 pub mod process;
 pub mod seccomp;
 pub mod signal;
+pub mod sud;
 pub mod sync;
 pub mod syscall_stats;
 pub mod thread;
 pub mod time;
 pub mod uname;
 pub mod vdso;
+pub mod vsyscall;

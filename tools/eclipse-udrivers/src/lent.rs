@@ -31,6 +31,9 @@ pub struct Lent {
     len: usize,
     /// The card's address.
     pub mac: [u8; 6],
+    /// Whether a program made the card (a TUN or TAP interface): its
+    /// address is set by hand, never asked of a server.
+    pub made: bool,
     pub rx_slots: usize,
     pub tx_slots: usize,
 }
@@ -116,6 +119,7 @@ impl Lent {
             window: window.cast(),
             len,
             mac: core::array::from_fn(|i| (out[1] >> (8 * i)) as u8),
+            made: out[1] >> 63 != 0,
             rx_slots,
             tx_slots,
         })

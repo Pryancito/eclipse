@@ -809,9 +809,8 @@ impl Syscall<'_> {
                 tms_cstime: cstime_ns / NSEC_PER_TICK,
             };
             self.put_narrow(&mut buf, new_buf)?;
-        } else {
-            warn!("sys_times: Invalid buf {:x?}", buf);
         }
+        // A null `buf` is allowed: only the ticks are asked for.
 
         info!("tick: {:?}", tick);
         Ok(tick)
@@ -897,16 +896,22 @@ impl Syscall<'_> {
             let rem_at = rem.as_addr();
             crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
             let mut cpu_before = cpu_start;
-            while on_own_cpu {
-                let cpu = cpu_now();
-                match cpu_sleep_left(cpu_start, cpu_before, cpu, request) {
-                    Some(left) => {
-                        cpu_before = cpu;
-                        let deadline = timer::timer_now().saturating_add(left);
-                        let rem = UserOutPtr::from(rem_at);
-                        crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+            // `if` + `loop`, not `while on_own_cpu`: the flag never changes
+            // inside, so clippy reads that condition as a mistake. The shape
+            // says what this is -- enter only on the caller's own CPU clock,
+            // then go round until there is no CPU time left to wait for.
+            if on_own_cpu {
+                loop {
+                    let cpu = cpu_now();
+                    match cpu_sleep_left(cpu_start, cpu_before, cpu, request) {
+                        Some(left) => {
+                            cpu_before = cpu;
+                            let deadline = timer::timer_now().saturating_add(left);
+                            let rem = UserOutPtr::from(rem_at);
+                            crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+                        }
+                        None => break,
                     }
-                    None => break,
                 }
             }
         }
@@ -1757,7 +1762,7 @@ pub fn run_cpu_timers(thread: &Thread) {
     };
     let itimers = lp.itimers();
     if itimers.cpu_armed() {
-        run_process_cpu_timers(proc, lp, itimers);
+        run_process_cpu_timers(proc, thread, lp, itimers);
     }
     if itimers.posix_cpu_armed() {
         run_posix_cpu_timers(proc, thread, itimers);
@@ -1771,7 +1776,7 @@ pub fn run_cpu_timers(thread: &Thread) {
 /// getting it while it waited. And `RLIMIT_CPU` was stored and nothing
 /// looked at it: no SIGXCPU at the soft limit, no SIGKILL at the hard one,
 /// so `ulimit -t` let a runaway loop run for ever.
-fn run_process_cpu_timers(proc: &Process, lp: &LinuxProcess, itimers: &Itimers) {
+fn run_process_cpu_timers(proc: &Process, thread: &Thread, lp: &LinuxProcess, itimers: &Itimers) {
     let cpu = proc.cpu_time_ns();
     let mut due = [None; 3];
     {
@@ -1808,8 +1813,11 @@ fn run_process_cpu_timers(proc: &Process, lp: &LinuxProcess, itimers: &Itimers) 
     }
     for signal in due.iter().flatten().copied() {
         let info = SigInfo::from_kernel(signal);
-        let _ = linux_object::process::send_signal_to_process_with_info(
+        // To the process, from the thread whose CPU time crossed the line:
+        // it takes it when it can, so SIGPROF samples the threads that run.
+        let _ = linux_object::process::send_signal_to_process_from_thread(
             proc.id() as usize,
+            thread.id(),
             signal,
             Some(info),
         );

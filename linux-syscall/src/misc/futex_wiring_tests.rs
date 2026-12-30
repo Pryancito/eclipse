@@ -637,17 +637,19 @@ fn the_realtime_bit_says_which_clock_an_absolute_deadline_is_on() {
 /// which is `pthread_cond_signal` against `pthread_cond_broadcast`: one
 /// call takes one of the two and leaves the other where it was.
 ///
-/// The second waiter asks WITHOUT `FUTEX_PRIVATE_FLAG` while both wakes
-/// carry it. A word no two processes share belongs in the per-process table
-/// either way, so the flag must not fork the queue; if it did, that waiter
-/// would sit through its whole 10 seconds and answer `ETIMEDOUT`.
+/// The second waiter has a deadline it must not reach.
 #[test]
 fn a_wake_releases_the_waiters_one_at_a_time_and_a_count_of_zero_releases_one() {
     let proc = a_process(47_265, "futex-pair");
     let word = a_futex_word(0);
     let addr = addr_of(word);
     let untimed = a_waiter(&proc, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, None);
-    let timed = a_waiter(&proc, addr, FUTEX_WAIT, Some(Duration::from_secs(10)));
+    let timed = a_waiter(
+        &proc,
+        addr,
+        FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+        Some(Duration::from_secs(10)),
+    );
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             the_waiters_have_time_to_park().await;
@@ -675,11 +677,35 @@ fn a_wake_releases_the_waiters_one_at_a_time_and_a_count_of_zero_releases_one() 
         Ok(0),
         "the waiter with no deadline"
     );
-    assert_eq!(
-        timed.join().unwrap(),
-        Ok(0),
-        "the waiter that asked without the private flag"
-    );
+    assert_eq!(timed.join().unwrap(), Ok(0), "the waiter with a deadline");
+}
+
+/// gVisor's `WakeWrongKind`: on a private word a shared-kind wait and a
+/// private wake are different futexes (Linux marks the shared key
+/// `FUT_OFF_MMSHARED`), so the private wake finds nobody and only a
+/// shared-kind one ends the wait.
+#[test]
+fn a_private_wake_does_not_reach_a_shared_kind_waiter() {
+    let proc = a_process(47_272, "futex-kinds");
+    let word = a_futex_word(0);
+    let addr = addr_of(word);
+    let shared = a_waiter(&proc, addr, FUTEX_WAIT, Some(Duration::from_secs(10)));
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            the_waiters_have_time_to_park().await;
+            assert_eq!(
+                futex(sys, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0).await,
+                Ok(0),
+                "a private wake took a shared-kind waiter"
+            );
+            assert_eq!(
+                a_wake_that_finds_somebody(sys, addr, FUTEX_WAKE, 1).await,
+                Some(1),
+                "the shared-kind wake did not reach its waiter"
+            );
+        })
+    });
+    assert_eq!(shared.join().unwrap(), Ok(0));
 }
 
 /// An uncontended priority-inheritance lock takes the word and gives it
@@ -1951,8 +1977,16 @@ fn a_bitset_wake_reaches_only_a_waiter_whose_mask_it_shares() {
         std::thread::spawn(move || {
             on_a_thread(&proc, move |sys| {
                 Box::pin(async move {
-                    futex(sys, word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0b0100_0001)
-                        .await
+                    futex(
+                        sys,
+                        word,
+                        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+                        1,
+                        0,
+                        0,
+                        0b0100_0001,
+                    )
+                    .await
                 })
             })
         })

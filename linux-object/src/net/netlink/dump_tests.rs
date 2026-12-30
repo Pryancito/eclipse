@@ -7,7 +7,9 @@
 use super::*;
 use crate::net::ipv6_link_local_from_mac;
 use crate::net::test_card::{a_machine, plug, Card};
-use crate::net::IFF_NOARP;
+use crate::net::{
+    IFF_BROADCAST, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_NOARP, IFF_RUNNING,
+};
 use alloc::vec;
 use zcore_drivers::wire::{EthernetAddress, Ipv6Cidr};
 

@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use bitflags::bitflags;
 use linux_object::error::LxResult;
 use linux_object::loader::heap_base_for;
+use linux_object::process::vm_attrs::LockKind;
 use linux_object::process::{CAP_IPC_LOCK, RLIMIT_AS, RLIMIT_DATA, RLIMIT_MEMLOCK, RLIM_INFINITY};
 use zircon_object::vm::{
     pages, round_down_pages, roundup_pages, MMUFlags, VmAddressRegion, VmObject, PAGE_SIZE,
@@ -88,7 +89,7 @@ const BRK_CHUNK: usize = 1 << 20;
 /// pointer and every syscall null-check bounces it with EFAULT (observed:
 /// `dd bs=4096` failing "Bad address" because glibc placed its I/O buffer
 /// there). Also restores NULL-dereference protection for user processes.
-/// MAP_FIXED requests are exempt, matching Linux for privileged tooling.
+/// A fixed placement below it needs `CAP_SYS_RAWIO` (`cap_mmap_addr`).
 pub(crate) const MMAP_MIN_ADDR: usize = 0x1_0000;
 
 /// Where a 32-bit process's address space ENDS: the mirror of
@@ -261,6 +262,44 @@ impl Syscall<'_> {
         fd: FileDesc,
         offset: u64,
     ) -> SysResult {
+        // `do_mmap`: a mapping born locked -- `MAP_LOCKED`, or any once
+        // `mlockall(MCL_FUTURE)` is on -- needs `can_do_mlock()` for the
+        // flag (`EPERM`) and room under `RLIMIT_MEMLOCK` (`EAGAIN`).
+        let map_locked = flags & MAP_LOCKED != 0;
+        let future = self.linux_process().with_mm_attrs(|a| a.lock_future);
+        if len != 0 && (map_locked || future.is_some()) {
+            if map_locked {
+                self.may_lock_memory()?;
+            }
+            self.mlock_future_ok(roundup_pages(len))?;
+        }
+        let at = self.mmap_map(addr, len, prot, flags, fd, offset).await?;
+        let end = at + roundup_pages(len);
+        let lock = self.linux_process().with_mm_attrs(|a| {
+            a.mapped(at, end, map_locked);
+            if flags & (MAP_GROWSDOWN | MMAP_ANONYMOUS) == MAP_GROWSDOWN | MMAP_ANONYMOUS {
+                a.grows_down.set(at, end, Some(()));
+            }
+            a.locked.get(at)
+        });
+        // `mm_populate`: a locked mapping (not `MCL_ONFAULT`) and a
+        // `MAP_POPULATE` one are faulted in now, what cannot be ignored.
+        if lock == Some(LockKind::Locked) || flags & MAP_POPULATE != 0 {
+            let _ = populate(&self.zircon_process().vmar(), at, end);
+        }
+        Ok(at)
+    }
+
+    /// [`Self::sys_mmap`] less what it does about locks.
+    async fn mmap_map(
+        &self,
+        addr: usize,
+        len: usize,
+        prot: usize,
+        flags: usize,
+        fd: FileDesc,
+        offset: u64,
+    ) -> SysResult {
         let prot = MmapProt::from_bits_truncate(prot);
         // Linux's order: the offset's alignment (the arch `sys_mmap`), then
         // the descriptor (`ksys_mmap_pgoff`'s `fget`, `EBADF`), and only then
@@ -279,6 +318,11 @@ impl Syscall<'_> {
         // then dropped the bit and handed back a normal mapping — probes
         // that asked for huge pages thought they got them.
         mmap_no_hugetlb(flags)?;
+        // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
+        #[cfg(target_arch = "x86_64")]
+        let map_32bit = flags & MAP_32BIT != 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let map_32bit = false;
         let flags = MmapFlags::from_bits_truncate(flags);
         info!(
             "mmap: addr={:#x}, size={:#x}, prot={:?}, flags={:?}, fd={:?}, offset={:#x}",
@@ -368,7 +412,23 @@ impl Syscall<'_> {
             );
             return Err(LxError::ENOMEM);
         }
+        // `security_mmap_addr` on the address `get_unmapped_area` settled
+        // on: below `vm.mmap_min_addr` only with `CAP_SYS_RAWIO`
+        // (`cap_mmap_addr`, then Landlock's `hook_mmap_addr`). A hint below
+        // it is never taken, so only a fixed placement can land there.
+        if placement != Placement::Hint
+            && addr < MMAP_MIN_ADDR
+            && !self
+                .linux_process()
+                .capable(linux_object::process::CAP_SYS_RAWIO)
+        {
+            return Err(LxError::EPERM);
+        }
         let want_write = prot.contains(MmapProt::WRITE);
+        // `MAP_32BIT` (x86_64): a placement the kernel chooses, or a hint it
+        // takes, lies in the first 2 GiB (`find_start_end`). A fixed one is
+        // where it was asked for.
+        let task_max = map_32bit_ceiling(map_32bit && placement == Placement::Hint, task_max);
 
         // mmap_lock (see `LinuxProcess::aspace_lock`): every layout mutation
         // below runs under it, so a concurrent `fork` can never clone a
@@ -379,7 +439,8 @@ impl Syscall<'_> {
         // may go in is still `mmap_heap_admit`'s answer, below, in the
         // order Linux gives its errors.
         self.wait_for_heap_room(MMAP_HEAP_COST).await;
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         // `MAP_FIXED_NOREPLACE` is placed like `MAP_FIXED` and replaces
         // nothing. The range is read under `aspace_lock`, which every layout
         // mutation holds (see above), so nothing can take the hole between
@@ -399,6 +460,7 @@ impl Syscall<'_> {
         }
         let overwrite = placement == Placement::Fixed;
         if overwrite {
+            self.refuse_sealed(addr, len)?;
             // hunter: the range is about to be replaced, so drop its W^X
             // writable-history. (The unmap itself now happens INSIDE
             // map_ext_min -- see `overwrite` below.)
@@ -484,6 +546,9 @@ impl Syscall<'_> {
         } else {
             let file_like = self.linux_process().get_open_file_like(fd)?;
             mmap_file_access(shared, want_write, file_like.flags())?;
+            if let Ok(meta) = file_like.metadata() {
+                file_mmap_ok(meta.type_, offset, len)?;
+            }
             if !self.heap_reserve_is_ours() {
                 mmap_heap_admit(len)?;
             }
@@ -801,8 +866,9 @@ impl Syscall<'_> {
     /// stored on the process via `LinuxProcess::set_brk`.  A value of 0 means not yet
     /// initialized (e.g. the process called `brk` before any ELF was loaded).
     pub fn sys_brk(&self, new_brk: usize) -> SysResult {
-        // mmap_lock: brk grows/shrinks the heap mapping — a layout mutation.
-        let _aspace = self.linux_process().aspace_lock().lock();
+        // mmap_lock: brk grows/shrinks the heap mapping (see sys_mmap).
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         // Reserve heap pages in 1 MiB chunks instead of issuing one VMO per
         // user-visible call. Glibc malloc typically calls `brk` in 4–32 KiB
         // increments, which the old code translated into a fresh VMO + VMAR
@@ -936,6 +1002,7 @@ impl Syscall<'_> {
                     ) {
                         Ok(()) => {
                             proc.set_mapped_brk(plan.mapped_end);
+                            proc.with_mm_attrs(|a| a.unmapped(plan.mapped_end, mapped_brk));
                             true
                         }
                         Err(e) => {
@@ -1081,7 +1148,8 @@ impl Syscall<'_> {
         // mmap_lock: mprotect SPLITS mappings (`cut`) — the exact mutation
         // that, racing a fork's copy loop, gave the child an address space
         // that never existed (llvmpipe's W^X churn vs the Xwayland fork).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!(
             "mprotect: addr={:#x}, size={:#x}, prot={:#x}",
             addr, len, prot
@@ -1103,6 +1171,7 @@ impl Syscall<'_> {
             return Ok(0);
         };
         let prot = mprotect_prot(prot)?;
+        self.refuse_sealed(addr, len)?;
         // hunter W^X: reject (or audit) transitions to writable+executable,
         // including the two-step mmap(W)-then-mprotect(X) bypass (it tracks the
         // ever-writable history of this exact range).
@@ -1161,11 +1230,12 @@ impl Syscall<'_> {
     /// Both `addr` and `len` must be aligned to the page size, additionally, `len` must greater than 0.
     /// Otherwise, an [`EINVAL`](LxError::EINVAL) is returned.
     pub fn sys_munmap(&self, addr: usize, len: usize) -> SysResult {
-        // mmap_lock: removal is a layout mutation (see sys_mmap).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!("munmap: addr={:#x}, size={:#x}", addr, len);
         // Linux UAPI: addr must be page-aligned; len is rounded up to pages.
         let len = munmap_args(addr, len)?;
+        self.refuse_sealed(addr, len)?;
         let proc = self.thread.proc();
         // hunter P3: the range is gone, so drop its W^X writable-history.
         hunter::check_munmap(proc.id(), addr, len);
@@ -1176,7 +1246,88 @@ impl Syscall<'_> {
         // [0x23e3000,0x3c3e000) (~24 MiB), the second starting exactly at the
         // address mallocng had just been handed by mmap.
         vmar.unmap_why(addr, len, "sys_munmap")?;
+        self.linux_process()
+            .with_mm_attrs(|a| a.unmapped(addr, addr + len));
         Ok(0)
+    }
+
+    /// `mremap` with an `old_len` of zero: a second mapping, `new_len` long,
+    /// of the same shared object from where `old_addr` maps it, the first
+    /// left as it is. Only a shared mapping may be duplicated (`EINVAL`
+    /// otherwise); with no `MREMAP_MAYMOVE` there is nowhere to put it
+    /// (`ENOMEM`).
+    fn mremap_duplicate(
+        &self,
+        old_addr: usize,
+        new_len: usize,
+        may_move: bool,
+        fixed: Option<usize>,
+    ) -> SysResult {
+        if !old_addr.is_multiple_of(PAGE_SIZE) {
+            return Err(LxError::EINVAL);
+        }
+        let new_len = match user_range(0, new_len) {
+            UserRange::Pages(len) => len,
+            _ => return Err(LxError::EINVAL),
+        };
+        if let Some(to) = fixed {
+            if !to.is_multiple_of(PAGE_SIZE) {
+                return Err(LxError::EINVAL);
+            }
+        }
+        let proc = self.zircon_process();
+        let vmar = proc.vmar();
+        // `mremap_to`: what is at the destination goes first, and only then
+        // is the source looked up, so a copy onto the source unmaps it and
+        // then finds nothing there (`EFAULT`).
+        if let Some(to) = fixed {
+            if to < MMAP_MIN_ADDR
+                || to
+                    .checked_add(new_len)
+                    .is_none_or(|end| end > self.task_max())
+            {
+                return Err(LxError::EINVAL);
+            }
+            let _ = vmar.unmap_why(to, new_len, "mremap_dup_dest");
+            self.linux_process()
+                .with_mm_attrs(|a| a.unmapped(to, to + new_len));
+        }
+        let mapping = vmar.find_mapping(old_addr).ok_or(LxError::EFAULT)?;
+        let (vmo, vmo_offset, _, ceiling) = mapping.vmo_span(old_addr).ok_or(LxError::EFAULT)?;
+        if !vmo.is_shared_object() {
+            return Err(LxError::EINVAL);
+        }
+        if !may_move {
+            return Err(LxError::ENOMEM);
+        }
+        let flags = mapping.get_flags(old_addr).map_err(|_| LxError::EFAULT)?;
+        let freed = fixed.map(|to| (to, to.saturating_add(new_len)));
+        if !self.may_expand_vm(&vmar, new_len, freed) {
+            return Err(LxError::ENOMEM);
+        }
+        let len = new_len.min(vmo.len().saturating_sub(vmo_offset));
+        if len == 0 {
+            return Err(LxError::ENOMEM);
+        }
+        let ret = vmar
+            .map_ext_within(
+                fixed.map(|to| to - vmar.addr()),
+                vmo,
+                vmo_offset,
+                len,
+                ceiling,
+                flags,
+                fixed.is_some(),
+                false,
+                false,
+                MMAP_MIN_ADDR,
+                self.task_max(),
+            )
+            .map_err(|_| LxError::ENOMEM)?;
+        self.linux_process()
+            .with_mm_attrs(|a| a.mapped(ret, ret + len, false));
+        hunter::record_mapping(proc.id(), ret, len, flags.contains(MMUFlags::WRITE));
+        Ok(ret)
     }
 
     /// Remap a virtual memory address
@@ -1201,13 +1352,21 @@ impl Syscall<'_> {
         flags: usize,
         new_addr: usize,
     ) -> SysResult {
-        // mmap_lock: remap moves/resizes mappings (see sys_mmap).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!(
             "mremap: old_addr={:#x}, old_len={:#x}, new_len={:#x}, flags={:#x}, new_addr={:#x}",
             old_addr, old_len, new_len, flags, new_addr
         );
         let (may_move, at_new_addr) = mremap_flags(flags)?;
+        if old_len == 0 {
+            return self.mremap_duplicate(
+                old_addr,
+                new_len,
+                may_move,
+                at_new_addr.then_some(new_addr),
+            );
+        }
         // Linux: old_addr must be page-aligned; lengths round up to pages. A
         // zero old_len (the MAP_SHARED duplication trick) is not supported.
         // `mremap_args` has already bounded `new_len` against the whole address
@@ -1217,6 +1376,10 @@ impl Syscall<'_> {
         // BELOW the address space; now that it is the address space, the two
         // refuse exactly the same lengths and the second one can never fire.
         let (old_len, new_len) = mremap_args(old_addr, old_len, new_len, at_new_addr)?;
+        self.refuse_sealed(old_addr, old_len)?;
+        if at_new_addr {
+            self.refuse_sealed(new_addr, new_len)?;
+        }
 
         let proc = self.zircon_process();
         let pid = proc.id();
@@ -1229,6 +1392,14 @@ impl Syscall<'_> {
             .map(|f| f.contains(MMUFlags::WRITE))
             .unwrap_or(true);
         let fixed = at_new_addr.then_some(new_addr);
+        // `vma_to_resize()`: a locked range grows only as far as
+        // `RLIMIT_MEMLOCK` lets it (`mlock_future_ok`), `EAGAIN` past it.
+        let was_locked = self
+            .linux_process()
+            .with_mm_attrs(|a| a.locked.get(old_addr));
+        if was_locked.is_some() && new_len > old_len {
+            self.mlock_future_ok(new_len - old_len)?;
+        }
         // `RLIMIT_AS` (`vma_to_resize()`): a grow adds `new_len - old_len`,
         // and a move to a fixed address first frees what was mapped there.
         // A destination over the old range is `EINVAL`, and `remap` says so.
@@ -1258,6 +1429,12 @@ impl Syscall<'_> {
                 zircon_object::ZxError::INVALID_ARGS => LxError::EINVAL,
                 _ => LxError::ENOMEM,
             })?;
+        self.linux_process()
+            .with_mm_attrs(|a| a.moved(old_addr, old_len, ret, new_len));
+        if was_locked == Some(LockKind::Locked) && new_len > old_len {
+            // `mremap`'s `mm_populate(new_addr + old_len, new_len - old_len)`.
+            let _ = populate(&vmar, ret + old_len, ret + new_len);
+        }
         if ret == old_addr {
             // Resized in place: retire the dropped tail from hunter's history or
             // record the grown one, depending on the direction.
@@ -1289,6 +1466,16 @@ impl Syscall<'_> {
         let Some(len) = msync_args(addr, len, flags)? else {
             return Ok(0);
         };
+        // `MS_INVALIDATE` over a locked page is `EBUSY`: the page cannot be
+        // dropped (`if ((flags & MS_INVALIDATE) && (vma->vm_flags &
+        // VM_LOCKED))`).
+        if flags & MS_INVALIDATE != 0
+            && self
+                .linux_process()
+                .with_mm_attrs(|a| a.locked.any_in(addr, addr + len))
+        {
+            return Err(LxError::EBUSY);
+        }
         // `msync_args` proved this sum fits. It used to be
         // `addr + roundup_pages(len)`: for a `len` in the last page of the
         // address space the round-up wrapped to zero and the walk below ran
@@ -1329,54 +1516,79 @@ impl Syscall<'_> {
         Ok(0)
     }
 
-    /// Every page of `[addr, addr+len)` (addr rounded down, len rounded up,
-    /// as mlock(2) specifies) must belong to a mapping, else `ENOMEM` — the
-    /// address-range validation `mlock`/`munlock` owe their callers.
-    fn check_locked_range(&self, addr: usize, len: usize) -> SysResult {
-        // The walk is bounded: it stops at the first hole, so it never scans
-        // beyond the actually-mapped span plus one page.
-        let Some((start, end)) = mlock_args(addr, len)? else {
-            return Ok(0);
-        };
-        walk_mapped(&self.zircon_process().vmar(), start, end)
-    }
-
     /// Lock part of the calling process's memory into RAM (see mlock(2) and
     /// Documentation/mm/unevictable-lru.rst).
     ///
-    /// This kernel has no swap and never evicts anonymous pages, so every
-    /// mapped page is already permanently resident — after validating the
-    /// range the way Linux does, "locked" is the truthful answer. This is what
-    /// key-handling software (gpg, ssh-agent) needs from mlock: the guarantee
-    /// that secrets never hit backing store.
+    /// This kernel has no swap and never evicts anonymous pages; the lock
+    /// is recorded and the pages faulted in (see [`Self::do_mlock`]).
     pub fn sys_mlock(&self, addr: usize, len: usize) -> SysResult {
         info!("mlock: addr={:#x}, len={:#x}", addr, len);
+        self.do_mlock(addr, len, LockKind::Locked)
+    }
+
+    /// `do_mlock`: lock `[addr, addr + len)` as `kind` says.
+    ///
+    /// What was asked counts against `RLIMIT_MEMLOCK` together with what is
+    /// locked already, less what of it is in the range (`ENOMEM` past it
+    /// without `CAP_IPC_LOCK`). The mapped ranges up to the first hole are
+    /// marked locked (`apply_vma_lock_flags`), a hole is `ENOMEM`, and a
+    /// `MLOCK_ONFAULT`-less lock then faults every page in (`__mm_populate`):
+    /// a page that cannot be, a `PROT_NONE` one, is `ENOMEM` with the range
+    /// still locked. No page here is ever evicted, so the lock keeps nothing
+    /// else from happening to it; what it changes is what `msync`, `madvise`,
+    /// `mremap`, `mincore` and `/proc` report and allow.
+    fn do_mlock(&self, addr: usize, len: usize, kind: LockKind) -> SysResult {
         self.may_lock_memory()?;
-        // `do_mlock`: what is asked for counts against `RLIMIT_MEMLOCK`
-        // before the range is looked at, `ENOMEM` past it without
-        // `CAP_IPC_LOCK` (LTP mlock02). What was locked before is not
-        // tracked here, so only this request is counted: never a refusal
-        // Linux would not make.
-        if let Some((start, end)) = mlock_args(addr, len)? {
-            let proc = self.linux_process();
-            let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
-            mlock_within_limit(
-                (end - start) / PAGE_SIZE,
-                limit.cur,
-                proc.capable(CAP_IPC_LOCK),
-            )?;
+        let Some((start, end)) = mlock_args(addr, len)? else {
+            return Ok(0);
+        };
+        let proc = self.linux_process();
+        let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
+        let (total, here) =
+            proc.with_mm_attrs(|a| (a.locked.total(), a.locked.bytes_in(start, end)));
+        mlock_within_limit(
+            (end - start + total - here) / PAGE_SIZE,
+            limit.cur,
+            proc.capable(CAP_IPC_LOCK),
+        )?;
+        let vmar = self.zircon_process().vmar();
+        let (mapped_end, hole) = {
+            let mm = proc.aspace_lock();
+            let _aspace = mm.lock();
+            let (mapped_end, hole) = mapped_prefix(&vmar, start, end);
+            proc.with_mm_attrs(|a| a.locked.set(start, mapped_end, Some(kind)));
+            (mapped_end, hole)
+        };
+        if hole {
+            return Err(LxError::ENOMEM);
         }
-        self.check_locked_range(addr, len)
+        if kind == LockKind::Locked {
+            populate(&vmar, start, mapped_end)?;
+        }
+        Ok(0)
+    }
+
+    /// `mlock_future_ok`: whether `bytes` more of locked memory fit under
+    /// `RLIMIT_MEMLOCK`, for a mapping that will be born locked -- `EAGAIN`
+    /// when they do not and the caller lacks `CAP_IPC_LOCK`.
+    fn mlock_future_ok(&self, bytes: usize) -> LxResult<()> {
+        let proc = self.linux_process();
+        if proc.capable(CAP_IPC_LOCK) {
+            return Ok(());
+        }
+        let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
+        let locked = proc.with_mm_attrs(|a| a.locked.total());
+        if ((locked + bytes) / PAGE_SIZE) as u64 <= limit.cur / PAGE_SIZE as u64 {
+            Ok(())
+        } else {
+            Err(LxError::EAGAIN)
+        }
     }
 
     /// `can_do_mlock()`, asked before anything else `mlock`, `mlock2` and
     /// `mlockall` look at but their flags: `EPERM` for a caller with neither
-    /// `CAP_IPC_LOCK` nor an `RLIMIT_MEMLOCK` above 0. Everyone was let lock
-    /// memory, so a process an administrator had limited to 0 still could
-    /// (open_posix `mlock/12-1`, `mlockall/15-1`: drop to a user with the
-    /// limit at 0 and expect `EPERM`). The limit itself is not counted
-    /// against: no page here is ever evicted, so what is "locked" is not
-    /// tracked.
+    /// `CAP_IPC_LOCK` nor an `RLIMIT_MEMLOCK` above 0 (open_posix
+    /// `mlock/12-1`, `mlockall/15-1`).
     fn may_lock_memory(&self) -> LxResult<()> {
         let proc = self.linux_process();
         let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
@@ -1384,35 +1596,89 @@ impl Syscall<'_> {
     }
 
     /// `mlock2` = mlock plus a `flags` word; the only defined flag is
-    /// `MLOCK_ONFAULT` (see mlock2(2)).
+    /// `MLOCK_ONFAULT` (see mlock2(2)), which locks without faulting in.
     pub fn sys_mlock2(&self, addr: usize, len: usize, flags: usize) -> SysResult {
         info!(
             "mlock2: addr={:#x}, len={:#x}, flags={:#x}",
             addr, len, flags
         );
         mlock2_flags(flags)?;
-        self.sys_mlock(addr, len)
+        let kind = if flags & MLOCK_ONFAULT != 0 {
+            LockKind::OnFault
+        } else {
+            LockKind::Locked
+        };
+        self.do_mlock(addr, len, kind)
     }
 
     /// Unlock previously locked pages (see mlock(2)); range rules match
-    /// `sys_mlock`.
+    /// `sys_mlock`, and the mapped part before a hole is unlocked.
     pub fn sys_munlock(&self, addr: usize, len: usize) -> SysResult {
         info!("munlock: addr={:#x}, len={:#x}", addr, len);
-        self.check_locked_range(addr, len)
+        let Some((start, end)) = mlock_args(addr, len)? else {
+            return Ok(0);
+        };
+        let proc = self.linux_process();
+        let vmar = self.zircon_process().vmar();
+        let mm = proc.aspace_lock();
+        let _aspace = mm.lock();
+        let (mapped_end, hole) = mapped_prefix(&vmar, start, end);
+        proc.with_mm_attrs(|a| a.locked.set(start, mapped_end, None));
+        if hole {
+            return Err(LxError::ENOMEM);
+        }
+        Ok(0)
     }
 
-    /// Lock the whole address space (see mlockall(2)). Flags are validated
-    /// exactly as Linux does; with residency permanent here, success follows.
+    /// Lock the whole address space (see mlockall(2)): `MCL_CURRENT` locks
+    /// every mapping there is, `ENOMEM` when they are more than
+    /// `RLIMIT_MEMLOCK` and the caller lacks `CAP_IPC_LOCK`; `MCL_FUTURE`
+    /// makes every later one born locked, and its absence stops that;
+    /// `MCL_ONFAULT` locks without faulting in.
     pub fn sys_mlockall(&self, flags: usize) -> SysResult {
         info!("mlockall: flags={:#x}", flags);
         check_mlockall_flags(flags)?;
         self.may_lock_memory()?;
+        let proc = self.linux_process();
+        let vmar = self.zircon_process().vmar();
+        if flags & MCL_CURRENT != 0 && !proc.capable(CAP_IPC_LOCK) {
+            let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
+            let total_vm = vmar.mapped_bytes_in(0, usize::MAX);
+            if (total_vm / PAGE_SIZE) as u64 > limit.cur / PAGE_SIZE as u64 {
+                return Err(LxError::ENOMEM);
+            }
+        }
+        let kind = if flags & MCL_ONFAULT != 0 {
+            LockKind::OnFault
+        } else {
+            LockKind::Locked
+        };
+        let rows = vmar.try_mappings_dump().ok_or(LxError::ENOMEM)?;
+        proc.with_mm_attrs(|a| {
+            a.lock_future = (flags & MCL_FUTURE != 0).then_some(kind);
+            if flags & MCL_CURRENT != 0 {
+                for m in &rows {
+                    a.locked.set(m.start, m.end, Some(kind));
+                }
+            }
+        });
+        if flags & MCL_CURRENT != 0 && kind == LockKind::Locked {
+            // `mm_populate(0, TASK_SIZE)` ignores what cannot be faulted in.
+            for m in &rows {
+                let _ = populate(&vmar, m.start, m.end);
+            }
+        }
         Ok(0)
     }
 
-    /// Undo `mlockall` (see munlockall(2)).
+    /// Undo `mlockall` (see munlockall(2)): every range unlocked, and new
+    /// mappings no longer born locked.
     pub fn sys_munlockall(&self) -> SysResult {
         info!("munlockall");
+        self.linux_process().with_mm_attrs(|a| {
+            a.locked.clear();
+            a.lock_future = None;
+        });
         Ok(0)
     }
 
@@ -1458,6 +1724,17 @@ impl Syscall<'_> {
         // had been dropped/PROT_NONE'd — mimalloc reused exactly such a page and
         // found its old bytes, hence the deterministic "corrupted free list
         // entry" abort during `apk update`.
+        // `madvise_dontneed_free_valid_vma` and `madvise_remove`: a locked
+        // page is not thrown away, `EINVAL` (`MADV_DONTNEED_LOCKED` is the
+        // one meant for them).
+        self.refuse_sealed_discard(addr, len, advice)?;
+        if matches!(advice, 4 | 8 | 9)
+            && self
+                .linux_process()
+                .with_mm_attrs(|a| a.locked.any_in(addr, addr + len))
+        {
+            return Err(LxError::EINVAL);
+        }
         let proc = self.zircon_process();
         let vmar = proc.vmar();
         if madvise_discards(advice) {
@@ -1468,6 +1745,20 @@ impl Syscall<'_> {
             // the mapping and frames intact (an earlier unmap+decommit variant
             // turned the abort into a SIGSEGV).
             vmar.madv_dontneed(addr, len);
+        }
+        if matches!(advice, MADV_DONTDUMP | MADV_DODUMP) {
+            // `VM_DONTDUMP`, which `/proc/<pid>/smaps` shows as `dd`.
+            let mark = (advice == MADV_DONTDUMP).then_some(());
+            let (mapped_end, _) = mapped_prefix(&vmar, addr, addr + len);
+            self.linux_process()
+                .with_mm_attrs(|a| a.dontdump.set(addr, mapped_end, mark));
+        }
+        if matches!(advice, MADV_DONTFORK | MADV_DOFORK) {
+            // `VM_DONTCOPY` on the mapped part; a hole is ENOMEM below.
+            let mark = (advice == MADV_DONTFORK).then_some(());
+            let (mapped_end, _) = mapped_prefix(&vmar, addr, addr + len);
+            self.linux_process()
+                .with_mm_attrs(|a| a.dontfork.set(addr, mapped_end, mark));
         }
         // A hole in the range is ENOMEM (`madvise_walk_vmas`'s
         // `unmapped_error`, mm/madvise.c), and Linux answers it AFTER having
@@ -1552,6 +1843,27 @@ fn validate_mmap_offset(
     Ok(offset)
 }
 
+/// `file_mmap_ok`: a regular file, a block device or a socket is at most
+/// `MAX_LFS_FILESIZE` (`LLONG_MAX`) long, so a window that ends past it is
+/// `EOVERFLOW`; on any other file only the wrap [`validate_mmap_offset`]
+/// refuses is (`file_mmap_size_max` is `ULONG_MAX` there).
+fn file_mmap_ok(
+    type_: rcore_fs::vfs::FileType,
+    offset: usize,
+    len: usize,
+) -> linux_object::error::LxResult<()> {
+    use rcore_fs::vfs::FileType;
+    const MAX_LFS_FILESIZE: usize = i64::MAX as usize;
+    let bounded = matches!(
+        type_,
+        FileType::File | FileType::BlockDevice | FileType::Socket
+    );
+    if bounded && (len > MAX_LFS_FILESIZE || offset > MAX_LFS_FILESIZE - len) {
+        return Err(LxError::EOVERFLOW);
+    }
+    Ok(())
+}
+
 /// `do_mmap`'s two refusals of a length, in its order: `if (!len) return
 /// -EINVAL;` first, then the size cap (`ENOMEM`, what Linux answers when the
 /// page-aligned length overflows or the address space cannot hold it).
@@ -1577,13 +1889,24 @@ fn mmap_len_check(len: usize) -> LxResult<()> {
 ///   17 DODUMP, 20 COLD, 21 PAGEOUT, 100 HWPOISON, 101 SOFT_OFFLINE.
 /// Each of these is either honoured (4 and 8 discard the pages) or a hint a
 /// kernel may ignore without anyone being able to tell.
-const KNOWN_MADVISE: &[usize] = &[0, 1, 2, 3, 4, 8, 12, 13, 14, 15, 16, 17, 20, 21, 100, 101];
+const KNOWN_MADVISE: &[usize] = &[
+    0, 1, 2, 3, 4, 8, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 100, 101,
+];
+
+/// `MADV_DONTFORK`: a forked child gets none of the range.
+const MADV_DONTFORK: usize = 10;
+/// `MADV_DOFORK`: undoes [`MADV_DONTFORK`].
+const MADV_DOFORK: usize = 11;
+/// `MADV_DONTDUMP`: the range is left out of a core dump.
+const MADV_DONTDUMP: usize = 16;
+/// `MADV_DODUMP`: undoes [`MADV_DONTDUMP`].
+const MADV_DODUMP: usize = 17;
 
 /// The advice values Linux knows and this kernel cannot honour, refused with
 /// `EINVAL` exactly as a kernel from before they existed would (`MADV_REMOVE`
-/// 9, `MADV_DONTFORK` 10, `MADV_DOFORK` 11, `MADV_WIPEONFORK` 18,
-/// `MADV_KEEPONFORK` 19). They are not hints: each changes what a `fork` or
-/// the backing store does afterwards, and a caller that hears 0 relies on it.
+/// 9, `MADV_WIPEONFORK` 18, `MADV_KEEPONFORK` 19). They are not hints: each
+/// changes what a `fork` or the backing store does afterwards, and a caller
+/// that hears 0 relies on it.
 ///
 /// They were accepted and ignored. BoringSSL and AWS-LC (`fork_detect.c`,
 /// behind rustls' default backend) ask for `MADV_WIPEONFORK` on a page and,
@@ -1591,7 +1914,7 @@ const KNOWN_MADVISE: &[usize] = &[0, 1, 2, 3, 4, 8, 12, 13, 14, 15, 16, 17, 20, 
 /// it, so parent and child went on producing the same DRBG output after a
 /// fork, and repeated nonces and keys. Told `EINVAL`, as on a kernel older
 /// than 4.14, they fall back to detecting the fork another way.
-const UNHONOURED_MADVISE: &[usize] = &[9, 10, 11, 18, 19];
+const UNHONOURED_MADVISE: &[usize] = &[9, 18, 19];
 
 /// Whether `advice` is a `madvise(2)` value this kernel accepts. Pure, so the
 /// classification is unit-testable independently of the syscall plumbing.
@@ -1957,6 +2280,15 @@ fn mmap_offset(
     Some(at - vmar.addr())
 }
 
+/// The ceiling a `MAP_32BIT` mapping is placed under: 2 GiB, as Linux's
+/// `find_start_end` keeps it, or `max` when lower or not asked for.
+fn map_32bit_ceiling(map_32bit: bool, max: usize) -> usize {
+    if map_32bit { max.min(MAP_32BIT_END) } else { max }
+}
+
+/// The end of the window `MAP_32BIT` places in.
+const MAP_32BIT_END: usize = 0x8000_0000;
+
 /// The address an `mmap` hint names, or `None` for no hint at all (0).
 ///
 /// `round_hint_to_min`: the hint is rounded down to its page, and one below
@@ -2316,6 +2648,47 @@ fn walk_mapped(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> SysResu
     Ok(0)
 }
 
+/// How far from `start` the mappings run unbroken, up to `end`, and whether
+/// they stop short of it at a hole.
+fn mapped_prefix(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> (usize, bool) {
+    let mut at = start;
+    while at < end {
+        match vmar.find_mapping(at).and_then(|m| m.vmo_span(at)) {
+            Some((_, _, rest, _)) if rest > 0 => at = at.saturating_add(rest).min(end),
+            _ => return (at, true),
+        }
+    }
+    (end, false)
+}
+
+/// `__mm_populate`: fault every page of `[start, end)` in, as a read, or as
+/// a write where the page cannot be read. A page no access is allowed to
+/// (`PROT_NONE`), or one that cannot be faulted in, is `ENOMEM`, as the
+/// `EFAULT` of `get_user_pages` is in `__mlock_posix_error_return`; the pages
+/// before it stay in.
+fn populate(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> LxResult<()> {
+    let mut page = start;
+    while page < end {
+        let flags = vmar
+            .find_mapping(page)
+            .and_then(|m| m.get_flags(page).ok())
+            .ok_or(LxError::ENOMEM)?;
+        let access = if flags.contains(MMUFlags::READ) {
+            MMUFlags::READ
+        } else if flags.contains(MMUFlags::WRITE) {
+            MMUFlags::WRITE
+        } else if flags.contains(MMUFlags::EXECUTE) {
+            MMUFlags::EXECUTE
+        } else {
+            return Err(LxError::ENOMEM);
+        };
+        vmar.handle_page_fault(page, access | MMUFlags::USER)
+            .map_err(|_| LxError::ENOMEM)?;
+        page += PAGE_SIZE;
+    }
+    Ok(())
+}
+
 /// The objects `[start, end)` touches, each one once, in the order the walk
 /// meets them -- or `ENOMEM` at the first page that is not mapped, like
 /// [`walk_mapped`].
@@ -2398,6 +2771,7 @@ fn mincore_residency(vmar: &Arc<VmAddressRegion>, addr: usize, pages: usize) -> 
 }
 
 mod mempolicy;
+mod mseal;
 
 #[cfg(test)]
 mod as_rlimit_tests;
@@ -2758,264 +3132,7 @@ mod user_range_tests {
 }
 
 #[cfg(test)]
-mod mm_range_tests {
-    //! The same hostile `(addr, len)` asked of every memory syscall that takes
-    //! one. The errnos differ between them -- that is the man pages, not an
-    //! accident -- but "success over a range I never looked at" is not among
-    //! them anywhere.
-
-    use super::{
-        brk_target, madvise_args, mincore_args, mlock_args, mprotect_args, mremap_args, msync_args,
-        munmap_args, roundup_pages, USER_ASPACE_END,
-    };
-    use alloc::vec::Vec;
-    use linux_object::error::LxError;
-
-    const PAGE: usize = 4096;
-    const MS_ASYNC: usize = 1;
-    const MS_INVALIDATE: usize = 2;
-    const MS_SYNC: usize = 4;
-    const MADV_NORMAL: usize = 0;
-    const MADV_DONTNEED: usize = 4;
-
-    /// The lengths that used to arrive looking like an empty range, plus the
-    /// one whose round-up is clean and whose addition is not, plus one that
-    /// survives both and is still bigger than the address space.
-    const HOSTILE: [usize; 4] = [usize::MAX, usize::MAX - 4094, usize::MAX - 4095, 1 << 63];
-
-    /// Every taker of a `(addr, len)` pair, by name, so a syscall left out of
-    /// the rule shows up as a name rather than as a line number.
-    fn answers(addr: usize, len: usize) -> Vec<(&'static str, Result<(), LxError>)> {
-        vec![
-            ("munmap", munmap_args(addr, len).map(|_| ())),
-            ("mprotect", mprotect_args(addr, len).map(|_| ())),
-            ("msync", msync_args(addr, len, MS_SYNC).map(|_| ())),
-            ("mincore", mincore_args(addr, len).map(|_| ())),
-            (
-                "madvise",
-                madvise_args(addr, len, MADV_DONTNEED).map(|_| ()),
-            ),
-            ("mlock", mlock_args(addr, len).map(|_| ())),
-            ("mremap", mremap_args(addr, len, len, false).map(|_| ())),
-        ]
-    }
-
-    #[test]
-    fn no_memory_syscall_takes_a_length_that_names_the_whole_address_space() {
-        for len in HOSTILE {
-            for (name, answer) in answers(0x1000, len) {
-                // msync and mlock round with a wrapping add, as Linux does,
-                // and a length within a page of `SIZE_MAX` rounds to nothing:
-                // success, on Linux too. See the test below.
-                let wraps_to_nothing = len.wrapping_add(PAGE - 1) & !(PAGE - 1) == 0;
-                if matches!(name, "msync" | "mlock") && wraps_to_nothing {
-                    assert_eq!(answer, Ok(()), "{} len={:#x}", name, len);
-                    continue;
-                }
-                assert!(answer.is_err(), "{} accepted len={:#x}", name, len);
-            }
-        }
-    }
-
-    #[test]
-    fn msync_and_mlock_round_the_length_with_linuxs_wrapping_add() {
-        // `mm/msync.c`: `len = (len + ~PAGE_MASK) & PAGE_MASK;` and an empty
-        // range is 0. `mm/mlock.c` the same, and an end below the start is
-        // EINVAL (`apply_vma_lock_flags`).
-        assert_eq!(msync_args(0x1000, usize::MAX, MS_SYNC), Ok(None));
-        assert_eq!(mlock_args(0x1000, usize::MAX), Ok(None));
-        assert_eq!(
-            msync_args(0x1000, usize::MAX - 4095, MS_SYNC),
-            Err(LxError::ENOMEM)
-        );
-        assert_eq!(mlock_args(0x1000, usize::MAX - 4095), Err(LxError::EINVAL));
-        // An unaligned address with no length still covers its page.
-        assert_eq!(mlock_args(0x1001, 0), Ok(Some((0x1000, 0x2000))));
-    }
-
-    #[test]
-    fn madvise_past_the_address_space_is_a_hole_and_a_wrap_is_einval() {
-        // `do_madvise`: a length whose round-up wraps, or an end below the
-        // start, is EINVAL; a range that merely runs past the top finds a
-        // hole in the VMA walk, which is ENOMEM.
-        assert_eq!(
-            madvise_args(0x1000, usize::MAX, MADV_DONTNEED),
-            Err(LxError::EINVAL)
-        );
-        assert_eq!(
-            madvise_args(0x1000, usize::MAX - 4095, MADV_DONTNEED),
-            Err(LxError::EINVAL)
-        );
-        assert_eq!(
-            madvise_args(0x1000, 1 << 63, MADV_DONTNEED),
-            Err(LxError::ENOMEM)
-        );
-    }
-
-    #[test]
-    fn each_one_refuses_it_the_way_its_own_man_page_does() {
-        let len = usize::MAX;
-        assert_eq!(munmap_args(0x1000, len), Err(LxError::EINVAL));
-        assert_eq!(mprotect_args(0x1000, len), Err(LxError::ENOMEM));
-        assert_eq!(msync_args(0x1000, len, MS_SYNC), Ok(None));
-        assert_eq!(mincore_args(0x1000, len), Err(LxError::ENOMEM));
-        assert_eq!(
-            madvise_args(0x1000, len, MADV_DONTNEED),
-            Err(LxError::EINVAL)
-        );
-        assert_eq!(mlock_args(0x1000, len), Ok(None));
-        assert_eq!(mlock_args(0x1000, 1 << 63), Err(LxError::ENOMEM));
-        assert_eq!(mremap_args(0x1000, len, PAGE, false), Err(LxError::EINVAL));
-        // `usize::MAX` rounds to nothing, which `!PAGE_ALIGN(new_len)` refuses
-        // whether or not a destination was named.
-        assert_eq!(mremap_args(0x1000, PAGE, len, false), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, PAGE, len, true), Err(LxError::EINVAL));
-    }
-
-    #[test]
-    fn an_empty_range_is_a_bad_argument_only_to_the_two_that_must_move_something() {
-        assert_eq!(munmap_args(0x1000, 0), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, 0, PAGE, false), Err(LxError::EINVAL));
-        assert_eq!(mremap_args(0x1000, PAGE, 0, false), Err(LxError::EINVAL));
-        // The rest answer an honest zero. `mprotect` in particular: Linux
-        // returns before it looks at a single VMA, and the VMAR below refuses
-        // a zero-length protect, so this is the difference between 0 and a
-        // logged incomplete transition -- or a hard EINVAL under W^X enforce.
-        assert_eq!(mprotect_args(0x1000, 0), Ok(None));
-        assert_eq!(msync_args(0x1000, 0, MS_SYNC), Ok(None));
-        assert_eq!(mincore_args(0x1000, 0), Ok(0));
-        assert_eq!(madvise_args(0x1000, 0, MADV_DONTNEED), Ok(None));
-        assert_eq!(mlock_args(0x1000, 0), Ok(None));
-    }
-
-    #[test]
-    fn an_unaligned_address_is_einval_everywhere_but_mlock() {
-        for (name, answer) in answers(0x1001, PAGE) {
-            if name == "mlock" {
-                // mlock(2) rounds the address DOWN instead of refusing it.
-                assert!(answer.is_ok(), "mlock refused an unaligned address");
-                continue;
-            }
-            assert_eq!(
-                answer,
-                Err(LxError::EINVAL),
-                "{} on an unaligned address",
-                name
-            );
-        }
-    }
-
-    #[test]
-    fn an_address_aligned_to_less_than_a_page_is_still_unaligned() {
-        // The check is `addr % PAGE_SIZE`, and every case above hands over an
-        // ODD address -- so a check that had decayed to "is it even" would pass
-        // the lot. Half a page is what a caller gets from an 8- or 2048-byte
-        // alignment and hands straight to `mprotect`.
-        for (name, answer) in answers(0x1000 + PAGE / 2, PAGE) {
-            if name == "mlock" {
-                // mlock(2) rounds the address DOWN instead of refusing it.
-                assert!(answer.is_ok(), "mlock refused an unaligned address");
-                continue;
-            }
-            assert_eq!(
-                answer,
-                Err(LxError::EINVAL),
-                "{} on an address aligned to half a page",
-                name
-            );
-        }
-    }
-
-    #[test]
-    fn mremaps_new_length_is_not_measured_from_the_old_address() {
-        // `may_move` places the new mapping wherever it likes, so the new
-        // length is bounded against the address space as a whole. Anchored at
-        // `old_addr` instead, a grow of a mapping near the top of the space is
-        // refused for a room problem that moving it is there to solve.
-        let old = USER_ASPACE_END - PAGE;
-        assert_eq!(
-            mremap_args(old, PAGE, 16 * PAGE, false),
-            Ok((PAGE, 16 * PAGE))
-        );
-    }
-
-    #[test]
-    fn mlock_rounds_the_address_down_and_stretches_the_length_over_it() {
-        // `mlock(0x1001, PAGE)` covers two pages on Linux, not one:
-        // `len = PAGE_ALIGN(len + offset_in_page(start))`.
-        assert_eq!(mlock_args(0x1001, PAGE), Ok(Some((0x1000, 0x3000))));
-        assert_eq!(mlock_args(0x1000, PAGE), Ok(Some((0x1000, 0x2000))));
-        assert_eq!(mlock_args(0x1fff, 1), Ok(Some((0x1000, 0x2000))));
-    }
-
-    #[test]
-    fn mlock_bounds_the_sum_and_not_only_the_length() {
-        // The old order rounded AFTER the addition -- `checked_add(len).map(
-        // roundup_pages)` -- so a sum of `usize::MAX` gave an end of zero,
-        // which is below every start: the walk that proves the range is mapped
-        // ran zero times and `mlock` reported the whole space locked.
-        let addr = 0x1000;
-        assert_eq!(roundup_pages(addr + (usize::MAX - addr)), 0);
-        // On Linux that end wraps below the start, which is EINVAL.
-        assert_eq!(mlock_args(addr, usize::MAX - addr), Err(LxError::EINVAL));
-    }
-
-    #[test]
-    fn the_last_page_of_the_address_space_is_still_usable() {
-        let top = USER_ASPACE_END - PAGE;
-        assert_eq!(munmap_args(top, PAGE), Ok(PAGE));
-        assert_eq!(mprotect_args(top, PAGE), Ok(Some(PAGE)));
-        assert_eq!(msync_args(top, PAGE, MS_SYNC), Ok(Some(PAGE)));
-        assert_eq!(mincore_args(top, PAGE), Ok(1));
-        assert_eq!(madvise_args(top, PAGE, MADV_DONTNEED), Ok(Some(PAGE)));
-        assert_eq!(mlock_args(top, PAGE), Ok(Some((top, USER_ASPACE_END))));
-        assert_eq!(mremap_args(top, PAGE, PAGE, false), Ok((PAGE, PAGE)));
-    }
-
-    #[test]
-    fn mincore_counts_pages_and_not_bytes() {
-        assert_eq!(mincore_args(0x1000, 1), Ok(1));
-        assert_eq!(mincore_args(0x1000, PAGE), Ok(1));
-        assert_eq!(mincore_args(0x1000, PAGE + 1), Ok(2));
-    }
-
-    #[test]
-    fn msync_keeps_the_flag_rules_it_already_had() {
-        assert_eq!(msync_args(0x1000, PAGE, 8), Err(LxError::EINVAL));
-        assert_eq!(
-            msync_args(0x1000, PAGE, MS_SYNC | MS_ASYNC),
-            Err(LxError::EINVAL)
-        );
-        assert_eq!(msync_args(0x1000, PAGE, 0), Ok(Some(PAGE)));
-        assert_eq!(msync_args(0x1000, PAGE, MS_INVALIDATE), Ok(Some(PAGE)));
-    }
-
-    #[test]
-    fn madvise_keeps_rejecting_advice_it_does_not_know() {
-        assert_eq!(madvise_args(0x1000, PAGE, 7), Err(LxError::EINVAL));
-        assert_eq!(madvise_args(0x1000, PAGE, MADV_NORMAL), Ok(Some(PAGE)));
-    }
-
-    #[test]
-    fn brk_keeps_the_old_break_for_one_it_cannot_reach() {
-        let heap = 0x40_0000;
-        // The whole of it in one line: `roundup_pages(usize::MAX)` is 0, zero
-        // is below the current break, so the shrink branch took `brk(-1)` and
-        // moved the program's heap end to address 0 -- under its own text.
-        assert_eq!(roundup_pages(usize::MAX), 0);
-        assert_eq!(brk_target(usize::MAX, heap), None);
-        assert_eq!(brk_target(USER_ASPACE_END + 1, heap), None);
-        assert_eq!(brk_target(heap - 1, heap), None);
-    }
-
-    #[test]
-    fn brk_rounds_a_break_it_can_reach_up_to_a_page() {
-        let heap = 0x40_0000;
-        assert_eq!(brk_target(heap, heap), Some(heap));
-        assert_eq!(brk_target(heap + 1, heap), Some(heap + PAGE));
-        assert_eq!(brk_target(USER_ASPACE_END, heap), Some(USER_ASPACE_END));
-    }
-}
+mod mm_range_tests;
 
 #[cfg(test)]
 mod brk_data_rlimit_tests {
@@ -3544,224 +3661,7 @@ mod mmap_flag_tests {
 }
 
 #[cfg(test)]
-mod mmap_hint_tests {
-    //! An `mmap` without `MAP_FIXED` names the address its caller would like,
-    //! and Linux gives it that address whenever the range is free. libcuda
-    //! reserves its address space that way and keeps the reservation only if
-    //! it landed exactly where it asked: anywhere else, it unmaps it and
-    //! `cuInit` fails with CUDA_ERROR_OUT_OF_MEMORY.
-
-    use super::{mmap_hint, mmap_offset, Placement, MMAP_MIN_ADDR, PAGE_SIZE};
-    use alloc::sync::Arc;
-    use zircon_object::vm::{MMUFlags, VmAddressRegion, VmObject};
-
-    /// Maps `pages` pages of `vmar` at `base`, an offset into it, and returns
-    /// where they went.
-    fn map(vmar: &VmAddressRegion, base: Option<usize>, pages: usize) -> usize {
-        vmar.map_ext_min(
-            base,
-            VmObject::new_paged(pages),
-            0,
-            pages * PAGE_SIZE,
-            MMUFlags::RXW,
-            MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
-            false,
-            false,
-            false,
-            0,
-        )
-        .unwrap()
-    }
-
-    /// A root VMAR with `pages` pages mapped at `base`, and their address.
-    /// Every caller passes a `base` of its own, for the reason
-    /// `mm_walk_tests::mapped` gives.
-    fn mapped(base: usize, pages: usize) -> (Arc<VmAddressRegion>, usize) {
-        assert!(base >= 0x100_0000 && base.is_multiple_of(PAGE_SIZE));
-        let vmar = VmAddressRegion::new_root();
-        let addr = map(&vmar, Some(base), pages);
-        assert_eq!(addr, vmar.addr() + base);
-        (vmar, addr)
-    }
-
-    #[test]
-    fn zero_is_no_hint_and_so_is_anything_in_the_first_page() {
-        assert_eq!(mmap_hint(0), None);
-        assert_eq!(mmap_hint(PAGE_SIZE - 1), None);
-    }
-
-    #[test]
-    fn a_hint_is_rounded_down_to_its_page() {
-        assert_eq!(mmap_hint(0x2000_0000), Some(0x2000_0000));
-        assert_eq!(mmap_hint(0x2000_0123), Some(0x2000_0000));
-    }
-
-    /// `round_hint_to_min`: a low hint is not dropped, it is moved up to the
-    /// lowest address a mapping may have.
-    #[test]
-    fn a_hint_below_mmap_min_addr_is_raised_to_it() {
-        assert_eq!(mmap_hint(PAGE_SIZE), Some(MMAP_MIN_ADDR));
-        assert_eq!(mmap_hint(MMAP_MIN_ADDR - 1), Some(MMAP_MIN_ADDR));
-        assert_eq!(mmap_hint(MMAP_MIN_ADDR), Some(MMAP_MIN_ADDR));
-    }
-
-    #[test]
-    fn a_free_hint_is_where_the_mapping_goes() {
-        let (vmar, addr) = mapped(0x2000_0000, 1);
-        let hint = addr + 4 * PAGE_SIZE;
-        let at = mmap_offset(Placement::Hint, hint, 2 * PAGE_SIZE, &vmar, usize::MAX);
-        assert_eq!(at, Some(hint - vmar.addr()));
-        assert_eq!(
-            mmap_offset(
-                Placement::Hint,
-                hint + 0x123,
-                2 * PAGE_SIZE,
-                &vmar,
-                usize::MAX
-            ),
-            at,
-            "an unaligned hint names the page it falls in"
-        );
-        assert_eq!(map(&vmar, at, 2), hint, "and the mapping lands there");
-    }
-
-    /// The VMAR, left to choose, puts a mapping just above the highest one,
-    /// which is not where libcuda asked: this is the behaviour that failed
-    /// `cuInit`.
-    #[test]
-    fn a_free_hint_is_not_where_the_vmar_would_have_put_it() {
-        let (vmar, addr) = mapped(0x2100_0000, 1);
-        let hint = addr + 0x10_0000;
-        assert_ne!(map(&vmar, None, 1), hint);
-        let at = mmap_offset(Placement::Hint, hint, PAGE_SIZE, &vmar, usize::MAX);
-        assert_eq!(map(&vmar, at, 1), hint);
-    }
-
-    #[test]
-    fn a_taken_hint_leaves_the_choice_to_the_vmar() {
-        let (vmar, addr) = mapped(0x2200_0000, 4);
-        let hint = |at: usize, pages: usize| {
-            mmap_offset(Placement::Hint, at, pages * PAGE_SIZE, &vmar, usize::MAX)
-        };
-        assert_eq!(hint(addr, 1), None, "on the mapping");
-        assert_eq!(hint(addr + 3 * PAGE_SIZE, 2), None, "running off its end");
-        assert_eq!(hint(addr - PAGE_SIZE, 2), None, "running into its start");
-        assert_eq!(
-            hint(addr - PAGE_SIZE, 1),
-            Some(addr - PAGE_SIZE - vmar.addr()),
-            "the page just below it is free"
-        );
-        assert_eq!(
-            hint(addr + 4 * PAGE_SIZE, 1),
-            Some(addr + 4 * PAGE_SIZE - vmar.addr()),
-            "and so is the page just above it"
-        );
-    }
-
-    /// A hint the caller's own address space cannot hold is dropped, exactly
-    /// like one that is outside the VMAR or already taken: the VMAR chooses.
-    /// The ceiling is what a 32-bit process gets (`Syscall::task_max`), and
-    /// the point of the test is that it drops the hint rather than refusing
-    /// the call -- a hint is a suggestion, and the free-range test below it
-    /// would have said yes.
-    #[test]
-    fn a_hint_above_the_callers_own_ceiling_is_dropped_too() {
-        let (vmar, _) = mapped(0x2300_0000, 1);
-        let ceiling = 0x4000_0000;
-        assert_eq!(
-            mmap_offset(Placement::Hint, ceiling, PAGE_SIZE, &vmar, ceiling),
-            None,
-            "a hint at the ceiling was taken"
-        );
-        assert_eq!(
-            mmap_offset(
-                Placement::Hint,
-                ceiling - PAGE_SIZE,
-                2 * PAGE_SIZE,
-                &vmar,
-                ceiling
-            ),
-            None,
-            "a hint straddling the ceiling was taken"
-        );
-        assert_eq!(
-            mmap_offset(
-                Placement::Hint,
-                ceiling - PAGE_SIZE,
-                PAGE_SIZE,
-                &vmar,
-                ceiling
-            ),
-            Some(ceiling - PAGE_SIZE - vmar.addr()),
-            "the hint ending exactly at the ceiling was dropped"
-        );
-        // And a FIXED placement is not a suggestion: it keeps its address,
-        // and `map_ext_within` is what refuses it with ENOMEM.
-        assert_eq!(
-            mmap_offset(Placement::Fixed, ceiling, PAGE_SIZE, &vmar, ceiling),
-            Some(ceiling - vmar.addr())
-        );
-    }
-
-    /// libcuda probes for a 57-bit address space with a hint at 2^48, and on a
-    /// 4-level machine takes whatever it is given instead.
-    #[test]
-    fn a_hint_outside_the_address_space_leaves_the_choice_to_the_vmar() {
-        let (vmar, _) = mapped(0x2300_0000, 1);
-        let end = vmar.end_addr();
-        assert_eq!(
-            mmap_offset(Placement::Hint, end, PAGE_SIZE, &vmar, usize::MAX),
-            None
-        );
-        assert_eq!(
-            mmap_offset(
-                Placement::Hint,
-                end - PAGE_SIZE,
-                2 * PAGE_SIZE,
-                &vmar,
-                usize::MAX
-            ),
-            None,
-            "a range that starts inside and ends past the end"
-        );
-        assert_eq!(
-            mmap_offset(Placement::Hint, 1 << 48, PAGE_SIZE, &vmar, usize::MAX),
-            None
-        );
-    }
-
-    /// The answer is an offset into the VMAR, not an address. The two are the
-    /// same number in a Linux address space, which starts at zero, and not in
-    /// a Zircon one.
-    #[test]
-    fn the_answer_is_an_offset_into_the_vmar() {
-        let vmar = VmAddressRegion::new_root_zircon();
-        assert_ne!(vmar.addr(), 0);
-        let hint = vmar.addr() + 0x2500_0000;
-        let at = mmap_offset(Placement::Hint, hint, PAGE_SIZE, &vmar, usize::MAX);
-        assert_eq!(at, Some(0x2500_0000));
-        assert_eq!(map(&vmar, at, 1), hint);
-        assert_eq!(
-            mmap_offset(Placement::Fixed, hint, PAGE_SIZE, &vmar, usize::MAX),
-            at
-        );
-    }
-
-    /// `MAP_FIXED` replaces what is there, and `MAP_FIXED_NOREPLACE` has
-    /// already been refused with `EEXIST` by the time the offset is asked
-    /// for, so neither looks at whether the range is free.
-    #[test]
-    fn a_fixed_placement_is_taken_even_over_a_mapping() {
-        let (vmar, addr) = mapped(0x2400_0000, 2);
-        for placement in [Placement::Fixed, Placement::FixedNoReplace] {
-            assert_eq!(
-                mmap_offset(placement, addr, PAGE_SIZE, &vmar, usize::MAX),
-                Some(addr - vmar.addr()),
-                "{placement:?}"
-            );
-        }
-    }
-}
+mod mmap_hint_tests;
 
 #[cfg(test)]
 mod mmap_wire_numbers_tests {

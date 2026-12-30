@@ -213,7 +213,7 @@ impl PtyInner {
             if input_room(self.input.len(), self.canon.len(), true) == InputRoom::Process {
                 self.canon.pop_back();
             }
-            if self.has_room() {
+            if input_room(self.input.len(), self.canon.len(), true) == InputRoom::Store {
                 self.canon.push_back(b);
                 if b == b'\n' {
                     self.commit_canon();
@@ -1188,6 +1188,6 @@ mod tests {
         let mut p = pty();
         p.termios.c_lflag &= !ICANON;
         typed(&mut p, &vec![b'x'; N_TTY_BUF_SIZE + 10]);
-        assert_eq!(p.input.len(), N_TTY_BUF_SIZE);
+        assert_eq!(p.input.len(), N_TTY_HELD);
     }
 }

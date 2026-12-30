@@ -199,6 +199,34 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread is in a Landlock domain, published the same way:
+    /// every open, connect and signal of every thread asks.
+    landlock: AtomicBool,
+    /// A copy of the thread's Landlock subject, published with the flag:
+    /// the checks read it under this leaf lock, never the thread's own,
+    /// which the caller of a check may hold.
+    landlock_subject: Mutex<crate::landlock::Subject>,
+    /// Whether the thread has a Syscall User Dispatch
+    /// ([`LinuxThread::sud`]), published the same way and for the same
+    /// reason.
+    sud: AtomicBool,
+    /// A signal cut short the wait of this thread's last call for a
+    /// seccomp supervisor's answer: 0 no, 1 made again after an
+    /// `SA_RESTART` handler, 2 after any handler. Left by the seccomp gate
+    /// for the run loop, which takes it at once.
+    seccomp_cut: core::sync::atomic::AtomicU8,
+    /// The thread waits and only a kill ends the wait (`TASK_KILLABLE`):
+    /// `/proc` shows it `D`.
+    killable_wait: AtomicBool,
+    /// Whether the thread has an `rseq` registration, published the same
+    /// way: every return to user mode asks.
+    rseq_on: AtomicBool,
+    /// Something happened that a critical section must be aborted for --
+    /// an interrupt or exception taken in user mode, an `rseq` membarrier
+    /// -- and has not been looked at yet (`TIF_NOTIFY_RESUME`).
+    rseq_kick: AtomicBool,
+    /// The CPU last written into the `struct rseq`, plus one; 0 for none.
+    rseq_cpu: core::sync::atomic::AtomicU32,
     /// The state itself.
     inner: Mutex<LinuxThread>,
     /// The waker of the wait this thread is parked in, when the wait asked
@@ -296,6 +324,9 @@ pub struct TaskReservation {
     pub(crate) proc: Option<ProcSlot>,
     /// The new task's place in its real user's count (`RLIMIT_NPROC`).
     pub(crate) user: Option<crate::process::UserUnit>,
+    /// `clone3`'s `set_tid`, checked: the numbers a new process asks for,
+    /// its own namespace's first.
+    pub set_tid: alloc::vec::Vec<u32>,
 }
 
 impl TaskReservation {
@@ -341,6 +372,7 @@ pub(crate) fn reserve_task_slots(kind: NewTask) -> LxResult<TaskReservation> {
             task: Some(TaskSlot::take()),
             proc: (kind == NewTask::Process).then(ProcSlot::take),
             user: None,
+            set_tid: alloc::vec::Vec::new(),
         });
     }
     reserve_task_slots_below(kind, crate::process::max_threads(memory))
@@ -380,6 +412,7 @@ pub fn reserve_task_slots_below(kind: NewTask, max: u64) -> LxResult<TaskReserva
         task: Some(TaskSlot(())),
         proc,
         user: None,
+        set_tid: alloc::vec::Vec::new(),
     })
 }
 
@@ -425,9 +458,21 @@ impl LinuxThreadExt {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
+        let landlock = AtomicBool::new(linux.landlock.is_on());
+        let landlock_subject = Mutex::new(linux.landlock.clone());
+        let rseq_on = AtomicBool::new(linux.rseq.is_some());
+        let sud = AtomicBool::new(linux.sud.is_some());
         Self {
             deliverable,
             seccomp,
+            landlock,
+            landlock_subject,
+            sud,
+            seccomp_cut: core::sync::atomic::AtomicU8::new(0),
+            killable_wait: AtomicBool::new(false),
+            rseq_on,
+            rseq_kick: AtomicBool::new(true),
+            rseq_cpu: core::sync::atomic::AtomicU32::new(0),
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
@@ -530,12 +575,62 @@ impl LinuxThreadExt {
         self.deliverable.load(Ordering::Acquire)
     }
 
+    /// Whether the thread has an `rseq` registration.
+    pub fn rseq_is_on(&self) -> bool {
+        self.rseq_on.load(Ordering::Acquire)
+    }
+
+    /// Ask for the thread's critical section to be looked at, and its CPU
+    /// numbers written, before it next runs in user mode.
+    pub fn rseq_kick(&self) {
+        self.rseq_kick.store(true, Ordering::Release);
+    }
+
+    /// The CPU last written into the thread's `struct rseq`.
+    pub fn rseq_last_cpu(&self) -> Option<u32> {
+        self.rseq_cpu.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Take the request [`Self::rseq_kick`] left.
+    pub fn take_rseq_kick(&self) -> bool {
+        self.rseq_kick.swap(false, Ordering::AcqRel)
+    }
+
+    /// Note `cpu` as the one written into the `struct rseq`, answering
+    /// whether it was another.
+    pub fn rseq_cpu_moved(&self, cpu: u32) -> bool {
+        self.rseq_cpu.swap(cpu + 1, Ordering::AcqRel) != cpu + 1
+    }
+
     /// Whether the thread has a seccomp mode, and so whether its system
     /// calls go through [`Self::seccomp_verdict`]. Takes no lock: what every
     /// system call of every thread pays.
     #[inline]
     pub fn seccomp_is_on(&self) -> bool {
         self.seccomp.load(Ordering::Acquire)
+    }
+
+    /// Whether the thread is in a Landlock domain. Takes no lock.
+    #[inline]
+    pub fn landlock_is_on(&self) -> bool {
+        self.landlock.load(Ordering::Acquire)
+    }
+
+    /// The thread's Landlock subject as last published, `None` when it is
+    /// in no domain. Takes only the leaf lock of the copy.
+    pub fn landlock_subject(&self) -> Option<crate::landlock::Subject> {
+        if !self.landlock_is_on() {
+            return None;
+        }
+        let sub = self.landlock_subject.lock().clone();
+        sub.is_on().then_some(sub)
+    }
+
+    /// Whether the thread has a Syscall User Dispatch, and so whether its
+    /// system calls ask [`LinuxThread::sud`]. Takes no lock.
+    #[inline]
+    pub fn sud_is_on(&self) -> bool {
+        self.sud.load(Ordering::Acquire)
     }
 
     /// What seccomp says of the system call `data` describes.
@@ -545,6 +640,56 @@ impl LinuxThreadExt {
     pub fn seccomp_verdict(&self, data: &seccomp::Data) -> seccomp::Verdict {
         let mode = self.inner.lock().seccomp.clone();
         mode.verdict(data)
+    }
+
+    /// The supervisor to ask about the call `data` describes, which
+    /// [`Self::seccomp_verdict`] answered `UserNotif`: `None` is `ENOSYS`.
+    pub fn seccomp_listener(&self, data: &seccomp::Data) -> Option<Arc<seccomp::notify::Notifier>> {
+        let mode = self.inner.lock().seccomp.clone();
+        mode.listener_for(data)
+    }
+
+    /// The wait for a seccomp supervisor was cut short by a signal; `always`:
+    /// the call is made again after any handler, else after one with
+    /// `SA_RESTART`.
+    pub fn set_seccomp_cut(&self, always: bool) {
+        self.seccomp_cut.store(1 + always as u8, Ordering::Relaxed);
+    }
+
+    /// Whether the thread waits killably ([`Self::set_killable_wait`]).
+    pub fn in_killable_wait(&self) -> bool {
+        self.killable_wait.load(Ordering::Relaxed)
+    }
+
+    /// The thread starts (`true`) or ends a wait only a kill ends.
+    pub fn set_killable_wait(&self, on: bool) {
+        self.killable_wait.store(on, Ordering::Relaxed);
+    }
+
+    /// What [`Self::set_seccomp_cut`] left, taken.
+    pub fn take_seccomp_cut(&self) -> Option<bool> {
+        match self.seccomp_cut.swap(0, Ordering::Relaxed) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
+
+    /// The thread is dead: it lets go of its filters, as Linux's
+    /// `seccomp_filter_release` in `do_exit`, so that a supervisor whose
+    /// filter nobody has any more hears `POLLHUP` now and not when the
+    /// zombie is reaped. Out of the lock: the last filter may go with it.
+    pub fn release_seccomp(&self) {
+        let old = {
+            let mut t = LinuxThreadGuard {
+                guard: self.inner.lock(),
+                ext: self,
+            };
+            match t.seccomp {
+                Seccomp::Filter(_) => core::mem::take(&mut t.seccomp),
+                _ => return,
+            }
+        };
+        drop(old);
     }
 }
 
@@ -581,6 +726,17 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .seccomp
             .store(self.guard.seccomp.is_on(), Ordering::Release);
+        let on = self.guard.landlock.is_on();
+        if on || self.ext.landlock.load(Ordering::Relaxed) {
+            *self.ext.landlock_subject.lock() = self.guard.landlock.clone();
+        }
+        self.ext.landlock.store(on, Ordering::Release);
+        self.ext
+            .rseq_on
+            .store(self.guard.rseq.is_some(), Ordering::Release);
+        self.ext
+            .sud
+            .store(self.guard.sud.is_some(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -901,23 +1057,17 @@ fn release_robust_locks_of(thread: &Thread) {
                     }
                     if wake {
                         futex.wake(1);
-                        // A PI waiter is on whichever queue ITS flags chose,
-                        // and `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` on a word
-                        // in shared memory -- a non-pshared PI mutex that
-                        // happens to live in a `MAP_SHARED` page -- sleeps on
-                        // the per-process table, not the shared futex woken
-                        // above. Linux reaches it through the lock's
-                        // pi_state whatever the flags; with none here, wake
-                        // that queue too when it is a different one. A
+                        // A waiter is on whichever queue ITS flags chose:
+                        // `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` on a word in
+                        // shared memory -- a non-pshared PI mutex that
+                        // happens to live in a `MAP_SHARED` page -- sleeps
+                        // on the per-process table, not the shared futex
+                        // woken above (Linux reaches it through the lock's
+                        // pi_state whatever the flags), and so does a
+                        // private-flag wait on a private robust lock. A
                         // second woken waiter only loses the retry and
                         // sleeps again.
-                        if lock.pi {
-                            if let Some(private) = proc.linux().get_futex(lock.addr) {
-                                if !Arc::ptr_eq(&private, &futex) {
-                                    private.wake(1);
-                                }
-                            }
-                        }
+                        shared_futex::wake_private_kind_too(proc, lock.addr, &futex, 1);
                     }
                     break;
                 }
@@ -976,6 +1126,7 @@ impl CurrentThreadExt for CurrentThread {
                         // `futex_for_shared_op`.
                         if let Some(futex) = shared_futex::futex_for_shared_op(self.proc(), vaddr) {
                             futex.wake(1);
+                            shared_futex::wake_private_kind_too(self.proc(), vaddr, &futex, 1);
                         }
                     }
                 }
@@ -995,6 +1146,7 @@ impl CurrentThreadExt for CurrentThread {
                     let uaddr = clear_child_tid.as_addr();
                     if let Some(futex) = shared_futex::futex_for_shared_op(self.proc(), uaddr) {
                         futex.wake(1);
+                        shared_futex::wake_private_kind_too(self.proc(), uaddr, &futex, 1);
                     }
                 }
             }
@@ -1002,6 +1154,11 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
+        // `exit_creds`: the thread lets go of its Landlock domain as it
+        // dies, so the last one out frees the domain (and logs that) now,
+        // not whenever the thread object itself goes.
+        self.lock_linux()
+            .set_landlock(crate::landlock::Subject::default());
         // A group whose threads leave one by one with `exit(2)` ends with
         // the code of the LAST thread out. Linux has done so since 6.0:
         // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and
@@ -1338,6 +1495,25 @@ pub struct LinuxThread {
     /// `get_task_ioprio` does. Recorded and read back: there is no I/O
     /// scheduler here to act on it, but `ionice` must see what it set.
     pub ioprio: u16,
+    /// The thread's memory policy (`set_mempolicy(2)`), `MPOL_DEFAULT` until
+    /// it sets one. With one memory node every policy allocates the same
+    /// way; it is kept so `get_mempolicy` reports what was set, and so a
+    /// child or a new thread inherits it (`mpol_dup` in `copy_process`).
+    pub mempolicy: crate::process::vm_attrs::MemPolicy,
+    /// Its `rseq(2)` registration. A forked child keeps it, as its copy of
+    /// the memory has the structure at the same place; a new thread starts
+    /// without one, and `execve` drops it.
+    pub rseq: Option<rseq::RseqArea>,
+    /// The UTS, IPC and cgroup namespaces this thread moved into with an
+    /// `unshare` of its own while the process had other threads: `None` is
+    /// the process's ([`crate::process::LinuxProcess::nsproxy`]). A new
+    /// thread starts in its creator's; a forked child's process is put in
+    /// them.
+    pub nsproxy: Option<crate::process::NsProxy>,
+    /// Its session keyring (`cred->session_keyring`): `None` until it
+    /// joins one, when its user's is used. A new thread and a forked child
+    /// start with their creator's (`crate::process::keys`).
+    pub session_keyring: Option<Arc<crate::process::keys::Key>>,
     /// The entries of the pending signals in `signals`: who sent a `kill`,
     /// which child a `SIGCHLD` is about, each `sigqueue` value of a real-time
     /// signal sent more than once. Read by [`Self::take_siginfo`].
@@ -1360,6 +1536,13 @@ pub struct LinuxThread {
     /// [`Self::set_seccomp`]'s callers, which hold the process's
     /// `seccomp_sync`, write it.
     seccomp: Seccomp,
+    /// Its Landlock domain ([`crate::landlock`]). Like `seccomp` it only
+    /// tightens, and only `landlock_restrict_self(2)` writes it.
+    landlock: crate::landlock::Subject,
+    /// Its Syscall User Dispatch ([`crate::sud`]): per thread, and gone in
+    /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
+    /// in `dup_task_struct` and `begin_new_exec` leave it.
+    sud: Option<crate::sud::Sud>,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1651,10 +1834,16 @@ impl LinuxThread {
             timerslack_ns: 0,
             timerslack_default_ns: 0,
             ioprio: 0,
+            mempolicy: Default::default(),
+            rseq: None,
+            nsproxy: None,
+            session_keyring: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -1709,6 +1898,18 @@ impl LinuxThread {
             // child of `ionice -c3 make` is idle-class too; with CLONE_IO it
             // shares the creator's, which reads the same.
             ioprio: self.ioprio,
+            mempolicy: self.mempolicy,
+            rseq: if shares_address_space {
+                None
+            } else {
+                self.rseq
+            },
+            nsproxy: if shares_address_space {
+                self.nsproxy.clone()
+            } else {
+                None
+            },
+            session_keyring: self.session_keyring.clone(),
             // `dup_task_struct()` copies the whole task, name included, and
             // nothing in `copy_process` resets it: a thread, or a child, is
             // called what its creator is called until it renames itself or
@@ -1721,6 +1922,12 @@ impl LinuxThread {
             // any child processes will be constrained to the same system
             // call filters as the parent", and a thread the same.
             seccomp: self.seccomp.clone(),
+            // `landlock_cred_prepare`: a child and a thread are in the
+            // domain of whoever made them.
+            landlock: self.landlock.clone(),
+            // `dup_task_struct`: a new task, thread or process, starts
+            // without its creator's dispatch.
+            sud: None,
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -1798,6 +2005,13 @@ impl LinuxThread {
             // The io_context is not part of the image: `ionice -c3 cmd` is
             // an `ioprio_set` followed by an `execve`, and it must stick.
             ioprio: _,
+            // `numactl --membind=0 cmd` is a `set_mempolicy` and an
+            // `execve`: the policy is the task's, not the image's.
+            mempolicy: _,
+            rseq,
+            // `execve` keeps the task's namespaces.
+            nsproxy: _,
+            session_keyring: _,
             // Pending signals survive `execve`, and what went with them too.
             queue: _,
             handling_info: _,
@@ -1806,8 +2020,18 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            // The domain survives `execve`; only which program put each
+            // layer on changes (`hook_bprm_creds_for_exec`).
+            landlock,
+            sud,
         } = self;
+        landlock.exec();
         *restart_sleep = None;
+        // `begin_new_exec`: the range and the selector were addresses in
+        // the image being replaced.
+        *sud = None;
+        // `rseq_execve`: the structure was in the image being replaced.
+        *rseq = None;
 
         // `mm_release()`: the address the kernel writes a 0 into, and
         // futex-wakes, when this thread dies. It points into the image being
@@ -1849,6 +2073,16 @@ impl LinuxThread {
         //   never touches it.
     }
 
+    /// Its Syscall User Dispatch, if it has one.
+    pub fn sud(&self) -> Option<crate::sud::Sud> {
+        self.sud
+    }
+
+    /// Give it a Syscall User Dispatch, or (`None`) take it away.
+    pub fn set_sud(&mut self, to: Option<crate::sud::Sud>) {
+        self.sud = to;
+    }
+
     /// Its seccomp mode.
     pub fn seccomp(&self) -> &Seccomp {
         &self.seccomp
@@ -1861,6 +2095,17 @@ impl LinuxThread {
     /// [`LinuxProcess::seccomp_sync`]: crate::process::LinuxProcess::seccomp_sync
     pub fn set_seccomp(&mut self, to: Seccomp) {
         self.seccomp = to;
+    }
+
+    /// Its Landlock subject.
+    pub fn landlock(&self) -> &crate::landlock::Subject {
+        &self.landlock
+    }
+
+    /// Put it in another Landlock domain. The caller built `to` on top of
+    /// the one it had (or asked only for a logging change).
+    pub fn set_landlock(&mut self, to: crate::landlock::Subject) {
+        self.landlock = to;
     }
 
     /// Make `signal` pending, with what the sender knows about it, counted
@@ -2057,6 +2302,7 @@ impl LinuxThread {
 mod child_fresh_tests;
 
 pub mod io_acct;
+pub mod rseq;
 
 #[cfg(test)]
 mod deliverable_mirror_tests;
@@ -2109,10 +2355,16 @@ mod signal_delivery_tests {
             timerslack_ns: 0,
             timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
+            mempolicy: Default::default(),
+            rseq: None,
+            nsproxy: None,
+            session_keyring: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -2774,660 +3026,10 @@ mod signal_delivery_tests {
 }
 
 #[cfg(test)]
-mod robust_list_tests {
-    //! The robust list is how a thread that dies holding a lock stops being
-    //! everyone else's problem: the kernel walks it, marks each lock's owner
-    //! dead and wakes a waiter, and the next thread to take the lock gets
-    //! `EOWNERDEAD` instead of blocking forever. Both glibc and musl register
-    //! one for every thread they create, so this runs at every thread exit in
-    //! the system -- on a list that lives in user memory and can say anything.
-
-    use super::*;
-    use alloc::collections::BTreeMap;
-
-    const HEAD: usize = 0x7000_0000;
-    const W: usize = core::mem::size_of::<usize>();
-
-    /// The head's three words plus whatever entries a test lays out.
-    fn memory(next: usize, offset: isize, pending: usize) -> BTreeMap<usize, usize> {
-        BTreeMap::from([
-            (HEAD, next),
-            (HEAD + W, offset as usize),
-            (HEAD + 2 * W, pending),
-        ])
-    }
-
-    fn walk(mem: &BTreeMap<usize, usize>) -> Vec<RobustFutex> {
-        walk_robust_list(HEAD, W, |addr| mem.get(&addr).copied())
-    }
-
-    #[test]
-    fn an_empty_list_points_back_at_its_own_head() {
-        // This is how both libcs initialise it, and it is what almost every
-        // thread exit sees. Treating the head as an entry would hand the
-        // futex code an address inside the list head itself.
-        assert!(walk(&memory(HEAD, -16, 0)).is_empty());
-    }
-
-    #[test]
-    fn a_list_that_was_never_linked_up_is_empty() {
-        assert!(walk(&memory(0, -16, 0)).is_empty());
-        // And a thread that never called `set_robust_list` at all.
-        assert!(walk_robust_list(0, W, |_| panic!("must not read anything")).is_empty());
-    }
-
-    #[test]
-    fn the_futex_word_is_found_by_a_signed_offset_from_the_node() {
-        // `futex_offset` is a `long`, and in both glibc and musl it is
-        // NEGATIVE: the lock word sits before the list node inside
-        // `pthread_mutex_t`. Read as unsigned it becomes a huge number, the
-        // address wraps, and the kernel marks a word nowhere near the mutex.
-        let node = HEAD + 0x1000;
-        let mut mem = memory(node, -16, 0);
-        mem.insert(node, HEAD);
-        let held = walk(&mem);
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].addr, node - 16, "the word is before the node");
-    }
-
-    #[test]
-    fn a_positive_offset_works_too() {
-        let node = HEAD + 0x1000;
-        let mut mem = memory(node, 24, 0);
-        mem.insert(node, HEAD);
-        assert_eq!(walk(&mem)[0].addr, node + 24);
-    }
-
-    #[test]
-    fn every_entry_of_a_chain_is_visited_in_order() {
-        // Newest lock first: a thread pushes each lock onto the head as it
-        // takes it, so the walk releases in reverse order of acquisition.
-        let (a, b, c) = (HEAD + 0x1000, HEAD + 0x2000, HEAD + 0x3000);
-        let mut mem = memory(a, -8, 0);
-        mem.insert(a, b);
-        mem.insert(b, c);
-        mem.insert(c, HEAD);
-        let held = walk(&mem);
-        assert_eq!(
-            held.iter().map(|f| f.addr).collect::<Vec<_>>(),
-            vec![a - 8, b - 8, c - 8]
-        );
-    }
-
-    #[test]
-    fn the_low_bit_of_a_pointer_is_the_pi_flag_and_not_an_address() {
-        // Each list pointer carries the PI flag in bit 0. Leaving it in the
-        // address would misalign every entry by one byte -- and `get_futex`
-        // refuses an unaligned word, so every robust lock would be skipped
-        // in silence.
-        let node = HEAD + 0x1000;
-        let mut mem = memory(node | 1, -8, 0);
-        mem.insert(node, HEAD);
-        let held = walk(&mem);
-        assert_eq!(held.len(), 1);
-        assert_eq!(
-            held[0].addr,
-            node - 8,
-            "the flag is not part of the address"
-        );
-        assert!(held[0].pi, "and it is not lost either");
-    }
-
-    #[test]
-    fn each_entry_keeps_its_own_pi_flag() {
-        let (a, b) = (HEAD + 0x1000, HEAD + 0x2000);
-        let mut mem = memory(a, 0, 0);
-        mem.insert(a, b | 1);
-        mem.insert(b, HEAD);
-        let held = walk(&mem);
-        assert!(!held[0].pi, "the first entry was named by the head");
-        assert!(held[1].pi, "the second by the first entry's own pointer");
-    }
-
-    #[test]
-    fn the_pending_entry_is_handled_last_and_only_once() {
-        // `list_op_pending` is the lock a thread was part-way through adding
-        // or removing when it died, so it may or may not be on the list.
-        // Releasing it twice would mark a word the thread no longer owns.
-        let (a, b) = (HEAD + 0x1000, HEAD + 0x2000);
-        let mut mem = memory(a, 0, b);
-        mem.insert(a, b);
-        mem.insert(b, HEAD);
-        let held = walk(&mem);
-        assert_eq!(
-            held.iter().map(|f| f.addr).collect::<Vec<_>>(),
-            vec![a, b],
-            "b appears once, at the end"
-        );
-    }
-
-    #[test]
-    fn a_pending_entry_that_never_made_it_onto_the_list_is_still_released() {
-        // The other half of the same race: the thread died before linking it.
-        // This is the entry the mechanism exists for -- a lock taken and not
-        // yet recorded is exactly what no one else can clean up.
-        let pending = HEAD + 0x5000;
-        let held = walk(&memory(HEAD, -8, pending));
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].addr, pending - 8);
-    }
-
-    #[test]
-    fn a_pending_entry_carries_its_own_pi_flag() {
-        let pending = HEAD + 0x5000;
-        let held = walk(&memory(HEAD, 0, pending | 1));
-        assert_eq!(held[0].addr, pending);
-        assert!(held[0].pi);
-    }
-
-    #[test]
-    fn a_circular_list_does_not_keep_the_cpu_forever() {
-        // The list is user memory and the kernel walks it at every thread
-        // exit. Two entries pointing at each other is all it takes, and a
-        // process can build one deliberately. Linux caps the walk at
-        // ROBUST_LIST_LIMIT for this reason and so do we.
-        let (a, b) = (HEAD + 0x1000, HEAD + 0x2000);
-        let mut mem = memory(a, 0, 0);
-        mem.insert(a, b);
-        mem.insert(b, a);
-        assert_eq!(walk(&mem).len(), ROBUST_LIST_LIMIT);
-    }
-
-    #[test]
-    fn the_limit_is_the_one_linux_uses() {
-        // A number, not a constant compared to itself: userspace can rely on
-        // a list of this length being walked completely.
-        assert_eq!(ROBUST_LIST_LIMIT, 2048);
-    }
-
-    #[test]
-    fn a_self_referential_entry_stops_at_the_limit_too() {
-        let a = HEAD + 0x1000;
-        let mut mem = memory(a, 0, 0);
-        mem.insert(a, a);
-        assert_eq!(walk(&mem).len(), ROBUST_LIST_LIMIT);
-    }
-
-    #[test]
-    fn an_unreadable_word_ends_the_walk_where_it_is() {
-        // Every read is a `get_user` on a dying thread's address space, and
-        // the page may already be gone. Linux stops; it does not guess, and
-        // it does not give up on the entries it already has.
-        let (a, b) = (HEAD + 0x1000, HEAD + 0x2000);
-        let mut mem = memory(a, 0, 0);
-        mem.insert(a, b);
-        // `b` is deliberately absent: reading its `next` fails.
-        let held = walk(&mem);
-        assert_eq!(
-            held.iter().map(|f| f.addr).collect::<Vec<_>>(),
-            vec![a, b],
-            "both known entries are released before the walk stops"
-        );
-    }
-
-    #[test]
-    fn a_broken_list_does_not_cost_the_pending_entry_its_release() {
-        // Linux returns outright when a `next` read fails, pending entry and
-        // all (`if (rc) return;` in `exit_robust_list`). We go on to the
-        // pending one instead, on purpose: its address came from a read of
-        // the head that *did* succeed, a failed read somewhere down the list
-        // says nothing about it, and it is the entry most likely to be held
-        // and unrecorded -- which is the whole case this mechanism exists
-        // for. Marking a word this thread owns costs nothing if it is wrong.
-        let (a, b, pending) = (HEAD + 0x1000, HEAD + 0x2000, HEAD + 0x5000);
-        let mut mem = memory(a, 0, pending);
-        mem.insert(a, b);
-        // `b`'s own `next` is unreadable, so the walk stops there.
-        let held = walk(&mem);
-        assert_eq!(
-            held.iter().map(|f| f.addr).collect::<Vec<_>>(),
-            vec![a, b, pending]
-        );
-    }
-
-    #[test]
-    fn an_unreadable_head_releases_nothing() {
-        // Each of the head's three words is a separate read, and any of them
-        // can fail. None of them may be guessed: an offset read as zero would
-        // mark the list node instead of the lock.
-        for missing in [HEAD, HEAD + W, HEAD + 2 * W] {
-            let mut mem = memory(HEAD + 0x1000, -8, 0);
-            mem.insert(HEAD + 0x1000, HEAD);
-            mem.remove(&missing);
-            assert!(
-                walk(&mem).is_empty(),
-                "a head with {:#x} unreadable must release nothing",
-                missing
-            );
-        }
-    }
-
-    // ---- the same list at HALF the width --------------------------------
-
-    /// A 32-bit process's head: the same three fields, four bytes each, and
-    /// a `futex_offset` whose sign lives in bit 31.
-    ///
-    /// This is Linux's `compat_exit_robust_list`, and it runs at the exit of
-    /// every thread of every 32-bit program --- glibc and musl both register
-    /// a list per thread.
-    fn memory32(next: u32, offset: i32, pending: u32) -> BTreeMap<usize, usize> {
-        BTreeMap::from([
-            (HEAD, next as usize),
-            (HEAD + 4, offset as u32 as usize),
-            (HEAD + 8, pending as usize),
-        ])
-    }
-
-    fn walk32(mem: &BTreeMap<usize, usize>) -> Vec<RobustFutex> {
-        walk_robust_list(HEAD, 4, |addr| mem.get(&addr).copied())
-    }
-
-    /// **The head's three fields are four bytes apart**, so the offset is
-    /// read at `head + 4` and the pending entry at `head + 8`.
-    ///
-    /// Walked at the native stride, the offset read would be the pending
-    /// pointer and the pending read would be past the structure altogether.
-    #[test]
-    fn a_32_bit_head_is_read_at_its_own_stride() {
-        let node = (HEAD + 0x1000) as u32;
-        let mut mem = memory32(node, -4, 0);
-        mem.insert(node as usize, HEAD);
-        let held = walk32(&mem);
-        assert_eq!(held.len(), 1, "one lock was held");
-        assert_eq!(held[0].addr, node as usize - 4);
-        // The same bytes at the native stride: `head + 8` holds the pending
-        // field, so the offset comes out as zero and the lock is reported at
-        // the list node instead of at the word four bytes before it.
-        let wide = walk(&mem);
-        assert!(
-            wide.is_empty() || wide[0].addr != node as usize - 4,
-            "the native stride must not happen to read a 32-bit head right"
-        );
-    }
-
-    /// **And its `futex_offset` is a 32-bit `long`**: the `-4` both libcs
-    /// write is `0xfffffffc`, which read as a 64-bit quantity puts the lock
-    /// word four gigabytes past the mutex.
-    #[test]
-    fn the_offset_of_a_32_bit_head_is_signed_at_thirty_two_bits() {
-        let node = (HEAD + 0x1000) as u32;
-        let mut mem = memory32(node, -4, 0);
-        mem.insert(node as usize, HEAD);
-        assert_eq!(walk32(&mem)[0].addr, node as usize - 4);
-        // What not sign-extending would have given.
-        assert_eq!(
-            (node as usize).wrapping_add(0xffff_fffc),
-            node as usize + 0xffff_fffc,
-            "the unsigned reading is a different address entirely"
-        );
-        // A positive offset is itself at either width.
-        let mut plus = memory32(node, 16, 0);
-        plus.insert(node as usize, HEAD);
-        assert_eq!(walk32(&plus)[0].addr, node as usize + 16);
-    }
-
-    /// The rest of the walk is the same walk: the terminator is still the
-    /// head's own address, the PI flag is still bit 0, and the pending entry
-    /// is still handled once and last.
-    #[test]
-    fn a_32_bit_list_ends_flags_and_pends_like_any_other() {
-        assert!(walk32(&memory32(HEAD as u32, -4, 0)).is_empty());
-        assert!(walk32(&memory32(0, -4, 0)).is_empty());
-        let (a, b) = ((HEAD + 0x1000) as u32, (HEAD + 0x2000) as u32);
-        let mut mem = memory32(a | 1, -4, b);
-        mem.insert(a as usize, b as usize);
-        mem.insert(b as usize, HEAD);
-        let held = walk32(&mem);
-        assert_eq!(
-            held.iter().map(|f| f.addr).collect::<Vec<_>>(),
-            vec![a as usize - 4, b as usize - 4],
-            "b is the pending entry and comes once, at the end"
-        );
-        assert!(held[0].pi, "bit 0 is the PI flag at this width too");
-    }
-
-    // ---- what to write into each word -----------------------------------
-
-    const WAITERS: i32 = 0x8000_0000_u32 as i32;
-    const OWNER_DIED: i32 = 0x4000_0000;
-
-    #[test]
-    fn a_lock_owned_by_someone_else_is_left_alone() {
-        // A stale list entry, or a lock this thread released without
-        // unlinking. Marking it would tell its real owner's waiters that the
-        // owner is dead while it is still running.
-        assert_eq!(robust_death_action(99, 7), RobustDeath::NotOurs);
-        assert_eq!(robust_death_action(0, 7), RobustDeath::NotOurs);
-    }
-
-    #[test]
-    fn a_lock_we_hold_is_marked_dead_and_keeps_its_waiters_bit() {
-        // The waiters bit has to survive: it is what tells the next unlock
-        // that it must come into the kernel at all.
-        assert_eq!(
-            robust_death_action(7 | WAITERS, 7),
-            RobustDeath::Died {
-                new_value: WAITERS | OWNER_DIED,
-                wake: true
-            }
-        );
-        // Uncontended: marked, but there is nobody to wake.
-        assert_eq!(
-            robust_death_action(7, 7),
-            RobustDeath::Died {
-                new_value: OWNER_DIED,
-                wake: false
-            }
-        );
-    }
-
-    #[test]
-    fn the_owner_is_read_out_of_the_low_thirty_bits_only() {
-        // The top two bits of the word are flags, not part of the tid.
-        // Comparing the whole word would leave a contended lock -- the only
-        // kind anyone is waiting on -- looking like someone else's.
-        assert_eq!(
-            robust_death_action(7 | WAITERS | OWNER_DIED, 7),
-            RobustDeath::Died {
-                new_value: WAITERS | OWNER_DIED,
-                wake: true
-            },
-            "a lock already marked dead is marked again, waiters woken again"
-        );
-    }
-
-    #[test]
-    fn the_highest_possible_tid_is_still_recognised() {
-        // The tid mask is 30 bits. A thread whose id has bit 30 or 31 set
-        // would otherwise never match its own locks.
-        let tid = 0x3fff_ffff;
-        assert!(matches!(
-            robust_death_action(tid, tid),
-            RobustDeath::Died { .. }
-        ));
-    }
-
-    #[test]
-    fn a_priority_inheriting_lock_is_marked_and_a_waiter_woken() {
-        // There is no pi_state here to hand the lock over at exit, as Linux's
-        // `exit_pi_state_list` does, and the dead owner will never make the
-        // FUTEX_UNLOCK_PI that is the only other wake a FUTEX_LOCK_PI sleeper
-        // gets. Without this wake its waiters slept forever.
-        assert_eq!(
-            robust_death_action(7 | WAITERS, 7),
-            RobustDeath::Died {
-                new_value: WAITERS | OWNER_DIED,
-                wake: true
-            }
-        );
-    }
-
-    #[test]
-    fn the_three_lock_word_bits_are_the_ones_the_libcs_use() {
-        // These are the uAPI: glibc and musl write and read the same word.
-        // Against the kernel's own constants, which is the whole point: this
-        // module keeps its own copies to build the expectations below from,
-        // and a test that compares its literal with its literal passes
-        // whatever the kernel says. The constants lived inside
-        // `robust_death_action` until the mutation run showed that nothing
-        // named their numbers.
-        assert_eq!(super::FUTEX_OWNER_DIED, 1 << 30);
-        assert_eq!(super::FUTEX_WAITERS, 1i32 << 31);
-        assert_eq!(super::FUTEX_TID_MASK, 0x3fff_ffff);
-        assert_eq!(OWNER_DIED, super::FUTEX_OWNER_DIED);
-        assert_eq!(WAITERS, super::FUTEX_WAITERS);
-        // And the mask is everything below them.
-        assert_eq!(
-            robust_death_action(0x3fff_ffff, 0x3fff_ffff),
-            RobustDeath::Died {
-                new_value: OWNER_DIED,
-                wake: false
-            }
-        );
-    }
-
-    #[test]
-    fn a_tid_too_wide_for_the_mask_claims_nothing() {
-        // The comparison is the word's low thirty bits against the WHOLE tid,
-        // as `handle_futex_death` does it. Masking the tid as well would
-        // alias every pair of tids 0x4000_0000 apart, and these tids are
-        // kernel object ids: a counter, with none of the `PID_MAX_LIMIT` cap
-        // that keeps a Linux tid inside the mask. The thread that aliased
-        // would mark a lock its owner still holds as owner-dead, and the
-        // waiters would get EOWNERDEAD from a lock nobody abandoned.
-        for wide in [7 | OWNER_DIED, 7 | WAITERS, 7 | WAITERS | OWNER_DIED] {
-            assert_eq!(
-                robust_death_action(7, wide),
-                RobustDeath::NotOurs,
-                "tid {:#x} claimed the lock of tid 7",
-                wide
-            );
-        }
-        // A tid that does fit is untouched: the mask is there to hide the two
-        // flag bits the libc wrote into the word, nothing else.
-        assert!(matches!(
-            robust_death_action(7 | WAITERS, 7),
-            RobustDeath::Died { .. }
-        ));
-    }
-
-    #[test]
-    fn the_head_is_the_three_words_userspace_writes() {
-        // `struct robust_list_head` is filled in by the libc and read back by
-        // offset: a field out of place reads the offset as the head pointer.
-        assert_eq!(core::mem::size_of::<RobustList>(), 3 * W);
-        let head = RobustList {
-            head: 0x1111_1111_1111_1111,
-            off: -16,
-            pending: 0x3333_3333_3333_3333,
-        };
-        let bytes: [u8; 24] = unsafe { core::mem::transmute(head) };
-        let word = |at: usize| {
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&bytes[at..at + 8]);
-            usize::from_ne_bytes(w)
-        };
-        assert_eq!(word(0), 0x1111_1111_1111_1111);
-        assert_eq!(word(8) as isize, -16);
-        assert_eq!(word(16), 0x3333_3333_3333_3333);
-    }
-}
+mod robust_list_tests;
 
 #[cfg(test)]
-mod exec_reset_tests {
-    //! What a thread must forget when its process calls `execve`, and what it
-    //! must not.
-    //!
-    //! Every field [`LinuxThread::reset_for_exec`] clears holds an address in
-    //! the image `execve` destroys, or handler state whose handler goes with
-    //! it. So each of these is a way the kernel would otherwise reach into
-    //! the NEW program with a number that described the old one.
-
-    use super::*;
-    use crate::signal::SignalStackFlags;
-
-    /// A thread with a NON-DEFAULT value in every single field. A fixture
-    /// that is already empty where the test asserts emptiness asserts
-    /// nothing, so this one leaves nothing at its default.
-    fn a_thread_in_full_swing() -> LinuxThread {
-        let mut signals = Sigset::empty();
-        signals.insert(Signal::SIGUSR2);
-        let mut signal_mask = Sigset::empty();
-        signal_mask.insert(Signal::SIGPIPE);
-        let mut saved = Sigset::empty();
-        saved.insert(Signal::SIGWINCH);
-        LinuxThread {
-            clear_child_tid: 0x7fff_0000.into(),
-            signals,
-            signal_mask,
-            saved_sigmask: Some(saved),
-            signal_alternate_stack: SignalStack {
-                sp: 0x5000_0000,
-                flags: SignalStackFlags::AUTODISARM,
-                size: 0x4000,
-                pad: Default::default(),
-            },
-            robust_list: 0x6000_0000.into(),
-            robust_list_len: core::mem::size_of::<RobustList>(),
-            handling_signal: Some(Signal::SIGUSR2 as u32),
-            comm: String::from("programa-viejo"),
-            sigwait: Sigset::default(),
-            timerslack_ns: 1_234_567,
-            timerslack_default_ns: 0,
-            ioprio: IDLE_IOPRIO,
-            queue: SigQueue::default(),
-            handling_info: SigInfo::default(),
-            restart_sleep: None,
-            seccomp: Seccomp::Strict,
-        }
-    }
-
-    /// seccomp(2): "the existing mode and constraint filters are preserved
-    /// across a call to execve(2)". Dropped there, a sandbox is as good as
-    /// the first `execve` it allows.
-    #[test]
-    fn a_thread_that_execs_keeps_its_seccomp_mode() {
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert_eq!(t.seccomp().mode(), crate::seccomp::MODE_STRICT);
-    }
-
-    #[test]
-    fn a_thread_that_execs_no_longer_has_an_alternate_signal_stack() {
-        // `sas_ss_reset(me)` in `begin_new_exec()`. That address named the
-        // image `execve` destroyed; the next `SA_ONSTACK` signal would put
-        // its frame there, in the middle of whatever the new program mapped.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        let alt = t.signal_alternate_stack;
-        // Spelled out rather than compared against `SignalStack::default()`:
-        // a test that checks a value against the very constant it is meant to
-        // pin moves with it and checks nothing.
-        assert_eq!(alt.sp, 0);
-        assert_eq!(alt.size, 0);
-        assert!(alt.flags.contains(SignalStackFlags::DISABLE));
-        // And what that means where it is read: no frame goes there.
-        assert!(!alt.usable_from(0x1000));
-    }
-
-    #[test]
-    fn a_thread_that_execs_holds_no_robust_locks() {
-        // `me->robust_list = NULL` in `begin_new_exec()`. This head is the
-        // one the kernel WALKS and compare-exchanges when the thread dies
-        // (see `walk_robust_list`), so a stale one has it writing
-        // FUTEX_OWNER_DIED into words of the new program that happen to
-        // carry this thread's tid.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert_eq!(t.robust_list.as_addr(), 0);
-        assert_eq!(t.robust_list_len, 0);
-        assert!(walk_robust_list(
-            t.robust_list.as_addr(),
-            core::mem::size_of::<usize>(),
-            |_| { panic!("a thread that has just exec'd must read no user memory") }
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn a_thread_that_execs_forgets_the_set_tid_address_word() {
-        // `mm_release()` sets `tsk->clear_child_tid = NULL`. Kept, the kernel
-        // writes a zero and futex-wakes at that address when the thread dies
-        // -- an address that is now somewhere inside the new program.
-        let mut t = a_thread_in_full_swing();
-        assert_ne!(t.tid_address(), 0, "the fixture must have one to forget");
-        t.reset_for_exec();
-        assert_eq!(t.tid_address(), 0);
-    }
-
-    #[test]
-    fn a_thread_that_execs_from_inside_a_handler_can_still_be_interrupted() {
-        // The `sigreturn` that clears `handling_signal` is in the image
-        // `execve` just destroyed, so it is never coming. `handle_signal`
-        // delivers NOTHING while that field is set, so without this reset the
-        // new program can never be interrupted again -- Ctrl-C included, for
-        // the rest of its life, whatever it does.
-        let mut t = a_thread_in_full_swing();
-        assert!(
-            t.handling_signal.is_some(),
-            "the fixture must exec from inside a handler"
-        );
-        t.reset_for_exec();
-        t.signals.insert(Signal::SIGINT);
-        assert_eq!(
-            t.handle_signal().map(|(sig, _, _)| sig),
-            Some(Signal::SIGINT),
-            "the new program never got its signal"
-        );
-    }
-
-    #[test]
-    fn a_thread_that_execs_does_not_restore_the_old_programs_mask() {
-        // `saved_sigmask` is the mask an `rt_sigsuspend` asked to have
-        // reinstated once its handler returned. That handler went with the
-        // image, so the mask must not survive to be installed behind the new
-        // program's back by the first handler IT runs.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        t.signals.insert(Signal::SIGINT);
-        let (_, restore, _) = t.handle_signal().expect("SIGINT is deliverable");
-        assert!(
-            !restore.contains(Signal::SIGWINCH),
-            "the frame carried the old program's suspend mask"
-        );
-        assert_eq!(restore.val(), t.signal_mask().val());
-    }
-
-    #[test]
-    fn a_thread_that_execs_answers_to_the_new_programs_name() {
-        // execve(2) resets the name to the new image's basename, and empty is
-        // how a reader knows to fall back to it; a stale `prctl(PR_SET_NAME)`
-        // override would have /proc/<pid>/comm naming the program that is
-        // gone.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert!(t.comm.is_empty());
-    }
-
-    #[test]
-    fn signals_that_were_pending_are_still_pending_after_the_exec() {
-        // execve(2): the set of pending signals is preserved. A SIGTERM sent
-        // to a shell between its fork and its exec must still kill the
-        // program the shell went on to run.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert!(t.signals.contains(Signal::SIGUSR2));
-    }
-
-    #[test]
-    fn the_blocked_signal_mask_survives_the_exec() {
-        // execve(2): the signal mask is preserved. This is what a program
-        // that blocks a signal and then execs is relying on -- and it is the
-        // documented way to hand a child a signal already blocked.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert!(t.signal_mask().contains(Signal::SIGPIPE));
-    }
-
-    #[test]
-    fn the_timer_slack_survives_the_exec() {
-        // prctl(2) lists PR_SET_TIMERSLACK among the settings that survive
-        // both fork and exec; `begin_new_exec()` never touches it.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert_eq!(t.timerslack_ns, 1_234_567);
-    }
-
-    #[test]
-    fn the_io_priority_survives_the_exec() {
-        // `ionice -c3 cmd` is `ioprio_set(IOPRIO_WHO_PROCESS, 0, idle)` and
-        // then `execve(cmd)`: the io_context is the task's, not the image's,
-        // and `begin_new_exec()` never touches it.
-        let mut t = a_thread_in_full_swing();
-        t.reset_for_exec();
-        assert_eq!(t.ioprio, IDLE_IOPRIO);
-    }
-}
+mod exec_reset_tests;
 
 #[cfg(test)]
 mod clone_inheritance_tests {
@@ -3468,10 +3070,16 @@ mod clone_inheritance_tests {
             timerslack_ns: 1_234_567,
             timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
+            mempolicy: Default::default(),
+            rseq: None,
+            nsproxy: None,
+            session_keyring: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -3488,6 +3096,33 @@ mod clone_inheritance_tests {
             assert!(LinuxThreadExt::new(new).seccomp_is_on());
         }
         assert!(!LinuxThreadExt::new(LinuxThread::initial()).seccomp_is_on());
+    }
+
+    /// `dup_task_struct` and `begin_new_exec` both clear the dispatch: a
+    /// child, a thread and an exec'd image start without it, and the flag
+    /// every system call reads follows the state.
+    #[test]
+    fn syscall_user_dispatch_is_not_inherited_nor_kept_across_exec() {
+        let sud = crate::sud::Sud {
+            offset: 0,
+            len: 0,
+            selector: 0x1000,
+        };
+        let mut creator = the_creating_thread();
+        creator.set_sud(Some(sud));
+        assert!(creator.forked_child().sud().is_none());
+        assert!(creator.new_thread().sud().is_none());
+        assert!(!LinuxThreadExt::new(creator.forked_child()).sud_is_on());
+        let ext = LinuxThreadExt::new(LinuxThread::initial());
+        fn lock(ext: &LinuxThreadExt) -> LinuxThreadGuard<'_> {
+            let guard = ext.inner.lock();
+            LinuxThreadGuard { guard, ext }
+        }
+        assert!(!ext.sud_is_on());
+        lock(&ext).set_sud(Some(sud));
+        assert!(ext.sud_is_on());
+        lock(&ext).reset_for_exec();
+        assert!(!ext.sud_is_on());
     }
 
     #[test]

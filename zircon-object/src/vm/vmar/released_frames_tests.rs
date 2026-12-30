@@ -484,3 +484,65 @@ fn a_fault_on_an_anonymous_mapping_prefills_nothing() {
         .unwrap();
     assert_eq!(vmo.committed_pages_in_range(0, 32), 1);
 }
+
+/// A file of `eof` bytes, read as zeros, and its end told (`FrameFiller::eof`).
+struct HalfPage {
+    eof: core::sync::atomic::AtomicUsize,
+}
+
+impl FrameFiller for HalfPage {
+    fn source_len(&self) -> usize {
+        self.eof.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn fill_page(&self, _offset: usize, _buf: &mut [u8]) {}
+    fn eof(&self) -> Option<usize> {
+        Some(self.source_len())
+    }
+}
+
+#[test]
+/// `filemap_fault`: a page wholly past the end of the file a mapping
+/// shows is `SIGBUS` (`OUT_OF_RANGE`), the page holding the end is not,
+/// and a borrower of the page cache answers as the cache does. The file's
+/// end is asked again when a fault lands past what was known, so a file
+/// that grew serves its new page; a truncate brings the end back down.
+fn a_fault_past_the_end_of_the_file_is_out_of_range() {
+    let file = Arc::new(HalfPage {
+        eof: core::sync::atomic::AtomicUsize::new(PAGE_SIZE / 2),
+    });
+    let cache = VmObject::new_paged_cache(4, file.clone());
+    let borrower = VmObject::new_paged_borrowing(4, cache.clone(), 0);
+    for (at, vmo) in [(0, cache.clone()), (8 * PAGE_SIZE, borrower)] {
+        let vmar = VmAddressRegion::new_root_zircon();
+        vmar.map_ext(
+            Some(at),
+            vmo,
+            0,
+            4 * PAGE_SIZE,
+            MMUFlags::RXW,
+            MMUFlags::READ | MMUFlags::WRITE,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let base = vmar.addr() + at;
+        assert_eq!(vmar.handle_page_fault(base, MMUFlags::READ), Ok(()));
+        assert_eq!(
+            vmar.handle_page_fault(base + PAGE_SIZE, MMUFlags::READ),
+            Err(ZxError::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            vmar.handle_page_fault(base + 3 * PAGE_SIZE, MMUFlags::WRITE),
+            Err(ZxError::OUT_OF_RANGE)
+        );
+    }
+    file.eof
+        .store(2 * PAGE_SIZE, core::sync::atomic::Ordering::Relaxed);
+    assert!(!cache.fault_past_eof(1));
+    assert!(cache.fault_past_eof(2));
+    cache.note_eof(PAGE_SIZE);
+    file.eof
+        .store(PAGE_SIZE, core::sync::atomic::Ordering::Relaxed);
+    assert!(cache.fault_past_eof(1));
+}

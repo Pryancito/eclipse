@@ -7,7 +7,7 @@ use kernel_hal::sync::Mutex;
 use zircon_object::vm::*;
 
 /// `SHMMNI`: how many segments may exist at once, Linux's own default.
-const SHMMNI: usize = 4096;
+pub const SHMMNI: usize = 4096;
 
 /// Register a segment under a **system-wide** id and return it, or return the
 /// id it already has.

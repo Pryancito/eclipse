@@ -32,6 +32,7 @@
 
 use std::{fs, path::Path};
 
+mod corona;
 mod firefox;
 mod fondo;
 mod locale;
@@ -56,6 +57,7 @@ pub fn install(rootfs: &Path) {
     // After write_foot_config: it is what creates ~/.config/foot, and the
     // two palettes the upstream themes bring go in beside the three there.
     tecno::install(rootfs);
+    corona::install(rootfs);
     upstream::install(rootfs);
     write_labwc_wrapper(rootfs);
     write_memwatch(rootfs);
@@ -83,6 +85,7 @@ pub fn install(rootfs: &Path) {
     look::write_eclipse_look(rootfs);
     fondo::write_eclipse_fondo(rootfs);
     super::lunarai::instala_en_el_escritorio(rootfs);
+    super::lunarterm::instala_en_el_escritorio(rootfs);
     write_kde_helpers(rootfs);
 }
 
@@ -1382,6 +1385,19 @@ fn write_terminal_wrapper(rootfs: &Path) {
           # exports the display number Xwayland actually took, so a session\n\
           # that lands on :1 still works.\n\
           TLOG=\"${HOME:-/root}/.eclipse-terminal.log\"\n\
+          # ECLIPSE_TERMINAL: which terminal to prefer, with no rebuild.\n\
+          # LunarTerm -- Eclipse's own terminal, with the command blocks and\n\
+          # gemma4 inside -- ships in the image and has its own menu entry,\n\
+          # but it is NOT the terminal of the desktop until it is asked for:\n\
+          # the default below stays foot. Set ECLIPSE_TERMINAL=lunarterm in\n\
+          # the environment (or /etc/profile) to switch every keybind, menu\n\
+          # entry and launcher at once, and unset it to go back.\n\
+          # No fallback on purpose: a terminal that was asked for BY NAME and\n\
+          # then dies has to be seen dying, not covered up by foot opening.\n\
+          if [ -n \"${ECLIPSE_TERMINAL:-}\" ] && command -v \"$ECLIPSE_TERMINAL\" >/dev/null 2>&1; then\n\
+          \x20 echo \"[$(date '+%H:%M:%S')] $ECLIPSE_TERMINAL $* (ECLIPSE_TERMINAL)\" >>\"$TLOG\"\n\
+          \x20 exec \"$ECLIPSE_TERMINAL\" \"$@\"\n\
+          fi\n\
           if command -v foot >/dev/null 2>&1; then\n\
           \x20 echo \"[$(date '+%H:%M:%S')] foot $* (LANG=$LANG WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-UNSET} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-UNSET})\" >>\"$TLOG\"\n\
           \x20 t0=$(date +%s)\n\
@@ -2389,9 +2405,9 @@ fn write_labwc_rc(rootfs: &Path) {
        nothing else pins it (see write_labwc_environment). -->
   <core><gap>@HUECO@</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
   <theme>
-    <!-- Switched in place by `eclipse-look` (Tecno-Dark / Eclipse-Dark /
-         Breeze-Dark / Win11-Dark). Tecno-Dark is the shipped default. -->
-    <name>Tecno-Dark</name>
+    <!-- Switched in place by `eclipse-look` (Corona-Dark / Tecno-Dark /
+         Eclipse-Dark / Breeze-Dark / Win11-Dark). Corona-Dark is the default. -->
+    <name>Corona-Dark</name>
     <cornerRadius>8</cornerRadius>
     <font place="ActiveWindow"><name>DejaVu Sans Mono</name><size>10</size><weight>bold</weight></font>
     <font place="InactiveWindow"><name>DejaVu Sans Mono</name><size>10</size></font>
@@ -2823,7 +2839,7 @@ bright4=3b78ff\nbright5=b4009e\nbright6=61d6d6\nbright7=f2f2f2\n";
 fn foot_ini(colors: &str) -> String {
     format!(
         "# Eclipse OS - foot terminal theme (written by xtask; pick the look\n\
-         # with `eclipse-look win11|kde|eclipse|gnome|tecno`, which copies the\n\
+         # with `eclipse-look win11|kde|eclipse|gnome|tecno|corona`, which copies the\n\
          # matching\n\
          # foot.<look>.ini over this file).\n\
          # Name a real monospace family first: the bare 'monospace' alias\n\

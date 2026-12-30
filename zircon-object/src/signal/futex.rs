@@ -476,6 +476,36 @@ impl Futex {
         self.wait_masked(current_value, thread, new_owner, FUTEX_MATCH_ANY)
     }
 
+    /// [`wait`](Self::wait) of a thread blocked in `FUTEX_LOCK_PI`. Linux
+    /// gives such a waiter a `pi_state`, and the ordinary operations refuse
+    /// a word that has one queued (see [`has_pi_waiter`](Self::has_pi_waiter)).
+    pub fn wait_pi(self: &Arc<Self>, current_value: i32) -> impl Future<Output = ZxResult> {
+        self.wait_kind(current_value, None, None, FUTEX_MATCH_ANY, true)
+    }
+
+    /// Whether a thread blocked in `FUTEX_LOCK_PI` ([`wait_pi`](Self::wait_pi))
+    /// is queued: `futex_wake`, `futex_requeue` and `futex_wake_op` answer
+    /// `EINVAL` for such a word.
+    pub fn has_pi_waiter(&self) -> bool {
+        self.inner
+            .lock()
+            .waiter_queue
+            .iter()
+            .any(|w| w.pi && w.is_live())
+    }
+
+    /// Whether the first waiter queued is an ordinary one: `FUTEX_LOCK_PI`,
+    /// `FUTEX_TRYLOCK_PI` and `FUTEX_UNLOCK_PI` then answer `EINVAL`
+    /// (`attach_to_pi_state` with no `pi_state`).
+    pub fn top_waiter_is_ordinary(&self) -> bool {
+        self.inner
+            .lock()
+            .waiter_queue
+            .iter()
+            .find(|w| w.is_live())
+            .is_some_and(|w| !w.pi)
+    }
+
     /// [`wait`](Self::wait) that only a [`wake_bitset`](Self::wake_bitset)
     /// sharing a bit with `bitset` ends (`FUTEX_WAIT_BITSET`), or a plain
     /// [`wake`](Self::wake).
@@ -493,6 +523,17 @@ impl Futex {
         thread: Option<Arc<Thread>>,
         new_owner: Option<Arc<Thread>>,
         bitset: u32,
+    ) -> impl Future<Output = ZxResult> {
+        self.wait_kind(current_value, thread, new_owner, bitset, false)
+    }
+
+    fn wait_kind(
+        self: &Arc<Self>,
+        current_value: i32,
+        thread: Option<Arc<Thread>>,
+        new_owner: Option<Arc<Thread>>,
+        bitset: u32,
+        pi: bool,
     ) -> impl Future<Output = ZxResult> {
         #[must_use = "wait does nothing unless polled/`await`-ed"]
         struct FutexFuture {
@@ -612,6 +653,7 @@ impl Futex {
             waiter: Arc::new(Waiter {
                 thread,
                 bitset,
+                pi,
                 inner: Mutex::new(WaiterInner {
                     waker: None,
                     woken: false,
@@ -748,7 +790,11 @@ impl Futex {
             // (gVisor `RequeueCountsWaiters`). Those that stay are counted
             // up to `requeue_count`, the live ones only. `requeue` wakes
             // none for a 0, where `wake` wakes nobody too.
-            let woken = if wake_count == 0 { 0 } else { self.wake(wake_count) };
+            let woken = if wake_count == 0 {
+                0
+            } else {
+                self.wake(wake_count)
+            };
             let staying = self
                 .inner
                 .lock()
@@ -1001,6 +1047,8 @@ struct Waiter {
     /// shares a bit with it wakes this waiter. [`FUTEX_MATCH_ANY`] for every
     /// other wait; a plain [`Futex::wake`] wakes any waiter.
     bitset: u32,
+    /// A `FUTEX_LOCK_PI` waiter ([`Futex::wait_pi`]).
+    pi: bool,
     inner: Mutex<WaiterInner>,
 }
 
@@ -1018,6 +1066,14 @@ struct WaiterInner {
 }
 
 impl Waiter {
+    /// Not a tombstone: not yet woken nor cancelled. Asked with the futex
+    /// lock held, which comes before a waiter's lock everywhere but in a
+    /// waiter's own poll, so only tried: a waiter whose lock is busy is
+    /// being polled or woken and counts as there.
+    fn is_live(&self) -> bool {
+        self.inner.try_lock().is_none_or(|i| !i.woken)
+    }
+
     /// Wake up the waiting thread.
     ///
     /// Returns `false` if the waiter was already woken or cancelled (its
@@ -1120,7 +1176,11 @@ mod tests {
         let futex = futex_with(0);
         let waiters: Vec<_> = (0..2).map(|_| queue_waiter(&futex, 0, None)).collect();
         assert_eq!(futex.requeue(0, 0, 7, &futex, None, false), Ok(2));
-        assert_eq!(waiters[0].1.count() + waiters[1].1.count(), 0, "one was woken");
+        assert_eq!(
+            waiters[0].1.count() + waiters[1].1.count(),
+            0,
+            "one was woken"
+        );
         assert_eq!(futex.inner.lock().waiter_queue.len(), 2);
         assert_eq!(futex.requeue(0, 0, 1, &futex, None, false), Ok(1));
     }
@@ -1148,10 +1208,18 @@ mod tests {
         assert_eq!(futex.wake_bitset(5, 0b0010_1000), 0, "no bit in common");
         assert_eq!(futex.inner.lock().waiter_queue.len(), 3);
         assert_eq!(futex.wake_bitset(1, 0b0000_0001), 1);
-        assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 0), "in order");
+        assert_eq!(
+            (a.1.count(), b.1.count(), c.1.count()),
+            (1, 0, 0),
+            "in order"
+        );
         assert_eq!(futex.wake_bitset(5, 0b0000_0001), 1);
         assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 1));
-        assert_eq!(futex.wake_bitset(5, FUTEX_MATCH_ANY), 1, "match-any is a plain wake");
+        assert_eq!(
+            futex.wake_bitset(5, FUTEX_MATCH_ANY),
+            1,
+            "match-any is a plain wake"
+        );
         assert_eq!(b.1.count(), 1);
         drop((a, b, c));
         let d = masked(0b1000);
@@ -1170,6 +1238,7 @@ mod tests {
         let waiter = Arc::new(Waiter {
             thread,
             bitset: FUTEX_MATCH_ANY,
+            pi: false,
             inner: Mutex::new(WaiterInner {
                 waker: None,
                 woken: true,
@@ -1698,6 +1767,7 @@ mod tests {
         let cancelled = Arc::new(Waiter {
             thread: None,
             bitset: FUTEX_MATCH_ANY,
+            pi: false,
             inner: Mutex::new(WaiterInner {
                 waker: Some(waker(cancelled_counter.clone())),
                 woken: false,

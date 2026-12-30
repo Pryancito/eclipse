@@ -172,6 +172,24 @@ pub fn plot(
     calm: Rgb,
     hot: Rgb,
 ) {
+    plot_by(cv, x, y, w, h, r, scaled, back, |v| ramp(v, calm, hot))
+}
+
+/// [`plot`] with the colour of a sample handed in as a function: Corona
+/// colours a load with its own computed scale (`corona::color_de_carga`)
+/// instead of this file's two-colour [`ramp`].
+#[allow(clippy::too_many_arguments)]
+pub fn plot_by(
+    cv: &mut crate::draw::Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: &Ring,
+    scaled: bool,
+    back: Rgb,
+    color: impl Fn(f32) -> Rgb,
+) {
     if w <= 0 || h <= 0 {
         return;
     }
@@ -182,7 +200,7 @@ pub fn plot(
         r.pooled(cols)
     };
     cv.fill_rect_a(x, y, w, h, back, 1.0);
-    let c = ramp(d.last().copied().unwrap_or(0.0), calm, hot);
+    let c = color(d.last().copied().unwrap_or(0.0));
     cv.spark(x, y, w, h, &d, c);
 }
 

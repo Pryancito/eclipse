@@ -11,6 +11,9 @@ members = [
     "zircon-object",
     "zircon-syscall",
     "linux-object",
+    # bpf(2): instructions, maps, the verifier and the interpreter, with no
+    # kernel types in it so every rule is a host unit test.
+    "ebpf",
     "linux-syscall",
     "linux-vdso",
     "loader",
@@ -98,6 +101,11 @@ exclude = [
     # there is: rust-fatfs with a directory entry read and written in one
     # piece (see its Cargo.toml).
     "vendor/fatfs",
+    # The theme colours (Corona computed from corona.claves). It keeps its own
+    # `[workspace]` so lunarbg, lunarbar and lunui can each depend on it from
+    # theirs; `xtask` reads it too, to write the Corona window frame, foot and
+    # GTK palettes.
+    "tools/lunacolor",
 ]
 
 [patch."https://github.com/DeathWish5/PreemptiveScheduler"]

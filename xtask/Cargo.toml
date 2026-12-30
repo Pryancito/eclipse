@@ -20,6 +20,9 @@ rcore-fs-fuse = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" 
 btrfs = { path = "../vendor/btrfs-rs", features = ["std"] }
 eclipsefs = { path = "../vendor/eclipsefs-rs", features = ["std"] }
 os-xtask-utils = "0.0.0"
+# The Corona palette, computed from tools/lunacolor/corona.claves: the window
+# frame, foot and GTK of the `corona` look are written from it (desktop/corona.rs).
+lunacolor = { path = "../tools/lunacolor" }
 
 [target.'cfg(not(target_arch = "riscv64"))'.dependencies]
 shadow-rs = "0.11"

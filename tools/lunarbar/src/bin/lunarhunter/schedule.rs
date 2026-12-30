@@ -136,9 +136,9 @@ impl State {
 }
 
 /// A run's outcome in a few words, and its colour.
-fn run_status(lang: Lang, r: &sched::Run) -> (String, Rgb) {
+fn run_status(lang: Lang, pal: &Palette, r: &sched::Run) -> (String, Rgb) {
     match r.status.as_str() {
-        "clean" => (lang.s(Key::hunt_sched_clean).to_string(), OK),
+        "clean" => (lang.s(Key::hunt_sched_clean).to_string(), pal.ok),
         "infected" if r.quarantined > 0 => (
             format!(
                 "{} {}, {} {}",
@@ -147,13 +147,13 @@ fn run_status(lang: Lang, r: &sched::Run) -> (String, Rgb) {
                 lang.s(Key::hunt_sched_quarantined),
                 r.quarantined
             ),
-            CRIT,
+            pal.crit,
         ),
         "infected" => (
             format!("{} {}", lang.s(Key::hunt_sched_threats), r.infected),
-            CRIT,
+            pal.crit,
         ),
-        _ => (lang.s(Key::hunt_sched_failed).to_string(), WARN),
+        _ => (lang.s(Key::hunt_sched_failed).to_string(), pal.warn),
     }
 }
 
@@ -170,7 +170,7 @@ pub(super) fn tab_schedule(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             st.lang.s(Key::hunt_sched_no_etc_hunter_schedule),
             x,
             y,
-            CRIT,
+            g.p.crit,
         );
         g.text(
             &fit(st.lang.s(Key::hunt_sched_image_predates_scans), w),
@@ -204,7 +204,7 @@ pub(super) fn tab_schedule(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             st.lang.s(Key::hunt_sched_scheduled_scan_running)
         );
         let mw = Canvas::text_width(&m);
-        g.text(&m, x + w - mw, cy, WARN);
+        g.text(&m, x + w - mw, cy, g.p.warn);
     }
     cy += GLYPH_H + 14;
     let console_h = 4 * (GLYPH_H + 3) + 12;
@@ -266,7 +266,7 @@ pub(super) fn tab_schedule(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
             g.text(&dur, col(cx), ry, p.dim);
             cx += 8;
         }
-        let (status, c) = run_status(lang, r);
+        let (status, c) = run_status(lang, g.p, r);
         g.text(&fit(&status, x + w - col(cx)), col(cx), ry, c);
     }
     if show_console {
@@ -314,7 +314,7 @@ fn job_card(
         Some(n) if n <= now => st.lang.s(Key::hunt_sched_next_now).to_string(),
         Some(n) => format!("{} {}", st.lang.s(Key::hunt_sched_next), local_time(n, off)),
     };
-    let nc = if j.when == When::Off { WARN } else { p.text };
+    let nc = if j.when == When::Off { g.p.warn } else { p.text };
     g.text(&fit(&next, ix + iw - rw - 12 - nx), nx, mid(0), nc);
     g.button(
         ix + iw - rw,

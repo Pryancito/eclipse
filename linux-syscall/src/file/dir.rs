@@ -15,7 +15,7 @@ use alloc::string::String;
 use bitflags::bitflags;
 use kernel_hal::user::UserOutPtr;
 use linux_object::error::LxResult;
-use linux_object::fs::vfs::{FileType, INode, Metadata};
+use linux_object::fs::vfs::{FileType, INode, Metadata, Walked};
 use linux_object::fs::File;
 
 /// `getcwd(2)`, from the path down: the raw syscall returns the LENGTH of
@@ -105,7 +105,7 @@ impl Syscall<'_> {
         }
         let verdict = proc.check_access(&info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
-        proc.enter_directory(inode, &cwd::physical_dir(proc, path));
+        proc.enter_directory_shared(inode, &cwd::physical_dir(proc, path));
         Ok(0)
     }
 
@@ -128,10 +128,7 @@ impl Syscall<'_> {
         let verdict = proc.check_access(&info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
 
-        proc.set_root_inode(inode);
-        if path == "." || proc.current_working_directory() == path {
-            proc.change_directory("/");
-        }
+        proc.set_root_inode_shared(inode, path);
         linux_object::fs::dcache_invalidate();
         Ok(0)
     }
@@ -155,7 +152,7 @@ impl Syscall<'_> {
         let (dir_path, last) = last_component(path)?;
         let file_name = last.to_mkdir()?;
         let proc = self.linux_process();
-        let inode = proc.lookup_parent_at(dirfd, dir_path)?;
+        let (inode, walked) = proc.lookup_parent_walked(dirfd, dir_path)?;
         let dir_metadata = inode.metadata()?;
         // Existence BEFORE write permission, as Linux does (`filename_create`
         // answers EEXIST from the lookup, before `may_create` ever looks at the
@@ -170,8 +167,15 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&inode)?;
+        // `security_path_mkdir`, between `filename_create` and `vfs_mkdir`.
+        landlock_in_dir(
+            proc,
+            &walked,
+            &inode,
+            linux_object::landlock::access_fs::MAKE_DIR,
+        )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
-        let create_mode = proc.apply_umask(mkdir_perm(mode));
+        let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
             .create(file_name, FileType::Dir, create_mode as u32)
             .map_err(no_such_dir_op)?;
@@ -204,7 +208,7 @@ impl Syscall<'_> {
         let (dir_path, last) = last_component(path)?;
         let file_name = last.to_create(has_trailing_slash(path))?;
         let proc = self.linux_process();
-        let inode = proc.lookup_parent_at(dirfd, dir_path)?;
+        let (inode, walked) = proc.lookup_parent_walked(dirfd, dir_path)?;
         let dir_metadata = inode.metadata()?;
         // The name is looked up BEFORE the parent's mode, as `filename_create`
         // does it: Linux answers `EEXIST` from the lookup and only then asks
@@ -214,6 +218,18 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&inode)?;
+        // `security_path_mknod`: a whiteout (character 0:0) is `MAKE_REG`.
+        let whiteout_node = file_type == FileType::CharDevice && dev == 0;
+        landlock_in_dir(
+            proc,
+            &walked,
+            &inode,
+            if whiteout_node {
+                linux_object::landlock::access_fs::MAKE_REG
+            } else {
+                linux_object::landlock::fs::make_access(file_type)
+            },
+        )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
@@ -225,7 +241,7 @@ impl Syscall<'_> {
         {
             return Err(LxError::EPERM);
         }
-        let create_mode = proc.apply_umask(create_perm(mode));
+        let create_mode = proc.create_mode(&dir_metadata, create_perm(mode));
         let rdev = if matches!(file_type, FileType::CharDevice | FileType::BlockDevice) {
             dev
         } else {
@@ -253,12 +269,7 @@ impl Syscall<'_> {
     /// get directory entries
     /// TODO: get ino from dirent
     /// - fd – file describe
-    pub fn sys_getdents64(
-        &self,
-        fd: FileDesc,
-        buf: UserOutPtr<u8>,
-        buf_size: usize,
-    ) -> SysResult {
+    pub fn sys_getdents64(&self, fd: FileDesc, buf: UserOutPtr<u8>, buf_size: usize) -> SysResult {
         info!(
             "getdents64: fd={:?}, ptr={:?}, buf_size={}",
             fd, buf, buf_size
@@ -271,13 +282,11 @@ impl Syscall<'_> {
     /// was `ENOSYS`, so a program built for it listed nothing (gVisor
     /// `GetdentsTest/0`).
     #[cfg(target_arch = "x86_64")]
-    pub fn sys_getdents(
-        &self,
-        fd: FileDesc,
-        buf: UserOutPtr<u8>,
-        buf_size: usize,
-    ) -> SysResult {
-        info!("getdents: fd={:?}, ptr={:?}, buf_size={}", fd, buf, buf_size);
+    pub fn sys_getdents(&self, fd: FileDesc, buf: UserOutPtr<u8>, buf_size: usize) -> SysResult {
+        info!(
+            "getdents: fd={:?}, ptr={:?}, buf_size={}",
+            fd, buf, buf_size
+        );
         self.getdents_as(fd, buf, buf_size, true)
     }
 
@@ -344,7 +353,8 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         let (new_dir_path, new_last) = last_component(newpath)?;
-        let new_file_name = new_last.to_create(has_trailing_slash(newpath))?;
+        let trailing_slash = has_trailing_slash(newpath);
+        let new_file_name = new_last.to_mkdir()?;
         let follow = flags.contains(AtFlags::SYMLINK_FOLLOW);
         // `AT_EMPTY_PATH`: the file `olddirfd` is open on (`LOOKUP_EMPTY`).
         // Linux asks that the descriptor's opening credentials be the
@@ -356,7 +366,7 @@ impl Syscall<'_> {
         } else {
             proc.lookup_inode_at(olddirfd, oldpath, follow)?
         };
-        let new_dir_inode = proc.lookup_parent_at(newdirfd, new_dir_path)?;
+        let (new_dir_inode, new_dir_walked) = proc.lookup_parent_walked(newdirfd, new_dir_path)?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // `do_linkat`: the new name is looked up (`filename_create`, EEXIST)
         // before the parent's mode and before `may_linkat` and `vfs_link`
@@ -366,9 +376,54 @@ impl Syscall<'_> {
         if new_dir_inode.find(new_file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        // `filename_create`: a trailing slash on a new name is `ENOENT`, then
+        // `mnt_want_write` is `EROFS`; and `do_linkat` refuses another mount
+        // (`EXDEV`) before `may_create` looks at the directory's mode.
+        if trailing_slash {
+            return Err(LxError::ENOENT);
+        }
         missing_in_proc(&new_dir_inode)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
+        if linux_object::fs::path_is_read_only(&new_dir_walked.path()) {
+            return Err(LxError::EROFS);
+        }
+        let (from_mnt, to_mnt) = (
+            linux_object::fs::mount_id_of(&inode),
+            linux_object::fs::mount_id_of(&new_dir_inode),
+        );
+        if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
+            return Err(LxError::EXDEV);
+        }
         let metadata = inode.metadata()?;
+        // `may_linkat` (protected hard links, `EPERM`) runs before
+        // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
+        // `vfs_link` refuses a directory (`EPERM`) only after that. A
+        // directory is asked here as what `may_linkat` sees in it: something
+        // that is not a regular file, fine only for its owner.
+        let mut as_linkat = metadata.clone();
+        if as_linkat.type_ == FileType::Dir {
+            as_linkat.type_ = FileType::SymLink;
+        }
+        proc.check_link(&as_linkat)?;
+        // `security_path_link`: Landlock's refer rules.
+        if linux_object::landlock::current().is_some() {
+            let old_dir = parent_of_walk(
+                proc,
+                olddirfd,
+                oldpath,
+                flags.contains(AtFlags::EMPTY_PATH) && oldpath.is_empty(),
+            );
+            linux_object::landlock::fs::refer_check(
+                &proc.root_inode(),
+                (&old_dir, None),
+                &inode,
+                (&new_dir_walked.path(), Some(&new_dir_inode)),
+                None,
+                false,
+                false,
+                false,
+            )?;
+        }
+        proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_link(&metadata)?;
         // `vfs_link`: a file with no name left stays without one, unless it
         // is an `O_TMPFILE` that may still be named (`I_LINKABLE`).
@@ -397,6 +452,11 @@ impl Syscall<'_> {
     /// The unlinkat() system call operates in exactly the same way as either unlink or rmdir.
     pub fn sys_unlinkat(&self, dirfd: FileDesc, path: UserInPtr<u8>, flags: usize) -> SysResult {
         let path = &*path.as_c_path()?;
+        self.unlinkat_path(dirfd, path, flags)
+    }
+
+    /// [`sys_unlinkat`](Self::sys_unlinkat) of a path already in the kernel.
+    pub(crate) fn unlinkat_path(&self, dirfd: FileDesc, path: &str, flags: usize) -> SysResult {
         let remove_dir = unlinkat_removes_a_directory(flags)?;
         info!(
             "unlinkat: dirfd={:?}, path={:?}, remove_dir={}",
@@ -405,12 +465,20 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         let (dir_path, last) = last_component(path)?;
+        // `filename_parentat` walks to the parent before the last name's
+        // kind is judged: `file/.` is `ENOTDIR` (the walk), not `EISDIR`.
+        let parent = proc.lookup_parent_walked(dirfd, dir_path);
+        if let Ok((dir, _)) = &parent {
+            if !matches!(last, LastComponent::Root) && dir.metadata()?.type_ != FileType::Dir {
+                return Err(LxError::ENOTDIR);
+            }
+        }
         let file_name = if remove_dir {
             last.to_rmdir()?
         } else {
             last.to_unlink()?
         };
-        let (dir_inode, dir_walked) = proc.lookup_parent_walked(dirfd, dir_path)?;
+        let (dir_inode, dir_walked) = parent?;
         let dir_metadata = dir_inode.metadata()?;
         // The name first, the parent's mode after: `do_unlinkat` resolves it
         // with search permission alone and answers `ENOENT` from the lookup,
@@ -419,14 +487,29 @@ impl Syscall<'_> {
         // has to say "No such file or directory", so every script with the
         // usual "already gone, fine" branch on `ENOENT` took the error branch.
         let file_inode = dir_inode.find(file_name)?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
         let file_metadata = file_inode.metadata()?;
-        unlinkat_type_check(
-            remove_dir,
-            file_metadata.type_ == FileType::Dir,
-            has_trailing_slash(path),
+        let is_dir = file_metadata.type_ == FileType::Dir;
+        // `unlink("f/")` is `do_unlinkat`'s `slashes:`, before `vfs_unlink`.
+        if !remove_dir && !is_dir && has_trailing_slash(path) {
+            return Err(LxError::ENOTDIR);
+        }
+        // `may_delete`: write permission, then the sticky bit, and only then
+        // the type (`EISDIR`/`ENOTDIR`): a stranger in `/tmp` is told `EPERM`
+        // whatever the name is.
+        // `security_path_unlink` / `security_path_rmdir`, before `may_delete`.
+        landlock_in_dir(
+            proc,
+            &dir_walked,
+            &dir_inode,
+            if remove_dir {
+                linux_object::landlock::access_fs::REMOVE_DIR
+            } else {
+                linux_object::landlock::access_fs::REMOVE_FILE
+            },
         )?;
+        proc.check_access(&dir_metadata, 0o3, true)?;
         proc.check_sticky(&dir_metadata, &file_metadata)?;
+        unlinkat_type_check(remove_dir, is_dir, has_trailing_slash(path))?;
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
@@ -435,6 +518,9 @@ impl Syscall<'_> {
         linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
         if let Some(removal) = removal {
             removal.done(file_name);
+        }
+        if file_metadata.type_ == FileType::File && file_metadata.nlinks <= 1 {
+            linux_object::fs::release_removed_cache(file_inode);
         }
         Ok(0)
     }
@@ -479,6 +565,9 @@ impl Syscall<'_> {
         check_rename_flags(flags)?;
 
         let proc = self.linux_process();
+        // A whiteout needs no `CAP_MKNOD` since Linux 5.8 ("vfs: allow
+        // unprivileged whiteout creation"): it is a 0:0 node nobody can
+        // open as a device.
         let (old_dir_path, old_last) = last_component(oldpath)?;
         let (new_dir_path, new_last) = last_component(newpath)?;
         let old_file_name = old_last.to_rename()?;
@@ -487,6 +576,16 @@ impl Syscall<'_> {
         // followed, as everywhere else (`mv x /tmp/link-to-dir/y`).
         let (old_dir_inode, old_dir_walked) = proc.lookup_parent_walked(olddirfd, old_dir_path)?;
         let (new_dir_inode, new_dir_walked) = proc.lookup_parent_walked(newdirfd, new_dir_path)?;
+        // `do_renameat2`: `if (old_path.mnt != new_path.mnt) goto exit2;`
+        // (`EXDEV`), right after the two parents: a bind of the same
+        // filesystem is another mount.
+        let (from_mnt, to_mnt) = (
+            linux_object::fs::mount_id_of(&old_dir_inode),
+            linux_object::fs::mount_id_of(&new_dir_inode),
+        );
+        if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
+            return Err(LxError::EXDEV);
+        }
         let old_dir_metadata = old_dir_inode.metadata()?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // The source name first: `do_renameat2` resolves both sides before
@@ -511,6 +610,33 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         let old_metadata = old_inode.metadata()?;
+        if flags & RENAME_EXCHANGE != 0 {
+            let Some(new_inode) = new_inode else {
+                return Err(LxError::ENOENT);
+            };
+            return self.rename_exchange(
+                (
+                    &old_dir_inode,
+                    &old_dir_metadata,
+                    &old_dir_walked,
+                    old_file_name,
+                    &old_metadata,
+                ),
+                (
+                    &new_dir_inode,
+                    &new_dir_metadata,
+                    &new_dir_walked,
+                    new_file_name,
+                    &new_inode.metadata()?,
+                ),
+            );
+        }
+        if flags & RENAME_WHITEOUT != 0
+            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+        {
+            // Only a filesystem that can hold a whiteout takes one.
+            return Err(LxError::EINVAL);
+        }
         rename_slash_check(
             old_metadata.type_ == FileType::Dir,
             has_trailing_slash(oldpath),
@@ -520,6 +646,20 @@ impl Syscall<'_> {
         // EINVAL before any permission is asked (`lock_rename`'s trap).
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
+        }
+        // `security_path_rename`: Landlock's refer rules, before
+        // `vfs_rename` looks at whether anything moves at all.
+        if linux_object::landlock::current().is_some() {
+            linux_object::landlock::fs::refer_check(
+                &proc.root_inode(),
+                (&old_dir_walked.path(), Some(&old_dir_inode)),
+                &old_inode,
+                (&new_dir_walked.path(), Some(&new_dir_inode)),
+                new_dir_inode.find(new_file_name).ok().as_ref(),
+                true,
+                false,
+                flags & RENAME_WHITEOUT != 0,
+            )?;
         }
         let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
         // `vfs_rename`: "if (source == target) return 0;" -- a rename onto
@@ -549,9 +689,76 @@ impl Syscall<'_> {
         old_dir_inode
             .move_(old_file_name, &new_dir_inode, new_file_name)
             .map_err(no_such_dir_op)?;
+        if flags & RENAME_WHITEOUT != 0 {
+            // The whiteout: a character device 0:0 where the source was.
+            let w = old_dir_inode.create2(old_file_name, FileType::CharDevice, 0, 0)?;
+            proc.initialize_created_metadata(&w, Some(&old_dir_metadata), 0, false)?;
+        }
         linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
         linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
-        super::inotify_hooks::moved(&old_dir_inode, old_file_name, &new_dir_inode, new_file_name, replaced);
+        super::inotify_hooks::moved(
+            &old_dir_inode,
+            old_file_name,
+            &new_dir_inode,
+            new_file_name,
+            replaced,
+        );
+        Ok(0)
+    }
+
+    /// `renameat2(RENAME_EXCHANGE)`: the two names trade what they name.
+    /// Both sides are asked what a rename asks of a source (`may_delete`
+    /// and the sticky rule, and write permission on a directory that
+    /// changes parent), since each one leaves its directory.
+    #[allow(clippy::type_complexity)]
+    fn rename_exchange(
+        &self,
+        old: (&Arc<dyn INode>, &Metadata, &Walked, &str, &Metadata),
+        new: (&Arc<dyn INode>, &Metadata, &Walked, &str, &Metadata),
+    ) -> SysResult {
+        let (old_dir, old_dir_meta, old_walked, old_name, old_meta) = old;
+        let (new_dir, new_dir_meta, new_walked, new_name, new_meta) = new;
+        let same = (old_meta.dev, old_meta.inode) == (new_meta.dev, new_meta.inode);
+        // Neither may become its own descendant.
+        if !same && old_meta.type_ == FileType::Dir && is_same_or_below(new_dir, old_meta)? {
+            return Err(LxError::EINVAL);
+        }
+        if !same && new_meta.type_ == FileType::Dir && is_same_or_below(old_dir, new_meta)? {
+            return Err(LxError::EINVAL);
+        }
+        let proc = self.linux_process();
+        // `security_path_rename` comes before `vfs_rename`'s "nothing moves".
+        if linux_object::landlock::current().is_some() {
+            let old_inode = old_dir.find(old_name)?;
+            let new_inode = new_dir.find(new_name)?;
+            linux_object::landlock::fs::refer_check(
+                &proc.root_inode(),
+                (&old_walked.path(), Some(old_dir)),
+                &old_inode,
+                (&new_walked.path(), Some(new_dir)),
+                Some(&new_inode),
+                true,
+                true,
+                false,
+            )?;
+        }
+        if same {
+            return Ok(0);
+        }
+        proc.check_access(old_dir_meta, 0o3, true)?;
+        proc.check_access(new_dir_meta, 0o3, true)?;
+        proc.check_rename(old_dir_meta, old_meta, new_dir_meta, None)?;
+        proc.check_rename(new_dir_meta, new_meta, old_dir_meta, None)?;
+        self.hunter_allows_rename(old_walked, old_name, new_walked, new_name)?;
+        self.hunter_allows_rename(new_walked, new_name, old_walked, old_name)?;
+        old_dir
+            .exchange(old_name, new_dir, new_name)
+            .map_err(|e| match e {
+                FsError::NotSupported => LxError::EINVAL,
+                e => no_such_dir_op(e),
+            })?;
+        linux_object::fs::dcache_invalidate_name(old_dir, old_name);
+        linux_object::fs::dcache_invalidate_name(new_dir, new_name);
         Ok(0)
     }
 
@@ -638,7 +845,7 @@ impl Syscall<'_> {
         linux_object::fs::fd_permission(verdict, &file.inode(), self.zircon_process())?;
         // The directory the descriptor holds, even one that has been removed
         // since, which its path no longer leads to.
-        proc.enter_directory(file.inode(), &cwd::physical_dir(proc, file.path()));
+        proc.enter_directory_shared(file.inode(), &cwd::physical_dir(proc, file.path()));
         Ok(0)
     }
 
@@ -661,10 +868,15 @@ impl Syscall<'_> {
         if target.is_empty() {
             return Err(LxError::ENOENT);
         }
+        // `getname` copies at most PATH_MAX bytes, NUL included: a longer
+        // target is `ENAMETOOLONG` (pjdfstest symlink/03).
+        if target.len() >= 4096 {
+            return Err(LxError::ENAMETOOLONG);
+        }
         let (dir_path, last) = last_component(linkpath)?;
         let file_name = last.to_create(has_trailing_slash(linkpath))?;
         let proc = self.linux_process();
-        let inode = proc.lookup_parent_at(newdirfd, dir_path)?;
+        let (inode, walked) = proc.lookup_parent_walked(newdirfd, dir_path)?;
         let dir_metadata = inode.metadata()?;
         // The name is looked up BEFORE the parent's mode, as `filename_create`
         // does it: Linux answers `EEXIST` from the lookup and only then asks
@@ -674,6 +886,12 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&inode)?;
+        landlock_in_dir(
+            proc,
+            &walked,
+            &inode,
+            linux_object::landlock::access_fs::MAKE_SYM,
+        )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
@@ -1771,9 +1989,6 @@ fn check_rename_flags(flags: usize) -> SysResult {
     if flags & RENAME_EXCHANGE != 0 && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 {
         return Err(LxError::EINVAL);
     }
-    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
-        return Err(LxError::EINVAL);
-    }
     Ok(0)
 }
 
@@ -1782,16 +1997,21 @@ mod rename_flag_tests {
     use super::*;
 
     #[test]
-    fn plain_and_noreplace_are_accepted() {
-        assert_eq!(check_rename_flags(0), Ok(0));
-        assert_eq!(check_rename_flags(RENAME_NOREPLACE), Ok(0));
+    fn every_flag_alone_and_whiteout_with_noreplace_are_accepted() {
+        for flags in [
+            0,
+            RENAME_NOREPLACE,
+            RENAME_EXCHANGE,
+            RENAME_WHITEOUT,
+            RENAME_WHITEOUT | RENAME_NOREPLACE,
+        ] {
+            assert_eq!(check_rename_flags(flags), Ok(0), "{flags:#x}");
+        }
     }
 
     #[test]
-    fn unsupported_and_invalid_combinations_are_einval() {
+    fn invalid_combinations_are_einval() {
         for flags in [
-            RENAME_EXCHANGE,
-            RENAME_WHITEOUT,
             RENAME_EXCHANGE | RENAME_NOREPLACE,
             RENAME_EXCHANGE | RENAME_WHITEOUT,
             1 << 3,
@@ -2952,3 +3172,40 @@ mod mknod_file_type_tests {
 mod no_such_op_tests;
 #[cfg(test)]
 mod proc_create_tests;
+
+/// Landlock's check of an access that makes or removes a name in the
+/// directory `walked` ended at (`current_check_access_path`).
+///
+/// `dir` is that directory: what the walk starts from when its name no
+/// longer leads to it.
+pub(crate) fn landlock_in_dir(
+    proc: &LinuxProcess,
+    walked: &Walked,
+    dir: &Arc<dyn INode>,
+    request: u32,
+) -> LxResult {
+    if linux_object::landlock::current().is_none() {
+        return Ok(());
+    }
+    linux_object::landlock::fs::path_check(&proc.root_inode(), &walked.path(), Some(dir), request)
+}
+
+/// The directory a `linkat` source is named in, as a path from the root:
+/// the parent of what `path` names from `dirfd`, or of the file the
+/// descriptor is open on.
+fn parent_of_walk(proc: &LinuxProcess, dirfd: FileDesc, path: &str, by_fd: bool) -> String {
+    let full = if by_fd {
+        proc.get_file(dirfd)
+            .map(|f| f.path().clone())
+            .unwrap_or_default()
+    } else {
+        let (dir, _) = linux_object::fs::split_path(path);
+        let dir = if dir.is_empty() { "." } else { dir };
+        match proc.lookup_parent_walked(dirfd, dir) {
+            Ok((_, w)) => return w.path(),
+            Err(_) => String::new(),
+        }
+    };
+    let (dir, _) = linux_object::fs::split_path(&full);
+    String::from(if dir.is_empty() { "/" } else { dir })
+}

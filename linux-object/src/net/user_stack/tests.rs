@@ -549,14 +549,62 @@ fn an_ipv6_datagram_socket_carries_ipv4() {
         Err(LxError::EAFNOSUPPORT)
     );
     // Bound to `::1` it is this machine's alone, like one bound to
-    // 127.0.0.1.
+    // 127.0.0.1, and says `::1`, as Linux does.
     while stack.told().is_some() {}
     assert_eq!(Socket::bind(&other, Endpoint::Ip(at6("::1", 5354))), Ok(0));
     assert_eq!(stack.told(), None);
+    assert_eq!(ip(Socket::endpoint(&other).unwrap()), at6("::1", 5354));
+}
+
+/// `IP_PKTINFO` and `IP_RECVORIGDSTADDR`: a read says where the
+/// datagram was sent to, as liburing's recv tests read it.
+#[test]
+fn a_datagram_read_says_where_it_was_sent_when_asked() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let server = stack.socket();
+    assert_eq!(Socket::bind(&server, any(5354)), Ok(0));
+    let client = stack.socket();
+    while stack.told().is_some() {}
+    let mut buf = [0u8; 16];
+
+    // Nothing unless asked.
     assert_eq!(
-        ip(Socket::endpoint(&other).unwrap()),
-        at6("::ffff:127.0.0.1", 5354)
+        Socket::write(&client, b"uno", to([127, 0, 0, 7], 5354)),
+        Ok(3)
     );
+    assert_eq!(recv(&server, &mut buf).0, Ok(3));
+    assert!(server.recv_cmsg_bytes().is_empty());
+
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 8, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 20, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::write(&client, b"dos", to([127, 0, 0, 7], 5354)),
+        Ok(3)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(3));
+    let said = server.recv_cmsg_bytes();
+    assert_eq!(said.len(), 2);
+    let (level, typ, info) = &said[0];
+    assert_eq!((*level, *typ, info.len()), (0, 8, 12));
+    assert_eq!(&info[4..], &[127, 0, 0, 7, 127, 0, 0, 7]);
+    let (level, typ, addr) = &said[1];
+    assert_eq!((*level, *typ, addr.len()), (0, 20, 16));
+    assert_eq!(&addr[..8], &[2, 0, 0x14, 0xea, 127, 0, 0, 7]);
+
+    // Off again.
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 8, &0i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(Socket::setsockopt(&server, 0, 20, &[0u8]), Ok(0));
+    assert!(server.recv_cmsg_bytes().is_empty());
 }
 
 #[test]

@@ -281,7 +281,11 @@ fn a_forked_child_sees_its_parent_hole() {
             root_inode: kernel_hal::sync::RwLock::new(parent.root_inode()),
             mnt_ns: kernel_hal::sync::RwLock::new(parent.mnt_ns()),
             nsproxy: kernel_hal::sync::RwLock::new(parent.nsproxy()),
+            core: Default::default(),
             exec_claimed: core::sync::atomic::AtomicBool::new(false),
+            exe_leaf: Mutex::new(String::new()),
+            exe_node: Mutex::new(None),
+            vfork_waits: Mutex::new(Vec::new()),
             own_user_ns: core::sync::atomic::AtomicBool::new(false),
             pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
             pid_ns_for_children: kernel_hal::sync::RwLock::new(None),
@@ -293,18 +297,20 @@ fn a_forked_child_sees_its_parent_hole() {
             exit_path: Default::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
             user_tasks: UserTasks::new(0, None),
-            futexes: Default::default(),
+            mm: Default::default(),
+            fs_peers: Default::default(),
             itimers: Default::default(),
-            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(forked),
         }
     };
@@ -361,7 +367,8 @@ fn the_hint_is_never_above_the_lowest_free_descriptor() {
     // repeatedly.
     for fd in [5, 7, 11, 13, 17, 19] {
         proc.close_file(FileDesc::from(fd)).expect("it is open");
-        let inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let inner = fds.lock();
         let lowest = (0..)
             .find(|i| !inner.files.contains_key(&FileDesc::from(*i)))
             .unwrap();
@@ -385,7 +392,8 @@ fn the_hint_is_never_above_the_lowest_free_descriptor() {
 fn emptying_the_table_puts_the_bound_back_at_the_bottom() {
     let proc = a_process();
     open_n(&proc, 6);
-    let mut inner = proc.inner.lock();
+    let fds = proc.fd_table();
+    let mut inner = fds.lock();
     assert!(inner.next_fd > 0, "six opens moved the bound up");
     let taken = inner.take_all_files();
     assert_eq!(taken.len(), 6, "it hands back what it emptied");
@@ -411,7 +419,8 @@ fn both_ways_round_the_range_find_the_same_descriptors() {
     for fd in [2, 5, 6, 9] {
         proc.close_file(FileDesc::from(fd)).expect("it is open");
     }
-    let inner = proc.inner.lock();
+    let fds = proc.fd_table();
+    let inner = fds.lock();
     // Open now: 0, 1, 3, 4, 7, 8, 10, 11 -- eight descriptors, so a range of
     // eight numbers or fewer takes the range walk and a wider one takes the
     // table walk.
@@ -465,7 +474,8 @@ fn a_range_that_starts_below_zero_finds_the_same_descriptors_both_ways() {
     let narrow = a_process();
     open_n(&narrow, 2);
     for (proc, what) in [(&wide, "the range walk"), (&narrow, "the table walk")] {
-        let inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let inner = fds.lock();
         let mut got: Vec<i32> = inner
             .open_fds_in_range(FileDesc::from(-1), FileDesc::from(1))
             .iter()
@@ -482,7 +492,8 @@ fn a_range_that_starts_below_zero_finds_the_same_descriptors_both_ways() {
 fn a_range_that_runs_backwards_contains_nothing() {
     let proc = a_process();
     open_n(&proc, 6);
-    let inner = proc.inner.lock();
+    let fds = proc.fd_table();
+    let inner = fds.lock();
     assert!(inner
         .open_fds_in_range(FileDesc::from(4), FileDesc::from(2))
         .is_empty());
@@ -512,7 +523,8 @@ mod epoll_fds {
     /// The set, read off the table itself: the descriptors whose file really
     /// is an epoll. Whatever the bookkeeping says, this is the answer.
     fn epolls_in_the_table(proc: &LinuxProcess) -> Vec<usize> {
-        let inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let inner = fds.lock();
         let mut fds: Vec<usize> = inner
             .files
             .iter()
@@ -525,7 +537,8 @@ mod epoll_fds {
 
     /// And what the bookkeeping says.
     fn bookkeeping(proc: &LinuxProcess) -> Vec<usize> {
-        let inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let inner = fds.lock();
         let mut fds: Vec<usize> = inner.epoll_fds.iter().map(|fd| usize::from(*fd)).collect();
         fds.sort_unstable();
         fds
@@ -637,7 +650,8 @@ mod epoll_fds {
     fn emptying_the_table_clears_the_set() {
         let proc = a_process();
         proc.add_file(Epoll::new(OpenFlags::empty())).unwrap();
-        let mut inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let mut inner = fds.lock();
         inner.take_all_files();
         assert!(inner.epoll_fds.is_empty());
     }
@@ -658,6 +672,8 @@ mod epoll_fds {
         let child = inner.forked_child(0, 0, 0);
         assert_eq!(
             child
+                .fds
+                .lock()
                 .epoll_fds
                 .iter()
                 .map(|fd| usize::from(*fd))
@@ -683,9 +699,16 @@ mod epoll_fds {
         let ep = proc.add_file(Epoll::new(OpenFlags::empty())).unwrap();
         assert_eq!(bookkeeping(&proc), vec![usize::from(ep)]);
 
-        let inner = proc.inner.lock();
-        proc.insert_file(inner, ep, an_open_log(Log::new(), OpenFlags::RDWR), false)
-            .expect("well inside the default limit");
+        let nofile = proc.inner.lock().nofile();
+        let fds = proc.fd_table();
+        LinuxProcess::insert_file(
+            nofile,
+            &mut fds.lock(),
+            ep,
+            an_open_log(Log::new(), OpenFlags::RDWR),
+            false,
+        )
+        .expect("well inside the default limit");
 
         assert!(
             bookkeeping(&proc).is_empty(),
@@ -955,12 +978,13 @@ mod a_close_tells_the_epolls {
         // between them: the table lets go under its lock, and the plan runs
         // with the lock released.
         let removed = {
-            let mut inner = parent.inner.lock();
+            let fds = parent.fd_table();
+            let mut inner = fds.lock();
             let file = inner.files.remove(&fd).expect("the parent has it");
             inner.note_fd_freed(fd, &file);
             file
         };
-        let plan = parent.inner.lock().epoll_forget_one(fd, &removed);
+        let plan = parent.fd_table().lock().epoll_forget_one(fd, &removed);
         child.close_file(fd).expect("the child's copy");
         drop(removed);
         plan.run();
@@ -989,7 +1013,8 @@ mod holders {
     /// The count read off the table itself: address of the description ->
     /// how many of its descriptors point at it.
     fn counted_in_the_table(proc: &LinuxProcess) -> BTreeMap<usize, usize> {
-        let inner = proc.inner.lock();
+        let fds = proc.fd_table();
+        let inner = fds.lock();
         let mut counts = BTreeMap::new();
         for f in inner.files.values() {
             *counts
@@ -1000,7 +1025,7 @@ mod holders {
     }
 
     fn bookkeeping(proc: &LinuxProcess) -> BTreeMap<usize, usize> {
-        proc.inner
+        proc.fd_table()
             .lock()
             .holders
             .iter()
@@ -1051,14 +1076,14 @@ mod holders {
 
         proc.close_file(first).expect("it is open");
         assert!(
-            proc.inner.lock().holds_description(&file),
+            proc.fd_table().lock().holds_description(&file),
             "the descriptor at {} still holds it",
             usize::from(second)
         );
         assert_in_step(&proc, "closing one of the two");
 
         proc.close_file(second).expect("it is open");
-        assert!(!proc.inner.lock().holds_description(&file));
+        assert!(!proc.fd_table().lock().holds_description(&file));
         assert_in_step(&proc, "closing the second");
     }
 
@@ -1076,7 +1101,8 @@ mod holders {
         proc.replace_file(fd, installed.clone(), false)
             .expect("dup2 onto an open descriptor");
         {
-            let inner = proc.inner.lock();
+            let fds = proc.fd_table();
+            let inner = fds.lock();
             assert!(
                 !inner.holds_description(&replaced),
                 "the replaced description is still claimed"
@@ -1095,10 +1121,10 @@ mod holders {
         let fd = proc.add_file(file.clone()).unwrap();
         proc.replace_file(fd, file.clone(), false)
             .expect("dup2(fd, fd)");
-        assert!(proc.inner.lock().holds_description(&file));
+        assert!(proc.fd_table().lock().holds_description(&file));
         assert_in_step(&proc, "dup2 of a descriptor onto itself");
         proc.close_file(fd).expect("it is open");
-        assert!(!proc.inner.lock().holds_description(&file));
+        assert!(!proc.fd_table().lock().holds_description(&file));
     }
 
     /// The sweeps and `fork`, which are the paths that move many descriptors
@@ -1115,15 +1141,15 @@ mod holders {
 
         let child = proc.inner.lock().forked_child(0, 0, 0);
         assert_eq!(
-            child.holders,
-            proc.inner.lock().holders,
+            child.fds.lock().holders,
+            proc.fd_table().lock().holders,
             "the child's table is a copy, so its counts are the parent's"
         );
 
         proc.remove_cloexec_files();
         assert_in_step(&proc, "the execve sweep");
         assert!(
-            proc.inner.lock().holds_description(&shared),
+            proc.fd_table().lock().holds_description(&shared),
             "the descriptor that was not close-on-exec still holds it"
         );
 
@@ -1145,16 +1171,16 @@ mod holders {
         proc.add_file(file.clone()).unwrap();
         proc.add_file_cloexec(file.clone(), false).unwrap();
         assert!(
-            proc.inner.lock().holds_description(&file),
+            proc.fd_table().lock().holds_description(&file),
             "the table has to START holding it, or nothing below is testing \
              anything"
         );
 
-        let taken = proc.inner.lock().take_all_files();
+        let taken = proc.fd_table().lock().take_all_files();
         assert_eq!(taken.len(), 2, "both descriptors came back out");
 
         assert!(
-            !proc.inner.lock().holds_description(&file),
+            !proc.fd_table().lock().holds_description(&file),
             "a description the table no longer holds is still on its books"
         );
         assert_in_step(&proc, "emptying the table");
@@ -1177,7 +1203,7 @@ fn installing_over_a_live_number_does_not_leave_the_old_description_held() {
     let fds = open_n(&proc, 3);
     let old = proc.get_file_like(fds[1]).expect("it is open");
     assert!(
-        proc.inner.lock().holds_description(&old),
+        proc.fd_table().lock().holds_description(&old),
         "the table has to START holding it, or nothing below is testing anything"
     );
 
@@ -1185,7 +1211,7 @@ fn installing_over_a_live_number_does_not_leave_the_old_description_held() {
         .expect("well inside the default limit");
 
     assert!(
-        !proc.inner.lock().holds_description(&old),
+        !proc.fd_table().lock().holds_description(&old),
         "the description that got dropped is still counted as held, so every \
          later close will think some descriptor of ours still has it open"
     );
@@ -1195,7 +1221,7 @@ fn installing_over_a_live_number_does_not_leave_the_old_description_held() {
         proc.get_file_like(fds[1]).is_ok(),
         "nothing is at the number"
     );
-    assert_eq!(proc.inner.lock().files.len(), 3);
+    assert_eq!(proc.fd_table().lock().files.len(), 3);
 }
 
 /// The TABLE walk's half of a range, which is the one a wide range over a
@@ -1218,10 +1244,10 @@ fn the_table_walk_stops_at_the_end_of_the_range_and_not_at_the_end_of_the_table(
     let first = FileDesc::from(0);
     let last = FileDesc::from(3);
     assert!(
-        4 > proc.inner.lock().files.len(),
+        4 > proc.fd_table().lock().files.len(),
         "this range has to be the wider side, or the other branch answers"
     );
-    let mut found = proc.inner.lock().open_fds_in_range(first, last);
+    let mut found = proc.fd_table().lock().open_fds_in_range(first, last);
     found.sort();
     assert_eq!(found, low, "the walk reached past the end of the range");
 }

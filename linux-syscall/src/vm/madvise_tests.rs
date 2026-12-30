@@ -3,7 +3,7 @@ use super::madvise_advice_known;
 #[test]
 fn known_advice_is_accepted() {
     // NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE and a few higher ones.
-    for a in [0usize, 1, 2, 3, 4, 8, 12, 17, 21, 100, 101] {
+    for a in [0usize, 1, 2, 3, 4, 8, 10, 11, 12, 17, 21, 100, 101] {
         assert!(madvise_advice_known(a), "advice {} should be known", a);
     }
 }
@@ -14,17 +14,9 @@ fn known_advice_is_accepted() {
 #[test]
 fn advice_this_kernel_cannot_honour_is_refused_not_faked() {
     const MADV_REMOVE: usize = 9;
-    const MADV_DONTFORK: usize = 10;
-    const MADV_DOFORK: usize = 11;
     const MADV_WIPEONFORK: usize = 18;
     const MADV_KEEPONFORK: usize = 19;
-    for a in [
-        MADV_REMOVE,
-        MADV_DONTFORK,
-        MADV_DOFORK,
-        MADV_WIPEONFORK,
-        MADV_KEEPONFORK,
-    ] {
+    for a in [MADV_REMOVE, MADV_WIPEONFORK, MADV_KEEPONFORK] {
         assert!(!madvise_advice_known(a), "advice {} is faked", a);
         assert!(super::UNHONOURED_MADVISE.contains(&a));
     }

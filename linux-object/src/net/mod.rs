@@ -270,11 +270,16 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
+/// Network namespaces.
+pub mod netns;
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
 
 /// missing documentation
 pub mod packet;
+/// `/dev/net/tun`: TUN and TAP interfaces.
+pub mod sysctl;
+pub mod tun;
 pub use packet::*;
 
 /// missing documentation
@@ -283,6 +288,8 @@ pub use netlink::*;
 pub mod unix;
 pub use unix::*;
 
+/// `NETLINK_AUDIT`: the audit socket and its records.
+pub mod audit;
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
 
@@ -413,6 +420,38 @@ pub const IFF_MULTICAST: u32 = 0x1000;
 pub const IFF_LOWER_UP: u32 = 0x1_0000;
 /// Kernel-writable bits mask for SIOCSIFFLAGS (ignored — we accept any write).
 pub const IFF_CHANGE_ALL: u32 = 0xFFFF_FFFF;
+
+/// `dev_get_flags` of `iface`: what `SIOCGIFFLAGS` and netlink say. With
+/// `running` false, `dev->flags` alone, as sysfs prints it.
+pub fn iface_flags(iface: &dyn zcore_drivers::scheme::NetScheme, running: bool) -> u32 {
+    if iface.is_loopback() {
+        // The `lo` of a network namespace of its own starts down.
+        if !crate::net::netns::current().lo_up() {
+            return IFF_LOOPBACK;
+        }
+        let lo = IFF_UP | IFF_LOOPBACK;
+        return if running {
+            lo | IFF_RUNNING | IFF_LOWER_UP
+        } else {
+            lo
+        };
+    }
+    let mut flags = if iface.is_virtual() && iface.hw_type() != ARPHRD_ETHER {
+        // A TUN device: `IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST`.
+        IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST
+    } else {
+        IFF_BROADCAST | IFF_MULTICAST
+    };
+    if iface.is_up() {
+        flags |= IFF_UP;
+        // A real card always says it runs (udhcpc waits for it); a made
+        // one does while a program has it.
+        if running && (!iface.is_virtual() || iface.link_carrier_up()) {
+            flags |= IFF_RUNNING | IFF_LOWER_UP;
+        }
+    }
+    flags
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1240,15 +1279,11 @@ fn net_ioctl_held(
             #[allow(unsafe_code)]
             let ifr = unsafe { &mut *(arg1 as *mut IfReq) };
             let ifname = ifreq_name(&ifr.ifr_name)?;
-            let flags = if iface_by_name(ifname)?.is_loopback() {
-                IFF_UP | IFF_LOOPBACK | IFF_RUNNING
-            } else {
-                // Do not hide the NIC behind STATUS.LU. udhcpc uses
-                // SIOCGIFFLAGS and waits forever without IFF_RUNNING if the
-                // PHY report lags the actual link (the v0.5.0 netlink path
-                // always advertised RUNNING for the same reason).
-                IFF_UP | IFF_BROADCAST | IFF_MULTICAST | IFF_RUNNING | IFF_LOWER_UP
-            };
+            // Do not hide the NIC behind STATUS.LU. udhcpc uses
+            // SIOCGIFFLAGS and waits forever without IFF_RUNNING if the
+            // PHY report lags the actual link (the v0.5.0 netlink path
+            // always advertised RUNNING for the same reason).
+            let flags = iface_flags(&*iface_by_name(ifname)?, true);
             ifr.ifr_ifru = IfReqUnion {
                 flags: flags as i16,
             };
@@ -1275,12 +1310,7 @@ fn net_ioctl_held(
             let _ = iface.set_promiscuous(new_flags & IFF_PROMISC != 0);
             let _ = iface.set_allmulti(new_flags & IFF_ALLMULTI != 0);
             // Do not soft-reset the PHY (that used to drop RX on every `ifconfig up`).
-            if new_flags & IFF_UP != 0 {
-                let _ = iface.refresh_link();
-                let _ = iface.poll();
-            } else {
-                let _ = iface.admin_down();
-            }
+            let _ = iface.set_up(new_flags & IFF_UP != 0);
             Ok(0)
         }
 
@@ -1796,6 +1826,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn peer_pid(&self) -> Option<i32> {
         None
     }
+    /// The thread on the other end when the two were wired
+    /// (`SO_PEERPIDFD_THREAD`). Only AF_UNIX records it.
+    fn peer_tid(&self) -> Option<u64> {
+        None
+    }
     /// `SO_PEERCRED`'s `struct ucred` as this socket took it when it was
     /// wired to its peer (`sk_peer_cred`), if it took one. Only AF_UNIX does.
     /// A snapshot and not the peer's credentials now: a process that
@@ -1999,6 +2034,31 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn tcp_keepcnt(&self) -> Option<u32> {
         None
     }
+    /// `getsockopt` of an `IPPROTO_TCP` option the socket answers itself
+    /// (`TCP_INFO`, `TCP_MAXSEG`...): `None` for one it does not.
+    fn tcp_getsockopt(&self, _opt: usize) -> Option<LxResult<alloc::vec::Vec<u8>>> {
+        None
+    }
+    /// Have what [`tcp_getsockopt`](Self::tcp_getsockopt) says of the
+    /// connection be fresh: a socket whose connection is somewhere else
+    /// asks for it, and waits a little for the answer.
+    async fn tcp_refresh(&self) {}
+    /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
+    /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
+    /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how
+    /// many of `data` the SYN carries, a blocking one once the connection
+    /// is made (the caller sends the rest as any send), or with the error;
+    /// `None` for a send that is no such thing, which the caller makes as
+    /// any. `nonblock` is `MSG_DONTWAIT` or `O_NONBLOCK`.
+    async fn fastopen_send(
+        &self,
+        _data: &[u8],
+        _to: Option<Endpoint>,
+        _fastopen: bool,
+        _nonblock: bool,
+    ) -> Option<SysResult> {
+        None
+    }
     /// `getsockopt(IP_HDRINCL)`: whether the caller supplies the IPv4 header.
     /// Default false; raw AF_INET overrides.
     fn ip_hdrincl(&self) -> bool {
@@ -2059,6 +2119,12 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// of each (the hops an ICMPv6 message had left, for a socket that
     /// was asked to say).
     fn recv_cmsgs(&self) -> alloc::vec::Vec<(i32, i32, i32)> {
+        alloc::vec::Vec::new()
+    }
+    /// The same, of messages that are no `int`: the level, the type and
+    /// the bytes of each (`IP_PKTINFO`'s `struct in_pktinfo`,
+    /// `IP_ORIGDSTADDR`'s `struct sockaddr_in`), after those.
+    fn recv_cmsg_bytes(&self) -> alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)> {
         alloc::vec::Vec::new()
     }
     /// What the socket says an option is, of a level that only sockets

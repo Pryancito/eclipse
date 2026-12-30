@@ -368,7 +368,9 @@ impl Syscall<'_> {
                 &target_linux.credentials(),
                 target_proc.id() == self.zircon_process().id(),
                 target_linux.dumpable(),
-            ) {
+            ) || (target_proc.id() != self.zircon_process().id()
+                && !linux_object::landlock::may_ptrace_process(target_proc))
+            {
                 return Err(LxError::EPERM);
             }
             // Like `dup`, this installs the target's own open file description

@@ -1534,7 +1534,12 @@ impl UserContext {
             // on every interrupt taken inside libxul and was the trigger for
             // the (since removed) `[rbpfix]` rewrite that zeroed it. So: rip
             // and rsp only.
-            if g.rip >= USER_MAX || g.rsp >= USER_MAX {
+            // Except a call into the vsyscall page (`0xffffffffff600000`),
+            // which faults with `rip` there by design and which the kernel
+            // answers and returns from: no `iret` ever goes there.
+            const VSYSCALL_PAGE: usize = 0xffff_ffff_ff60_0000;
+            let vsyscall = g.rip & !0xfff == VSYSCALL_PAGE;
+            if (g.rip >= USER_MAX && !vsyscall) || g.rsp >= USER_MAX {
                 // Out of line: inlined, the report's formatting made this
                 // check (twice per trip to user mode) save every
                 // callee-saved register and reserve a frame for a path that

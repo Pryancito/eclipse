@@ -113,7 +113,9 @@ impl Syscall<'_> {
             &target.credentials(),
             task.process.id() == self.zircon_process().id(),
             target.dumpable(),
-        ) {
+        ) && (task.process.id() == self.zircon_process().id()
+            || linux_object::landlock::may_ptrace_process(&task.process))
+        {
             Ok(())
         } else {
             Err(LxError::EPERM)
@@ -183,17 +185,13 @@ fn io(task: &Task) -> usize {
 
 /// The `SEM_UNDO` list, made by the task's first `semop` with `SEM_UNDO`
 /// and kept until it exits, when it goes with the rest of the process's
-/// System V state (`exit_sem`). Shared by its threads, and not by a child.
+/// System V state (`exit_sem`). Shared by its threads, and by a child of
+/// `clone(CLONE_SYSVSEM)`: the same number for all of them.
 fn undo_list(task: &Task) -> usize {
-    let made = task
-        .process
+    task.process
         .try_linux()
-        .is_some_and(|linux| linux.semaphores_undo_list());
-    if made {
-        linux(task)
-    } else {
-        0
-    }
+        .and_then(|linux| linux.semaphores_undo_list_id())
+        .unwrap_or(0)
 }
 
 /// The open file at `idx` in the task's table, which a zombie no longer

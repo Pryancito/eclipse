@@ -159,6 +159,9 @@ fn the_walk_says_e2big_where_the_check_would_and_before_copying_it() {
 fn the_exec_log_line_formats_at_most_its_cap_of_argv() {
     let short = strings(&["ls", "-l"]);
     assert_eq!(argv_for_log(&short), format!("{:?}", short));
+    // An argument's own words do not reach the log as words.
+    let grep = strings(&["grep", "-c", "kernel BUG"]);
+    assert_eq!(argv_for_log(&grep), r#"["grep", "-c", "kernel\x20BUG"]"#);
     // A glob expanded to thousands of paths, and one huge argument: the
     // line is cut at the cap (on a character boundary) and says how many
     // arguments there were.

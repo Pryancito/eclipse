@@ -223,7 +223,12 @@ fn with_a_stick<R>(f: impl FnOnce() -> R) -> R {
 fn a_usb_disk_says_it_is_removable() {
     with_a_stick(|| {
         let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
-        let disks: Vec<String> = listing(&block).into_iter().skip(2).collect();
+        // Loop devices, which other tests make, are listed after the disks.
+        let disks: Vec<String> = listing(&block)
+            .into_iter()
+            .skip(2)
+            .filter(|n| !n.starts_with("loop"))
+            .collect();
         // `/sys/block` names a disk by its place in the device list, as
         // `/dev` does: the NVMe, then an `sdX` each for the stick the kernel
         // drives, the stick a process serves, and the SATA disk.
@@ -245,7 +250,12 @@ fn a_usb_disk_says_it_is_removable() {
 fn a_disk_says_its_size_in_sectors() {
     with_a_machine(|| {
         let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
-        let disks: Vec<String> = listing(&block).into_iter().skip(2).collect();
+        // Loop devices, which other tests make, are listed after the disks.
+        let disks: Vec<String> = listing(&block)
+            .into_iter()
+            .skip(2)
+            .filter(|n| !n.starts_with("loop"))
+            .collect();
         assert_eq!(disks.len(), 2, "{:?}", disks);
         for disk in &disks {
             let d = block.find(disk).unwrap();

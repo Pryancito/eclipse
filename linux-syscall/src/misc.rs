@@ -373,6 +373,21 @@ impl Syscall<'_> {
         };
         capset_target(hdr.pid, self.zircon_process().id())?;
         let new = CapSets::from_user(&data.read_array(elems)?);
+        // Landlock's `hook_capset`: an inheritable set that only
+        // `CAP_SETPCAP` lets through is a use of `CAP_SETPCAP` (commoncap's
+        // `cap_inh_is_capped` asked `cap_capable` alone, which no LSM sees).
+        let old = self.linux_process().capabilities();
+        let old_sets = CapSets {
+            effective: old.effective,
+            permitted: old.permitted,
+            inheritable: old.inheritable,
+        };
+        if new.inheritable & !(old.inheritable | old.permitted) != 0
+            && capset_sets_verdict(&old_sets, old.bounding, &new).is_ok()
+            && !linux_object::landlock::cap_allowed(CAP_SETPCAP)
+        {
+            return Err(LxError::EPERM);
+        }
         self.linux_process()
             .change_capabilities(|caps| capset_apply(caps, &new))?;
         Ok(0)
@@ -411,7 +426,9 @@ impl Syscall<'_> {
         let sysinfo = SysInfo {
             // Seconds since boot, from the monotonic timer (same source as
             // /proc/uptime).
-            uptime: timer_now().as_secs(),
+            // Rounded up, as `do_sysinfo` does (`tv_sec + !!tv_nsec`), so
+            // it is never behind a `CLOCK_BOOTTIME` read before the call.
+            uptime: uptime_secs(timer_now()),
             // Approximate 1/5/15-minute run-queue load averages, in the
             // fixed point sysinfo expects (value << 16).
             loads: linux_object::loadavg::loadavg_sysinfo(),
@@ -456,7 +473,7 @@ impl Syscall<'_> {
     /// runtimes that use it may issue often) would be far too costly. This is a
     /// deliberate simplification — adequate for the userspaces that call it,
     /// short of the full system-wide ordering guarantee.
-    pub fn sys_membarrier(&self, cmd: i32, flags: u32, _cpu_id: i32) -> SysResult {
+    pub fn sys_membarrier(&self, cmd: i32, flags: u32, cpu_id: i32) -> SysResult {
         use core::sync::atomic::{fence, Ordering};
 
         info!("membarrier: cmd={:#x}, flags={:#x}", cmd, flags);
@@ -469,6 +486,20 @@ impl Syscall<'_> {
         }
         if barrier {
             fence(Ordering::SeqCst);
+        }
+        if cmd == MEMBARRIER_PRIVATE_EXPEDITED_RSEQ {
+            // `membarrier_private_expedited(MEMBARRIER_FLAG_RSEQ)`: each
+            // thread looks at its critical section before it next runs in
+            // user mode. The caller does so on its way back from this call.
+            let one_cpu = (flags & MEMBARRIER_FLAG_CPU != 0).then_some(cpu_id);
+            if let Some(cpu) = one_cpu {
+                if cpu < 0 || cpu as usize >= kernel_hal::cpu::cpu_count() as usize {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            for t in self.zircon_process().threads() {
+                crate::rseq::rseq_fence(&t);
+            }
         }
         Ok(answer)
     }
@@ -587,7 +618,7 @@ impl Syscall<'_> {
             Some(futex) => (futex, true),
             None => (
                 self.linux_process()
-                    .get_futex(uaddr)
+                    .get_futex_of_kind(uaddr, op & FUTEX_PRIVATE_FLAG == 0)
                     .ok_or(LxError::EINVAL)?,
                 false,
             ),
@@ -677,6 +708,12 @@ impl Syscall<'_> {
                     retry = true;
                     let cur = futex.load().map_err(futex_err)?;
                     let owner = cur & FUTEX_TID_MASK;
+                    // `futex_lock_pi_atomic`: after the EDEADLK check, a
+                    // queued waiter decides, and an ordinary one has no
+                    // `pi_state` to attach to (`attach_to_pi_state`).
+                    if owner != tid && futex.top_waiter_is_ordinary() {
+                        return Err(LxError::EINVAL);
+                    }
                     if owner == 0 {
                         // Free (possibly with WAITERS / OWNER_DIED still set):
                         // take it the way `futex_lock_pi_atomic`
@@ -752,7 +789,7 @@ impl Syscall<'_> {
                     {
                         continue;
                     }
-                    let future = futex.wait(contended);
+                    let future = futex.wait_pi(contended);
                     // ALWAYS through `blocking_run`, even with no timeout:
                     // see `futex_deadline`. Awaiting the raw future here left
                     // a contended PI mutex unkillable. And a POSIX signal must
@@ -806,6 +843,10 @@ impl Syscall<'_> {
                 if futex.load().map_err(futex_err)? & FUTEX_TID_MASK != tid {
                     // Only the owner may unlock (Linux: EPERM).
                     return Err(LxError::EPERM);
+                }
+                // `futex_unlock_pi`: a top waiter with no `pi_state`.
+                if futex.top_waiter_is_ordinary() {
+                    return Err(LxError::EINVAL);
                 }
                 // Release under the queue lock (see `store_by_waiters`): with
                 // a waiter queued leave `FUTEX_WAITERS` + owner 0 and wake one
@@ -983,6 +1024,13 @@ impl Syscall<'_> {
             // `futex_wake` wakes one before it compares the count
             // (`if (++ret >= nr_wake) break;`), so 0 or a negative `int`
             // wakes one, not none and not everybody.
+            //
+            // A word a `FUTEX_LOCK_PI` waiter is queued on is a PI lock, and
+            // the ordinary wakes and requeues refuse it (`this->pi_state` in
+            // `futex_wake`, `futex_wake_op`, `futex_requeue`): `EINVAL`.
+            FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_WAKE_OP if futex.has_pi_waiter() => {
+                Err(LxError::EINVAL)
+            }
             FUTEX_WAKE => Ok(futex.wake(futex_wake_count(val))),
             FUTEX_WAKE_BITSET => Ok(futex.wake_bitset(futex_wake_count(val), val3)),
             // Old glibc condvars (before 2.25) signal through this one. It
@@ -992,6 +1040,9 @@ impl Syscall<'_> {
                 // `futex_requeue`: either count negative as an `int` is
                 // `EINVAL`. They used to be read as huge unsigned counts.
                 if (val as i32) < 0 || (val2 as u32 as i32) < 0 {
+                    return Err(LxError::EINVAL);
+                }
+                if futex.has_pi_waiter() {
                     return Err(LxError::EINVAL);
                 }
                 // The TARGET word is resolved exactly like the source one
@@ -1028,7 +1079,7 @@ impl Syscall<'_> {
                     Some(futex) => futex,
                     None => self
                         .linux_process()
-                        .get_futex(uaddr2)
+                        .get_futex_of_kind(uaddr2, op & FUTEX_PRIVATE_FLAG == 0)
                         .ok_or(LxError::EINVAL)?,
                 };
                 // FUTEX_CMP_REQUEUE checks *uaddr against val3 first; a
@@ -1086,7 +1137,7 @@ impl Syscall<'_> {
             Some(futex) => futex,
             None => self
                 .linux_process()
-                .get_futex(uaddr2)
+                .get_futex_of_kind(uaddr2, op & FUTEX_PRIVATE_FLAG == 0)
                 .ok_or(LxError::EINVAL)?,
         };
         // `arch_futex_atomic_op_inuser`: one atomic step on the
@@ -1362,6 +1413,21 @@ pub(crate) const FUTEX_WAKE: u32 = 1;
 pub(crate) const FUTEX_REQUEUE: u32 = 3;
 pub(crate) const FUTEX_CMP_REQUEUE: u32 = 4;
 pub(crate) const FUTEX_WAKE_OP: u32 = 5;
+
+/// `sysinfo`'s `uptime`: whole seconds since boot, a part second counting
+/// as one.
+fn uptime_secs(since_boot: core::time::Duration) -> u64 {
+    since_boot.as_secs() + u64::from(since_boot.subsec_nanos() != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn sysinfo_uptime_rounds_a_part_second_up() {
+    use core::time::Duration;
+    assert_eq!(uptime_secs(Duration::from_secs(159)), 159);
+    assert_eq!(uptime_secs(Duration::new(159, 1)), 160);
+    assert_eq!(uptime_secs(Duration::new(0, 999_999_999)), 1);
+}
 
 /// A futex object's error as `sys_futex` reports it. The object answers
 /// [`FUTEX_FAULT`](zircon_object::signal::FUTEX_FAULT) when the word cannot be
@@ -1685,6 +1751,14 @@ const MEMBARRIER_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
 const MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
 /// See [`MEMBARRIER_QUERY`].
 const MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+/// `MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ`: every thread of the process
+/// that is inside an `rseq` critical section is sent to its abort handler.
+const MEMBARRIER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+/// See [`MEMBARRIER_PRIVATE_EXPEDITED_RSEQ`].
+const MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
+/// `MEMBARRIER_CMD_FLAG_CPU`: the `rseq` command only for the thread on one
+/// CPU.
+const MEMBARRIER_FLAG_CPU: u32 = 1;
 /// The `REGISTER_*` commands this process has made (Linux 6.3).
 const MEMBARRIER_GET_REGISTRATIONS: i32 = 1 << 9;
 
@@ -1697,6 +1771,8 @@ const MEMBARRIER_SUPPORTED: i32 = MEMBARRIER_GLOBAL
     | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED
     | MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE
     | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_PRIVATE_EXPEDITED_RSEQ
+    | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_RSEQ
     | MEMBARRIER_GET_REGISTRATIONS;
 
 /// What `membarrier(2)` answers, and whether a fence has to be issued before
@@ -1721,8 +1797,13 @@ fn membarrier_verdict(cmd: i32, flags: u32, registered: u32) -> LxResult<(usize,
         }
     };
     // The only defined flag (MEMBARRIER_CMD_FLAG_CPU) applies to the RSEQ
-    // command, which we don't advertise; reject any flag.
-    if flags != 0 {
+    // command alone.
+    let allowed = if cmd == MEMBARRIER_PRIVATE_EXPEDITED_RSEQ {
+        MEMBARRIER_FLAG_CPU
+    } else {
+        0
+    };
+    if flags & !allowed != 0 {
         return Err(LxError::EINVAL);
     }
     match cmd {
@@ -1732,10 +1813,12 @@ fn membarrier_verdict(cmd: i32, flags: u32, registered: u32) -> LxResult<(usize,
         MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE => {
             needs(MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
         }
+        MEMBARRIER_PRIVATE_EXPEDITED_RSEQ => needs(MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_RSEQ),
         // A registration orders nothing; it is remembered.
         MEMBARRIER_REGISTER_GLOBAL_EXPEDITED
         | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED
-        | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => Ok((0, false, cmd as u32)),
+        | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+        | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_RSEQ => Ok((0, false, cmd as u32)),
         MEMBARRIER_GET_REGISTRATIONS => Ok((registered as usize, false, 0)),
         _ => Err(LxError::EINVAL),
     }
@@ -1924,6 +2007,9 @@ fn capset_apply(caps: &mut Capabilities, new: &CapSets) -> LxResult {
     caps.effective = new.effective;
     caps.permitted = new.permitted;
     caps.inheritable = new.inheritable;
+    // `cap_capset`: `new->cap_ambient = cap_intersect(new->cap_ambient,
+    // cap_intersect(*permitted, *inheritable))`.
+    caps.trim_ambient();
     Ok(())
 }
 
@@ -2165,9 +2251,17 @@ mod abi_numbers_tests {
             MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0x40,
             "REGISTER_PRIVATE_EXPEDITED_SYNC_CORE"
         );
+        assert_eq!(
+            MEMBARRIER_PRIVATE_EXPEDITED_RSEQ, 0x80,
+            "PRIVATE_EXPEDITED_RSEQ"
+        );
+        assert_eq!(
+            MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_RSEQ, 0x100,
+            "REGISTER_PRIVATE_EXPEDITED_RSEQ"
+        );
         assert_eq!(MEMBARRIER_GET_REGISTRATIONS, 0x200, "GET_REGISTRATIONS");
-        // The query answers with the OR of exactly those eight.
-        assert_eq!(membarrier_verdict(0, 0, 0), Ok((0x27f, false, 0)));
+        // The query answers with the OR of exactly those ten.
+        assert_eq!(membarrier_verdict(0, 0, 0), Ok((0x3ff, false, 0)));
     }
 
     /// And every command the query advertises is one the call then accepts.
@@ -2190,7 +2284,10 @@ mod abi_numbers_tests {
             );
         }
         // The barrier commands fence; registering one does not.
-        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL, 0, 0), Ok((0, true, 0)));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_GLOBAL, 0, 0),
+            Ok((0, true, 0))
+        );
         assert_eq!(
             membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE, 0, u32::MAX),
             Ok((0, true, 0))
@@ -2199,8 +2296,20 @@ mod abi_numbers_tests {
             membarrier_verdict(MEMBARRIER_REGISTER_GLOBAL_EXPEDITED, 0, 0),
             Ok((0, false, MEMBARRIER_REGISTER_GLOBAL_EXPEDITED as u32))
         );
-        // The one flag the uapi defines belongs to a command this kernel does
-        // not advertise, so no command here takes a flag.
+        // The one flag the uapi defines belongs to the rseq command alone,
+        // which needs its own registration.
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_RSEQ, 1, u32::MAX),
+            Ok((0, true, 0))
+        );
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_RSEQ, 1, 0),
+            Err(LxError::EPERM)
+        );
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_RSEQ, 2, u32::MAX),
+            Err(LxError::EINVAL)
+        );
         assert_eq!(
             membarrier_verdict(MEMBARRIER_GLOBAL, 1, 0),
             Err(LxError::EINVAL)
@@ -2230,7 +2339,10 @@ mod membarrier_registration_tests {
             Err(LxError::EPERM),
             "each kind is registered on its own"
         );
-        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL_EXPEDITED, 0, 0), Ok((0, true, 0)));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_GLOBAL_EXPEDITED, 0, 0),
+            Ok((0, true, 0))
+        );
         assert_eq!(membarrier_verdict(pe, 0, reg_pe), Ok((0, true, 0)));
         assert_eq!(
             membarrier_verdict(MEMBARRIER_GET_REGISTRATIONS, 0, reg_pe),
@@ -2674,6 +2786,7 @@ mod capability_tests {
             permitted: 0x1ff_0000_0003,
             inheritable: 0x100_0000_0004,
             bounding: 0,
+            ambient: 0,
         };
         let out = cap_user_data(&caps);
         assert_eq!(
@@ -3714,13 +3827,16 @@ mod sysinfo_layout_tests {
 #[cfg(test)]
 mod rlimit_wiring_tests;
 
+mod bpf;
+mod reboot_ns;
+mod swap;
+mod keyctl;
+mod acct;
 /// The machine a program asks about: the two names it can set and the
 /// `utsname` it reads them back from, its execution domain, which CPU it is
 /// on, and the numbers `uptime` and `top` print.
 #[cfg(test)]
 mod uts_and_machine_tests;
-mod reboot_ns;
-mod swap;
 
 /// What a program asks about its own privilege and what priority the disk
 /// serves it at: the two capability sets through their version

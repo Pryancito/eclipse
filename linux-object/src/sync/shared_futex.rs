@@ -196,7 +196,7 @@ pub fn shared_futex_at(vmar: &Arc<VmAddressRegion>, uaddr: usize) -> Option<Arc<
 
 /// The `Futex` a futex operation WITHOUT `FUTEX_PRIVATE_FLAG` on `uaddr`
 /// reaches in `proc`: the shared one when the word lives in a shared object,
-/// the per-process one otherwise.
+/// the process's shared-kind one otherwise.
 ///
 /// The two wakes the kernel issues on its own when a thread dies are of this
 /// kind. Linux's `handle_futex_death` (a robust lock the dead thread still
@@ -206,7 +206,20 @@ pub fn shared_futex_at(vmar: &Arc<VmAddressRegion>, uaddr: usize) -> Option<Arc<
 /// for -- is queued on the shared futex, and a wake sent to the dead
 /// thread's per-process table reaches nobody.
 pub fn futex_for_shared_op(proc: &Process, uaddr: usize) -> Option<Arc<Futex>> {
-    shared_futex_at(&proc.vmar(), uaddr).or_else(|| proc.linux().get_futex(uaddr))
+    shared_futex_at(&proc.vmar(), uaddr).or_else(|| proc.linux().get_shared_kind_futex(uaddr))
+}
+
+/// After a wake of [`futex_for_shared_op`]'s futex, the same wake of the
+/// process's private-kind queue for `uaddr`. Linux wakes only the shared
+/// kind; a program that waits for a thread's exit or a dead robust owner
+/// with `FUTEX_PRIVATE_FLAG` would sleep on, and one more wake costs a
+/// waiter that was not owed one only a look at the word.
+pub fn wake_private_kind_too(proc: &Process, uaddr: usize, woken: &Arc<Futex>, n: usize) {
+    if let Some(private) = proc.linux().get_futex(uaddr) {
+        if !Arc::ptr_eq(&private, woken) {
+            private.wake(n);
+        }
+    }
 }
 
 /// How many entries the table currently holds, live and not yet reclaimed.

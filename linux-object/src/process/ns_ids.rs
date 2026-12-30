@@ -40,6 +40,19 @@ impl LinuxProcess {
         self.id_down(kind, id).unwrap_or(NO_ID)
     }
 
+    /// The id kernel id `kid` is in its user namespace (the overflow id
+    /// when it has none there).
+    pub fn id_up(&self, kind: IdKind, kid: u32) -> u32 {
+        if !self.in_own_user_ns() {
+            return kid;
+        }
+        self.inner
+            .lock()
+            .credentials
+            .user_ns
+            .up_or_overflow(kind, kid)
+    }
+
     /// Whether it is in a user namespace other than the initial one.
     pub fn in_own_user_ns(&self) -> bool {
         self.own_user_ns.load(Ordering::Relaxed)
@@ -60,16 +73,21 @@ impl LinuxProcess {
     /// permitted, effective and in the bounding set, none inheritable.
     /// Its ids stay the kernel ids they were.
     pub fn enter_user_ns(&self, ns: Arc<UserNamespace>) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = &mut inner.credentials;
         c.caps = Capabilities {
             effective: CAP_FULL_SET,
             permitted: CAP_FULL_SET,
             inheritable: 0,
             bounding: CAP_FULL_SET,
+            ambient: 0,
         };
         self.own_user_ns.store(!ns.is_initial(), Ordering::Relaxed);
         c.user_ns = ns;
+        // `set_cred_user_ns`: `cred->securebits = SECUREBITS_DEFAULT`, so
+        // KEEP_CAPS too.
+        inner.keep_caps = false;
+        inner.securebits = 0;
     }
 
     /// A user namespace under its own, owned by its effective ids
@@ -116,6 +134,17 @@ impl LinuxProcess {
             .read()
             .clone()
             .unwrap_or_else(|| self.pid_ns().clone())
+    }
+
+    /// Send its next children into `ns`, one at or under its own
+    /// (`setns(CLONE_NEWPID)`); `EINVAL` for any other.
+    pub fn set_pid_ns_for_children(&self, ns: Arc<PidNamespace>) -> LxResult<()> {
+        if !self.pid_ns().is_ancestor_of(&ns) {
+            return Err(LxError::EINVAL);
+        }
+        let own = Arc::ptr_eq(&ns, self.pid_ns());
+        *self.pid_ns_for_children.write() = (!own).then_some(ns);
+        Ok(())
     }
 
     /// Send its next children into a new PID namespace under its own

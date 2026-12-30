@@ -68,7 +68,7 @@ impl ITimerSpec {
 }
 
 /// `owner` is the fsuid of whoever opens: a new pty pair is theirs.
-fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INode>> {
+fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult<Arc<dyn INode>> {
     // A socket or an anonymous object reached through `/proc/<pid>/fd/N`
     // has no open to call again: `sock_no_open` and the anonymous inodes
     // answer `ENXIO`.
@@ -97,6 +97,10 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INo
             .is_some()
         {
             linux_object::fs::pty::alloc_ptmx(owner)
+        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>()
+        {
+            // The `ptmx` of a `newinstance` devpts mount: a pair of its own.
+            ptmx.open_master(owner, group)
         } else if let Some(pts) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtsNode>() {
             // `/dev/pts/N`, by whatever name it was reached: its slave; or,
             // reached through a descriptor of the name once its master is
@@ -573,6 +577,9 @@ impl Syscall<'_> {
         let mut waits = None;
         let ret = self.openat_path(dir_fd, path, flags, mode, Some(&mut waits));
         let Some((file, partner)) = waits else {
+            if let Ok(fd) = ret {
+                self.break_leases_of_open(FileDesc::from(fd), flags).await?;
+            }
             return ret;
         };
         let inode = file.inode();
@@ -581,6 +588,40 @@ impl Syscall<'_> {
         linux_object::process::interruptible(end.partner(partner)).await?;
         let fd = self.linux_process().add_file(file)?;
         Ok(fd.into())
+    }
+
+    /// `break_lease` of `do_dentry_open`, for the file just opened as `fd`:
+    /// on failure the descriptor is closed again.
+    async fn break_leases_of_open(&self, fd: FileDesc, flags: usize) -> LxResult<()> {
+        if !super::lease::active() {
+            return Ok(());
+        }
+        let proc = self.linux_process();
+        let file_like = proc.get_file_like(fd)?;
+        let open = file_like.flags();
+        if open.is_path() {
+            return Ok(());
+        }
+        let Some(file) = file_like.downcast_ref::<File>() else {
+            return Ok(());
+        };
+        let meta = file.inode().metadata()?;
+        if meta.type_ != FileType::File {
+            return Ok(());
+        }
+        let writes = open.writable() || flags & OpenFlags::TRUNCATE.bits() != 0;
+        let res = self
+            .break_leases(
+                (meta.dev, meta.inode),
+                Some(&file_like),
+                writes,
+                open.non_block(),
+            )
+            .await;
+        if res.is_err() {
+            let _ = proc.close_file(fd);
+        }
+        res
     }
 
     /// open file relative to directory file descriptor
@@ -775,21 +816,47 @@ impl Syscall<'_> {
                         }
                         Err(FsError::EntryNotFound) => {
                             super::dir::missing_in_proc(&dir_inode)?;
+                            // `lookup_open`: `security_path_mknod` of a
+                            // regular file, before `may_o_create`.
+                            super::dir::landlock_in_dir(
+                                proc,
+                                &walked,
+                                &dir_inode,
+                                linux_object::landlock::access_fs::MAKE_REG,
+                            )?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
                             // `build_open_flags`: `op->mode = mode & S_IALLUGO`.
                             // Without the mask, `open(..., O_CREAT, 0o100644)`
                             // left `S_IFREG` in the inode mode. `mknod` shares
                             // this mask; `mkdir` has a narrower one of its own
                             // (`mkdir_perm`), which also drops the set-id bits.
-                            let create_mode = proc.apply_umask(super::dir::create_perm(mode));
+                            let create_mode =
+                                proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
-                            let inode = dir_inode
-                                .create(file_name, FileType::File, create_mode as u32)
-                                .map_err(|e| match e {
-                                    rcore_fs::vfs::FsError::NotSupported => LxError::EACCES,
-                                    e => e.into(),
-                                })?;
+                            let inode = match dir_inode.create(
+                                file_name,
+                                FileType::File,
+                                create_mode as u32,
+                            ) {
+                                Ok(inode) => inode,
+                                // Another open made the name between the
+                                // `find` and here (two threads opening one
+                                // new path `O_CREAT`, generic/209): without
+                                // `O_EXCL` that is the file to open, as
+                                // `lookup_open` finds it under the
+                                // directory's lock. Looked up again, a
+                                // bounded number of times.
+                                Err(FsError::EntryExist)
+                                    if !flags.contains(OpenFlags::EXCLUSIVE)
+                                        && hops < FOLLOW_MAX_LINKS =>
+                                {
+                                    hops += 1;
+                                    continue;
+                                }
+                                Err(FsError::NotSupported) => return Err(LxError::EACCES),
+                                Err(e) => return Err(e.into()),
+                            };
                             linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
                             proc.initialize_created_metadata(
                                 &inode,
@@ -916,12 +983,71 @@ impl Syscall<'_> {
             {
                 return Err(LxError::EACCES);
             }
+            // `inode_permission` and `may_open`: an immutable file opens for
+            // reading only, an append-only one for writing only with
+            // `O_APPEND` and never with `O_TRUNC` (chattr +i / +a).
+            if !flags.is_path() && !created {
+                if let Some(fl) = inode.fs_flags() {
+                    let (_, writes) = open_needs(flags);
+                    let trunc = flags.contains(OpenFlags::TRUNCATE);
+                    if fl & 0x10 != 0 && (writes || trunc) {
+                        return Err(LxError::EPERM);
+                    }
+                    if fl & 0x20 != 0 && ((writes && !flags.contains(OpenFlags::APPEND)) || trunc) {
+                        return Err(LxError::EPERM);
+                    }
+                }
+            }
             // `may_open`: "O_NOATIME can only be set by the owner or
             // superuser", after the permission checks.
             if flags.contains(OpenFlags::NOATIME) {
                 proc.check_owner_or_capable(&metadata)?;
             }
+            // `hook_file_open`, after the permission checks, and the
+            // `TRUNCATE` of `O_TRUNC` it remembers (`hook_file_truncate`).
+            let landlock_allowed = if flags.is_path() {
+                None
+            } else {
+                let (read, write) = open_needs(flags);
+                let mut request = 0;
+                if read {
+                    request |= if metadata.type_ == FileType::Dir {
+                        linux_object::landlock::access_fs::READ_DIR
+                    } else {
+                        linux_object::landlock::access_fs::READ_FILE
+                    };
+                }
+                if write && !(read && metadata.type_ == FileType::Dir) {
+                    request |= linux_object::landlock::access_fs::WRITE_FILE;
+                }
+                let device = matches!(metadata.type_, FileType::CharDevice | FileType::BlockDevice);
+                // The directory the file was found in, for a walk that has
+                // to go by parents (its name no longer leads to it).
+                let parent = (linux_object::landlock::current().is_some()
+                    && metadata.type_ != FileType::Dir)
+                    .then(|| proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true).ok())
+                    .flatten();
+                linux_object::landlock::fs::open_check(
+                    &proc.root_inode(),
+                    &opened,
+                    &inode,
+                    parent.as_ref(),
+                    request,
+                    device,
+                )?
+            };
             let truncated = truncates_on_open(flags, metadata.type_, created);
+            if truncated {
+                if let Some(g) = landlock_allowed.as_ref() {
+                    let trunc = linux_object::landlock::access_fs::TRUNCATE;
+                    if g.allowed & trunc == 0 {
+                        if let Some(d) = &g.denied {
+                            d.log(trunc, &opened, None);
+                        }
+                        return Err(LxError::EACCES);
+                    }
+                }
+            }
             if truncated {
                 proc.check_access(&metadata, 0o2, true)?;
                 // `do_truncate` goes through `shmem_setattr`, which asks the
@@ -930,6 +1056,7 @@ impl Syscall<'_> {
                 if !linux_object::fs::memfd_resize_allowed(&inode, 0) {
                     return Err(LxError::EPERM);
                 }
+                linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
                 linux_object::fs::resize_cached(&inode, 0)?;
             }
             // A FIFO opens an end of the pipe its node stands for, and so does
@@ -943,6 +1070,9 @@ impl Syscall<'_> {
             if let Some(node) = fifo.filter(|_| !flags.is_path()) {
                 let (end, partner) = Pipe::open_fifo(node, flags)?;
                 let file = File::new(Arc::new(end), flags, opened);
+                if let Some(g) = &landlock_allowed {
+                    file.set_landlock_grant(g);
+                }
                 if let (Some(partner), Some(waits)) = (partner, waits.as_deref_mut()) {
                     *waits = Some((file, partner));
                     return Ok(0);
@@ -991,7 +1121,7 @@ impl Syscall<'_> {
                 // take, told how it is opened (`O_ACCMODE`).
                 served.open_client(flags.bits() & 3)?
             } else {
-                prepare_open_inode(inode, proc.fsuid())?
+                prepare_open_inode(inode, proc.fsuid(), proc.fsgid())?
             };
             // A pipe reopened through `/proc/<pid>/fd/N` (or `/dev/stdin`) is
             // the same pipe, under the same name; so is the object an
@@ -1003,7 +1133,21 @@ impl Syscall<'_> {
             } else {
                 opened
             };
+            // `/dev/net/tun`: every open is a file of its own, attached to
+            // no interface until `TUNSETIFF`.
+            if !flags.is_path()
+                && inode
+                    .downcast_ref::<linux_object::net::tun::TunDev>()
+                    .is_some()
+            {
+                let tun = linux_object::net::tun::TunFile::new(flags);
+                let fd = proc.add_file(tun)?;
+                return Ok(fd.into());
+            }
             let file = File::new(inode, flags, abs_path.clone());
+            if let Some(g) = &landlock_allowed {
+                file.set_landlock_grant(g);
+            }
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.
             if linux_object::fs::served::removed(&*file.inode()) {
@@ -1059,7 +1203,11 @@ impl Syscall<'_> {
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
         if let Ok(f) = proc.get_file_like(fd) {
-            linux_object::fs::record_lock::release_on_close(&*f, self.zircon_process().id());
+            if linux_object::fs::record_lock::posix_ever_taken() {
+                for owner in proc.fd_table_sharers(self.zircon_process().id()) {
+                    linux_object::fs::record_lock::release_on_close(&*f, owner);
+                }
+            }
             self.mq_flush(&f);
             if let Some(desc) = linux_object::fs::drm_fd_desc(&f) {
                 debug!(
@@ -1643,9 +1791,9 @@ mod open_wiring_tests;
 #[cfg(test)]
 mod fifo_tests;
 #[cfg(test)]
-mod mknod_device_tests;
-#[cfg(test)]
 mod memfd_seal_open_tests;
+#[cfg(test)]
+mod mknod_device_tests;
 
 #[cfg(test)]
 mod dup_limit_tests {
@@ -1886,14 +2034,14 @@ mod open_inode_tests {
     #[test]
     fn pcm_inode_open_and_close_enforce_exclusivity() {
         let inode: Arc<dyn INode> = Arc::new(PcmDev::new(Arc::new(FakeAudio::new(4096)), 0));
-        let first = prepare_open_inode(inode.clone(), 0).unwrap();
+        let first = prepare_open_inode(inode.clone(), 0, 0).unwrap();
         let file = File::new(first, OpenFlags::RDONLY, String::from("/dev/snd/pcmC0D0p"));
         assert!(matches!(
-            prepare_open_inode(inode.clone(), 0),
+            prepare_open_inode(inode.clone(), 0, 0),
             Err(LxError::EBUSY)
         ));
         drop(file);
-        assert!(prepare_open_inode(inode, 0).is_ok());
+        assert!(prepare_open_inode(inode, 0, 0).is_ok());
     }
 }
 

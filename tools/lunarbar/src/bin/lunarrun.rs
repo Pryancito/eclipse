@@ -126,6 +126,33 @@ const PAL_TECNO: Palette = Palette {
     border: (0x1d, 0x35, 0x50),
 };
 
+/// Eclipse **Corona**: ningun color escrito aqui. Todos salen de
+/// `lunacolor::corona`, que los calcula desde `corona.claves`, asi que el
+/// lanzador cambia con el tema entero si se mueve una clave.
+///
+/// El campo de busqueda va un plano MAS HONDO que la placa (el `fondo`), no
+/// mas claro como en `tecno`: en Corona lo que se escribe esta hundido en el
+/// panel, igual que el pozo de los medidores del fondo.
+const PAL_CORONA: Palette = {
+    use lunacolor::corona as c;
+    Palette {
+        // The moon's black, the darkest colour the claves give: the scrim has
+        // to be darker than the sunken field, which is already `fondo`.
+        scrim: c::LUNA.tupla(),
+        scrim_a: 0.45,
+        panel: c::PLACA.tupla(),
+        field: c::FONDO.tupla(),
+        text: c::TEXTO.tupla(),
+        dim: c::TEXTO_TENUE.tupla(),
+        accent: c::ACENTO.tupla(),
+        sel: c::SELECCION.tupla(),
+        border: c::BORDE.tupla(),
+    }
+};
+
+/// El radio de Corona en pixeles: un paso de la rejilla, de `corona.claves`.
+const CORONA_RADIO: i32 = lunacolor::corona::RADIO as i32;
+
 const PAL_WIN11: Palette = Palette {
     scrim: (0x10, 0x10, 0x10),
     scrim_a: 0.40,
@@ -146,6 +173,10 @@ fn palette(look: Look) -> &'static Palette {
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+        Look::Corona => {
+            static C: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            lunarbar::acento::tenida(&C, &PAL_CORONA, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -832,18 +863,33 @@ fn draw_overlay(
     let (px, py, pw, ph) = panel_rect(w as i32, h as i32, st.rows(), st.look);
     // `tecno` is the "Orbital HUD" mockup: square corners, a hairline round
     // the field, a cyan bar on the selected row and gold corner brackets.
-    let hud = st.look == Look::Tecno;
-    let r = |n: i32| if hud { 0 } else { n };
+    let hud = st.look.instrumento();
+    // Corona is the same instrument with its own rules: the grid's 4 px
+    // radius instead of square corners, no gold (every colour comes from
+    // `corona.claves`, and gold is not one of them: a mark is the accent), and
+    // the selected row framed in the accent like a chosen option.
+    let corona = st.look == Look::Corona;
+    let r = |n: i32| if corona { CORONA_RADIO.min(n) } else if hud { 0 } else { n };
+    let mark = if corona { p.accent } else { TECNO_GOLD };
 
     // 1px accent-tinted border under the panel, drawn as a slightly larger
     // rounded rect: with no compositor shadows a borderless panel floats
     // shapelessly over the scrim.
-    cv.round_rect_a(px - 1, py - 1, pw + 2, ph + 2, r(9), if hud { p.accent } else { p.border }, if hud { 0.55 } else { 0.9 });
+    // Corona edges a panel with `borde` (contrast 1.5 on the plate, from the
+    // claves), not with a dimmed accent: the accent is kept for what is live.
+    let (edge, edge_a) = if corona {
+        (p.border, 1.0)
+    } else if hud {
+        (p.accent, 0.55)
+    } else {
+        (p.border, 0.9)
+    };
+    cv.round_rect_a(px - 1, py - 1, pw + 2, ph + 2, r(9) + if corona { 1 } else { 0 }, edge, edge_a);
     // Windows 11's flyouts are acrylic; with no blur available in labwc, flat
     // translucency is the honest approximation (see lunarbar's bar_alpha).
     let panel_a = if st.look == Look::Win11 { 0.92 } else { 0.97 };
     cv.round_rect_a(px, py, pw, ph, r(8), p.panel, panel_a);
-    if hud {
+    if hud && !corona {
         cv.brackets(px - 1, py - 1, pw + 2, ph + 2, 14, 2, TECNO_GOLD);
     }
 
@@ -851,7 +897,12 @@ fn draw_overlay(
     let fx = px + PAD;
     let fw = pw - 2 * PAD;
     let fy = py + PAD;
-    if hud {
+    if corona {
+        // A well a plane deeper than the plate, its edge lit while there is
+        // something typed in it.
+        cv.round_rect(fx, fy, fw, FIELD_H, r(6), p.field);
+        cv.round_frame(fx, fy, fw, FIELD_H, r(6), if st.filter.is_empty() { p.border } else { p.accent });
+    } else if hud {
         cv.fill_rect_a(fx, fy, fw, FIELD_H, p.border, 1.0);
         cv.fill_rect_a(fx + 1, fy + 1, fw - 2, FIELD_H - 2, p.field, 1.0);
     } else {
@@ -897,6 +948,9 @@ fn draw_overlay(
         );
     }
     let last = (st.top + MAX_ROWS).min(n);
+    // Corona frames the selected row, so the frame must not run under the
+    // scrollbar: the rows give it its lane when there is one.
+    let row_w = if corona && n > MAX_ROWS { fw - 8 } else { fw };
     // A themed PNG at ICON px, or the entry's initial as a badge.
     for (k, row) in (st.top..last).enumerate() {
         let Some(it) = st.row_item(row) else { continue };
@@ -904,12 +958,15 @@ fn draw_overlay(
         let selected = row == st.sel;
         let hovered = st.hover == Some(row);
         if selected {
-            cv.round_rect(fx, y, fw, ROW_H - 2, r(6), p.sel);
-            if hud {
+            cv.round_rect(fx, y, row_w, ROW_H - 2, r(6), p.sel);
+            if corona {
+                // The mockup's chosen option: selection ground, accent edge.
+                cv.round_frame(fx, y, row_w, ROW_H - 2, r(6), p.accent);
+            } else if hud {
                 cv.fill_rect_a(fx, y, 2, ROW_H - 2, p.accent, 1.0);
             }
         } else if hovered {
-            cv.round_rect_a(fx, y, fw, ROW_H - 2, r(6), p.sel, 0.35);
+            cv.round_rect_a(fx, y, row_w, ROW_H - 2, r(6), p.sel, 0.35);
         }
         let iy = y + (ROW_H - 2 - ICON) / 2;
         let ix = fx + 8;
@@ -923,9 +980,14 @@ fn draw_overlay(
                 cv.badge(ix, iy, ICON, ch, p.field, p.accent);
                 if hud {
                     // The mockup's framed glyph box: a square well, hairline edge.
-                    cv.fill_rect_a(ix, iy, ICON, ICON, p.field, 1.0);
-                    for (x, y, w, h) in [(ix, iy, ICON, 1), (ix, iy + ICON - 1, ICON, 1), (ix, iy, 1, ICON), (ix + ICON - 1, iy, 1, ICON)] {
-                        cv.fill_rect_a(x, y, w, h, p.border, 1.0);
+                    if corona {
+                        cv.round_rect(ix, iy, ICON, ICON, r(4), p.field);
+                        cv.round_frame(ix, iy, ICON, ICON, r(4), p.border);
+                    } else {
+                        cv.fill_rect_a(ix, iy, ICON, ICON, p.field, 1.0);
+                        for (x, y, w, h) in [(ix, iy, ICON, 1), (ix, iy + ICON - 1, ICON, 1), (ix, iy, 1, ICON), (ix + ICON - 1, iy, 1, ICON)] {
+                            cv.fill_rect_a(x, y, w, h, p.border, 1.0);
+                        }
                     }
                     let up: String = if matches!(it.kind, Kind::Command | Kind::History) {
                         "$".into() // a typed command, A's `$ Ejecutar orden`
@@ -945,11 +1007,11 @@ fn draw_overlay(
         // Launched before: a gold mark at the row's edge, which is why it
         // ranks where it does.
         if st.scores.get(st.item_index(row)).is_some_and(|&s| s > 0.0) && !selected {
-            cv.fill_rect_a(fx + 2, y + (ROW_H - 2) / 2 - 2, 3, 4, TECNO_GOLD, 1.0);
+            cv.fill_rect_a(fx + 2, y + (ROW_H - 2) / 2 - 2, 3, 4, mark, 1.0);
         }
         if it.kind == Kind::Calc {
             // The value, large in the row, and what Enter does with it.
-            cv.text_bold(&it.name, text_x, ty, if hud { TECNO_GOLD } else { p.accent });
+            cv.text_bold(&it.name, text_x, ty, if hud { mark } else { p.accent });
             let key = st.lang.s(Key::run_copies);
             let key = if hud { key.to_uppercase() } else { key.to_string() };
             cv.text(&key, fx + fw - Canvas::text_width(&key) - 12, ty, if selected { p.accent } else { p.dim });
@@ -981,7 +1043,7 @@ fn draw_overlay(
                 cv.text(&rest, text_x + w, ty, p.dim);
             }
             if selected {
-                cv.text(key, fx + fw - key_w - 6, ty, p.accent);
+                cv.text(key, fx + row_w - key_w - 6, ty, p.accent);
             }
             continue;
         }
@@ -2361,11 +2423,11 @@ mod tests {
     /// variant stops this compiling, which is the point, because the palette
     /// tests walk this list and a look missing from it would go unchecked in
     /// exactly the silent way a palette bug already is. It caught `tecno`.
-    fn every_look() -> [Look; 4] {
-        let all = [Look::Win11, Look::Kde, Look::Eclipse, Look::Tecno];
+    fn every_look() -> [Look; 5] {
+        let all = [Look::Win11, Look::Kde, Look::Eclipse, Look::Tecno, Look::Corona];
         for look in all {
             match look {
-                Look::Win11 | Look::Kde | Look::Eclipse | Look::Tecno => {}
+                Look::Win11 | Look::Kde | Look::Eclipse | Look::Tecno | Look::Corona => {}
             }
         }
         all
@@ -2444,6 +2506,21 @@ mod tests {
             "and its well is the lighter blue, not a darker one"
         );
         assert_ne!(ecl.sel, ecl.accent, "and it selects darker than it accents");
+
+        // Corona imitates nothing: it IS the theme lunacolor computes, colour
+        // for colour, so a key moved in corona.claves moves the launcher too.
+        // Its field sinks below the plate, against tecno's lighter well.
+        use lunacolor::corona as c;
+        let cor = &PAL_CORONA;
+        assert_eq!(cor.panel, c::PLACA.tupla());
+        assert_eq!(cor.field, c::FONDO.tupla());
+        assert_eq!(cor.text, c::TEXTO.tupla());
+        assert_eq!(cor.dim, c::TEXTO_TENUE.tupla());
+        assert_eq!(cor.accent, c::ACENTO.tupla());
+        assert_eq!(cor.sel, c::SELECCION.tupla());
+        assert_eq!(cor.border, c::BORDE.tupla());
+        assert!(light(cor.field) < light(cor.panel), "Corona's well sinks into the plate");
+        assert_eq!(CORONA_RADIO % 4, 0, "the radius is a step of the 4 px grid");
     }
 
     /// What every look has to agree on, whatever its colours are. Each of

@@ -137,29 +137,27 @@ fn flags_carrying_a_signal_in_their_low_byte_are_refused() {
     );
 }
 
-/// `CLONE_CLEAR_SIGHAND` (1<<32) and friends are not in `CloneFlags`.
-/// Truncating them used to answer success while leaving handlers alone;
+/// `CLONE_INTO_CGROUP` (1<<33) and friends are not in `CloneFlags`.
+/// Truncating them used to answer success while leaving the work undone;
 /// glibc/`posix_spawn` need `EINVAL` so they can fall back.
 #[test]
 fn an_unknown_clone3_flag_is_einval_not_a_silent_success() {
-    const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
     const CLONE_INTO_CGROUP: u64 = 1 << 33;
-    assert_eq!(
-        clone3_to_clone(args(CLONE_CLEAR_SIGHAND, 0, 0, 0, 0, 0, 0, 0)),
-        Err(LxError::EINVAL)
-    );
     assert_eq!(
         clone3_to_clone(args(CLONE_INTO_CGROUP, 0, 0, 0, 0, 0, 0, 0)),
         Err(LxError::EINVAL)
     );
     // A known bit beside an unknown one is still EINVAL.
-    let with_vfork = CloneFlags::VFORK.bits() as u64 | CLONE_CLEAR_SIGHAND;
+    let with_vfork = CloneFlags::VFORK.bits() as u64 | CLONE_INTO_CGROUP;
     assert_eq!(
         clone3_to_clone(args(with_vfork, 0, 0, 0, 0, 0, 0, 0)),
         Err(LxError::EINVAL)
     );
-    // Known flags still decode.
+    // Known flags still decode, `CLONE_CLEAR_SIGHAND` (1<<32) among them.
     assert!(clone3_to_clone(args(CloneFlags::VFORK.bits() as u64, 0, 0, 0, 0, 0, 0, 0)).is_ok());
+    let clear = CloneFlags::CLEAR_SIGHAND.bits() as u64;
+    assert_eq!(clear, 1 << 32);
+    assert!(clone3_to_clone(args(clear, 0, 0, 0, 0, 0, 0, 0)).is_ok());
 }
 
 /// Legacy `clone` reads only the low 32 bits of its flag word

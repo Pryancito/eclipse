@@ -594,6 +594,9 @@ impl Syscall<'_> {
                         if poll.events.contains(PE::RDHUP) && file_like.read_hangup() {
                             poll.revents |= PE::RDHUP;
                         }
+                        if poll.events.contains(PE::PRI) && file_like.urgent() {
+                            poll.revents |= PE::PRI;
+                        }
                         // Linux poll(2): return value is the number of fds with
                         // nonzero revents, not the number of event bits set.
                         if !poll.revents.is_empty() {
@@ -786,7 +789,7 @@ impl Syscall<'_> {
         &mut self,
         ufds: UserInOutPtr<PollFd>,
         nfds: usize,
-        timeout: UserInPtr<TimeSpec>,
+        timeout: UserInOutPtr<TimeSpec>,
         sigmask: UserInPtr<Sigset>,
         sigsetsize: usize,
     ) -> SysResult {
@@ -803,21 +806,23 @@ impl Syscall<'_> {
         &mut self,
         ufds: UserInOutPtr<PollFd>,
         nfds: usize,
-        timeout: UserInPtr<TimeSpec>,
+        mut timeout: UserInOutPtr<TimeSpec>,
         sigmask: UserInPtr<Sigset>,
         sigsetsize: usize,
         abi32: bool,
     ) -> SysResult {
-        let timeout_msecs = if timeout.is_null() {
-            -1
+        let (timeout_msecs, timeout_left) = if timeout.is_null() {
+            (-1, None)
         } else {
-            let timeout = crate::narrow::narrow_get(abi32, &timeout)?;
-            info!("sys_ppoll: timeout: {:?}", timeout);
+            let ts = crate::narrow::narrow_get(abi32, &timeout)?;
+            info!("sys_ppoll: timeout: {:?}", ts);
             // Validated, not cast: a `timespec` out of range is EINVAL, and
             // a huge one must stay finite rather than turn into the
             // negative value that means "wait for ever".
-            timeout.try_into_poll_msecs()?
+            (ts.try_into_poll_msecs()?, Some(ts.try_into_duration()?))
         };
+        let sticky = self.linux_process().personality() & STICKY_TIMEOUTS != 0;
+        let begin = mono_now();
 
         let mut guard = self.install_temp_sigmask(sigmask, sigsetsize)?;
         let result = self.sys_poll(ufds, nfds, timeout_msecs).await;
@@ -825,6 +830,12 @@ impl Syscall<'_> {
             if let Some(g) = guard.as_mut() {
                 g.keep_for_signal();
             }
+        }
+        // `poll_select_finish`: the time left goes back into the caller's
+        // `timespec`, as `pselect6` does, a failed write ignored.
+        if let Some(left) = select_time_left(timeout_left, mono_now().saturating_sub(begin), sticky)
+        {
+            let _ = crate::narrow::narrow_put(abi32, &mut timeout, TimeSpec::from_duration(left));
         }
         result
     }

@@ -182,6 +182,11 @@ struct State {
     tx_busy: u32,
     /// Frames lost here: no room in the backlog.
     dropped: u64,
+    /// Frames handed to the borrower, and how many of them it was done
+    /// with when it last came for more (a borrower's turn carries what it
+    /// was given before it asks again).
+    handed: u64,
+    done_with: u64,
 }
 
 /// What a loan needs of the card that is lent.
@@ -192,6 +197,11 @@ pub(super) trait Card: Send + Sync {
     fn look(&self);
     /// The loan is over.
     fn give_back(&self);
+    /// The card is gone from the machine (a TUN or TAP interface taken
+    /// away): the borrower's turns say so (`PEER_CLOSED`).
+    fn gone(&self) -> bool {
+        false
+    }
 }
 
 /// How many of the kernel's cards are lent now: no more than the boot
@@ -204,6 +214,17 @@ struct KernelCard(Arc<dyn NetScheme>);
 impl Card for KernelCard {
     fn send(&self, frame: &[u8]) -> Result<(), DeviceError> {
         self.0.send(frame).map(|_| ())
+    }
+
+    fn gone(&self) -> bool {
+        if !self.0.is_virtual() {
+            return false;
+        }
+        let name = self.0.get_ifname();
+        !kernel_hal::drivers::all_net()
+            .as_vec()
+            .iter()
+            .any(|card| card.is_virtual() && card.get_ifname() == name)
     }
 
     fn look(&self) {
@@ -219,6 +240,10 @@ impl Card for KernelCard {
         // A card that interrupted for the borrower is masked until looked
         // at: this look is the kernel's, and unmasks it.
         let _ = self.0.poll();
+        // A made card never left the list, and counted for no loan.
+        if self.0.is_virtual() {
+            return;
+        }
         let name = self.0.get_ifname();
         if kernel_hal::drivers::hotplug::add(Device::Net(self.0.clone())) {
             info!("lent card: {name} is the kernel's again");
@@ -282,6 +307,8 @@ impl LentCard {
                 tx_done: VecDeque::new(),
                 tx_busy: 0,
                 dropped: 0,
+                handed: 0,
+                done_with: 0,
             }),
             sending: AtomicBool::new(false),
             owed: AtomicBool::new(false),
@@ -445,6 +472,7 @@ impl LentCard {
             if let Some(slot) = state.rx_free.pop() {
                 state.rx_held[slot as usize] = true;
                 let frame = state.incoming.pop_front().expect("not empty");
+                state.handed += 1;
                 return Some(Answer::Frame(slot, frame));
             }
         }
@@ -538,6 +566,13 @@ impl FrameTaker for Taker {
             lent.interrupted();
         }
     }
+
+    fn idle(&self) -> bool {
+        self.lent().is_none_or(|lent| {
+            let state = lent.state.lock();
+            state.incoming.is_empty() && state.done_with == state.handed
+        })
+    }
 }
 
 /// The `index`th card the kernel drives, the loopback not counted.
@@ -565,9 +600,26 @@ pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Str
     // One of the cards the boot lends, and no more of them than it lends:
     // counted before it is taken, so that two borrowers cannot both have
     // the last.
-    let loans = LOANS.fetch_add(1, Ordering::AcqRel);
+    // A card a program made (TUN, TAP) is lent whenever it is up, and
+    // counts for none of what the boot lends.
+    let made = card.is_virtual();
+    // Only the cards the boot lends (`user_stack::boot::lends_cards`,
+    // counted below): a boot that lends none keeps its cards for the
+    // kernel's stack whoever asks. A card a program made (TUN, TAP) is
+    // lent whenever it is up, and counts for none of what the boot lends.
+    if !made && !linux_object::net::user_stack::boot::lends_some() {
+        return Err(ZxError::ACCESS_DENIED);
+    }
+    if made && !card.is_up() {
+        return Err(ZxError::ACCESS_DENIED);
+    }
+    let loans = if made {
+        0
+    } else {
+        LOANS.fetch_add(1, Ordering::AcqRel)
+    };
     let unasked = card.lends_unasked();
-    if !linux_object::net::user_stack::boot::may_borrow(loans, unasked) {
+    if !made && !linux_object::net::user_stack::boot::may_borrow(loans, unasked) {
         LOANS.fetch_sub(1, Ordering::AcqRel);
         return Err(ZxError::ACCESS_DENIED);
     }
@@ -576,7 +628,9 @@ pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Str
     let behind: Arc<lock::Mutex<Weak<LentCard>>> = Arc::new(lock::Mutex::new(Weak::new()));
     card.lend(Some(Arc::new(Taker(behind.clone()))))
         .map_err(|e| {
-            LOANS.fetch_sub(1, Ordering::AcqRel);
+            if !made {
+                LOANS.fetch_sub(1, Ordering::AcqRel);
+            }
             match e {
                 DeviceError::AlreadyExists => ZxError::ALREADY_BOUND,
                 _ => ZxError::NOT_SUPPORTED,
@@ -597,17 +651,21 @@ pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Str
     linux_object::net::user_stack::cards::note_lent(mac, &name);
     // Out of the kernel's list: the machine's interfaces are the stack's
     // to show now.
-    if !kernel_hal::drivers::hotplug::remove(&Device::Net(card.clone())) {
+    // A made card stays: its name, index and flags are the kernel's.
+    if !made && !kernel_hal::drivers::hotplug::remove(&Device::Net(card.clone())) {
         warn!("lent card: {name} was not among the kernel's interfaces");
     }
     let handle = proc.add_handle(Handle::new(
         lent.clone(),
         Rights::BASIC | Rights::READ | Rights::WRITE,
     ))?;
+    // The top bit past the six bytes: a card a program made, which asks
+    // no server for an address.
     let mac = mac
         .iter()
         .enumerate()
-        .fold(0u64, |word, (i, byte)| word | (*byte as u64) << (8 * i));
+        .fold(0u64, |word, (i, byte)| word | (*byte as u64) << (8 * i))
+        | (made as u64) << 63;
     if out.write_array(&[handle as u64, mac]).is_err() {
         let _ = proc.remove_handle(handle);
         return Err(ZxError::INVALID_ARGS);
@@ -774,6 +832,10 @@ impl Turn {
     /// there is once there is something.
     pub(super) async fn wait_then_answer(self) -> ZxResult {
         let frames = self.flags & LENT_FRAMES != 0;
+        {
+            let mut state = self.card.state.lock();
+            state.done_with = state.handed;
+        }
         // The borrower keeps what it has to send a moment, for a program's
         // answer to go with it: it sleeps no longer than that.
         let until = match (self.flags >> LENT_LIMIT_SHIFT) as u64 {
@@ -782,6 +844,9 @@ impl Turn {
         };
         let mut out = Out::new(self.room.min(BURST_ROOM));
         loop {
+            if self.card.card.gone() {
+                return Err(ZxError::PEER_CLOSED);
+            }
             // Only a turn that takes frames looks: one that does not would
             // leave them for the one that does, which then waits for this
             // one's thread to be done with the CPU.

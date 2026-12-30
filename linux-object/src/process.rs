@@ -38,6 +38,7 @@ mod arg_area;
 pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
+pub mod ptrace;
 pub mod remote_memory;
 /// Linux syscalls answered by a userspace server.
 pub mod syscall_redirect;
@@ -56,7 +57,7 @@ mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
 mod nsproxy;
 mod pid_ns_reaper;
-pub use nsproxy::{current_nsproxy, NsProxy};
+pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy, CGROUP_INIT_INUM};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
@@ -67,8 +68,25 @@ pub use child_usage::ChildCpu;
 pub use orphan_group::*;
 /// The capability sets and the rules that move them.
 mod capabilities;
+mod clone_share;
 mod fd_table;
+mod fs_share;
+mod mm_share;
+mod thread_creds;
 pub use capabilities::*;
+pub use mm_share::AspaceLock;
+pub mod acct;
+mod grows_down;
+pub mod keys;
+/// The per-process knobs of the address space: core dump filter, range
+/// attributes, the futex tables' lookups.
+mod mm_knobs;
+pub mod core_state;
+pub use grows_down::grow_down_to;
+/// Locks and memory policies of address ranges.
+pub mod vm_attrs;
+pub use mm_knobs::CoredumpFilter;
+mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;
 pub use oom::*;
@@ -301,227 +319,9 @@ fn run_process_exit_hooks(pid: KoID) {
     }
 }
 
-/// The `ext` fat pointer's DATA word has been overwritten, and a
-/// `downcast_ref` just handed out a reference built on it.
-///
-/// This is the half of the `ext` corruption that the report inside
-/// [`ProcessExt::linux`] enumerates (`DATA ONLY: one 8-byte store over the
-/// data word, vtable untouched`) and could never actually print. A downcast
-/// checks the `TypeId`, which lives in the VTABLE word; with the vtable
-/// untouched the downcast SUCCEEDS, so the failure arm never runs. The
-/// reference it returns points at whatever was written over the field, and the
-/// first field access through it faults there plus an offset -- seen on
-/// hardware as
-///
-/// ```text
-/// KERNEL NULL-RANGE PAGE FAULT cpu=6 vaddr=0x10 flags=WRITE
-/// rip=... (<lock::ticket::TicketMutex<[linux_object::time::ItimerSlot; 3]>>::lock+0x67)
-/// ```
-///
-/// i.e. a data word of 0 and the `itimers` mutex at offset 0x10 of a
-/// `LinuxProcess` that is not there. That fault halts the machine from inside
-/// a lock acquisition, naming the mutex and nothing about the process, the
-/// writer or the field. Comparing against the birth snapshot before the
-/// reference escapes turns it into a report that names all three.
-///
-/// Nothing here dereferences the ext: every value read belongs to the
-/// `Process` itself.
-#[cold]
-#[inline(never)]
-fn ext_data_word_overwritten(whose: &str, proc: &Process) -> ! {
-    let (data, vtable) = proc.ext_fat();
-    let (born_data, born_vtable) = proc.ext_born();
-    panic!(
-        "{}: pid={} name={:?} status={:?} -- the ext DATA word was overwritten and the \
-         downcast could not see it (the TypeId lives in the vtable word, which is \
-         {}). fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x} -> {}; \
-         canaries lo={:#x} hi={:#x} -> {}. Refusing to hand out &LinuxProcess at {:#x}: \
-         the first field access through it would fault at {:#x}+offset inside whatever \
-         lock it touches first, which is a halt that names the lock and not this process. \
-         ext is written once in the constructor and never again, so this is a wild write \
-         that landed on the field, not a construction path installing the wrong type",
-        whose,
-        proc.id(),
-        trace_name(proc),
-        proc.status(),
-        if vtable == born_vtable {
-            "intact"
-        } else {
-            "also moved"
-        },
-        data,
-        vtable,
-        born_data,
-        born_vtable,
-        proc.ext_drift().describe(),
-        proc.ext_canary_values().0,
-        proc.ext_canary_values().1,
-        match proc.ext_canaries() {
-            (true, true) => "both INTACT: a precise write to ext alone",
-            (false, true) => "LOW broken: overrun growing upward from below",
-            (true, false) => "HIGH broken: overrun growing downward from above",
-            (false, false) => "BOTH broken: wide overrun across the field",
-        },
-        data,
-        data,
-    )
-}
-
-/// [`ProcessExt::linux`] when the downcast fails: the report, out of line.
-///
-/// Kept out of `linux()` because it is the first thing every Linux syscall
-/// asks, several times: inlined, this formatting made that function reserve
-/// a 700-byte frame and save every callee-saved register on each call, for a
-/// path that never runs. `#[cold]` keeps the fast path a downcast and a
-/// compare; what this prints and when is unchanged.
-#[cold]
-#[inline(never)]
-fn linux_downcast_failed(this: &Process) -> &LinuxProcess {
-    // Enumeration says this is UNREACHABLE by construction in a
-    // `linux` build: process.rs:109 (create_with_fixed_id_ext) and
-    // :212 (create_with_ext, the fork path) are the only creators
-    // and both pass a LinuxProcess by value; `ext` is written once
-    // in the constructor, never replaced, and Process has no Drop.
-    // `Process::create` (ext = ()) is `zircon`-feature only. So a
-    // failure here is NOT "a kernel process wandered in" -- it is
-    // the ext fat pointer having been CORRUPTED. Dump both of its
-    // words: a plausible-looking vtable pointer means a structured
-    // overwrite by another allocation, zeros or garbage mean a
-    // spray. That distinction is what makes the next occurrence
-    // actionable, so print it before dying.
-    let fat: [usize; 2] = unsafe {
-        core::mem::transmute::<&dyn core::any::Any, [usize; 2]>(&**this.ext() as &dyn core::any::Any)
-    };
-    // What the field held when the process was built, snapshotted
-    // before it was published to its job. Comparing against it says
-    // which word moved -- and a match would mean the field was
-    // never a LinuxProcess, disproving corruption entirely.
-    let (born_data, born_vtable) = this.ext_born();
-    // The vtable's own header identifies the concrete type without
-    // a symbol table from a matching build: `size` and `align`
-    // belong to the type, not to the link.
-    let vt = zircon_object::task::vtable_info(fat[1]);
-    // The canonical `LinuxProcess` vtable IN THIS BUILD, built from
-    // a null thin pointer (never dereferenced -- only the vtable
-    // word is read). If this equals the observed vtable then the
-    // ext IS a LinuxProcess and the DOWNCAST is what is wrong, not
-    // the field; the two TypeIds below then say why.
-    let want_vtable: usize = {
-        let p: *const LinuxProcess = core::ptr::null();
-        let d: *const dyn core::any::Any = p;
-        unsafe { core::mem::transmute::<*const dyn core::any::Any, [usize; 2]>(d)[1] }
-    };
-    let want_id = core::any::TypeId::of::<LinuxProcess>();
-    let got_id = core::any::Any::type_id(&**this.ext());
-    // Ask again. `ext` is immutable, so a downcast that fails once
-    // and succeeds now would mean the first read was torn -- i.e.
-    // the object is being written concurrently, which is a
-    // different bug from a wrong type.
-    let retry = this.ext().downcast_ref::<LinuxProcess>();
-    let retry_ok = retry.is_some();
-    if let Some(lp) = retry {
-        // The field is written once at construction and never
-        // again, so a downcast that fails and then immediately
-        // succeeds did not see a different TYPE -- it saw an
-        // inconsistent READ of a 16-byte field. Killing the kernel
-        // over a transient read of a value we can now see is
-        // correct is strictly worse than continuing with it. Log
-        // loudly: this is a mitigation, and every line it prints is
-        // still the bug.
-        error!(
-            "[ext-glitch] Process::linux(): pid={} name={:?} downcast failed then \
-                         SUCCEEDED on retry -- ext read inconsistently, not a wrong type. \
-                         fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x}, \
-                         canaries lo={:#x} hi={:#x}",
-            this.id(),
-            // try_name: this diagnostic can be reached from inside
-            // the object layer's own signal callback (file teardown
-            // re-enters process accessors), where `name()` would
-            // wait on the lock that callback holds -- a deadlock
-            // that prints nothing, which is strictly worse than a
-            // corruption report missing one name.
-            trace_name(this),
-            fat[0],
-            fat[1],
-            born_data,
-            born_vtable,
-            this.ext_canary_values().0,
-            this.ext_canary_values().1,
-        );
-        return lp;
-    }
-    panic!(
-        "Process::linux(): pid={} name={:?} status={:?} has no LinuxProcess ext \
-                     (ext fat pointer: data={:#x} vtable={:#x} -> {:x?} (drop, size, align), \
-                     LinuxProcess would be size={} align={} vtable={:#x} -> {}; \
-                     TypeId want={:?} got={:?} -> {}; downcast retry={}; actual type: {}; \
-                     canaries lo={:#x} hi={:#x} -> {}; \
-                     at birth: data={:#x} vtable={:#x} -> {}) -- \
-                     ext is immutable and always installed for Linux processes, so \
-                     this means the ext was CORRUPTED, not that a kernel-internal \
-                     process leaked in",
-        this.id(),
-        trace_name(this),
-        this.status(),
-        fat[0],
-        fat[1],
-        vt,
-        core::mem::size_of::<LinuxProcess>(),
-        core::mem::align_of::<LinuxProcess>(),
-        want_vtable,
-        if want_vtable == fat[1] {
-            "SAME vtable: the ext IS a LinuxProcess and the downcast is what fails"
-        } else {
-            "DIFFERENT vtable: the ext really is another type"
-        },
-        want_id,
-        got_id,
-        if want_id == got_id {
-            "EQUAL: downcast_ref should have succeeded"
-        } else {
-            "DIFFERENT: two type identities for one type"
-        },
-        retry_ok,
-        // Name the type that is actually there. Across boots the
-        // vtable word has been CONSTANT (0xffffff0000a655e8) while
-        // `data` varied and stayed page-aligned -- so this is one
-        // specific type being written over the field, not a spray.
-        // A `Mutex<LinuxThread>` here would mean a Thread's ext
-        // landed on a Process's, i.e. the two objects overlap.
-        if this
-            .ext()
-            .downcast_ref::<Mutex<crate::thread::LinuxThread>>()
-            .is_some()
-        {
-            "Mutex<LinuxThread> -- a THREAD's ext on a PROCESS"
-        } else if this.ext().downcast_ref::<()>().is_some() {
-            "() -- a zircon-created process"
-        } else {
-            "unrecognised"
-        },
-        this.ext_canary_values().0,
-        this.ext_canary_values().1,
-        // Intact guards => the writer hit `ext` EXACTLY, so hunt
-        // something computing that field's address. Broken guards
-        // => a wider overrun, and the side names its direction.
-        match this.ext_canaries() {
-            (true, true) => "both INTACT: a precise write to ext alone",
-            (false, true) => "LOW broken: overrun growing upward from below",
-            (true, false) => "HIGH broken: overrun growing downward from above",
-            (false, false) => "BOTH broken: wide overrun across the field",
-        },
-        born_data,
-        born_vtable,
-        match (born_data == fat[0], born_vtable == fat[1]) {
-            (true, true) =>
-                "UNCHANGED: the ext was never a LinuxProcess -- not corruption, \
-                             a construction path installs the wrong type",
-            (true, false) => "VTABLE ONLY: one 8-byte store over the vtable word, data untouched",
-            (false, true) => "DATA ONLY: one 8-byte store over the data word, vtable untouched",
-            (false, false) => "BOTH words replaced: a whole fat pointer was assigned over ext",
-        },
-    )
-}
+/// What a corrupted `ext` is reported as.
+mod ext_corruption;
+use ext_corruption::{ext_data_word_overwritten, linux_downcast_failed};
 
 impl ProcessExt for Process {
     fn create_linux(
@@ -571,6 +371,7 @@ impl ProcessExt for Process {
                     crate::syscall_stats::forget(proc.id());
                     // And so does what the layers above keep by pid (the
                     // POSIX timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&proc);
                     run_process_exit_hooks(proc.id());
                     // try_linux (not linux): this callback runs from the
                     // object layer on PROCESS_TERMINATED, concurrently with
@@ -594,11 +395,10 @@ impl ProcessExt for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = core::mem::take(&mut *lp.futexes.lock());
+                            let futexes = lp.release_mm();
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
-                            let files = inner.take_all_files();
-                            inner.cloexec_fds.clear();
+                            let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.
                             let sems = core::mem::take(&mut inner.semaphores);
                             let shm = core::mem::take(&mut inner.shm_identifiers);
@@ -718,8 +518,9 @@ impl NewChild for Process {
         // Held in an `Option` so the copy arm below can put it down early when
         // there is provably nobody to race (see there): every other thread of
         // the parent that wants it waits for the whole copy.
-        let mut aspace = Some(linux_parent.aspace_lock().lock());
-        let linux_parent_inner = linux_parent.inner.lock();
+        let parent_mm = linux_parent.aspace_lock();
+        let mut aspace = Some(parent_mm.lock());
+        let linux_parent_inner = linux_parent.lock_creds();
         // Child joins the parent's process group: copy the parent's *effective*
         // pgid so the inherited value is concrete even if the parent never
         // called setpgid (raw 0 → own pid). This is what makes a Ctrl-C reach a
@@ -739,9 +540,13 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
+            exe_node: Mutex::new(linux_parent.exe_node.lock().clone()),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
             ),
@@ -751,6 +556,7 @@ impl NewChild for Process {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
             _slot: reserved
@@ -758,9 +564,9 @@ impl NewChild for Process {
                 .take()
                 .unwrap_or_else(crate::thread::ProcSlot::take),
             user_tasks: UserTasks::new(linux_parent_inner.credentials.ruid, reserved.user.take()),
-            futexes: Default::default(),
+            mm: mm_share::MmSlot::forked(linux_parent, memory == ChildMemory::Parents),
+            fs_peers: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
-            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
@@ -768,6 +574,7 @@ impl NewChild for Process {
             seccomp_sync: Mutex::new(()),
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -807,9 +614,15 @@ impl NewChild for Process {
         // The parent's address-space LAYOUT stays frozen across the copy
         // regardless: that is `aspace_lock`'s job, and it is still held.
         drop(linux_parent_inner);
+        // `set_tid`'s last number is the machine's pid when it reaches that
+        // far (one per level, the child's own namespace first).
+        let set_tid = core::mem::take(&mut reserved.set_tid);
+        let levels = new_linux_proc.pid.ns().level() as usize + 1;
+        let koid = (set_tid.len() == levels).then(|| set_tid[levels - 1] as KoID);
         let new_proc = match memory {
             ChildMemory::Copy => {
-                let new_proc = Process::create_with_ext(&parent.job(), "", new_linux_proc)?;
+                let new_proc =
+                    Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep
                 // being true for the copy below rather than being a sample.
                 let alone = alone_in_its_address_space(parent);
@@ -837,6 +650,13 @@ impl NewChild for Process {
                     new_proc.exit(0);
                     return Err(error);
                 }
+                // `dup_mmap` copies no `VM_DONTCOPY` VMA (`MADV_DONTFORK`).
+                let skipped = parent
+                    .linux()
+                    .with_mm_attrs(|a| a.dontfork.pieces(0, usize::MAX));
+                for (start, end, ()) in skipped {
+                    let _ = new_proc.vmar().unmap_why(start, end - start, "dontfork");
+                }
                 new_proc
             }
             // Nothing to copy. The break and the rest of the layout the
@@ -844,15 +664,27 @@ impl NewChild for Process {
             // a child that moved the break before its `execve` would leave
             // the parent's behind; vfork(2) allows it only `execve` and
             // `_exit`, and no libc's `posix_spawn` child calls anything else.
-            ChildMemory::Parents => {
-                Process::create_sharing_address_space(&parent.job(), "", parent, new_linux_proc)?
-            }
+            ChildMemory::Parents => Process::create_sharing_address_space_at(
+                &parent.job(),
+                "",
+                parent,
+                new_linux_proc,
+                koid,
+            )?,
         };
         // Its number in its PID namespace and the ones above it (`alloc_pid`):
-        // refused (`ENOMEM`) in one whose init has died.
-        if new_proc.linux().pid.attach(new_proc.id(), true).is_err() {
+        // refused (`ENOMEM`) in one whose init has died, `EEXIST` for a
+        // `set_tid` number somebody has.
+        if let Err(e) = new_proc
+            .linux()
+            .pid
+            .attach_at(new_proc.id(), true, &set_tid)
+        {
             new_proc.exit(0);
-            return Err(ZxError::NO_MEMORY);
+            return Err(match e {
+                LxError::EEXIST => ZxError::ALREADY_EXISTS,
+                _ => ZxError::NO_MEMORY,
+            });
         }
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());
@@ -924,6 +756,7 @@ impl NewChild for Process {
                     crate::fs::record_lock::release_owner(child.id());
                     // And what the layers above keep by pid (the POSIX
                     // timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&child);
                     run_process_exit_hooks(child.id());
                     // try_linux (not linux): this callback fires from the object
                     // layer on PROCESS_TERMINATED, concurrently with SMP teardown
@@ -947,11 +780,10 @@ impl NewChild for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = core::mem::take(&mut *lp.futexes.lock());
+                            let futexes = lp.release_mm();
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
-                            let files = inner.take_all_files();
-                            inner.cloexec_fds.clear();
+                            let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.
                             let sems = core::mem::take(&mut inner.semaphores);
                             let shm = core::mem::take(&mut inner.shm_identifiers);
@@ -997,6 +829,7 @@ impl NewChild for Process {
                             // when SIGCHLD is ignored.
                             child_event(&reaper);
                             if policy.autoreap {
+                                ptrace::take_died_traced(child.id());
                                 reaper_lp.forget_child(child.id());
                             } else {
                                 reaper_lp.record_child_exit_with(
@@ -1063,6 +896,17 @@ pub struct WaitInterest {
     pub continued: bool,
     /// Which children the wait may see at all, by the signal they die with.
     pub children: WaitChildren,
+    /// `__WNOTHREAD`: only the children this thread forked (the calling
+    /// thread's own, whose `real_parent` it is), not its siblings'.
+    pub thread: Option<KoID>,
+}
+
+impl ReapedChild {
+    /// Whether a wait with `interest` sees this zombie at all.
+    fn seen_by(&self, interest: WaitInterest) -> bool {
+        interest.thread.is_none_or(|t| self.forker == t)
+            && (self.traced || interest.children.admits_clone_child(self.clone_child))
+    }
 }
 
 impl WaitInterest {
@@ -1072,6 +916,7 @@ impl WaitInterest {
         stopped: false,
         continued: false,
         children: WaitChildren::Sigchld,
+        thread: None,
     };
 }
 
@@ -1093,6 +938,12 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
     -(sig as i64)
 }
 
+/// [`exit_code_killed_by`] for a process that left a core behind: the
+/// status word's `WCOREDUMP` bit (`0x80`) rides along with the signal.
+pub const fn exit_code_killed_by_core(sig: u8) -> i64 {
+    -((sig as i64 & 0x7f) | 0x80)
+}
+
 /// The `wait(2)` status word for a child that has finished: `WIFEXITED` with
 /// `WEXITSTATUS`, or `WIFSIGNALED` with `WTERMSIG`.
 ///
@@ -1104,8 +955,8 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
 /// an interrupted one, and a shell never prints "Killed".
 pub fn wait_status_exited(raw: i64) -> i32 {
     if raw < 0 {
-        // Killed by `-raw`. No core-dump bit: this kernel dumps no cores.
-        (-raw as i32) & 0x7f
+        // Killed by `-raw`, with `WCOREDUMP` (0x80) when it left a core.
+        (-raw as i32) & 0xff
     } else {
         // exit(2) takes an int and the parent sees only its low byte, which
         // is why `exit(256)` is `exit(0)`.
@@ -1155,6 +1006,16 @@ fn ruid_of_child(child: &Arc<Process>) -> u32 {
         .unwrap_or(0)
 }
 
+/// A thread's `vfork` sleep, on file while it lasts: [`LinuxProcess::vfork_wait`].
+pub struct VforkWait(Arc<Process>, KoID);
+
+impl Drop for VforkWait {
+    fn drop(&mut self) {
+        let tid = self.1;
+        self.0.linux().vfork_waits.lock().retain(|(t, _, _)| *t != tid);
+    }
+}
+
 /// [`wait_child_interest`], with the real uid of the child it found as the
 /// third member: what `waitid` puts in `si_uid`.
 ///
@@ -1174,6 +1035,15 @@ pub async fn wait_child_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        match ptrace::wait_for_pid(proc, pid, reap) {
+            ptrace::PidWait::Report(status) => return Ok((status, ChildCpu::default(), 0)),
+            ptrace::PidWait::Hold if nonblock => return Err(LxError::EAGAIN),
+            ptrace::PidWait::Hold => {
+                park.sleep(proc, seen).await;
+                continue;
+            }
+            ptrace::PidWait::Go => {}
+        }
         // One hold of the lock for both looks: a death recorded between them
         // moves the child from `children` to `reaped_children`, and two
         // holds saw it in neither and answered ECHILD for a child that was
@@ -1182,7 +1052,7 @@ pub async fn wait_child_reporting(
             let mut inner = proc.linux().inner.lock();
             if interest.exited {
                 if let Some(entry) = inner.reaped_children.get(&pid) {
-                    if !interest.children.admits_clone_child(entry.clone_child) {
+                    if !entry.seen_by(interest) {
                         return Err(LxError::ECHILD);
                     }
                     let (code, cpu, ruid) = (entry.code, entry.cpu, entry.ruid);
@@ -1198,7 +1068,7 @@ pub async fn wait_child_reporting(
             }
             inner.children.get(&pid).cloned().ok_or(LxError::ECHILD)?
         };
-        if !eligible_child(&child, interest) {
+        if !eligible_child(&child, interest, proc.id()) {
             return Err(LxError::ECHILD);
         }
         if interest.exited {
@@ -1261,8 +1131,20 @@ pub async fn wait_child_any_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        if pgid.is_none() {
+            if let Some((tid, status)) = ptrace::take_report(proc.id(), None, reap) {
+                return Ok((tid, status, ChildCpu::default(), 0));
+            }
+        }
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
             return result;
+        }
+        if pgid.is_none() && ptrace::has_tracee(proc.id(), None) {
+            if nonblock {
+                return Err(LxError::EAGAIN);
+            }
+            park.sleep(proc, seen).await;
+            continue;
         }
         {
             let inner = proc.linux().inner.lock();
@@ -1272,11 +1154,11 @@ pub async fn wait_child_any_reporting(
             // Nor is a child of the kind the wait did not ask for
             // (`WaitChildren`).
             let has_candidate = inner.children.values().any(|c| {
-                pgid.is_none_or(|want| effective_pgid(c) == want) && eligible_child(c, interest)
+                pgid.is_none_or(|want| effective_pgid(c) == want)
+                    && eligible_child(c, interest, proc.id())
             }) || interest.exited
                 && inner.reaped_children.values().any(|entry| {
-                    pgid.is_none_or(|want| entry.pgid == want)
-                        && interest.children.admits_clone_child(entry.clone_child)
+                    pgid.is_none_or(|want| entry.pgid == want) && entry.seen_by(interest)
                 });
             if !has_candidate {
                 return Err(LxError::ECHILD);
@@ -1306,9 +1188,10 @@ fn scan_waitable_children(
         let found = inner
             .reaped_children
             .iter()
-            .find(|(_, entry)| {
+            .find(|(&p, entry)| {
                 pgid.map(|want| entry.pgid == want).unwrap_or(true)
-                    && interest.children.admits_clone_child(entry.clone_child)
+                    && entry.seen_by(interest)
+                    && !ptrace::death_held_from(p, proc.id())
             })
             .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
         if let Some((pid, code, cpu, ruid)) = found {
@@ -1325,13 +1208,13 @@ fn scan_waitable_children(
         .children
         .iter()
         .filter(|(_, c)| pgid.map(|want| effective_pgid(c) == want).unwrap_or(true))
-        .filter(|(_, c)| eligible_child(c, interest))
+        .filter(|(_, c)| eligible_child(c, interest, proc.id()))
         .map(|(&pid, c)| (pid, c.clone()))
         .collect();
     drop(inner);
 
     for (pid, child) in kids {
-        if interest.exited {
+        if interest.exited && !ptrace::death_held_from(pid, proc.id()) {
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
                 if !reap || claim_exited_child(proc, pid, cpu) {
@@ -1408,6 +1291,8 @@ pub struct LinuxProcess {
     mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
     /// Its UTS and IPC namespaces.
     nsproxy: RwLock<NsProxy>,
+    /// Its core dump, while one is written, and what it left.
+    pub core: core_state::CoreState,
     /// Its credentials are in a user namespace other than the initial one,
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
@@ -1417,6 +1302,20 @@ pub struct LinuxProcess {
     /// swap, so of two threads that `execve` at once exactly one kills;
     /// see [`Self::claim_exec`].
     exec_claimed: AtomicBool,
+    /// The executable's path again, behind a lock of its own that nothing
+    /// is taken under: what an audit record names while the caller may
+    /// hold the process's own lock (a capability check inside
+    /// [`Self::lock_creds`]).
+    exe_leaf: Mutex<String>,
+    /// The executable itself (`mm->exe_file`): `umount` of the mount a
+    /// running program came from is `EBUSY`. Held, not a mount id, so that
+    /// an id cannot be reused by a later mount while this names it.
+    exe_node: Mutex<Option<Arc<dyn INode>>>,
+    /// The threads of this process asleep in `vfork` (`wait_for_vfork_done`),
+    /// each with what wakes it: the child it waits for, and the signals that
+    /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
+    /// task work it queues on such a sibling only runs once it is back.
+    vfork_waits: Mutex<Vec<VforkSleeper>>,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1446,6 +1345,8 @@ pub struct LinuxProcess {
     exit_stage: exit_handover::ExitStage,
     /// A leader that has exited before its group: see [`exited_leader`].
     exited_leader: exited_leader::ExitedLeader,
+    /// Its native AIO contexts ([`crate::aio`]).
+    aio: crate::aio::AioContexts,
     /// Per-process syscall accounting (surfaced at `/proc/<pid>/perf`).
     perf: crate::perf::ProcPerf,
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
@@ -1457,68 +1358,16 @@ pub struct LinuxProcess {
     /// Its tasks in its real user's count, until it is reaped: what
     /// `RLIMIT_NPROC` is held against ([`user_tasks`]).
     user_tasks: Arc<UserTasks>,
-    /// The process's futex objects, keyed by the address of their word.
-    ///
-    /// Outside `inner` ON PURPOSE, like `itimers` right below. `inner` is this
-    /// process's big lock: the file-descriptor table, the credentials, the
-    /// job-control state and the child list all live under it, and well over a
-    /// hundred call sites in this file take it -- among them every descriptor
-    /// lookup, so every `read`, `write` and `ioctl`. The futex table is on an entirely
-    /// different hot path -- every contended `pthread_mutex_lock`, every
-    /// `pthread_cond_wait` and every `pthread_cond_signal` of a threaded
-    /// program looks one up here -- and nothing correlates the two. These are
-    /// IRQ-off spin locks, so sharing one made each path burn another CPU's
-    /// cycles waiting on the other for no reason: a thread handing off a
-    /// condition variable queued behind a `fork` cloning the whole file table
-    /// under that same lock.
-    ///
-    /// A fresh `LinuxProcess` always starts with an empty table, `fork`
-    /// included: the objects are keyed by address in *this* address space and
-    /// hold *this* process's waiters. The child's memory is a copy -- same
-    /// addresses, different pages, nobody waiting -- so handing it the parent's
-    /// objects would let a `futex_wake` in the child reach threads of the
-    /// parent waiting on their own memory. Living outside `inner` makes that
-    /// structural: there is no inheritance to forget.
-    futexes: Mutex<FutexTable>,
+    /// Its memory's `mmap_lock`, private futexes and break, shared with
+    /// every process in the same address space: see [`mm_share`].
+    mm: mm_share::MmSlot,
+    /// The processes it shares its root, cwd and umask with: [`fs_share`].
+    fs_peers: fs_share::FsPeers,
     /// Interval timers (`setitimer(2)`), indexed by ITIMER_REAL/VIRTUAL/PROF.
     /// Outside `inner` so timer-wheel callbacks never contend the big lock.
     /// `fork` copies no slot (fork(2): "timers are not inherited by the
     /// child"), only the watch on `RLIMIT_CPU` ([`crate::time::Itimers`]).
     itimers: crate::time::Itimers,
-    /// This kernel's `mmap_lock`: serializes every MUTATION of the process's
-    /// address-space LAYOUT (mmap / munmap / mprotect / mremap / brk / shmat /
-    /// shmdt / execve's teardown) against `fork`.
-    ///
-    /// Why it exists: `VmAddressRegion::fork_from` snapshots the mapping list
-    /// ONCE and then clones each mapping with no VMAR lock held (deliberately
-    /// — the copy of a big process takes tens of ms and the inner locks are
-    /// IRQ-off spinlocks). Its "a point-in-time snapshot is sound" argument
-    /// holds only for the forking THREAD; any OTHER thread of a multithreaded
-    /// parent could still mmap/mprotect/munmap DURING the copy loop, and the
-    /// child then materialized an address space that never existed: split-off
-    /// pieces missing (SIGSEGV on a mapping fork should have provided — the
-    /// historical openrc-init mis-replication), stale geometry from `cut()`,
-    /// or content torn across the loop. labwc is exactly that parent: llvmpipe
-    /// JIT threads mprotect/mmap continuously (the hunter W^X storm) while
-    /// wlroots forks its Xwayland server — whose child died in musl mallocng
-    /// on reshaped heap mappings before ever reaching execve, so Xwayland
-    /// never came up. Linux forbids the race wholesale with `mmap_lock`; this
-    /// is the same rule.
-    ///
-    /// Lock ORDER: `aspace_lock` is taken BEFORE `inner` everywhere (fork
-    /// takes it first thing; syscall paths take it before any `get_file_like`
-    /// / inner access). Page FAULTS do not touch it — they never change the
-    /// layout — so a fault on another thread cannot deadlock against a fork
-    /// holding this.
-    ///
-    /// A waiter spins a little and then gives its CPU away
-    /// ([`crate::fs::yielding`]): the holder may be parked on this very CPU,
-    /// waiting for a server -- an `mmap` of a served device asks its driver
-    /// process with this lock held. A waiter that spun on it with
-    /// interrupts off kept the CPU from the parked holder for ever: Firefox
-    /// threads in `mprotect` and `munmap` stopped four CPUs of a real
-    /// machine ("DEADLOCK ... HOLDER cpu7 IS THE CPU PRINTING THIS").
-    aspace_lock: crate::fs::yielding::YieldingMutex<()>,
     /// `exec_update_lock`: what keeps a remote access checked against one
     /// image out of the next (see [`exec_gate`]).
     exec_gate: exec_gate::ExecGate,
@@ -1530,7 +1379,13 @@ pub struct LinuxProcess {
     kmem: Arc<crate::kmem::KmemAccount>,
     /// What a blocked `wait*` of this process sleeps on: see [`child_event`].
     child_events: child_event::ChildEvents,
+    /// Where it is in the cgroup hierarchy.
+    cgroup: crate::cgroup::Link,
 }
+
+/// A thread asleep in `vfork`: its id, the child it waits for and the
+/// signals that end the wait.
+type VforkSleeper = (KoID, Arc<dyn KernelObject>, Signal);
 
 /// Linux process mut inner data
 #[derive(Default)]
@@ -1558,6 +1413,14 @@ struct LinuxProcessInner {
     sigreturn_trampoline: usize,
     /// What it asks of an OOM killer (`signal->oom_score_adj`).
     oom: OomAdj,
+    /// What a core dump of it would hold (`mm->flags & MMF_DUMP_FILTER_MASK`,
+    /// `/proc/<pid>/coredump_filter`). Nothing here dumps core, but the
+    /// value is the program's to set and read back, a fork copies it with
+    /// the address space and an exec keeps it.
+    coredump_filter: CoredumpFilter,
+    /// What its VMAs would carry in their flags and policy on Linux: see
+    /// [`vm_attrs`].
+    mm_attrs: vm_attrs::MmAttrs,
     /// Current Working Directory
     ///
     /// Omit leading '/'. The path of [`Self::working_directory`], which is
@@ -1573,36 +1436,10 @@ struct LinuxProcessInner {
     /// array, and the hard limits are what [`LinuxProcess::rlimit`] refuses
     /// to raise without `CAP_SYS_RESOURCE`.
     limits: RLimits,
-    /// Opened files
-    files: HashMap<FileDesc, Arc<dyn FileLike>>,
-    /// How many descriptors of this table hold each open file description,
-    /// keyed by the description's address as a NUMBER. See
-    /// [`fd_table`][mod@self::fd_table] for what it is for, why the address
-    /// is a safe key, and the invariant.
-    holders: HashMap<usize, usize>,
-    /// The descriptors of this table whose open file description is an
-    /// `epoll`. See [`fd_table`][mod@self::fd_table].
-    epoll_fds: HashSet<FileDesc>,
-    /// The descriptions this table holds and has shared with another table
-    /// through a `fork`. See [`fd_table`][mod@self::fd_table].
-    fork_shared: fd_table::ForkShared,
-    /// A LOWER BOUND on the lowest free descriptor, which is where
-    /// `get_free_fd_from` starts its search instead of zero. The bound is
-    /// ONE-SIDED, and that is load-bearing: see
-    /// [`fd_table`][mod@self::fd_table].
-    next_fd: usize,
-    /// Per-descriptor `FD_CLOEXEC` state — the set of fds the next `execve`
-    /// must close. POSIX makes this a property of the DESCRIPTOR, not the open
-    /// file description: `fork` copies it per-process and plain `dup` clears it
-    /// on the new fd. It therefore CANNOT live in the `File` object, which is
-    /// shared via `Arc` between parent and child after `fork` — storing it
-    /// there let one process's `fcntl(F_SETFD)` retag another process's fd,
-    /// and the execve sweep then closed fds that should have survived
-    /// (observed: dbus-daemon's `--print-address` pipe dying with EBADF).
-    /// Creation-time registration happens in `insert_file`/`replace_file` from
-    /// the newly built object's flags; after that, only `set_fd_cloexec`
-    /// (fcntl) mutates membership.
-    cloexec_fds: HashSet<FileDesc>,
+    /// The descriptor table, shared with every process `clone(CLONE_FILES)`
+    /// made from this one or this one from (see [`fd_table::FdTable`]).
+    /// Locked after `inner`, never before.
+    fds: fd_table::SharedFds,
     /// Semaphore
     semaphores: SemProc,
     /// Share Memory
@@ -1710,12 +1547,15 @@ struct LinuxProcessInner {
     /// asked for. ntpd, chrony and dumpcap (and libcap's `cap_setuid`) ask
     /// for it before they drop to their user.
     keep_caps: bool,
+    /// The other securebits (`PR_SET_SECUREBITS`), `SECBIT_KEEP_CAPS` being
+    /// `keep_caps`. Part of the thread's credentials (`thread_creds`).
+    securebits: u32,
     /// The `membarrier(MEMBARRIER_CMD_REGISTER_*)` commands this process
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
     membarrier: u32,
-    /// Signal actions
-    signal_actions: SignalActions,
+    /// Signal actions, shared by `clone(CLONE_SIGHAND)` (`sighand_struct`).
+    signal_actions: Arc<Mutex<SignalActions>>,
     /// Process-directed signals that every thread currently has blocked.
     ///
     /// Linux keeps these on `shared_pending` so the first thread to unblock
@@ -1728,23 +1568,12 @@ struct LinuxProcessInner {
     /// Exit signal delivered to the parent when this process dies
     /// (`clone`'s CSIGNAL / `clone3.exit_signal`). Default `SIGCHLD`.
     exit_signal: u8,
-    /// Program break (top of heap).
-    ///
-    /// Initialized to 0; set to the end of the loaded ELF image by the loader
-    /// via [`LinuxProcess::set_brk`] before the first user instruction runs.
-    /// Updated by `sys_brk` as the heap grows or shrinks.
-    brk: usize,
-    /// Upper bound of the address range actually mapped to back the heap.
-    ///
-    /// `sys_brk` reserves heap pages in [`BRK_CHUNK`]-sized strides instead of
-    /// one VMO per user-visible grow, so the user-visible `brk` typically
-    /// trails `mapped_brk`. Lazily initialised on first `sys_brk`: a value of
-    /// 0 means "matches `brk`".
-    mapped_brk: usize,
     /// Process credentials.
     credentials: Credentials,
     /// What a path walk asks each directory, made for these credentials.
     searches: crate::fs::Searches,
+    /// The threads whose credentials moved on their own: see `thread_creds`.
+    thread_creds: thread_creds::ThreadCreds,
 }
 
 #[derive(Clone)]
@@ -2104,8 +1933,12 @@ impl LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             nsproxy: RwLock::new(NsProxy::initial()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(String::new()),
+            exe_node: Mutex::new(None),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Weak::default()),
@@ -2113,20 +1946,25 @@ impl LinuxProcess {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
             user_tasks: UserTasks::new(Credentials::default().ruid, None),
-            futexes: Default::default(),
+            mm: Default::default(),
+            fs_peers: Default::default(),
             itimers: Default::default(),
-            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
-                files,
+                fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
+                    files,
+                    ..Default::default()
+                })),
                 start_ns: monotonic_now_ns(),
                 // Default derive would leave this 0 ("no signal"); fork/clone
                 // override with CSIGNAL, but plain create must match Linux.
@@ -2148,13 +1986,6 @@ impl LinuxProcess {
     #[cfg(test)]
     pub(crate) fn credit_children_cpu(&self, cpu: ChildCpu) {
         self.inner.lock().add_children_cpu(cpu);
-    }
-
-    /// The process's `mmap_lock` (see the field doc): hold it across any
-    /// address-space LAYOUT mutation, and across the whole of `fork`'s
-    /// address-space copy. Taken BEFORE `inner` wherever both are needed.
-    pub fn aspace_lock(&self) -> &crate::fs::yielding::YieldingMutex<()> {
-        &self.aspace_lock
     }
 
     /// The gate between a remote access to this process's memory or files
@@ -2312,12 +2143,12 @@ impl LinuxProcess {
 
     /// `no_new_privs` flag (see Documentation/userspace-api/no_new_privs.rst).
     pub fn no_new_privs(&self) -> bool {
-        self.inner.lock().no_new_privs
+        self.lock_creds().no_new_privs
     }
 
     /// Set `no_new_privs`. One-way: the kernel never clears it once set.
     pub fn set_no_new_privs(&self) {
-        self.inner.lock().no_new_privs = true;
+        self.lock_creds_mut().no_new_privs = true;
     }
 
     /// Dumpable attribute (`prctl(PR_GET_DUMPABLE)`); defaults to
@@ -2354,12 +2185,12 @@ impl LinuxProcess {
 
     /// `prctl(PR_GET_KEEPCAPS)`.
     pub fn keep_caps(&self) -> bool {
-        self.inner.lock().keep_caps
+        self.lock_creds().keep_caps
     }
 
     /// Record `PR_SET_KEEPCAPS`.
     pub fn set_keep_caps(&self, on: bool) {
-        self.inner.lock().keep_caps = on;
+        self.lock_creds_mut().keep_caps = on;
     }
 
     /// Record `REGISTER_*` command bits for `membarrier`, and answer every
@@ -2370,39 +2201,14 @@ impl LinuxProcess {
         inner.membarrier
     }
 
-    /// Get futex object.
-    ///
-    /// Returns `None` if `uaddr` is null or not aligned for an `AtomicI32`;
-    /// dereferencing such an address would otherwise fault or be undefined
-    /// behaviour.
-    #[allow(unsafe_code)]
-    pub fn get_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
-        if uaddr == 0 || !uaddr.is_multiple_of(core::mem::align_of::<AtomicI32>()) {
-            return None;
-        }
-        // The table's sweep hands its victims out rather than dropping them in
-        // place, so they go with the futex lock released: see
-        // `FutexTable::get_or_create`.
-        let mut swept = Vec::new();
-        let futex = self.futexes.lock().get_or_create(
-            uaddr,
-            // By address: no `&'static` reference to a user word, which the
-            // user can unmap at any time (see `Futex::new_at`).
-            || Futex::new_at(uaddr),
-            &mut swept,
-        );
-        drop(swept);
-        Some(futex)
-    }
-
     /// Get lowest free fd
     pub fn get_free_fd(&self) -> FileDesc {
-        self.inner.lock().get_free_fd()
+        self.inner.lock().fds.lock().get_free_fd()
     }
 
     /// get the lowest available fd great than or equal to `start`.
     pub fn get_free_fd_from(&self, start: usize) -> FileDesc {
-        self.inner.lock().get_free_fd_from(start)
+        self.inner.lock().fds.lock().get_free_fd_from(start)
     }
 
     /// Add a file to the file descriptor table.
@@ -2417,9 +2223,10 @@ impl LinuxProcess {
     /// See [`opened_cloexec`] for why those cannot let the flag be read off
     /// the object.
     pub fn add_file_cloexec(&self, file: Arc<dyn FileLike>, cloexec: bool) -> LxResult<FileDesc> {
-        let mut inner = self.inner.lock();
-        let fd = inner.get_free_fd();
-        self.insert_file(inner, fd, file, cloexec)
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fd = t.get_free_fd();
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Like [`Self::add_file_cloexec`], but the free descriptor is chosen at
@@ -2431,9 +2238,10 @@ impl LinuxProcess {
         cloexec: bool,
         start: usize,
     ) -> LxResult<FileDesc> {
-        let mut inner = self.inner.lock();
-        let fd = inner.get_free_fd_from(start);
-        self.insert_file(inner, fd, file, cloexec)
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fd = t.get_free_fd_from(start);
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Add a socket to the fd table.
@@ -2455,13 +2263,14 @@ impl LinuxProcess {
     /// hold 24 sockets (1000..=1023) and no more.
     pub fn add_socket(&self, file: Arc<dyn FileLike>) -> LxResult<FileDesc> {
         let cloexec = opened_cloexec(&file);
-        let mut inner = self.inner.lock();
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
         // Both halves are read out before the fallback closure, which needs
         // the guard mutably now that the search keeps a hint.
-        let preferred = inner.get_free_fd_from(SOCKET_FD);
+        let preferred = t.get_free_fd_from(SOCKET_FD);
         let nofile = inner.nofile();
-        let fd = socket_fd(preferred, nofile, || inner.get_free_fd());
-        self.insert_file(inner, fd, file, cloexec)
+        let fd = socket_fd(preferred, nofile, || t.get_free_fd());
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Add a file to the file descriptor table at given `fd`.
@@ -2510,8 +2319,9 @@ impl LinuxProcess {
     ) -> LxResult<Option<Arc<dyn FileLike>>> {
         let forget;
         let old = {
-            let mut inner = self.inner.lock();
-            let old = inner.files.remove(&fd);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            let old = t.files.remove(&fd);
             if let Some(f) = old.as_ref() {
                 // `dup2` does not free the NUMBER, but the description that
                 // was under it does lose a holder, and `note_fd_inserted`
@@ -2519,27 +2329,27 @@ impl LinuxProcess {
                 // `next_fd` to a number that is about to be occupied again
                 // only costs the probes the hint saved -- which is the whole
                 // point of that bound being one-sided.
-                inner.note_fd_freed(fd, f);
+                t.note_fd_freed(fd, f);
             }
             // Net table size is unchanged (replace) or +1 (plain insert); apply the
             // same limit check as insert_file for the growth case.
-            if old.is_none() && inner.files.len() >= inner.nofile() {
+            if old.is_none() && t.files.len() >= inner.nofile() {
                 return Err(LxError::EMFILE);
             }
             if cloexec {
-                inner.cloexec_fds.insert(fd);
+                t.cloexec_fds.insert(fd);
             } else {
-                inner.cloexec_fds.remove(&fd);
+                t.cloexec_fds.remove(&fd);
             }
-            inner.note_fd_inserted(fd, &file);
-            inner.files.insert(fd, file);
+            t.note_fd_inserted(fd, &file);
+            t.files.insert(fd, file);
             // `dup2` onto an open descriptor closes it, and closing it tells
             // the epolls, like `close` does. Planned after the insert so the
             // new file at `fd` counts as a holder if it is the same
             // description (`dup2(fd, fd)` is a no-op in Linux too).
             forget = old
                 .as_ref()
-                .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
+                .map(|f| t.epoll_forget_plan(vec![(fd, f.clone())]));
             old
         };
         if let Some(forget) = forget {
@@ -2550,8 +2360,8 @@ impl LinuxProcess {
 
     /// insert a file and fd into the file descriptor table
     fn insert_file(
-        &self,
-        mut inner: MutexGuard<LinuxProcessInner>,
+        nofile: usize,
+        t: &mut fd_table::FdTable,
         fd: FileDesc,
         file: Arc<dyn FileLike>,
         cloexec: bool,
@@ -2560,30 +2370,31 @@ impl LinuxProcess {
         // past `RLIMIT_NOFILE` when every slot from `start` up is taken but the
         // table still has holes below — inserting then failing in the syscall
         // left a descriptor the process was not allowed to hold.
-        if usize::from(fd) >= inner.nofile() || inner.files.len() >= inner.nofile() {
+        if usize::from(fd) >= nofile || t.files.len() >= nofile {
             return Err(LxError::EMFILE);
         }
         if cloexec {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         } else {
-            inner.cloexec_fds.remove(&fd);
+            t.cloexec_fds.remove(&fd);
         }
-        inner.note_fd_inserted(fd, &file);
-        inner.files.insert(fd, file);
+        t.note_fd_inserted(fd, &file);
+        t.files.insert(fd, file);
         Ok(fd)
     }
 
     /// Set or clear this descriptor's `FD_CLOEXEC` flag (`fcntl(F_SETFD)`).
     /// Per-descriptor by design — never touches the shared `File` object.
     pub fn set_fd_cloexec(&self, fd: FileDesc, on: bool) -> LxResult {
-        let mut inner = self.inner.lock();
-        if !inner.files.contains_key(&fd) {
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        if !t.files.contains_key(&fd) {
             return Err(LxError::EBADF);
         }
         if on {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         } else {
-            inner.cloexec_fds.remove(&fd);
+            t.cloexec_fds.remove(&fd);
         }
         Ok(())
     }
@@ -2591,10 +2402,11 @@ impl LinuxProcess {
     /// This descriptor's `FD_CLOEXEC` flag (`fcntl(F_GETFD)`).
     pub fn fd_cloexec(&self, fd: FileDesc) -> LxResult<bool> {
         let inner = self.inner.lock();
-        if !inner.files.contains_key(&fd) {
+        let t = inner.fds.lock();
+        if !t.files.contains_key(&fd) {
             return Err(LxError::EBADF);
         }
-        Ok(inner.cloexec_fds.contains(&fd))
+        Ok(t.cloexec_fds.contains(&fd))
     }
 
     /// The soft `RLIMIT_NOFILE`, the one limit this kernel enforces.
@@ -2709,10 +2521,10 @@ impl LinuxProcess {
         if same_thread_group {
             return true;
         }
-        if caller.capable(CAP_SYS_PTRACE) {
-            return true;
-        }
-        holds_every_id_of(caller.ruid, caller.rgid, target) && target_dumpable == SUID_DUMP_USER
+        let ok = caller.capable(CAP_SYS_PTRACE)
+            || (holds_every_id_of(caller.ruid, caller.rgid, target)
+                && target_dumpable == SUID_DUMP_USER);
+        ok && commoncap_ptrace_ok(caller, target, false)
     }
 
     /// Whether `caller` may READ what `target` is doing: its environment, its
@@ -2749,10 +2561,10 @@ impl LinuxProcess {
         if same_thread_group {
             return true;
         }
-        if caller.capable(CAP_SYS_PTRACE) {
-            return true;
-        }
-        holds_every_id_of(caller.fsuid, caller.fsgid, target) && target_dumpable == SUID_DUMP_USER
+        let ok = caller.capable(CAP_SYS_PTRACE)
+            || (holds_every_id_of(caller.fsuid, caller.fsgid, target)
+                && target_dumpable == SUID_DUMP_USER);
+        ok && commoncap_ptrace_ok(caller, target, true)
     }
 
     /// The three rules `do_prlimit` applies to a new limit, and the fourth
@@ -3116,8 +2928,9 @@ impl LinuxProcess {
     /// Get the `FileLike` with given `fd`.
     pub fn get_file_like(&self, fd: FileDesc) -> LxResult<Arc<dyn FileLike>> {
         let inner = self.inner.lock();
-        trace!("get_file_like: {:x?}", inner.files);
-        inner.files.get(&fd).cloned().ok_or(LxError::EBADF)
+        let t = inner.fds.lock();
+        trace!("get_file_like: {:x?}", t.files);
+        t.files.get(&fd).cloned().ok_or(LxError::EBADF)
     }
 
     /// Resolve several descriptors under ONE acquisition of the table lock.
@@ -3136,8 +2949,9 @@ impl LinuxProcess {
         let fds = fds.into_iter();
         let mut out = Vec::with_capacity(fds.size_hint().0);
         let inner = self.inner.lock();
+        let t = inner.fds.lock();
         for fd in fds {
-            out.push(inner.files.get(&fd).cloned());
+            out.push(t.files.get(&fd).cloned());
         }
         out
     }
@@ -3145,34 +2959,36 @@ impl LinuxProcess {
     /// get all files
     pub fn get_files(&self) -> LxResult<HashMap<FileDesc, Arc<dyn FileLike>>> {
         let inner = self.inner.lock();
-        Ok(inner.files.clone())
+        let t = inner.fds.lock();
+        Ok(t.files.clone())
     }
 
     /// How many descriptors are open: this process's share of
     /// `/proc/sys/fs/file-nr`.
     pub fn fd_count(&self) -> usize {
-        self.inner.lock().files.len()
+        self.inner.lock().fds.lock().files.len()
     }
 
     /// The open descriptor numbers, in order: what a listing of
     /// `/proc/<pid>/fd` walks, without cloning every open file's `Arc`.
     pub fn fd_numbers(&self) -> Vec<FileDesc> {
-        let mut fds: Vec<FileDesc> = self.inner.lock().files.keys().copied().collect();
+        let mut fds: Vec<FileDesc> = self.inner.lock().fds.lock().files.keys().copied().collect();
         fds.sort_unstable();
         fds
     }
 
     /// How many descriptors are open.
     pub fn file_count(&self) -> usize {
-        self.inner.lock().files.len()
+        self.inner.lock().fds.lock().files.len()
     }
 
     /// Whether [`Self::add_file`] would find a descriptor now, as
     /// `insert_file` judges it: what `clone` asks before making a child
     /// whose pidfd must get one (Linux reserves it in `copy_process`).
     pub fn can_add_file(&self) -> bool {
-        let mut inner = self.inner.lock();
-        usize::from(inner.get_free_fd()) < inner.nofile() && inner.files.len() < inner.nofile()
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        usize::from(t.get_free_fd()) < inner.nofile() && t.files.len() < inner.nofile()
     }
 
     /// Close file descriptor `fd`.
@@ -3185,14 +3001,15 @@ impl LinuxProcess {
     ///   [DEADLOCK cpu=1 at pgid_raw, HOLDER cpu=1 at close_file].
     pub fn close_file(&self, fd: FileDesc) -> LxResult {
         let (removed, forget) = {
-            let mut inner = self.inner.lock();
-            inner.cloexec_fds.remove(&fd);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            t.cloexec_fds.remove(&fd);
             let mut removed = None;
-            if let Some(f) = inner.files.remove(&fd) {
-                inner.note_fd_freed(fd, &f);
+            if let Some(f) = t.files.remove(&fd) {
+                t.note_fd_freed(fd, &f);
                 removed = Some(f);
             }
-            let forget = removed.as_ref().map(|f| inner.epoll_forget_one(fd, f));
+            let forget = removed.as_ref().map(|f| t.epoll_forget_one(fd, f));
             (removed, forget)
         };
         // Dropped first: the plan's run may collect unix sockets (`gc`).
@@ -3214,10 +3031,11 @@ impl LinuxProcess {
     /// This is `close_range(2)`'s `CLOSE_RANGE_CLOEXEC` mode: the descriptors
     /// stay open and usable and only disappear at the next `execve`.
     pub fn set_range_cloexec(&self, first: FileDesc, last: FileDesc) {
-        let mut inner = self.inner.lock();
-        let fds = inner.open_fds_in_range(first, last);
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fds = t.open_fds_in_range(first, last);
         for fd in fds {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         }
     }
 
@@ -3237,20 +3055,21 @@ impl LinuxProcess {
         // Collect the removed files and drop them only after `inner` is
         // released — see `close_file` for the re-entrancy deadlock this avoids.
         let (removed, forget): (Vec<(FileDesc, Arc<dyn FileLike>)>, _) = {
-            let mut inner = self.inner.lock();
-            let fds = inner.open_fds_in_range(first, last);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            let fds = t.open_fds_in_range(first, last);
             let removed: Vec<_> = fds
                 .into_iter()
                 .filter_map(|fd| {
-                    inner.cloexec_fds.remove(&fd);
-                    let removed = inner.files.remove(&fd).map(|f| (fd, f));
+                    t.cloexec_fds.remove(&fd);
+                    let removed = t.files.remove(&fd).map(|f| (fd, f));
                     if let Some((_, f)) = removed.as_ref() {
-                        inner.note_fd_freed(fd, f);
+                        t.note_fd_freed(fd, f);
                     }
                     removed
                 })
                 .collect();
-            let forget = inner.epoll_forget_plan(removed.clone());
+            let forget = t.epoll_forget_plan(removed.clone());
             (removed, forget)
         };
         for (fd, f) in removed {
@@ -3275,19 +3094,19 @@ impl LinuxProcess {
 
     /// Get a snapshot of current credentials.
     pub fn credentials(&self) -> Credentials {
-        self.inner.lock().credentials.clone()
+        self.lock_creds().credentials.clone()
     }
 
     /// What a walk by this process asks each directory on its way, by its
     /// effective or its real ids: [`crate::fs::Searches::ask_as`].
     pub(crate) fn search_as(&self, use_effective: bool) -> Option<rcore_fs::vfs::Search> {
-        let inner = &mut *self.inner.lock();
+        let inner = &mut *self.lock_creds();
         inner.searches.ask_as(&inner.credentials, use_effective)
     }
 
     /// Get real uid.
     pub fn uid(&self) -> u32 {
-        self.inner.lock().credentials.ruid
+        self.lock_creds().credentials.ruid
     }
 
     /// This process's tasks in its real user's count ([`user_tasks`]).
@@ -3297,42 +3116,42 @@ impl LinuxProcess {
 
     /// Get effective uid.
     pub fn euid(&self) -> u32 {
-        self.inner.lock().credentials.euid
+        self.lock_creds().credentials.euid
     }
 
     /// Get saved uid.
     pub fn suid(&self) -> u32 {
-        self.inner.lock().credentials.suid
+        self.lock_creds().credentials.suid
     }
 
     /// Get real gid.
     pub fn gid(&self) -> u32 {
-        self.inner.lock().credentials.rgid
+        self.lock_creds().credentials.rgid
     }
 
     /// Get effective gid.
     pub fn egid(&self) -> u32 {
-        self.inner.lock().credentials.egid
+        self.lock_creds().credentials.egid
     }
 
     /// Get saved gid.
     pub fn sgid(&self) -> u32 {
-        self.inner.lock().credentials.sgid
+        self.lock_creds().credentials.sgid
     }
 
     /// Get the filesystem uid, the id every file access is checked against.
     pub fn fsuid(&self) -> u32 {
-        self.inner.lock().credentials.fsuid
+        self.lock_creds().credentials.fsuid
     }
 
     /// Get the filesystem gid.
     pub fn fsgid(&self) -> u32 {
-        self.inner.lock().credentials.fsgid
+        self.lock_creds().credentials.fsgid
     }
 
     /// Get supplementary groups.
     pub fn groups(&self) -> Vec<u32> {
-        self.inner.lock().credentials.groups.clone()
+        self.lock_creds().credentials.groups.clone()
     }
 
     /// Get umask.
@@ -3345,6 +3164,10 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         let old = inner.credentials.umask;
         inner.credentials.umask = mask & 0o777;
+        // The `fs_struct`'s, shared by every thread (see `thread_creds`).
+        for c in inner.thread_creds.values_mut() {
+            c.credentials.umask = mask & 0o777;
+        }
         old
     }
 
@@ -3363,12 +3186,17 @@ impl LinuxProcess {
     /// `ping` it has no capabilities and rebooting for it anyway. So both
     /// read the one set the credentials keep.
     pub fn capable(&self, cap: u32) -> bool {
-        self.inner.lock().credentials.capable(cap)
+        self.lock_creds().credentials.capable(cap)
+    }
+
+    /// [`Self::capable`], logging no refusal (`ns_capable_noaudit`).
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.lock_creds().credentials.capable_noaudit(cap)
     }
 
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.
     pub fn capabilities(&self) -> Capabilities {
-        self.inner.lock().credentials.caps
+        self.lock_creds().credentials.caps
     }
 
     /// Run `change` on the capability sets under the process lock, keeping
@@ -3378,7 +3206,7 @@ impl LinuxProcess {
         &self,
         change: impl FnOnce(&mut Capabilities) -> LxResult,
     ) -> LxResult {
-        capabilities::change(&mut self.inner.lock().credentials.caps, change)
+        capabilities::change(&mut self.lock_creds_mut().credentials.caps, change)
     }
 
     /// Apply umask to file creation mode.
@@ -3528,6 +3356,18 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
+        Self::dac_override(creds, mode, is_dir, requested, use_effective)
+    }
+
+    /// The two capabilities past the bits (the second half of
+    /// `generic_permission`), once the bits or the ACL said no.
+    fn dac_override(
+        creds: &Credentials,
+        mode: u16,
+        is_dir: bool,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
         let caps = creds.dac_caps(use_effective);
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
@@ -3551,8 +3391,12 @@ impl LinuxProcess {
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
+        let creds = self.credentials();
+        if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
+            return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
+        }
         Self::access_verdict(
-            &self.credentials(),
+            &creds,
             metadata.uid as u32,
             metadata.gid as u32,
             metadata.mode,
@@ -3715,6 +3559,9 @@ impl LinuxProcess {
             metadata.mode,
             mode,
         )?;
+        // `chmod_common`: `ATTR_MODE | ATTR_CTIME` (pjdfstest chmod/00.t:
+        // a tmpfs kept the ctime the metadata was read with).
+        metadata.ctime = crate::time::TimeSpec::now().into();
         Ok(())
     }
 
@@ -3902,8 +3749,22 @@ impl LinuxProcess {
                 final_mode |= MODE_SET_GID;
             }
         }
+        // `posix_acl_create()`: under a directory with a default ACL the new
+        // file's mode is the one it asked for (the caller skipped the umask,
+        // [`Self::create_mode`]) masked by that ACL, and the ACL is its own
+        // (a directory's default too).
+        let inherited = parent_metadata
+            .and_then(|p| crate::fs::acl::default_acl(p.dev, p.inode))
+            .filter(|_| inode.xattr(rcore_fs::vfs::XattrCall::List).is_some());
+        if let Some(def) = &inherited {
+            let perm = def.create_mode(final_mode & 0o777);
+            final_mode = (final_mode & !0o777) | perm;
+        }
         metadata.mode = (metadata.mode & !MODE_PERM_MASK | final_mode) as _;
         inode.set_metadata(&metadata)?;
+        if let Some(def) = inherited {
+            crate::fs::acl::inherit(inode, &metadata, &def, is_dir)?;
+        }
         Ok(())
     }
 
@@ -3916,7 +3777,7 @@ impl LinuxProcess {
     /// mount that was mounted `nosuid`, which is the whole of what that option
     /// buys and the reason `/tmp` and `/dev/shm` are mounted with it.
     pub fn apply_exec_metadata(&self, metadata: &Metadata, may_suid: bool) -> bool {
-        self.inner.lock().apply_exec_ids(
+        self.lock_creds_mut().apply_exec_ids(
             metadata.mode,
             metadata.uid as u32,
             metadata.gid as u32,
@@ -3940,7 +3801,7 @@ impl LinuxProcess {
     /// which of the three user ids `AT_UID` means (the real one -- `AT_EUID`
     /// is the effective one) or that the block has to agree with itself.
     pub fn aux_identity(&self, privileged: bool) -> AuxIdentity {
-        self.inner.lock().aux_identity(privileged)
+        self.lock_creds().aux_identity(privileged)
     }
 
     /// What `execve` must make the PROCESS forget, once the old address space
@@ -3951,15 +3812,17 @@ impl LinuxProcess {
     /// [`Self::reset_signal_actions_for_exec`] and, per thread,
     /// [`LinuxThread::reset_for_exec`](crate::thread::LinuxThread::reset_for_exec).
     pub fn reset_for_exec(&self, privileged: bool) {
+        // `exec_mmap` -> `exit_aio`: the old image's AIO contexts go with it.
+        self.aio.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
-        let old_attachments = self.inner.lock().reset_for_exec(privileged);
+        let old_attachments = self.lock_creds_mut().reset_for_exec(privileged);
         drop(old_attachments);
     }
 
     /// Set supplementary groups.
     pub fn set_groups(&self, groups: Vec<u32>) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         inner.credentials.groups = groups;
         // `kern_setgroups()` calls `setsugid(p)` unconditionally -- it does
         // not compare the lists first, and neither does this.
@@ -3968,7 +3831,7 @@ impl LinuxProcess {
 
     /// Set uid according to current privileges.
     pub fn set_uid(&self, uid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if privileged {
@@ -3990,7 +3853,7 @@ impl LinuxProcess {
 
     /// Set gid according to current privileges.
     pub fn set_gid(&self, gid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if privileged {
@@ -4011,7 +3874,7 @@ impl LinuxProcess {
 
     /// Set real/effective uid.
     pub fn set_reuid(&self, ruid: u32, euid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4041,7 +3904,7 @@ impl LinuxProcess {
 
     /// Set real/effective gid.
     pub fn set_regid(&self, rgid: u32, egid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4070,7 +3933,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved uid.
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4096,7 +3959,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved gid.
     pub fn set_resgid(&self, rgid: u32, egid: u32, sgid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4132,7 +3995,7 @@ impl LinuxProcess {
     /// with the privilege it believes it just put down. That is what this
     /// used to do.
     pub fn set_fsuid(&self, uid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         // `if (!uid_valid(kuid)) return old_fsuid;` -- `(uid_t)-1` is not a
         // user id, so `setfsuid(-1)` is the pure query, and an id that is
@@ -4144,10 +4007,12 @@ impl LinuxProcess {
         if Self::setfsid_allowed(c.ruid, c.euid, c.suid, c.fsuid, uid) || c.own_capable(CAP_SETUID)
         {
             inner.credentials.fsuid = uid;
-            inner
-                .credentials
-                .caps
-                .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            if inner.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+                inner
+                    .credentials
+                    .caps
+                    .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            }
             // `commit_creds()` treats a move of `fsuid` alone exactly like a
             // `set*id`: `if (!uid_eq(new->fsuid, old->fsuid) || ...)
             // set_dumpable(task->mm, suid_dumpable); task->pdeath_signal =
@@ -4163,7 +4028,7 @@ impl LinuxProcess {
     /// `setfsgid(2)`: the group half of [`Self::set_fsuid`], with
     /// `CAP_SETGID` in place of `CAP_SETUID`.
     pub fn set_fsgid(&self, gid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         if gid == NO_ID || gid == c.fsgid {
             return c.fsgid;
@@ -4238,6 +4103,49 @@ impl LinuxProcess {
             return;
         }
         inner.execute_path = String::from(path);
+        drop(inner);
+        *self.exe_leaf.lock() = String::from(path);
+    }
+
+    /// The executable's path, taking no lock but a leaf one: for the audit
+    /// records, which can be written under the process's own lock.
+    pub fn exe_path_leaf(&self) -> String {
+        self.exe_leaf.lock().clone()
+    }
+
+    /// Record the file the new image was read from (`execve`).
+    pub fn set_exe_node(&self, node: Option<Arc<dyn INode>>) {
+        *self.exe_node.lock() = node;
+    }
+
+    /// Whether the running image was read through mount `mount`
+    /// ([`crate::fs::mount_id_of`]).
+    pub fn exe_on_mount(&self, mount: usize) -> bool {
+        let node = self.exe_node.lock();
+        node.as_ref().is_some_and(|n| crate::fs::mount_id_of(n) == mount)
+    }
+
+    /// Note that thread `tid` sleeps in `vfork` until `child` raises one of
+    /// `signals`, for as long as the guard lives (a wait cut short by a kill
+    /// drops it too).
+    pub fn vfork_wait(
+        proc: &Arc<Process>,
+        tid: KoID,
+        child: Arc<dyn KernelObject>,
+        signals: Signal,
+    ) -> VforkWait {
+        proc.linux().vfork_waits.lock().push((tid, child, signals));
+        VforkWait(proc.clone(), tid)
+    }
+
+    /// What the threads other than `tid` asleep in `vfork` wait for.
+    pub fn vfork_waits_of_others(&self, tid: KoID) -> Vec<(Arc<dyn KernelObject>, Signal)> {
+        self.vfork_waits
+            .lock()
+            .iter()
+            .filter(|(t, _, _)| *t != tid)
+            .map(|(_, o, s)| (o.clone(), *s))
+            .collect()
     }
 
     /// The process's system-call personality (Linux or FreeBSD).
@@ -4273,36 +4181,14 @@ impl LinuxProcess {
         self.inner.lock().environ.clone()
     }
 
-    /// Get the current program break (top of heap).
-    pub fn brk(&self) -> usize {
-        self.inner.lock().brk
-    }
-
-    /// Set the current program break.
-    pub fn set_brk(&self, brk: usize) {
-        self.inner.lock().brk = brk;
-    }
-
-    /// Get the heap address actually mapped by `sys_brk` (>= the user-visible
-    /// `brk` whenever the heap has been grown in chunks). Zero before the
-    /// first `sys_brk`.
-    pub fn mapped_brk(&self) -> usize {
-        self.inner.lock().mapped_brk
-    }
-
-    /// Record the new upper bound of the heap's actual mapping.
-    pub fn set_mapped_brk(&self, mapped_brk: usize) {
-        self.inner.lock().mapped_brk = mapped_brk;
-    }
-
     /// Get signal action.
     pub fn signal_action(&self, signal: LinuxSignal) -> SignalAction {
-        self.inner.lock().signal_actions.table[signal as u8 as usize]
+        self.inner.lock().signal_actions.lock().table[signal as u8 as usize]
     }
 
     /// Set signal action.
     pub fn set_signal_action(&self, signal: LinuxSignal, action: SignalAction) {
-        self.inner.lock().signal_actions.table[signal as u8 as usize] = action;
+        self.inner.lock().signal_actions.lock().table[signal as u8 as usize] = action;
     }
 
     /// Reset signal dispositions across `execve`, as POSIX requires: every
@@ -4314,7 +4200,13 @@ impl LinuxProcess {
     /// (e.g. SIGINT) jumps into the shell's handler with the new applet's
     /// uninitialised globals (`ptr_to_globals == NULL`) and crashes.
     pub fn reset_signal_actions_for_exec(&self) {
-        flush_signal_handlers(&mut self.inner.lock().signal_actions.table);
+        // `unshare_sighand()` first: a table `CLONE_SIGHAND` shares is copied.
+        let mut inner = self.inner.lock();
+        if Arc::strong_count(&inner.signal_actions) > 1 {
+            let copy = inner.signal_actions.lock().clone();
+            inner.signal_actions = Arc::new(Mutex::new(copy));
+        }
+        flush_signal_handlers(&mut inner.signal_actions.lock().table);
     }
 
     /// Exit signal this process will send its parent (`clone` CSIGNAL).
@@ -4478,20 +4370,24 @@ impl LinuxProcess {
             // `do_close_on_exec()`: a parent woken by the EOF of a
             // close-on-exec pipe is refused by `setpgid`. See `has_execed`.
             inner.has_execed = true;
+            // `unshare_files()`: a table shared by `CLONE_FILES` is copied
+            // first, and the close-on-exec sweep is the copy's.
+            fd_table::unshare(&mut inner.fds);
+            let mut t = inner.fds.lock();
             // Per-fd state is authoritative — NOT the flag inside the (possibly
             // fork-shared) `File` objects, which is only a creation-time record.
-            let close_fds = inner.cloexec_fds.drain().collect::<Vec<_>>();
+            let close_fds = t.cloexec_fds.drain().collect::<Vec<_>>();
             let removed: RemovedFds = close_fds
                 .into_iter()
                 .filter_map(|fd| {
-                    let removed = inner.files.remove(&fd).map(|f| (fd, f));
+                    let removed = t.files.remove(&fd).map(|f| (fd, f));
                     if let Some((_, f)) = removed.as_ref() {
-                        inner.note_fd_freed(fd, f);
+                        t.note_fd_freed(fd, f);
                     }
                     removed
                 })
                 .collect();
-            let forget = inner.epoll_forget_plan(removed.clone());
+            let forget = t.epoll_forget_plan(removed.clone());
             (removed, forget, inner.execute_path.clone())
         };
         for (fd, f) in removed {
@@ -4576,6 +4472,20 @@ impl LinuxProcess {
     /// See [`SemProc::has_undo_list`].
     pub fn semaphores_undo_list(&self) -> bool {
         self.inner.lock().semaphores.has_undo_list()
+    }
+
+    /// See [`SemProc::undo_list_id`].
+    pub fn semaphores_undo_list_id(&self) -> Option<usize> {
+        self.inner.lock().semaphores.undo_list_id()
+    }
+
+    /// `clone(CLONE_SYSVSEM)`: this new process takes `parent`'s `SEM_UNDO`
+    /// list, which goes back when the last of the two lets go of it.
+    pub fn share_undo_list_of(&self, parent: &LinuxProcess) {
+        let theirs = parent.inner.lock().semaphores.shared();
+        let mine = self.inner.lock().semaphores.join_undo_list(&theirs);
+        drop(theirs);
+        drop(mine);
     }
 
     /// Remove an `SemArray` by ID
@@ -4729,9 +4639,11 @@ impl LinuxProcessInner {
         // Root is uid 0 of the image's own user namespace.
         let c = &self.credentials;
         let (ruid, euid) = (c.view_uid(c.ruid), c.view_uid(c.euid));
+        let setid = c.euid != c.ruid || c.egid != c.rgid;
+        let noroot = self.securebits & SECBIT_NOROOT != 0;
         self.credentials
             .caps
-            .follow_exec(ruid, euid, self.no_new_privs);
+            .follow_exec_with(ruid, euid, self.no_new_privs, noroot, setid);
 
         // `do_execve()` asks the same three questions to decide FreeBSD's
         // `P_SUGID`: `setsugid(p)` when the image granted an id, and
@@ -4775,7 +4687,9 @@ impl LinuxProcessInner {
             view([before[0], before[1], before[2]]),
             view([c.ruid, c.euid, c.suid]),
         );
-        c.caps.follow_setuid(old, new, self.keep_caps);
+        if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+            c.caps.follow_setuid(old, new, self.keep_caps);
+        }
 
         // `commit_creds()`:
         //
@@ -4898,6 +4812,9 @@ impl LinuxProcessInner {
         // `cap_bprm_creds_from_file`: `SECBIT_KEEP_CAPS` does not survive an
         // exec, privileged or not.
         self.keep_caps = false;
+        // The new address space has no locked range and no policy, and
+        // `mm_alloc` starts its `def_flags` empty: `MCL_FUTURE` goes too.
+        self.mm_attrs = vm_attrs::MmAttrs::default();
         self.membarrier = 0;
 
         // `begin_new_exec()`, under the comment "Figure out dumpability":
@@ -4965,29 +4882,24 @@ impl LinuxProcessInner {
             sigreturn_trampoline: self.sigreturn_trampoline,
             // `copy_signal` copies the adjustment and its floor.
             oom: self.oom,
+            // `mm_init`: `mm->flags = current->mm->flags & MMF_INIT_MASK`.
+            coredump_filter: self.coredump_filter,
+            mm_attrs: self.mm_attrs.forked(),
             current_working_directory: self.current_working_directory.clone(),
             working_directory: self.working_directory.clone(),
-            files: self.files.clone(),
-            // The child's table is a copy of the parent's, so the parent's
-            // lower bound on its lowest free descriptor holds for it too --
-            // and the same descriptors hold the same epolls.
-            next_fd: self.next_fd,
-            epoll_fds: self.epoll_fds.clone(),
-            holders: self.holders.clone(),
-            // Every description of the parent's is now held by two tables.
-            fork_shared: self.fork_shared.fork(self.holders.keys().copied()),
-            // POSIX fork(2): the child gets its own COPY of each fd's
-            // FD_CLOEXEC flag — later fcntl(F_SETFD) in either process
-            // must not affect the other.
-            cloexec_fds: self.cloexec_fds.clone(),
+            // A copy of the table (`dup_fd`); `CLONE_FILES` shares it instead.
+            fds: Arc::new(spin::Mutex::new(self.fds.lock().forked())),
             // RLIMIT_NOFILE survives fork, and this is the field that really
             // caps the fd table. Resetting it undid every `ulimit -n` the
             // moment the shell forked -- which is the only way a program ever
             // gets a raised limit.
             limits: self.limits,
-            signal_actions: self.signal_actions.clone(),
+            signal_actions: Arc::new(Mutex::new(self.signal_actions.lock().clone())),
             credentials: self.credentials.clone(),
             searches: Default::default(),
+            // The child has one thread, with the forking thread's set, which
+            // the parent's lock put in `credentials` (`lock_creds`).
+            thread_creds: Default::default(),
             pgid,
             sid,
             ctty: self.ctty.forked(),
@@ -5002,16 +4914,8 @@ impl LinuxProcessInner {
             personality: self.personality,
             thp_disable: self.thp_disable,
             keep_caps: self.keep_caps,
+            securebits: self.securebits,
             membarrier: self.membarrier,
-            // The heap. `fork` copies the address space, so the heap is there
-            // in the child -- but the bookkeeping that says where it ends was
-            // starting from zero, and `sys_brk` answers every call with the
-            // old break when the break is below the heap base. So `brk` in a
-            // forked child could not move at all, and `sbrk(0)` reported 0.
-            // A child that never execs -- a subshell, a zygote -- had its
-            // allocator silently pushed onto mmap for the rest of its life.
-            brk: self.brk,
-            mapped_brk: self.mapped_brk,
             // shmat(2): the attachments come along with the copied address
             // space, so the child must be able to `shmdt` them. Without the
             // record it cannot, and the mapping stays for the child's life.
@@ -5287,6 +5191,12 @@ struct ReapedChild {
     /// Whether it died with a signal other than `SIGCHLD`, which decides the
     /// waits that may see it ([`WaitChildren`]).
     clone_child: bool,
+    /// Whether it died traced by its parent: then every wait of its parent
+    /// sees it ([`ptrace::take_died_traced`]).
+    traced: bool,
+    /// The thread that forked it, or the one standing in for it, at death:
+    /// a `__WNOTHREAD` wait of another thread does not see it.
+    forker: KoID,
     /// The child object, kept only for its pid: the pid goes back to the
     /// pool when the object drops, and Linux hands a zombie's pid to no one
     /// until it is reaped. Let go of with the lock released, since the last
@@ -5573,6 +5483,10 @@ fn is_proc_exe_magic(path: &str) -> bool {
 /// parent dies. No-op when the dying process is INIT itself or nobody can
 /// adopt (the orphans' exits then auto-reap via [`reaper_for`]).
 fn reparent_live_children_to_init(dying: &Arc<Process>) {
+    // Its tracees go on untraced (`exit_ptrace`), whoever adopts its
+    // children.
+    ptrace::tracer_exited(dying.id());
+    ptrace::yama::process_gone(dying.id());
     if dying.id() == INIT_PID {
         return;
     }
@@ -5704,6 +5618,22 @@ fn discards_when_pending(handler: usize, sig: LinuxSignal) -> bool {
     handler == SIG_DFL && signal_default_action_ignores(sig)
 }
 
+/// `cap_ptrace_access_check`: past the uid rules, a caller in the target's
+/// user namespace must hold every capability the target may use (its
+/// effective set for a `FSCREDS` check, its permitted one for `REALCREDS`);
+/// any other needs `CAP_SYS_PTRACE` over the target's namespace. A process
+/// that went into a user namespace of its own keeps its uids, and without
+/// this it could still take the files of the processes it left behind.
+fn commoncap_ptrace_ok(caller: &Credentials, target: &Credentials, fscreds: bool) -> bool {
+    let caller_caps = if fscreds {
+        caller.caps.effective
+    } else {
+        caller.caps.permitted
+    };
+    (Arc::ptr_eq(&caller.user_ns, &target.user_ns) && target.caps.permitted & !caller_caps == 0)
+        || caller.ns_capable(&target.user_ns, CAP_SYS_PTRACE)
+}
+
 /// `flush_signal_handlers(t, force_default = 0)` (kernel/signal.c), what an
 /// `execve` does to the disposition table: a caught signal goes back to
 /// `SIG_DFL`, an ignored one stays ignored, and EVERY entry loses its
@@ -5726,6 +5656,13 @@ pub fn flush_signal_handlers(table: &mut [SignalAction]) {
             SignalAction::default()
         };
     }
+}
+
+/// `sig_ignored()` for a signal the thread does not block: with this
+/// disposition Linux drops it at send time, so it is never pending and no
+/// `sigtimedwait` sees it.
+pub fn ignored_when_unblocked(action: &SignalAction, signal: LinuxSignal) -> bool {
+    discards_when_pending(action.handler, signal)
 }
 
 /// `do_sigaction` after storing a disposition: when the new one ignores the
@@ -5890,6 +5827,11 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
             if matches!(thread.proc().status(), Status::Exited(_)) {
                 return Err(LxError::EINTR);
             }
+            // A stop its tracer asked for (`PTRACE_INTERRUPT`) cuts a wait
+            // short as a signal does; the call is made again after it.
+            if ptrace::interrupt_owed(thread) {
+                return Err(LxError::EINTR);
+            }
             // Pull process-shared pending bits this thread can now take
             // (unblocked / sigwait) before scanning the per-thread set.
             if let Some(lp) = thread.proc().try_linux() {
@@ -5927,6 +5869,12 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
                     Some(lp) => lp,
                     None => return Ok(()),
                 };
+                // A traced thread is stopped for every signal, ignored or
+                // not, and its tracer decides (`sig_ignored` is false under
+                // ptrace): the wait gives way to any of them.
+                if ptrace::tracee_of(thread).is_some() {
+                    return Err(LxError::EINTR);
+                }
                 let init = proc.id() == INIT_PID;
                 let mut rest = pending;
                 let mut discard = Sigset::empty();
@@ -6506,7 +6454,9 @@ pub use hung_kill::{hung_text, kill_hung};
 mod job_stop;
 use job_stop::wake_for_job_control;
 mod pending_timer;
-pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped};
+pub use job_stop::{
+    complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as,
+};
 mod clone_parent;
 pub use clone_parent::give_to_callers_parent;
 pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
@@ -6539,6 +6489,8 @@ mod exit_path_benches;
 #[cfg(test)]
 mod exit_path_summary_tests;
 
+#[cfg(test)]
+mod clone_share_tests;
 #[cfg(test)]
 mod fork_aspace_lock_tests;
 

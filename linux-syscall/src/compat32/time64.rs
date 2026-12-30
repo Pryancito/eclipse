@@ -240,7 +240,7 @@ impl Syscall<'_> {
         &mut self,
         ufds: kernel_hal::user::UserInOutPtr<crate::file::PollFd>,
         nfds: usize,
-        timeout: UserInPtr<TimeSpec>,
+        timeout: kernel_hal::user::UserInOutPtr<TimeSpec>,
         sigmask: UserInPtr<linux_object::signal::Sigset>,
         sigsetsize: usize,
     ) -> SysResult {
