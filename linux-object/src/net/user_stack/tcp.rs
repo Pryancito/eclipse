@@ -130,6 +130,14 @@ struct Inner {
     /// `SOCK_BINDPORT_LOCK`: `bind` was asked for this port by number,
     /// which a disconnect leaves it.
     port_asked: bool,
+    /// What it takes unread: [`STREAM_WINDOW`] from the stack, more from
+    /// another program of this machine, whose buffers Linux grows that
+    /// far (`tcp_rmem`'s autotuning on `lo`).
+    window: usize,
+    /// This machine was said to it as `::1` (bound to, connected to, or
+    /// connected from): shown so, as Linux shows it, and not as the
+    /// 127.0.0.1 it is here.
+    lo6: bool,
 }
 
 impl Inner {
@@ -167,6 +175,8 @@ impl Inner {
             deferred: None,
             ss_connected: false,
             port_asked: false,
+            window: STREAM_WINDOW,
+            lo6: false,
         }
     }
 
@@ -175,7 +185,7 @@ impl Inner {
     /// a little at a time does not send a message for each.
     fn consumed(&mut self, n: usize) -> Option<u32> {
         self.unsaid += n;
-        if self.unsaid >= STREAM_WINDOW / 2 {
+        if self.unsaid >= self.window / 2 {
             Some(core::mem::take(&mut self.unsaid) as u32)
         } else {
             None
@@ -618,7 +628,7 @@ impl StackLink {
                     }
                 }
                 (EV_BYTES, Phase::Open) if !bytes.is_empty() => {
-                    if inner.queued + inner.unsaid + bytes.len() > STREAM_WINDOW {
+                    if inner.queued + inner.unsaid + bytes.len() > inner.window {
                         // More than the kernel said it takes: a stack that
                         // does not count is not one to queue for.
                         warn!("user stack: bytes past the window of a socket");
@@ -726,12 +736,14 @@ impl StackLink {
                 return false;
             }
             let mut child = Inner::new(Phase::Open);
-            child.credit = STREAM_WINDOW;
+            child.credit = JOINED_WINDOW;
+            child.window = JOINED_WINDOW;
             child.port = inner.port;
             child.only6 = inner.only6;
             child.local = Some(to);
             child.remote = Some(from);
             child.reuse = inner.reuse;
+            child.lo6 = inner.lo6 || (six && listener.v6);
             child.holds_port = inner.port.is_some();
             let child = Stream::new(child, listener.v6);
             let new = {
@@ -754,7 +766,7 @@ impl StackLink {
         });
         if made {
             // Each end takes what the other holds unread: a window.
-            self.event(sock, EV_CONNECTED, STREAM_WINDOW as u32, &[]);
+            self.event(sock, EV_CONNECTED, JOINED_WINDOW as u32, &[]);
         } else {
             self.event(sock, EV_FAILED, WHY_REFUSED, &[]);
         }
@@ -1040,7 +1052,14 @@ enum Start {
     Deferred,
     /// One was under way already.
     Waits,
+    /// It was made already, by one that did not wait for it.
+    Made,
 }
+
+/// What a connection to another program of this machine takes unread at
+/// each end: Linux grows a connection's buffers on `lo` to `tcp_rmem`'s
+/// and `tcp_wmem`'s most, which this is the second of.
+const JOINED_WINDOW: usize = 4 * 1024 * 1024;
 
 impl ServedTcpSocket {
     /// The first half of a connect: what is checked, and the `CONNECT`
@@ -1049,7 +1068,19 @@ impl ServedTcpSocket {
         let Endpoint::Ip(mut peer) = endpoint else {
             return Err(LxError::EAFNOSUPPORT);
         };
+        // `ip_route_connect`, `tcp_v6_connect`: to "any" address is to
+        // this machine.
+        peer.addr = match peer.addr {
+            IpAddress::Ipv4(addr) if addr.is_unspecified() => {
+                IpAddress::Ipv4(Ipv4Address::new(127, 0, 0, 1))
+            }
+            IpAddress::Ipv6(addr) if addr.is_unspecified() => {
+                IpAddress::Ipv6(Ipv6Address::LOOPBACK)
+            }
+            other => other,
+        };
         let six = said_as_six(peer.addr);
+        let lo6 = is_lo6(peer.addr);
         // `tcp_v6_connect`: a socket that is for IPv6 only has no way to
         // an address of IPv4.
         if self.stream.inner.lock().only6 && disguised(peer.addr) {
@@ -1096,7 +1127,9 @@ impl ServedTcpSocket {
                     inner.phase = Phase::Connecting;
                     inner.error = None;
                     inner.remote = Some(peer);
+                    inner.lo6 |= lo6;
                     if here {
+                        inner.window = JOINED_WINDOW;
                         inner.local = Some(match peer.addr {
                             IpAddress::Ipv4(addr) => inner
                                 .here
@@ -1119,6 +1152,12 @@ impl ServedTcpSocket {
                     return Err(LxError::EALREADY)
                 }
                 Phase::Connecting => None,
+                // `__inet_stream_connect`: the connect that finds made
+                // what one under way began is done (`SS_CONNECTED`).
+                Phase::Open if !inner.ss_connected => {
+                    inner.ss_connected = true;
+                    return Ok(Start::Made);
+                }
                 Phase::Open | Phase::Listening | Phase::Over => return Err(LxError::EISCONN),
             }
         };
@@ -1534,6 +1573,16 @@ impl Socket for ServedTcpSocket {
         };
         match self.connect_start(endpoint, fo)? {
             Start::Deferred => Ok(0),
+            Start::Made => Ok(0),
+            // To this machine too: made at once, said as one under way
+            // (`tcp_v4_connect` is done before the handshake is).
+            Start::Joined if nonblock => {
+                let phase = self.stream.inner.lock().phase;
+                match phase {
+                    Phase::Open => Err(LxError::EINPROGRESS),
+                    _ => self.connect_wait(true).await,
+                }
+            }
             Start::Sent { .. } if nonblock => Err(LxError::EINPROGRESS),
             Start::Sent { .. } | Start::Joined => self.connect_wait(true).await,
             Start::Waits => self.connect_wait(false).await,
@@ -1549,6 +1598,7 @@ impl Socket for ServedTcpSocket {
         if self.stream.inner.lock().only6 && disguised(local.addr) {
             return Err(LxError::EINVAL);
         }
+        let lo6 = is_lo6(local.addr);
         local.addr = either(self.v6, local.addr, LxError::EADDRNOTAVAIL)?;
         match local.addr {
             IpAddress::Unspecified => {}
@@ -1592,6 +1642,7 @@ impl Socket for ServedTcpSocket {
         inner.port = Some(port);
         inner.holds_port = true;
         inner.port_asked = local.port != 0;
+        inner.lo6 = lo6;
         inner.here = here;
         inner.bound = bound;
         Ok(0)
@@ -1791,7 +1842,7 @@ impl Socket for ServedTcpSocket {
                     let from = {
                         let mut child = stream.inner.lock();
                         child.patience = patience;
-                        child.remote
+                        (child.remote, child.lo6)
                     };
                     let socket = Arc::new(ServedTcpSocket {
                         base: KObjectBase::new(),
@@ -1801,7 +1852,8 @@ impl Socket for ServedTcpSocket {
                         stream,
                         opts: Mutex::new(self.opts.lock().clone()),
                     });
-                    let from = shown(takes, from.unwrap_or(IpEndpoint::UNSPECIFIED));
+                    let (from, lo6) = from;
+                    let from = shown_lo6(takes, from.unwrap_or(IpEndpoint::UNSPECIFIED), lo6);
                     return Ok((socket as Arc<dyn FileLike>, Endpoint::Ip(from)));
                 }
                 if inner.flags.contains(OpenFlags::NON_BLOCK) {
@@ -1818,7 +1870,11 @@ impl Socket for ServedTcpSocket {
         let inner = self.stream.inner.lock();
         let addr = address(&inner, &self.link);
         let local = IpEndpoint::new(addr, inner.port.unwrap_or(0));
-        Some(Endpoint::Ip(shown(self.stream.takes(&inner), local)))
+        Some(Endpoint::Ip(shown_lo6(
+            self.stream.takes(&inner),
+            local,
+            inner.lo6,
+        )))
     }
 
     fn remote_endpoint(&self) -> Option<Endpoint> {
@@ -1826,7 +1882,7 @@ impl Socket for ServedTcpSocket {
         inner
             .remote
             .filter(|_| inner.phase == Phase::Open)
-            .map(|remote| Endpoint::Ip(shown(self.stream.takes(&inner), remote)))
+            .map(|remote| Endpoint::Ip(shown_lo6(self.stream.takes(&inner), remote, inner.lo6)))
     }
 
     fn take_so_error(&self) -> i32 {

@@ -41,7 +41,7 @@ pub(super) fn check(caller: &LinuxProcess, ns: &Arc<PidNamespace>, tids: &[u32])
     for &tid in tids {
         let here = level.ok_or(LxError::EINVAL)?;
         let tid = tid as i32;
-        if tid < 1 || tid >= PID_MAX {
+        if !(1..PID_MAX).contains(&tid) {
             return Err(LxError::EINVAL);
         }
         if !here.is_initial() && tid != 1 && here.init().is_none() {

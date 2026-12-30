@@ -1138,6 +1138,9 @@ struct Inner {
     /// The address was asked for (`SOCK_BINDADDR_LOCK`): a disconnect
     /// keeps the one a connect picked as well.
     addr_asked: bool,
+    /// This machine was said to it as `::1`, bound to or connected to:
+    /// shown so ([`shown_lo6`]).
+    lo6: bool,
     /// The broadcast address it was bound to: it hears what is sent
     /// there, says it (`inet_rcv_saddr`) and is in the way of nobody bound
     /// to another one, while it sends as one bound to none.
@@ -1211,6 +1214,7 @@ impl Shared {
                 write_closed: false,
                 port_asked: false,
                 addr_asked: false,
+                lo6: false,
                 named: None,
                 source: None,
                 patience: Patience::default(),
@@ -2114,6 +2118,22 @@ fn shown(takes: Takes, endpoint: IpEndpoint) -> IpEndpoint {
         _ => Ipv6Address::UNSPECIFIED,
     };
     IpEndpoint::new(IpAddress::Ipv6(addr), endpoint.port)
+}
+
+/// Whether `addr` is `::1`, which is 127.0.0.1 here.
+fn is_lo6(addr: IpAddress) -> bool {
+    matches!(addr, IpAddress::Ipv6(six) if six.is_loopback())
+}
+
+/// [`shown`], of a socket this machine was said to as `::1` when `lo6`:
+/// 127.0.0.1 is `::1` to it again.
+fn shown_lo6(takes: Takes, endpoint: IpEndpoint, lo6: bool) -> IpEndpoint {
+    match endpoint.addr {
+        IpAddress::Ipv4(addr) if lo6 && takes != Takes::Four && addr.is_loopback() => {
+            IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOOPBACK), endpoint.port)
+        }
+        _ => shown(takes, endpoint),
+    }
 }
 
 impl StackLink {
@@ -3305,6 +3325,7 @@ impl Socket for ServedUdpSocket {
             return Err(LxError::EAFNOSUPPORT);
         };
         let six = said_as_six(peer.addr);
+        let lo6 = is_lo6(peer.addr);
         // `ip6_datagram_connect`: a socket that is for IPv6 only has no
         // way to an address of IPv4.
         peer.addr = self.way(peer.addr, LxError::ENETUNREACH)?;
@@ -3339,6 +3360,7 @@ impl Socket for ServedUdpSocket {
         let mut inner = self.shared.inner.lock();
         inner.remote = Some(peer);
         inner.remote_six = six;
+        inner.lo6 |= lo6;
         // `ip4_datagram_connect`: the address it speaks from is picked
         // once, and kept until a disconnect.
         if let (IpAddress::Ipv4(to), None, None, None) =
@@ -3364,6 +3386,7 @@ impl Socket for ServedUdpSocket {
             inner.remote_six = false;
             if !inner.addr_asked {
                 inner.source = None;
+                inner.lo6 = false;
             }
             let port = inner.port.filter(|_| !inner.port_asked);
             if port.is_some() {
@@ -3383,6 +3406,7 @@ impl Socket for ServedUdpSocket {
         };
         // `inet6_bind`: an address of IPv4 is none for a socket that is
         // for IPv6 only.
+        let lo6 = is_lo6(local.addr);
         local.addr = self.way(local.addr, LxError::EINVAL)?;
         // An address has to be one the machine has (`inet_bind`,
         // `inet6_bind`). At one of a card's the socket hears what arrives
@@ -3436,6 +3460,7 @@ impl Socket for ServedUdpSocket {
                 inner.port = Some(port);
                 inner.port_asked = local.port != 0;
                 inner.addr_asked = !local.addr.is_unspecified();
+                inner.lo6 = lo6;
             }
             Err(e) => {
                 inner.here = None;
@@ -3488,14 +3513,18 @@ impl Socket for ServedUdpSocket {
             from.unwrap_or(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)),
             inner.port.unwrap_or(0),
         );
-        Some(Endpoint::Ip(shown(self.shared.takes(), local)))
+        let lo6 = inner.lo6;
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), local, lo6)))
     }
 
     /// A peer at port 0 is none to say (`inet_getname`), though what the
     /// socket hears is still only its.
     fn remote_endpoint(&self) -> Option<Endpoint> {
-        let remote = self.shared.inner.lock().remote.filter(|r| r.port != 0)?;
-        Some(Endpoint::Ip(shown(self.shared.takes(), remote)))
+        let (remote, lo6) = {
+            let inner = self.shared.inner.lock();
+            (inner.remote.filter(|r| r.port != 0)?, inner.lo6)
+        };
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), remote, lo6)))
     }
 
     fn is_inet(&self) -> bool {

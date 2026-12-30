@@ -948,6 +948,7 @@ impl Syscall<'_> {
 
     /// [`Self::sys_clone`] with the pidfd's word apart from `parent_tid`, as
     /// `clone3` gives it.
+    #[allow(clippy::too_many_arguments)]
     async fn clone_with(
         &self,
         flags: usize,
