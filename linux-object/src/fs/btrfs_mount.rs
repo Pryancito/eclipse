@@ -685,16 +685,39 @@ impl FileSystem for BtrfsMountFs {
 
 impl BtrfsMountINode {
     /// The extents mapping `[start, end)` of this file (`FS_IOC_FIEMAP`).
+    /// The extents of `[start, end)`, and the stretch that is written but
+    /// still only in memory (`[from, to)`, delayed allocation), unless
+    /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     pub(super) fn mapped_extents(
         &self,
         start: u64,
         end: u64,
-    ) -> Result<Vec<btrfs::fs::MappedExtent>> {
+        sync: bool,
+    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
-        self.fs.flush_inode(&mut fs, self.ino)?;
-        fs.file_extents(self.ino, start, end).map_err(map_err)
+        let pending = match &*self.fs.write_buf.lock() {
+            Some(pw) if pw.ino == self.ino && !sync => Some((pw.start, pw.end())),
+            _ => None,
+        };
+        let mut extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+        // What is buffered over data already on the disk goes there first:
+        // the map has no way to show one stretch as both.
+        let over = |&(from, to): &(u64, u64)| {
+            extents
+                .iter()
+                .any(|e| e.logical < to && from < e.logical + e.length)
+        };
+        if pending.as_ref().is_none_or(over) {
+            self.fs.flush_inode(&mut fs, self.ino)?;
+            extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+            return Ok((extents, None));
+        }
+        Ok((
+            extents,
+            pending.filter(|&(from, to)| from < end && start < to),
+        ))
     }
 }
 
