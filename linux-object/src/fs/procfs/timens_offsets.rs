@@ -14,7 +14,7 @@ use crate::process::time_ns::{parse_offsets, TimeNamespace};
 use crate::process::{ProcessExt, CAP_SYS_TIME};
 
 /// Its inode slot: free, after the time links of the namespace directory.
-pub(super) const PID_TIMENS_OFFSETS_SLOT: usize = 38;
+pub(super) const PID_TIMENS_OFFSETS_SLOT: usize = 39;
 
 /// The file of process `pid`.
 pub(super) struct TimensOffsetsFile {

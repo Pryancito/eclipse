@@ -58,7 +58,7 @@ fn proc_misc_content() -> String {
 /// The `/proc/misc` node.
 pub(super) fn proc_misc() -> Arc<dyn INode> {
     Arc::new(ProcSeqINode {
-        inode: 188,
+        inode: 193,
         generate: proc_misc_content,
     })
 }

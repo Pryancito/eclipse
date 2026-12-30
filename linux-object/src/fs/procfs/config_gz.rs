@@ -9,7 +9,7 @@ use super::*;
 pub(super) struct ProcConfigGzINode;
 
 /// Its inode number among the fixed ones of `/proc`.
-const INODE: usize = 188;
+const INODE: usize = 192;
 
 impl INode for ProcConfigGzINode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
