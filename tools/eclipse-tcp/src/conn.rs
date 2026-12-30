@@ -31,7 +31,9 @@ use alloc::vec::Vec;
 use crate::seq::Seq;
 use crate::time::{Duration, Instant};
 use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
+use chrono::{Chrono, Chronos};
 
+mod chrono;
 mod ecn;
 mod fastopen;
 mod pmtu;
@@ -299,6 +301,10 @@ pub struct Conn {
     push_through: Option<Seq>,
     /// The program will write no more: a FIN goes after `tx`.
     fin_queued: bool,
+    /// The program wrote since the last output.
+    entailed: bool,
+    /// `tcp_info`'s chronographs.
+    chronos: Chronos,
     peer_mss: u16,
     /// The MSS the way carries, as ICMP said ([`Conn::path_mss`]).
     pmtu_mss: u16,
@@ -406,6 +412,8 @@ impl Conn {
             more: false,
             push_through: None,
             fin_queued: false,
+            entailed: false,
+            chronos: Chronos::default(),
             peer_mss: MSS_DEFAULT,
             pmtu_mss: u16::MAX,
             cwnd: cfg.init_cwnd,
@@ -522,6 +530,9 @@ impl Conn {
             return 0;
         }
         self.tx.extend(bytes);
+        // `tcp_skb_entail` asks whether the window was idle: at the next
+        // output, which has the time.
+        self.entailed |= !bytes.is_empty();
         // `tcp_push`: a send with `MSG_MORE` is not marked to push.
         if !bytes.is_empty() && !self.more {
             let end = self.data_start() + self.tx.len() as u32;
@@ -612,6 +623,7 @@ impl Conn {
                     } else {
                         if run > 1 {
                             held.flags |= PSH;
+                            self.book.pushed_at(held.seq);
                         }
                         run = 1;
                         bytes = out.len();
@@ -634,6 +646,7 @@ impl Conn {
         if let Some(mut held) = pending {
             if run > 1 {
                 held.flags |= PSH;
+                self.book.pushed_at(held.seq);
             }
             f(self, &held);
         }
@@ -993,6 +1006,10 @@ impl Conn {
         if self.snd_una.after(una) {
             let acked = (self.snd_una - una) as u64;
             self.stats.bytes_acked += acked;
+            // `tcp_clean_rtx_queue`: nothing left in flight.
+            if self.book.skbs.is_empty() {
+                self.chrono_stop(Chrono::Busy, now);
+            }
             // The SYN is one, with its data or not: `tcp_rcv_fastopen_synack`
             // takes back the second that SYN-data counts as.
             self.stats.delivered += if opening {
@@ -1045,6 +1062,9 @@ impl Conn {
         }
         self.take_syn(seg);
         if seg.has(ACK) {
+            // `tcp_rcv_synsent_state_process`: `lrcvtime` starts with the
+            // SYN-ACK, which `tcpi_last_data_recv` counts from.
+            self.stats.last_data_recv = now;
             self.ecn_synack_in(seg);
             // What the SYN carried and the peer took.
             let took = ((seg.ack - self.iss) as usize)
@@ -1542,7 +1562,9 @@ impl Conn {
     /// The next segment to send at `now`, if any. Call until `None`.
     pub fn output(&mut self, now: Instant) -> Option<Out> {
         let max = self.snd_max;
-        self.idle_restart_check(now);
+        if core::mem::take(&mut self.entailed) {
+            self.idle_restart_check(now);
+        }
         let out = self.output_inner(now)?;
         let st = &mut self.stats;
         st.segs_out += 1;
@@ -1712,10 +1734,14 @@ impl Conn {
         let unsent = self.tx.len().saturating_sub(off);
         let fin_due = self.fin_queued && self.snd_nxt == self.fin_seq();
         if unsent == 0 && !fin_due {
+            self.chrono_stop(Chrono::RwndLimited, now);
             return None;
         }
+        // `tcp_add_write_queue_tail`: data to send keeps it busy.
+        self.chrono_start(Chrono::Busy, now);
         if !probe && self.book.in_flight() >= self.cwnd {
             self.book.is_cwnd_limited = true;
+            self.chrono_stop(Chrono::RwndLimited, now);
             return None;
         }
         let wnd_end = self.snd_una + self.snd_wnd;
@@ -1732,6 +1758,7 @@ impl Conn {
             // `tcp_snd_wnd_test`: a segment goes whole into the window or
             // waits; a probe takes what fits.
             if !partial || room == 0 {
+                self.chrono_start(Chrono::RwndLimited, now);
                 if self.book.skbs.is_empty() && self.rto_at.is_none() {
                     // Nothing in flight to bring an ACK: the persist
                     // timer (`tcp_check_probe_timer`).
@@ -1741,6 +1768,7 @@ impl Conn {
             }
             len = room;
         }
+        self.chrono_stop(Chrono::RwndLimited, now);
         let in_flight = self.snd_nxt - self.snd_una;
         // `TCP_NAGLE_CORK` (`TCP_CORK`, `MSG_MORE`): a short segment
         // waits for more, unless pushed or the FIN follows it.
@@ -1785,6 +1813,12 @@ impl Conn {
             self.cc.tx_start(idle, now);
         }
         self.record_sent(seq, end, with_fin, flags & PSH != 0, now);
+        if seq.before(self.snd_max) {
+            // What a SYN carried and the SYN-ACK did not take, sent again:
+            // in Linux's queue it was lost and this is its retransmission
+            // (`tcp_rcv_fastopen_synack`, `tcp_non_congestion_loss_retransmit`).
+            self.resent_last();
+        }
         self.lsndtime = now;
         self.snd_nxt = end;
         if self.snd_max.before(end) {
@@ -1880,6 +1914,10 @@ pub struct Info {
     pub data_segs_in: u32,
     pub data_segs_out: u32,
     pub delivered: u32,
+    /// `tcpi_busy_time`, `tcpi_rwnd_limited`, `tcpi_sndbuf_limited`, µs.
+    pub busy_time: u64,
+    pub rwnd_limited: u64,
+    pub sndbuf_limited: u64,
     pub bytes_sent: u64,
     pub bytes_retrans: u64,
     pub snd_wnd: u32,
@@ -1891,6 +1929,7 @@ impl Conn {
     /// `TCP_INFO` at `now`.
     pub fn info(&self, now: Instant) -> Info {
         let since = |t: Instant| (now - t).millis().min(u32::MAX as u64) as u32;
+        let chrono = self.chronos.stats(now);
         let state = match self.state {
             State::Established => 1,
             State::SynSent => 2,
@@ -1971,6 +2010,9 @@ impl Conn {
             data_segs_in: st.data_segs_in,
             data_segs_out: st.data_segs_out,
             delivered: st.delivered,
+            busy_time: chrono[0],
+            rwnd_limited: chrono[1],
+            sndbuf_limited: chrono[2],
             bytes_sent: st.bytes_sent,
             bytes_retrans: st.bytes_retrans,
             snd_wnd: self.snd_wnd,
@@ -2054,8 +2096,11 @@ impl Info {
                 self.data_segs_out,
             ],
         );
-        // delivery_rate, busy_time, rwnd_limited, sndbuf_limited.
-        u64s(&mut b, &[0, 0, 0, 0]);
+        // delivery_rate: none yet.
+        u64s(
+            &mut b,
+            &[0, self.busy_time, self.rwnd_limited, self.sndbuf_limited],
+        );
         u32s(&mut b, &[self.delivered, 0]);
         u64s(&mut b, &[self.bytes_sent, self.bytes_retrans]);
         // dsack_dups, reord_seen, rcv_ooopack.

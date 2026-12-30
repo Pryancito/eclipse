@@ -166,6 +166,15 @@ impl Book {
         matches!(self.ca, Ca::Cwr | Ca::Recovery)
     }
 
+    /// The segment at `seq` ended a GSO packet, which said PSH: so does
+    /// the segment, sent again (`__tcp_transmit_skb` sets it in the
+    /// skb's own flags).
+    pub(super) fn pushed_at(&mut self, seq: Seq) {
+        if let Some(s) = self.skbs.iter_mut().rev().take(64).find(|s| s.seq == seq) {
+            s.psh = true;
+        }
+    }
+
     pub(super) fn mark_lost(&mut self, i: usize) {
         let s = &mut self.skbs[i];
         if s.sacked {
@@ -1252,6 +1261,21 @@ impl Conn {
             self.set_timer(Timer::Rto, at);
         }
         out
+    }
+
+    /// The segment just recorded went before: lost, and this copy its
+    /// retransmission.
+    pub(super) fn resent_last(&mut self) {
+        let b = &mut self.book;
+        let Some(s) = b.skbs.back_mut() else {
+            return;
+        };
+        s.lost = true;
+        s.retrans = true;
+        s.ever_retrans = true;
+        b.lost_out += 1;
+        b.lost += 1;
+        b.retrans_out += 1;
     }
 
     /// A segment of new data went: it goes in the book.

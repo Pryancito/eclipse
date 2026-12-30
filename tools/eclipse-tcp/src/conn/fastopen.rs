@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use super::sender::Ca;
 use super::{Config, Conn, Event, State};
 use crate::seq::Seq;
 use crate::time::Instant;
@@ -163,6 +164,11 @@ impl Conn {
         if data_left {
             // `tcp_non_congestion_loss_retransmit`.
             self.snd_nxt = self.snd_una;
+            if self.book.ca != Ca::Loss {
+                self.book.high_seq = self.snd_max;
+                self.ssthresh = self.ssthresh.max((self.cwnd >> 1) + (self.cwnd >> 2));
+                self.book.ca = Ca::Loss;
+            }
             self.fo.syn_data_acked = false;
         } else {
             self.fo.syn_data_acked = self.fo.syn_data;
