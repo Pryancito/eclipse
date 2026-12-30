@@ -320,6 +320,18 @@ impl Syscall<'_> {
                     return Err(LxError::EINVAL);
                 }
                 match cmd {
+                    // `ovl_parse_param`: `override_creds` takes the
+                    // credentials of whoever sets it, for the overlay to act
+                    // as; it gets their effective capabilities.
+                    FSCONFIG_SET_FLAG
+                        if key == "override_creds"
+                            && ctx.fstype.eq_ignore_ascii_case("overlay") =>
+                    {
+                        let caps = self.linux_process().credentials().caps.effective;
+                        inner
+                            .options
+                            .push(alloc::format!("override_creds={:x}", caps));
+                    }
                     FSCONFIG_SET_FLAG => {
                         inner.options.push(key);
                     }

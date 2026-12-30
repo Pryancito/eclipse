@@ -159,3 +159,9 @@ fn open_tree_clone_names_its_files_from_its_own_root() {
     assert_eq!(moved, Ok(0));
     assert_eq!(after, "/otcl/run/c/d");
 }
+
+#[test]
+fn override_creds_is_shown_as_the_bare_flag() {
+    let line = linux_object::fs::mount_fd::shown("rw,override_creds=3fffffffff,metacopy=on");
+    assert_eq!(line, "rw,override_creds,metacopy=on");
+}
