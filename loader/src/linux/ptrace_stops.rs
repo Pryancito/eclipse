@@ -9,6 +9,11 @@
 //! In a stop the registers are on the thread (`put_context`), where the
 //! tracer reads and writes them; the hooks that run with the context in
 //! hand park it first and take it back after.
+//!
+//! The system-call stops (and seccomp's turn after them) are made on x86_64
+//! only so far ([`super::handle_user_trap`] calls them there): on aarch64
+//! and riscv64 their hooks are left unused.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 
 use super::*;
 use core::convert::TryFrom;
