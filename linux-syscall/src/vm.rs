@@ -30,10 +30,16 @@ fn mmap_heap_admit(len: usize) -> LxResult<()> {
     // flood the console the shortage is read on.
     let n = MMAP_HEAP_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
+        // With the figures that say why: the line alone, photographed off a
+        // real machine, could not tell a full heap from one that was not
+        // allowed to grow, nor name who held it.
         error!(
             "mmap: len={:#x} refused with ENOMEM: the kernel heap is into its \
-             reserve ({} such refusals since boot)",
-            len, n
+             reserve ({} such refusals since boot)\n{}{}",
+            len,
+            n,
+            kernel_hal::mem::kernel_heap_brief(),
+            linux_object::process::heap_holders_brief(),
         );
     }
     Err(LxError::ENOMEM)
