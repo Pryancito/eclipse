@@ -460,7 +460,9 @@ fn made_when_read(inode: &Arc<dyn INode>) -> bool {
             !rcore_fs::vfs::is_no_fs(&fs)
                 && matches!(
                     fs.info().ftype,
-                    rcore_fs::vfs::PROC_SUPER_MAGIC | rcore_fs::vfs::SYSFS_MAGIC
+                    rcore_fs::vfs::PROC_SUPER_MAGIC
+                        | rcore_fs::vfs::SYSFS_MAGIC
+                        | super::tracefs::TRACEFS_MAGIC
                 )
         }
         _ => false,
@@ -1386,6 +1388,11 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
         Some(size.saturating_sub(self.file_offset))
     }
 
+    fn may_write(&self, offset: usize) -> bool {
+        self.inode
+            .may_write_page(self.file_offset.saturating_add(offset))
+    }
+
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
         self.fill_range_checked(offset, buf);
     }
@@ -1508,10 +1515,22 @@ fn write_to_inode(
         inode.write_at_dense(offset as usize, buf)
     })
     .map_err(|e| fs_grow_error(inode, e));
-    match inode.downcast_ref::<super::devfs::BlockDev>() {
+    let written = match inode.downcast_ref::<super::devfs::BlockDev>() {
         Some(_) => deferred_disk_error(inode, flags, buf.len(), written),
         None => written,
+    }?;
+    // `O_DSYNC` / `O_SYNC` (`generic_write_sync`): the write returns once
+    // it is on the disk, the file's metadata too for `O_SYNC` (generic/737
+    // shuts the filesystem down right after one).
+    if flags.contains(OpenFlags::DSYNC) && written > 0 {
+        writeback::flush_inode(inode)?;
+        if flags.contains(OpenFlags::SYNC) {
+            inode.sync_all()?;
+        } else {
+            inode.sync_data()?;
+        }
     }
+    Ok(written)
 }
 
 /// A buffered write to a disk's node goes to the page cache on Linux and

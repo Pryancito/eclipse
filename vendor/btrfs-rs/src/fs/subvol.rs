@@ -170,7 +170,7 @@ impl Btrfs {
         Ok(out)
     }
 
-    fn root_item_key(&mut self, id: u64) -> Result<(Key, Vec<u8>)> {
+    pub(super) fn root_item_key(&mut self, id: u64) -> Result<(Key, Vec<u8>)> {
         self.tree()
             .find_first_in_range(
                 ROOT_TREE,
@@ -445,6 +445,8 @@ impl Btrfs {
         };
         self.tree()
             .insert(ROOT_TREE, Key::new(id, ROOT_ITEM_KEY, 0), &item)?;
+        let uuid: [u8; 16] = item[247..263].try_into().unwrap();
+        self.uuid_tree_add(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
         {
             let mut t = self.tree();
             t.insert(
@@ -461,6 +463,9 @@ impl Btrfs {
         self.link_subvol(dir, name, id)?;
         self.apply_pending()?;
         self.on_subvol_create(id)?;
+        // Its top directory takes the properties of the one it is made in.
+        let root = self.subvol_root_ino(id);
+        self.inherit_props(dir, root)?;
         self.commit(true)?;
         Ok(id)
     }
@@ -527,6 +532,9 @@ impl Btrfs {
                 .free_tree_block(bytenr, id, level, BLOCK_GROUP_METADATA)?;
             self.vol.forget_block(bytenr);
         }
+        let (uuid, received) = self.subvol_uuids(id)?;
+        self.uuid_tree_remove(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
+        self.uuid_tree_remove(&received, super::uuid::UUID_KEY_RECEIVED_SUBVOL, id)?;
         let (key, _) = self.root_item_key(id)?;
         self.tree().delete(ROOT_TREE, key)?;
         self.roots.remove(&id);
@@ -612,6 +620,11 @@ impl Btrfs {
         let id = self.next_subvol_id()?;
         let generation = self.generation;
         let (root, level) = self.tree().root(src)?;
+        // Room for the copy and for the extent tree it grows (a backref per
+        // data extent): btrfs/033 ran the metadata chunk full part way
+        // through its 51 snapshots of a 10240-extent file.
+        let blocks = self.count_tree_blocks(root, level)?;
+        self.ensure_metadata_for(2 * blocks * self.vol.nodesize as u64)?;
         let mut data = Vec::new();
         let new_root = self.copy_tree_block(root, level, id, &mut data)?;
         let mut item = src_item.clone();
@@ -646,6 +659,7 @@ impl Btrfs {
         item[351..375].fill(0); // stime, rtime
         self.tree()
             .insert(ROOT_TREE, Key::new(id, ROOT_ITEM_KEY, generation), &item)?;
+        self.uuid_tree_add(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
         // The source remembers it was snapshotted now (`last_snapshot`).
         self.tree()
             .update_in_place(ROOT_TREE, src_key, |d| put_u64(d, 200, generation))?;
@@ -664,6 +678,26 @@ impl Btrfs {
     /// blocks of tree `owner`: the copy's bytenr. The data extents the
     /// copied leaves map go into `data`, as [`Self::walk_tree_blocks`] lists
     /// them.
+    /// How many blocks the tree under `bytenr` has: its leaves are counted
+    /// from their parents, so only the nodes are read.
+    fn count_tree_blocks(&mut self, bytenr: u64, level: u8) -> Result<u64> {
+        if level == 0 {
+            return Ok(1);
+        }
+        let b = self.vol.read_block(bytenr)?;
+        let n = header::nritems(&b) as usize;
+        if level == 1 {
+            return Ok(1 + n as u64);
+        }
+        let kids: Vec<u64> = (0..n).map(|slot| node::blockptr(&b, slot)).collect();
+        drop(b);
+        let mut total = 1;
+        for k in kids {
+            total += self.count_tree_blocks(k, level - 1)?;
+        }
+        Ok(total)
+    }
+
     fn copy_tree_block(
         &mut self,
         bytenr: u64,
@@ -718,6 +752,42 @@ impl Btrfs {
         header::set_generation(&mut b, generation);
         self.vol.write_block(at, b)?;
         Ok(at)
+    }
+
+    /// The path of subvolume `id` from the top level, as `/proc/mounts`
+    /// shows a mount of it (`subvol=/a/b`): `/` for the top level.
+    pub fn subvol_path(&mut self, id: u64) -> Result<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = id;
+        for _ in 0..4096 {
+            if cur == FS_TREE {
+                break;
+            }
+            let mut found = None;
+            self.tree()
+                .iter_from(ROOT_TREE, Key::new(cur, ROOT_BACKREF_KEY, 0), |k, d| {
+                    if k.objectid == cur && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
+                        let n = get_u16(d, 16) as usize;
+                        found = d
+                            .get(18..18 + n)
+                            .map(|name| (k.offset, get_u64(d, 0), name.to_vec()));
+                    }
+                    Ok(false)
+                })?;
+            let (parent, dirid, name) = found.ok_or(Error::NotFound)?;
+            let dir = self.path_in_subvol(ino_handle(parent, dirid))?;
+            parts.push(alloc::format!("{}{}", dir, String::from_utf8_lossy(&name)));
+            cur = parent;
+        }
+        let mut out = String::new();
+        for p in parts.iter().rev() {
+            out.push('/');
+            out.push_str(p);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        Ok(out)
     }
 
     /// The path of `ino` from the root of its subvolume, as

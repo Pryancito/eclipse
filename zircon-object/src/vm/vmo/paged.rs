@@ -1968,6 +1968,17 @@ impl VMObjectTrait for VMObjectPaged {
         false
     }
 
+    fn fault_write_refused(&self, page_idx: usize) -> bool {
+        let Some(off) = page_idx.checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        // Only the cache itself (a shared mapping) stores into the file; a
+        // borrower (a private mapping) copies the page up into memory.
+        let source = self.get_inner().source.clone();
+        // Asked with no lock held, as `fault_past_eof`.
+        source.is_some_and(|source| !source.may_write(off))
+    }
+
     fn note_eof(&self, len: usize) {
         self.eof_hint
             .store(len.div_ceil(PAGE_SIZE) * PAGE_SIZE, Ordering::Relaxed);

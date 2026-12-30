@@ -20,6 +20,9 @@ pub trait Device: Send + Sync {
     fn capacity(&self) -> Option<usize> {
         None
     }
+    /// Drop whatever is kept of `[offset, offset + len)` above the device
+    /// (a read cache), so the next read of it goes to the device.
+    fn forget(&self, _offset: usize, _len: usize) {}
 }
 
 /// Device which can only R/W in blocks

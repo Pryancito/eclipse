@@ -97,6 +97,11 @@ pub const fn dma_queue(q: usize) -> usize {
 /// The operations of a [`Msg`].
 pub const OP_RX: u32 = 1;
 pub const OP_TX: u32 = 2;
+/// To the stack, from the kernel only: the first parts of a frame longer
+/// than [`FRAME_MAX`] (a packet a program wrote into a TUN card), each in
+/// a receive slot as an [`OP_RX`] frame is; the `OP_RX` that follows them
+/// holds its last part.
+pub const OP_RX_PART: u32 = 3;
 /// Messages the FIFO holds each way: one per slot, and room.
 pub const FIFO_DEPTH: usize = 128;
 /// The slots of the window, which is the most messages there can be at

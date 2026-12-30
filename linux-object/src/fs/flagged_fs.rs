@@ -219,6 +219,7 @@ impl INode for FlaggedINode {
             fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
             fn device_number(&self) -> Option<usize>;
             fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
+            fn may_write_page(&self, offset: usize) -> bool;
             fn xattr(&self, call: rcore_fs::vfs::XattrCall<'_>) -> Option<Result<rcore_fs::vfs::XattrOut>>;
         }
     }

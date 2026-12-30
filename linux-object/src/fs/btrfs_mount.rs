@@ -225,6 +225,15 @@ impl btrfs::BlockDevice for DevAdapter {
     fn size(&self) -> u64 {
         self.size
     }
+
+    /// Past the buffer cache: a `mkfs` through the device node wrote the
+    /// disk, not this mount's cache, and the old superblock kept there made
+    /// a mount after it take the old volume back (btrfs/004 then 024).
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {
+        let start = self.check_span(offset, buf.len(), "read_fresh")?;
+        self.inner.forget(start, buf.len());
+        btrfs::BlockDevice::read_at(self, offset, buf)
+    }
 }
 
 impl eclipsefs::BlockDevice for DevAdapter {
@@ -418,6 +427,9 @@ fn apply_sb_csum_option() {
         warn!("btrfs: btrfs.sbcsum=off -- a bad superblock checksum will warn, not refuse");
     }
 }
+
+/// The extents of a range, and the part of it a buffered write still holds.
+type MappedRange = (Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>);
 
 /// The device number of the volume `fsid`, the same each time it is
 /// mounted: a file handle (`name_to_handle_at`) names the device, and one
@@ -685,6 +697,14 @@ impl BtrfsMountFs {
         Ok(())
     }
 
+    /// Where the write buffered for `ino` starts.
+    fn buffered_start(&self, ino: u64) -> Option<u64> {
+        match &*self.write_buf.lock() {
+            Some(pw) if pw.ino == ino => Some(pw.start),
+            _ => None,
+        }
+    }
+
     /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
     /// not-yet-flushed writes without forcing a flush).
     /// The end and time of `ino`'s buffered tail, if it has one.
@@ -883,12 +903,7 @@ impl BtrfsMountINode {
     /// still only in memory (`[from, to)`, delayed allocation), unless
     /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     #[allow(clippy::type_complexity)]
-    pub(super) fn mapped_extents(
-        &self,
-        start: u64,
-        end: u64,
-        sync: bool,
-    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
+    pub(super) fn mapped_extents(&self, start: u64, end: u64, sync: bool) -> Result<MappedRange> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
@@ -1057,6 +1072,15 @@ fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
 }
 
 impl INode for BtrfsMountINode {
+    /// Which inode this is, subvolume included: every subvolume's top
+    /// directory says inode 256, as Linux's do, but they are not the
+    /// volume's top directory (`sv1/..` is the directory holding `sv1`, not
+    /// what the volume is mounted on: btrfs/048).
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let fs = self.fs();
+        Some((Arc::as_ptr(&fs) as *const () as usize, self.ino as usize))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
@@ -1129,6 +1153,18 @@ impl INode for BtrfsMountINode {
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
         })
+    }
+
+    /// `page_mkwrite`: a store through a shared mapping into a reflinked
+    /// range needs new room, and on a full volume there is none: `SIGBUS`
+    /// (generic/173). Answered `true` when it cannot be asked, and when the
+    /// volume is busy: the fault may come from a copy made with it held.
+    fn may_write_page(&self, offset: usize) -> bool {
+        let Some(mut fs) = self.fs.inner.try_lock() else {
+            return true;
+        };
+        self.fs.reap(&mut fs);
+        fs.can_store(self.ino, offset as u64, 4096).unwrap_or(true)
     }
 
     /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);
@@ -1409,8 +1445,12 @@ impl INode for BtrfsMountINode {
         // forcing a flush (keeps buffering effective when callers `fstat`).
         if let Some((end, at)) = self.fs.buffered(self.ino) {
             if end > st.size {
+                // What the write adds past the old end, not the whole file:
+                // a write far past it leaves a hole (`du`,
+                // `_require_sparse_files`).
+                let start = self.fs.buffered_start(self.ino).unwrap_or(st.size);
+                st.nbytes += (end - start.max(st.size)).next_multiple_of(4096);
                 st.size = end;
-                st.nbytes = st.nbytes.max(end);
             }
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);

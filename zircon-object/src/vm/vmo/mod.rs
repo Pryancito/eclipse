@@ -93,6 +93,13 @@ pub trait FrameFiller: Send + Sync {
         self.fill_range(offset, buf);
         true
     }
+
+    /// Whether a store into the page at byte `offset` may be made: `false`
+    /// when the file could not give it room on its volume (`page_mkwrite`
+    /// failing), and a write fault there is `SIGBUS`.
+    fn may_write(&self, _offset: usize) -> bool {
+        true
+    }
 }
 
 /// Virtual Memory Object Trait
@@ -233,6 +240,13 @@ pub trait VMObjectTrait: Sync + Send {
     /// this object maps, and so `SIGBUS` rather than a page
     /// ([`FrameFiller::eof`]).
     fn fault_past_eof(&self, _page_idx: usize) -> bool {
+        false
+    }
+
+    /// Whether a write fault on page `page_idx` is refused by the file this
+    /// object maps, for want of room for the store ([`FrameFiller::may_write`]):
+    /// `SIGBUS`.
+    fn fault_write_refused(&self, _page_idx: usize) -> bool {
         false
     }
 
@@ -1115,6 +1129,12 @@ impl VmObject {
     /// end of the file it maps: `SIGBUS`, not a page of zeros.
     pub fn fault_past_eof(&self, page_idx: usize) -> bool {
         self.trait_.fault_past_eof(page_idx)
+    }
+
+    /// Whether a write fault on page `page_idx` is refused by the file this
+    /// object maps (no room for the store): `SIGBUS`.
+    pub fn fault_write_refused(&self, page_idx: usize) -> bool {
+        self.trait_.fault_write_refused(page_idx)
     }
 
     /// The file this object caches was cut or grown to `len` bytes.
