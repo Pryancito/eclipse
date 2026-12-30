@@ -967,6 +967,10 @@ impl INode for MNode {
         self.inode.punch_hole(offset, len)
     }
 
+    fn may_write_page(&self, offset: usize) -> bool {
+        self.inode.may_write_page(offset)
+    }
+
     fn xattr(
         &self,
         call: rcore_fs::vfs::XattrCall<'_>,

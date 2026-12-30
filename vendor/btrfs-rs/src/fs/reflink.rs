@@ -369,6 +369,28 @@ impl Btrfs {
         self.apply_pending()
     }
 
+    /// Whether a store into `[offset, offset + len)` of file `ino` will find
+    /// room when it is written: in place where the range is this file's
+    /// own written or preallocated room, otherwise only while the volume
+    /// has the space for new data (`page_mkwrite` on a full volume: a store
+    /// to a reflinked range then has nowhere to go, generic/173).
+    pub fn can_store(&mut self, ino: u64, offset: u64, len: u64) -> Result<bool> {
+        let sector = self.vol.sectorsize as u64;
+        let a = offset / sector * sector;
+        let b = offset.saturating_add(len.max(1)).div_ceil(sector) * sector;
+        let extents = self.extents_in_range(ino, a, b)?;
+        let own_room = extents.iter().all(|(_, ext, raw)| match ext {
+            FileExtent::Regular { disk_bytenr, .. } => {
+                prealloc::is_prealloc(raw) && !self.is_shared(*disk_bytenr)
+            }
+            FileExtent::Inline { .. } => false,
+        });
+        if (!extents.is_empty() && own_room) || self.writable_in_place(&extents, a, b) {
+            return Ok(true);
+        }
+        Ok(self.data_room() >= b - a)
+    }
+
     /// Whether `[offset, end)` of file `ino` is mapped by extents this
     /// file alone may write in place: no gap, no hole, nothing shared or
     /// compressed. `extents` is `extents_in_range(ino, offset, end)`.

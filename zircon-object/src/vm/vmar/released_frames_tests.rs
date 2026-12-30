@@ -546,3 +546,61 @@ fn a_fault_past_the_end_of_the_file_is_out_of_range() {
         .store(PAGE_SIZE, core::sync::atomic::Ordering::Relaxed);
     assert!(cache.fault_past_eof(1));
 }
+
+/// A file whose pages past the first have no room for a store (a full
+/// volume under a reflinked range).
+struct NoRoom;
+
+impl FrameFiller for NoRoom {
+    fn source_len(&self) -> usize {
+        4 * PAGE_SIZE
+    }
+    fn fill_page(&self, _offset: usize, _buf: &mut [u8]) {}
+    fn may_write(&self, offset: usize) -> bool {
+        offset < PAGE_SIZE
+    }
+}
+
+#[test]
+/// `page_mkwrite` failing: a store through a shared mapping into a page
+/// the file has no room for is `SIGBUS` (`OUT_OF_RANGE`); a read of it is
+/// fine, and so is a store through a private mapping (a copy in memory).
+fn a_store_the_file_has_no_room_for_is_out_of_range() {
+    let cache = VmObject::new_paged_cache(4, Arc::new(NoRoom));
+    let borrower = VmObject::new_paged_borrowing(4, cache.clone(), 0);
+    let vmar = VmAddressRegion::new_root_zircon();
+    for (at, vmo) in [(0, cache), (8 * PAGE_SIZE, borrower)] {
+        vmar.map_ext(
+            Some(at),
+            vmo,
+            0,
+            4 * PAGE_SIZE,
+            MMUFlags::RXW,
+            MMUFlags::READ | MMUFlags::WRITE,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    }
+    let shared = vmar.addr();
+    let private = vmar.addr() + 8 * PAGE_SIZE;
+    assert_eq!(vmar.handle_page_fault(shared, MMUFlags::WRITE), Ok(()));
+    assert_eq!(
+        vmar.handle_page_fault(shared + 2 * PAGE_SIZE, MMUFlags::WRITE),
+        Err(ZxError::OUT_OF_RANGE)
+    );
+    assert_eq!(
+        vmar.handle_page_fault(shared + 2 * PAGE_SIZE, MMUFlags::READ),
+        Ok(())
+    );
+    // Mapped for reading now: a store still asks.
+    assert_eq!(
+        vmar.handle_page_fault(shared + 2 * PAGE_SIZE, MMUFlags::WRITE),
+        Err(ZxError::OUT_OF_RANGE)
+    );
+    assert_eq!(
+        vmar.handle_page_fault(private + 2 * PAGE_SIZE, MMUFlags::WRITE),
+        Ok(())
+    );
+}

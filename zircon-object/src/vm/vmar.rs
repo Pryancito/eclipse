@@ -3509,6 +3509,13 @@ impl VmMapping {
             if self.vmo.fault_past_eof(vmo_offset / PAGE_SIZE) {
                 return Err(ZxError::OUT_OF_RANGE);
             }
+            // A store the file cannot give room to (`page_mkwrite` failing
+            // with `ENOSPC`): `SIGBUS` too.
+            if access_flags.contains(MMUFlags::WRITE)
+                && self.vmo.fault_write_refused(vmo_offset / PAGE_SIZE)
+            {
+                return Err(ZxError::OUT_OF_RANGE);
+            }
             self.vmo.prefill(vmo_offset / PAGE_SIZE, FAULT_AROUND_PAGES);
         }
         let paddr = self.vmo.commit_page(vmo_offset / PAGE_SIZE, access_flags)?;
