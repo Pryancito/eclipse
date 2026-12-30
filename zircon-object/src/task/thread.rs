@@ -13,6 +13,10 @@ mod published_state;
 #[cfg(test)]
 mod published_state_tests;
 mod sched_fork;
+mod sched_rank;
+/// The run-queue class; see the module notes.
+#[cfg(test)]
+mod sched_rank_tests;
 /// What a cloned task starts with; see the module notes.
 #[cfg(test)]
 mod sched_fork_tests;
@@ -658,6 +662,8 @@ pub struct Thread {
     affinity: Arc<AtomicU64>,
     /// Linux-compatible scheduling attributes (policy / nice / RT priority).
     sched: SchedAttr,
+    /// The run-queue class of `sched`, shared with the scheduler task.
+    rank: sched_rank::RankCell,
     /// The syscall this thread is executing, plus one; 0 means "in user code".
     ///
     /// Together with [`ThreadState::Blocked`] this is what makes a hang
@@ -865,6 +871,7 @@ impl Thread {
             state_published: AtomicU32::new(ThreadState::New as u32),
             affinity: Arc::new(AtomicU64::new(u64::MAX)),
             sched: SchedAttr::default(),
+            rank: sched_rank::RankCell::default(),
             current_syscall: AtomicU32::new(0),
             time_ns: AtomicU64::new(0),
             sys_time_ns: AtomicU64::new(0),
@@ -1038,9 +1045,10 @@ impl Thread {
         }
         let current = CurrentThread(self.clone());
         let future = thread_fn(current);
-        kernel_hal::thread::spawn_with_affinity(
+        kernel_hal::thread::spawn_ranked(
             ThreadSwitchFuture::new(self.clone(), future),
             self.affinity.clone(),
+            self.rank.0.clone(),
         );
         Ok(())
     }
@@ -1112,6 +1120,7 @@ impl Thread {
         self.sched.policy.store(policy, Ordering::Relaxed);
         self.sched.nice.store(nice, Ordering::Relaxed);
         self.sched.rt_priority.store(rt_priority, Ordering::Relaxed);
+        self.sched_rank_update(policy, rt_priority);
         // Drop the remainder of the old slice; the next tick starts a fresh one
         // from the new policy/nice (see `tick_should_preempt`). The remainder
         // carried across a park goes with it: it was measured against the slice
@@ -1251,6 +1260,9 @@ impl Thread {
         if self.sched_policy() == SCHED_IDLE {
             return true;
         }
+        if let Some(verdict) = self.sched_rank_wake_verdict() {
+            return verdict;
+        }
         let slice = self.timeslice_ns();
         if slice == u64::MAX {
             return true;
@@ -1268,7 +1280,7 @@ impl Thread {
     /// one the denied request waits for the next interrupt, and a thread in a
     /// userspace loop takes none before the 4 ms tick.
     pub fn sched_wake_preempt_floor_end(&self) -> Option<Duration> {
-        if self.sched_policy() == SCHED_IDLE {
+        if self.sched_policy() == SCHED_IDLE || self.sched_is_realtime() {
             return None;
         }
         let slice = self.timeslice_ns();
@@ -1327,6 +1339,8 @@ impl Thread {
         let now = kernel_hal::timer::timer_now().as_nanos() as u64;
         let end = self.credited_slice_end(now, slice);
         let (preempt, next) = slice_verdict(now, end, slice);
+        // Real-time throttling of the CPU, on top of the thread's own slice.
+        let preempt = self.sched_rt_tick(now) || preempt;
         self.sched.slice_end_ns.store(next, Ordering::Relaxed);
         // This is the one reader that is also the observation: record where the
         // clock stood so the next tick can tell running from frozen.

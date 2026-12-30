@@ -528,6 +528,7 @@ impl WakerPage {
             dropped: dropped.clone(),
             lifecycle: Arc::new(spin::Mutex::new(())),
             affinity: None,
+            rank: None,
             hop: route.issued.fetch_add(1, Ordering::Relaxed),
             route: route.clone(),
         }
@@ -579,6 +580,9 @@ pub struct WakerRef {
     /// The task's affinity mask, shared with the task (so a later
     /// `sched_setaffinity` is seen here too). `None`: runs anywhere.
     affinity: Option<Arc<core::sync::atomic::AtomicU64>>,
+    /// The task's scheduling class, shared with the task (see
+    /// [`crate::rt_rank`]). `None`: fair.
+    rank: Option<Arc<core::sync::atomic::AtomicU8>>,
     /// This waker's generation in its task's [`Route`]: 0 for the waker the
     /// task was born with, one more for each queue it moved to since.
     hop: usize,
@@ -644,6 +648,21 @@ impl WakerRef {
     ) -> Self {
         self.affinity = affinity;
         self
+    }
+
+    /// The same waker, knowing the task's scheduling class.
+    pub(crate) fn with_rank(mut self, rank: Option<Arc<core::sync::atomic::AtomicU8>>) -> Self {
+        self.rank = rank;
+        self
+    }
+
+    /// The task's rank now (see [`crate::rt_rank`]).
+    #[inline]
+    fn rank(&self) -> u8 {
+        match &self.rank {
+            Some(r) => r.load(Ordering::Relaxed),
+            None => crate::rt_rank::RANK_NORMAL,
+        }
     }
 
     /// Runnable and checked out to nobody: a wake (or yield) is pending and no
@@ -810,6 +829,15 @@ impl WakerRef {
             // the executor's publish-sleeping-then-recheck sequence so a wake
             // can never fall between its final queue check and the halt.
             self.page.notify(self.idx);
+            // A real-time task woken onto its CPU: the trap path there lets
+            // it take the CPU from anything ranked lower, and from nothing
+            // ranked as high (see `crate::rt_rank`). Before any request below,
+            // so the request is never seen without the rank it is for.
+            let rt_wake = crate::rt_rank::ranked_live() && {
+                let rank = self.rank();
+                crate::rt_rank::note_woken(self.page.owner_cpu as usize, rank);
+                crate::rt_rank::is_rt(rank)
+            };
             // After the notify, so the stamp can never be older than the
             // publish it dates, and only for a wake that is NOT deferred: a
             // borrowed task already owns a CPU, so the interval this probe
@@ -851,7 +879,8 @@ impl WakerRef {
                 } else {
                     owner
                 };
-                if here != owner
+                if !rt_wake
+                    && here != owner
                     && crate::eclipse_rules::learn_on()
                     && crate::eclipse_rules::keep_cross_wake(
                         here,
@@ -952,6 +981,7 @@ impl Clone for WakerRef {
             dropped: self.dropped.clone(),
             lifecycle: self.lifecycle.clone(),
             affinity: self.affinity.clone(),
+            rank: self.rank.clone(),
             hop: self.hop,
             route: self.route.clone(),
         }
