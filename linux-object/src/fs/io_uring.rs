@@ -44,6 +44,9 @@ pub mod uapi {
     pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
     pub const IORING_SETUP_REGISTERED_FD_ONLY: u32 = 1 << 15;
     pub const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+    /// 16-byte CQEs, with 32-byte ones (`IORING_CQE_F_32`) where a request
+    /// has more to say.
+    pub const IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
     /// The setup flags this kernel takes. `NO_MMAP` (rings in the caller's
     /// memory) and the hybrid/mixed-size ones are refused with `EINVAL`, as
     /// a kernel older than them refuses them.
@@ -62,7 +65,8 @@ pub mod uapi {
         | IORING_SETUP_SINGLE_ISSUER
         | IORING_SETUP_DEFER_TASKRUN
         | IORING_SETUP_REGISTERED_FD_ONLY
-        | IORING_SETUP_NO_SQARRAY;
+        | IORING_SETUP_NO_SQARRAY
+        | IORING_SETUP_CQE_MIXED;
 
     pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     pub const IORING_FEAT_NODROP: u32 = 1 << 1;
@@ -128,6 +132,11 @@ pub mod uapi {
     pub const IORING_CQE_F_MORE: u32 = 1 << 1;
     pub const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
     pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+    /// A slot the reader steps over: what pads a 32-byte entry of a
+    /// `CQE_MIXED` ring that would wrap to the ring's start.
+    pub const IORING_CQE_F_SKIP: u32 = 1 << 5;
+    /// A 32-byte entry of a `CQE_MIXED` ring: two slots.
+    pub const IORING_CQE_F_32: u32 = 1 << 15;
     pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
 }
 
@@ -984,7 +993,36 @@ impl Ring {
 
     fn write_cqe(&self, cq: &mut CqState, cqe: &Cqe) -> bool {
         let head = self.word(CQ_HEAD).load(Ordering::Acquire);
-        if cq.tail.wrapping_sub(head) >= self.layout.cq_entries {
+        let n = self.layout.cq_entries;
+        if self.flags & IORING_SETUP_CQE_MIXED != 0 && cqe.flags & IORING_CQE_F_32 != 0 {
+            // Two slots, never split by the ring's end: a last slot is
+            // padded with a skipped entry first (`io_get_cqe_overflow`).
+            // The pad goes in whenever its slot is free, even if the entry
+            // itself then overflows: the next one starts at slot 0.
+            if cq.tail & (n - 1) == n - 1 && cq.tail.wrapping_sub(head) < n {
+                let at = CQES + (cq.tail & (n - 1)) as usize * 16;
+                let mut raw = [0u8; 16];
+                raw[12..16].copy_from_slice(&IORING_CQE_F_SKIP.to_le_bytes());
+                self.rings.write(at, &raw);
+                cq.tail = cq.tail.wrapping_add(1);
+                self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
+            }
+            if cq.tail & (n - 1) == n - 1 || cq.tail.wrapping_sub(head) + 2 > n {
+                return false;
+            }
+            let at = CQES + (cq.tail & (n - 1)) as usize * 16;
+            let mut raw = [0u8; 32];
+            raw[0..8].copy_from_slice(&cqe.user_data.to_le_bytes());
+            raw[8..12].copy_from_slice(&cqe.res.to_le_bytes());
+            raw[12..16].copy_from_slice(&cqe.flags.to_le_bytes());
+            raw[16..24].copy_from_slice(&cqe.big[0].to_le_bytes());
+            raw[24..32].copy_from_slice(&cqe.big[1].to_le_bytes());
+            self.rings.write(at, &raw);
+            cq.tail = cq.tail.wrapping_add(2);
+            self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
+            return true;
+        }
+        if cq.tail.wrapping_sub(head) >= n {
             return false;
         }
         let at = CQES + (cq.tail & (self.layout.cq_entries - 1)) as usize * self.layout.cqe_size;

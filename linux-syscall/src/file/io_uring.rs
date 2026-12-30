@@ -197,6 +197,9 @@ const SPLICE_F_FD_IN_FIXED: u32 = 1 << 31;
 const IORING_NOP_INJECT_RESULT: u32 = 1 << 0;
 const IORING_NOP_FILE: u32 = 1 << 1;
 const IORING_NOP_FIXED_FILE: u32 = 1 << 2;
+/// A NOP that completes with a 32-byte CQE: `off` and `addr` in its
+/// `big_cqe`.
+const IORING_NOP_CQE32: u32 = 1 << 5;
 
 const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
 const IORING_ENTER_SQ_WAKEUP: u32 = 1 << 1;
@@ -253,6 +256,9 @@ struct Req {
     /// A `READV`/`WRITEV` handed to the worker: its vector, copied when it
     /// was submitted (`IORING_FEAT_SUBMIT_STABLE`).
     iovs: Mutex<Option<Vec<[u64; 2]>>>,
+    /// The 16 more bytes of a 32-byte completion (`io_req_set_res32`'s
+    /// `extra1`, `extra2`), on a `CQE32` or `CQE_MIXED` ring.
+    big: Mutex<Option<[u64; 2]>>,
 }
 
 /// A poll armed on its file's events (`io_poll_add`, then `io_poll_wake`
@@ -815,6 +821,9 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         // `io_uring_sanitise_params`.
+        if flags & IORING_SETUP_CQE32 != 0 && flags & IORING_SETUP_CQE_MIXED != 0 {
+            return Err(LxError::EINVAL);
+        }
         if flags & IORING_SETUP_SQ_AFF != 0 && flags & IORING_SETUP_SQPOLL == 0 {
             return Err(LxError::EINVAL);
         }
@@ -1169,6 +1178,7 @@ impl Syscall<'_> {
             holds: Vec::new(),
             arm: Mutex::new(None),
             iovs: Mutex::new(None),
+            big: Mutex::new(None),
         };
         if let Err(e) = self.prep_check(ring, &mut req) {
             req.fail = Some(neg(e));
@@ -1694,10 +1704,17 @@ impl Syscall<'_> {
                         | IORING_NOP_FILE
                         | IORING_NOP_FIXED_FILE
                         | 1 << 3
-                        | 1 << 4)
+                        | 1 << 4
+                        | IORING_NOP_CQE32)
                     != 0
                 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                if opf & IORING_NOP_CQE32 != 0 {
+                    if ring.flags & (IORING_SETUP_CQE32 | IORING_SETUP_CQE_MIXED) == 0 {
+                        return Issued::Done(neg(LxError::EINVAL), 0);
+                    }
+                    *req.big.lock() = Some([sqe.off(), sqe.addr()]);
                 }
                 let r = if opf & IORING_NOP_INJECT_RESULT != 0 {
                     sqe.len() as i32
@@ -4628,7 +4645,13 @@ fn complete(ring: &Arc<Ring>, req: &Req, res: i32, cflags: u32, async_: bool) {
         || (res >= 0 && req.sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0)
         || ring.closed.load(Ordering::Acquire);
     if !skip {
-        let big = [0u64; 2];
+        let extra = *req.big.lock();
+        let big = extra.unwrap_or([0; 2]);
+        let cflags = if extra.is_some() && ring.flags & IORING_SETUP_CQE_MIXED != 0 {
+            cflags | IORING_CQE_F_32
+        } else {
+            cflags
+        };
         // A TIMEOUT that fires or whose count is met is not counted by
         // other counting timeouts (`io_timeout_fn` and `io_kill_timeout`
         // bump `cq_timeouts`); one removed is, and so is a linked timeout's
