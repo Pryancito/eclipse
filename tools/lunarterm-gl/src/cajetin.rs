@@ -1,10 +1,12 @@
 //! El **cajetin de la IA** dentro de la ventana del terminal.
 //!
 //! `Ctrl+Shift+E` explica el ultimo bloque que fallo y `Ctrl+Shift+P` pide una
-//! orden para lo que se escriba. Lo que vuelve **se enseña, no se ejecuta**: una
-//! propuesta se acepta con Enter y lo unico que hace es **escribir la orden en
-//! el indicador**, sin salto de linea. La ejecuta el Enter de Moebius, cuando la
-//! ha leido. Esa regla es de [`crate::ia::Propuesta`] y aqui no se afloja.
+//! orden para lo que se escriba. **Cuanto se ejecuta de lo que vuelve lo decide
+//! el codigo y nunca el modelo**, en los tres niveles que eligio Moebius y que
+//! reparte [`crate::permiso::de_la_orden`]: lo que **solo mira** se ejecuta
+//! solo, lo que **cambia algo** espera el Enter, y lo que **borra** pide ademas
+//! que se escriba [`PALABRA`]. Los bytes salen siempre de
+//! [`crate::ia::Propuesta`], que rechaza cualquier byte de control.
 //!
 //! **`Ctrl+Shift` y no `Ctrl` a secas**: `Ctrl+E` y `Ctrl+P` ya significan algo
 //! en readline, y quitarselos a un programa de dentro seria romperlo.
@@ -427,10 +429,10 @@ impl Cajetin {
                 ],
             },
             Estado::Confirmando { propuesta, escrito } => vec![
-                Linea::de("Esto no tiene vuelta atras", tecno::PELIGRO),
+                Linea::de("Esto no tiene vuelta atras", paleta().peligro),
                 Linea {
                     texto: format!("$ {}", propuesta.orden),
-                    frente: tecno::ACENTO,
+                    frente: paleta().acento,
                     negrita: true,
                 },
                 Linea::llana(format!("Escribe «{PALABRA}» y Enter para ejecutarla: {escrito}_")),
