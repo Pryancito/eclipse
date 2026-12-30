@@ -4192,7 +4192,8 @@ impl LinuxProcess {
     /// ([`crate::fs::mount_id_of`]).
     pub fn exe_on_mount(&self, mount: usize) -> bool {
         let node = self.exe_node.lock();
-        node.as_ref().is_some_and(|n| crate::fs::mount_id_of(n) == mount)
+        node.as_ref()
+            .is_some_and(|n| crate::fs::mount_id_of(n) == mount)
     }
 
     /// Note that thread `tid` sleeps in `vfork` until `child` raises one of

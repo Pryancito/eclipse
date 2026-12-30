@@ -195,6 +195,12 @@ impl UserNamespace {
         }
     }
 
+    /// Whether both its uid and its gid maps have been written.
+    pub fn has_maps(&self) -> bool {
+        self.map(IdKind::Uid).is_some_and(|m| !m.is_empty())
+            && self.map(IdKind::Gid).is_some_and(|m| !m.is_empty())
+    }
+
     /// Whether `other` maps every uid and gid as this one does.
     pub fn same_maps(&self, other: &UserNamespace) -> bool {
         self.map(IdKind::Uid) == other.map(IdKind::Uid)

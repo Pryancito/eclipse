@@ -19,8 +19,11 @@ use super::*;
 use alloc::string::String;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase, SetAttr};
-use linux_object::fs::{mount_fs, mount_setattr, path_now, MS_BIND, MS_MOVE};
+use linux_object::fs::mount_fd::{in_caller_tree, in_tree, is_detached_path, kept_path};
+use linux_object::fs::mount_fd::{
+    Built, ContextInner, DetachedMount, FsContext, Pending, Phase, SetAttr,
+};
+use linux_object::fs::{mount_fs, mount_setattr, mount_setattr_in, MS_MOVE};
 use linux_object::process::CAP_SYS_ADMIN;
 use lock::Mutex;
 
@@ -72,18 +75,19 @@ const MS_NODEV: usize = 4;
 const MS_NOEXEC: usize = 8;
 const MS_NOATIME: usize = 0x400;
 const MS_NODIRATIME: usize = 0x800;
-const MS_REC: usize = 0x4000;
 const MS_RELATIME: usize = 0x20_0000;
 const MS_STRICTATIME: usize = 1 << 24;
 const MS_NOSYMFOLLOW: usize = 0x100;
 
 lazy_static::lazy_static! {
     /// The `O_PATH` descriptors `open_tree(OPEN_TREE_CLONE)` handed out,
-    /// with the tree each stands for, until `move_mount` attaches it.
-    pub(super) static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Pending)>> = Mutex::new(Vec::new());
+    /// with the copy each holds, until `move_mount` attaches it: the copy
+    /// goes away with the last of them, as Linux dissolves an anonymous
+    /// namespace nobody holds.
+    static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Arc<Built>)>> = Mutex::new(Vec::new());
 }
 
-pub(super) fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
+fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
     core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
 }
 
@@ -119,10 +123,19 @@ fn read_mount_attr(uattr: UserInPtr<u8>, size: usize) -> LxResult<SetAttr> {
         return Err(LxError::EINVAL);
     }
     // `MOUNT_ATTR_IDMAP` is set by itself (`mount_idmap.rs`).
-    let (set, clr) = (set & !MOUNT_ATTR_IDMAP, clr);
-    // An atime mode is set only where the old one is cleared.
-    if set as usize & MOUNT_ATTR__ATIME != 0
-        && clr as usize & MOUNT_ATTR__ATIME != MOUNT_ATTR__ATIME
+    let set = set & !MOUNT_ATTR_IDMAP;
+    // An atime mode is set only where the old one is cleared, the whole
+    // field at once, and is one mode (`build_attr_flags`).
+    let (set_atime, clr_atime) = (
+        set as usize & MOUNT_ATTR__ATIME,
+        clr as usize & MOUNT_ATTR__ATIME,
+    );
+    if set_atime != 0 && clr_atime != MOUNT_ATTR__ATIME
+        || clr_atime != 0 && clr_atime != MOUNT_ATTR__ATIME
+        || !matches!(
+            set_atime,
+            MOUNT_ATTR_RELATIME | MOUNT_ATTR_NOATIME | MOUNT_ATTR_STRICTATIME
+        )
     {
         return Err(LxError::EINVAL);
     }
@@ -216,12 +229,19 @@ impl Syscall<'_> {
             }
             let file_like = proc.get_file_like(dfd)?;
             if let Ok(file) = file_like.clone().downcast_arc::<File>() {
-                return Ok((path_now(file.path()), Some(file_like)));
+                return Ok((kept_path(file.path()), Some(file_like)));
+            }
+            // A mount `fsmount` made that is a mount already is named as
+            // what is found from it is.
+            if let Ok(d) = file_like.clone().downcast_arc::<DetachedMount>() {
+                if let Some(built) = d.built.lock().clone() {
+                    return Ok((kept_path(&built.opened().1), Some(file_like)));
+                }
             }
             return Ok((String::new(), Some(file_like)));
         }
         let (_, walked) = proc.lookup_inode_walked(dfd, path, follow)?;
-        Ok((path_now(&walked.path()), None))
+        Ok((kept_path(&walked.path()), None))
     }
 
     /// `fsopen(2)`.
@@ -478,36 +498,23 @@ impl Syscall<'_> {
             f
         };
         if detached {
+            // A mount `fsmount` made is copied as the mount it is now.
+            if let Ok(d) = file_like.clone().downcast_arc::<DetachedMount>() {
+                d.build(proc)?;
+            }
             let (path, _) = self.mount_api_path(dfd, &name, empty, follow)?;
+            if path.is_empty() {
+                return Err(LxError::EINVAL);
+            }
             linux_object::landlock::check_ns(0x0002_0000)?;
             // A copy is a mount of its own, nowhere yet: what is found from
             // it is named from its root, not from the tree it copies.
-            file_like = match file_like.clone().downcast_arc::<File>() {
-                Ok(file) => {
-                    // Another mount, over the same tree (`clone_mnt`).
-                    let mount = linux_object::fs::idmap::clone_mount(&file.inode());
-                    let root = mount.root_inode();
-                    linux_object::fs::mount_fd::note_clone_root(
-                        &root,
-                        proc.credentials().user_ns.clone(),
-                    );
-                    let (_, name) = linux_object::fs::mount_fd::note_clone(&root);
-                    let copy = File::new(root, OpenFlags::PATH, name) as Arc<dyn FileLike>;
-                    super::mount_idmap::keep_clone_mount(&copy, mount);
-                    copy
-                }
-                Err(_) => file_like,
-            };
+            let built = linux_object::fs::clone_tree(&path, flags & AT_RECURSIVE != 0)?;
+            let (root, name) = built.opened();
+            file_like = File::new(root, OpenFlags::PATH, name);
             let mut clones = CLONES.lock();
             clones.retain(|(w, _)| w.strong_count() > 0);
-            clones.push((
-                Arc::downgrade(&file_like),
-                Pending::Tree {
-                    path,
-                    recursive: flags & AT_RECURSIVE != 0,
-                    attrs: SetAttr::default(),
-                },
-            ));
+            clones.push((Arc::downgrade(&file_like), built));
         }
         let fd = proc.add_file_cloexec(file_like, flags & cloexec != 0)?;
         Ok(fd.into())
@@ -543,8 +550,7 @@ impl Syscall<'_> {
             flags & AT_SYMLINK_NOFOLLOW == 0,
         )?;
         if let Some(map) = idmap {
-            let fd = if name.is_empty() { Some(dfd) } else { None };
-            self.idmap_on(fd, file.as_ref(), map, flags & AT_RECURSIVE != 0)?;
+            self.idmap_on(&target, file.as_ref(), map, flags & AT_RECURSIVE != 0)?;
             if attrs.is_empty() {
                 return Ok(0);
             }
@@ -582,7 +588,7 @@ impl Syscall<'_> {
         if let Some(map) = idmap {
             let file = proc.get_file_like(FileDesc::from(fd))?;
             let recursive = flags & AT_RECURSIVE != 0;
-            if let Err(e) = self.idmap_on(Some(FileDesc::from(fd)), Some(&file), map, recursive) {
+            if let Err(e) = self.idmap_on("", Some(&file), map, recursive) {
                 let _ = proc.close_file(FileDesc::from(fd));
                 return Err(e);
             }
@@ -613,13 +619,36 @@ impl Syscall<'_> {
                 pending.attrs_mut().and_then(attrs);
                 return Ok(());
             }
-            let mut clones = CLONES.lock();
-            if let Some((_, pending)) = clones.iter_mut().find(|(w, _)| same_file(f, w)) {
-                pending.attrs_mut().and_then(attrs);
-                return Ok(());
+            // `do_mount_setattr`: `check_mnt` or `is_anon_ns`, the mount of
+            // a descriptor from another namespace is not changed.
+            if let Ok(file) = f.clone().downcast_arc::<File>() {
+                if !is_detached_path(file.path()) && !in_caller_tree(&file.inode()) {
+                    return Err(LxError::EINVAL);
+                }
+                // `open_tree_attr`: the copy its descriptor is the root of.
+                if target.is_empty() {
+                    return self.setattr_on(&kept_path(file.path()), None, attrs, recursive);
+                }
             }
         }
         if target.is_empty() {
+            return Err(LxError::EINVAL);
+        }
+        // A tree nowhere yet is changed where its lines are until then.
+        if let Some((built, below)) = in_tree(target) {
+            if !built.made_here() {
+                return Err(LxError::EINVAL);
+            }
+            return mount_setattr_in(
+                built.namespace(),
+                &below,
+                attrs.set,
+                attrs.clear,
+                attrs.propagation,
+                recursive,
+            );
+        }
+        if is_detached_path(target) {
             return Err(LxError::EINVAL);
         }
         mount_setattr(target, attrs.set, attrs.clear, attrs.propagation, recursive)
@@ -664,79 +693,76 @@ impl Syscall<'_> {
             return Ok(0);
         }
         let proc = self.linux_process();
+        let onto_tree = is_detached_path(&to_name);
         // A detached mount that was used as a directory is a mount already:
-        // that one goes there, with the files opened in it.
+        // that one goes there, with the files opened in it. One that goes
+        // onto another tree nowhere yet is made first.
         let detached = from_file
             .as_ref()
             .and_then(|f| f.clone().downcast_arc::<DetachedMount>().ok());
         if let Some(d) = detached {
+            if onto_tree {
+                d.build(proc)?;
+            }
             let built = d.built.lock().clone();
             if let Some(built) = built {
                 let attrs = match d.pending.lock().clone() {
-                    Some(Pending::New { attrs, .. }) | Some(Pending::Tree { attrs, .. }) => attrs,
+                    Some(Pending::New { attrs, .. }) => attrs,
                     None => return Err(LxError::EINVAL),
                 };
                 linux_object::fs::attach_detached(&built, &to_name)?;
                 d.pending.lock().take();
-                apply_kept(&to_name, attrs, false)?;
+                if !onto_tree {
+                    apply_kept(&to_name, attrs, false)?;
+                }
                 linux_object::fs::dcache_invalidate();
                 return Ok(0);
             }
-        }
-        // A detached mount is attached; a mounted one is moved.
-        let pending = from_file.as_ref().and_then(|f| {
-            if let Ok(d) = f.clone().downcast_arc::<DetachedMount>() {
-                return Some(d.pending.lock().take().ok_or(LxError::EINVAL));
+            if onto_tree {
+                return Err(LxError::EINVAL);
             }
-            let mut clones = CLONES.lock();
-            let i = clones.iter().position(|(w, _)| same_file(f, w))?;
-            Some(Ok(clones.remove(i).1))
-        });
-        match pending {
-            Some(Err(e)) => return Err(e),
-            Some(Ok(Pending::New {
+            let Some(Pending::New {
                 fstype,
                 source,
                 data,
                 flags: ms,
                 attrs,
-            })) => {
-                mount_fs(proc, source.as_deref(), &to_name, &fstype, ms, &data)?;
-                apply_kept(&to_name, attrs, false)?;
-                if let Some(d) = from_file
-                    .as_ref()
-                    .and_then(|f| f.clone().downcast_arc::<DetachedMount>().ok())
-                {
-                    *d.placed.lock() = Some(to_name.clone());
-                }
-            }
-            Some(Ok(Pending::Tree {
-                path,
-                recursive,
-                attrs,
-            })) => {
-                let ms = MS_BIND | if recursive { MS_REC } else { 0 };
-                mount_fs(proc, Some(&path), &to_name, "", ms, "")?;
-                apply_kept(&to_name, attrs, recursive)?;
-                if let Some(f) = from_file.as_ref() {
-                    super::mount_idmap::attach(proc, f, &to_name);
-                }
-                // What was opened in the copy is named from where it went.
-                let id = from_file
-                    .as_ref()
-                    .and_then(|f| f.clone().downcast_arc::<File>().ok())
-                    .and_then(|f| linux_object::fs::mount_fd::detached_id(f.path()));
-                if let Some(id) = id {
-                    linux_object::fs::mount_fd::note_attached(id, &to_name);
-                }
-            }
-            None => {
-                if from_name.is_empty() {
-                    return Err(LxError::EINVAL);
-                }
-                mount_fs(proc, Some(&from_name), &to_name, "", MS_MOVE, "")?;
-            }
+            }) = d.pending.lock().take()
+            else {
+                return Err(LxError::EINVAL);
+            };
+            mount_fs(proc, source.as_deref(), &to_name, &fstype, ms, &data)?;
+            apply_kept(&to_name, attrs, false)?;
+            *d.placed.lock() = Some(to_name.clone());
+            linux_object::fs::dcache_invalidate();
+            return Ok(0);
         }
+        // A copy `open_tree` made goes there whole.
+        let clone = from_file.as_ref().and_then(|f| {
+            let clones = CLONES.lock();
+            clones
+                .iter()
+                .find(|(w, _)| same_file(f, w))
+                .map(|(_, b)| b.clone())
+        });
+        if let Some(built) = clone {
+            linux_object::fs::attach_detached(&built, &to_name)?;
+            CLONES.lock().retain(|(_, b)| !Arc::ptr_eq(b, &built));
+            linux_object::fs::dcache_invalidate();
+            return Ok(0);
+        }
+        // `do_move_mount`: what is moved is a mount of the caller's
+        // namespace, onto one of it too. A mount inside a tree nowhere yet
+        // goes only with that tree, and a mounted one does not go into one.
+        if from_name.is_empty() || onto_tree || is_detached_path(&from_name) {
+            return Err(LxError::EINVAL);
+        }
+        // `do_move_mount`: a mount is not moved onto itself (the copy a
+        // second descriptor of it already put there).
+        if from_name == to_name {
+            return Err(LxError::ELOOP);
+        }
+        mount_fs(proc, Some(&from_name), &to_name, "", MS_MOVE, "")?;
         linux_object::fs::dcache_invalidate();
         Ok(0)
     }

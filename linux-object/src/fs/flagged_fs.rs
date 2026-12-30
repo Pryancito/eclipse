@@ -113,12 +113,6 @@ pub(crate) fn state_of(fs: &Arc<dyn FileSystem>) -> Option<Arc<MountState>> {
     Some(flagged.root.state.clone())
 }
 
-/// The inode the root of the flagged mount `fs` wraps.
-pub(crate) fn inner_root(fs: &Arc<dyn FileSystem>) -> Option<Arc<dyn INode>> {
-    let flagged = fs.as_any_ref()?.downcast_ref::<FlaggedFs>()?;
-    Some(flagged.root.inner.clone())
-}
-
 /// The inode a flagged inode wraps (`None` for any other inode).
 pub(crate) fn inner_of(inode: &Arc<dyn INode>) -> Option<Arc<dyn INode>> {
     let flagged = (&**inode as &dyn Any).downcast_ref::<FlaggedINode>()?;
@@ -252,6 +246,11 @@ impl INode for FlaggedINode {
     /// `nosymfollow`: no symlink of this mount is followed by a walk.
     fn follow_denied(&self) -> bool {
         self.state.is_nosymfollow() || self.inner.follow_denied()
+    }
+
+    /// The mount's state: a file opened for writing is one of its writers.
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(self.state.clone())
     }
 
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit

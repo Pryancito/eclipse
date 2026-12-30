@@ -377,7 +377,7 @@ impl Credentials {
     /// (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), by the effective ids or
     /// as `access(2)` asks, by the real ones. Empty outside the initial user
     /// namespace: a capability over an inode by its owner
-    /// (`capable_wrt_inode_uidgid`) is not here.
+    /// (`capable_wrt_inode_uidgid`) is [`dac_caps_over`](Self::dac_caps_over).
     pub fn dac_caps(&self, use_effective: bool) -> Capabilities {
         self.dac_caps_over(use_effective, None)
     }

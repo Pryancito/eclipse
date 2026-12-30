@@ -846,8 +846,22 @@ fn bind_from(
     source: &str,
     target: &str,
 ) -> LxResult<Arc<mount_state::MountState>> {
+    bind_between(root, table, source, root, table, target)
+}
+
+/// [`bind_from`] of `source` of the tree under `src_root`, whose lines are
+/// `src_table`, at `target` of the tree under `root` with the table `table`:
+/// `open_tree(OPEN_TREE_CLONE)` copies into a namespace of its own.
+fn bind_between(
+    src_root: &Arc<MNode>,
+    src_table: &Table,
+    source: &str,
+    root: &Arc<MNode>,
+    table: &Table,
+    target: &str,
+) -> LxResult<Arc<mount_state::MountState>> {
     let mount_node = resolve_from(root, target)?;
-    let source_node = resolve_from(root, source)?;
+    let source_node = resolve_from(src_root, source)?;
     // A directory on a directory, or a file that is not one on another
     // (`/dev/null` bound on a file of a sandbox's `/dev`): `mount` refuses a
     // mix with ENOTDIR, as `graft_tree` does.
@@ -862,7 +876,7 @@ fn bind_from(
     // `mnt_devname`, keeps the superblock and roots the mount at the dentry.
     // Asked before anything is mounted, and with the table let go again: a
     // mount takes the tree first and the table after it.
-    let origin = super::origin_in(&table.lock(), source);
+    let origin = super::origin_in(&src_table.lock(), source);
     let (origin, fstype, fs_root, opts) = origin.unwrap_or_else(|| {
         (
             String::from(source),
@@ -879,7 +893,7 @@ fn bind_from(
     // otherwise.
     if let Some(from) = super::mount_at(
         source,
-        table
+        src_table
             .lock()
             .iter()
             .map(|m| (m.target.as_str(), m.state.clone())),
@@ -1119,8 +1133,27 @@ pub fn mount_setattr(
     propagation: usize,
     recursive: bool,
 ) -> LxResult<()> {
+    mount_setattr_in(
+        &mnt_ns::current(),
+        target,
+        set,
+        clear,
+        propagation,
+        recursive,
+    )
+}
+
+/// [`mount_setattr`] of the mount at `target` of `ns`: a tree nowhere yet
+/// is changed in the namespace of its own it has until then.
+pub fn mount_setattr_in(
+    ns: &Arc<MountNamespace>,
+    target: &str,
+    set: usize,
+    clear: usize,
+    propagation: usize,
+    recursive: bool,
+) -> LxResult<()> {
     let target = normalize_target(target);
-    let ns = mnt_ns::current();
     {
         let mut table = ns.table().lock();
         let top = table
@@ -1149,6 +1182,15 @@ pub fn mount_setattr(
             if !table[i].state.remount_permitted(new_flags(&table[i]), "") {
                 return Err(LxError::EPERM);
             }
+            // `mnt_hold_writers`: a mount with a file open for writing is
+            // not made read-only.
+            let state = &table[i].state;
+            if new_flags(&table[i]) & mount_state::MS_RDONLY != 0
+                && !state.is_read_only()
+                && state.has_writers()
+            {
+                return Err(LxError::EBUSY);
+            }
         }
         if set != 0 || clear != 0 {
             for &i in &picked {
@@ -1169,7 +1211,7 @@ pub fn mount_setattr(
     }
     if propagation != 0 {
         let rec = if recursive { MS_REC } else { 0 };
-        propagation::change_type(&ns, &target, propagation | rec)?;
+        propagation::change_type(ns, &target, propagation | rec)?;
     }
     super::dcache::invalidate();
     Ok(())
@@ -1205,50 +1247,134 @@ pub fn build_detached(
     fstype: &str,
     flags: usize,
     data: &str,
-) -> LxResult<Option<super::mount_fd::Built>> {
-    let anon = MountNamespace::anonymous(mnt_ns::current().user_ns().clone());
+) -> LxResult<Option<Arc<super::mount_fd::Built>>> {
+    let anon = {
+        let ns = mnt_ns::current();
+        MountNamespace::anonymous(ns.user_ns().clone(), &ns)
+    };
     mount_fs_in(proc, anon.clone(), source, "/", fstype, flags, data)?;
     let Some(base) = anon.root() else {
         return Ok(None);
     };
-    let entry = anon
+    let backed = anon
         .table()
         .lock()
         .iter()
-        .find(|m| m.target == "/")
-        .cloned();
-    let Some(entry) = entry.filter(|m| m.backed) else {
+        .any(|m| m.target == "/" && m.backed);
+    if !backed {
         return Ok(None);
-    };
+    }
     let mount = match base.detach_mounted() {
         Ok(mount) => mount,
         Err(_) => return Ok(None),
     };
-    Ok(Some(super::mount_fd::Built::new(mount, entry)))
+    Ok(Some(super::mount_fd::Built::new(mount, anon)))
 }
 
-/// Put `built` ([`build_detached`]) at `target` of the caller's namespace,
-/// as `move_mount` does with a mount that is nowhere: the files opened in it
-/// are in it still, and find their way up from where it now is.
+/// `open_tree(OPEN_TREE_CLONE)`: a copy of the mount at `path` (with
+/// `recursive`, of every mount under it too) made nowhere, in a namespace
+/// of its own, as `copy_tree` makes it in an anonymous one. `path` may be
+/// in another tree nowhere yet ([`super::mount_fd::kept_path`]), which only
+/// the namespace that made that one may copy from. The copy is private
+/// (`CL_PRIVATE`): what is mounted later where it came from is not seen in
+/// it.
+pub fn clone_tree(path: &str, recursive: bool) -> LxResult<Arc<super::mount_fd::Built>> {
+    let cur = mnt_ns::current();
+    let (src_root, src_ns, source) = match super::mount_fd::in_tree(path) {
+        Some((built, below)) => {
+            if !built.made_in(&cur) || built.is_attached() {
+                return Err(LxError::EINVAL);
+            }
+            (built.root_node(), built.ns.clone(), below)
+        }
+        // `__do_loopback`: `check_mnt(old)`, the mount is in the caller's
+        // namespace.
+        None if super::mount_fd::is_detached_path(path) => return Err(LxError::EINVAL),
+        None => (
+            cur.root().ok_or(LxError::EINVAL)?,
+            cur.clone(),
+            normalize_target(path),
+        ),
+    };
+    if propagation::unbindable_at(&src_ns, &source) {
+        return Err(LxError::EINVAL);
+    }
+    if !recursive && super::has_locked_below(&src_ns.table().lock(), &source) {
+        return Err(LxError::EINVAL);
+    }
+    let anon = MountNamespace::anonymous(cur.user_ns().clone(), &cur);
+    let root = anon.root().ok_or(LxError::EINVAL)?;
+    let state = bind_between(&src_root, src_ns.table(), &source, &root, anon.table(), "/")?;
+    state.unlock_mount();
+    if recursive {
+        // Under the copy, not under the empty root it is on.
+        let top = super::mount_fd::top_of(root.clone());
+        bind_submounts_between(&src_root, src_ns.table(), &source, &top, anon.table(), "/")?;
+    }
+    for m in anon.table().lock().iter() {
+        m.state.set_propagation(0, 0, false);
+    }
+    let mount = root.detach_mounted().map_err(LxError::from)?;
+    Ok(super::mount_fd::Built::new(mount, anon))
+}
+
+/// Put `built` ([`build_detached`], [`clone_tree`]) at `target`, as
+/// `move_mount` does with a mount that is nowhere: the files opened in it
+/// are in it still, and find their way up from where it now is. `target`
+/// is in the caller's namespace, or in another tree nowhere yet the caller
+/// made ([`super::mount_fd::kept_path`]), which then takes this one along
+/// when it goes somewhere.
 pub fn attach_detached(built: &super::mount_fd::Built, target: &str) -> LxResult<()> {
-    let ns = mnt_ns::current();
-    let target_norm = normalize_target(target);
-    let node = resolve_in(&ns, &target_norm)?;
-    let parent = propagation::shared_parent(&ns, &target_norm);
+    let cur = mnt_ns::current();
+    if !built.made_in(&cur) {
+        return Err(LxError::EINVAL);
+    }
+    let (ns, root, target_norm) = match super::mount_fd::in_tree(target) {
+        Some((onto, below)) => {
+            if core::ptr::eq(onto.as_ref(), built) || !onto.made_in(&cur) || onto.is_attached() {
+                return Err(LxError::EINVAL);
+            }
+            (onto.ns.clone(), onto.root_node(), normalize_target(&below))
+        }
+        None if super::mount_fd::is_detached_path(target) => return Err(LxError::EINVAL),
+        None => (
+            cur.clone(),
+            cur.root().ok_or(LxError::EINVAL)?,
+            normalize_target(target),
+        ),
+    };
+    let node = resolve_from(&root, &target_norm)?;
+    let parent = match ns.is_anonymous() {
+        true => None,
+        false => propagation::shared_parent(&ns, &target_norm),
+    };
     let mount = built.take_mount().ok_or(LxError::EINVAL)?;
     if let Err(e) = node.attach(mount.clone()) {
         built.put_back(mount);
         return Err(e.into());
     }
-    let entry = MountEntry {
-        target: target_norm.clone(),
-        ..built.entry.clone()
-    };
-    super::record_mount(&mut ns.table().lock(), entry);
+    // Its lines go along, named from where it is now.
+    let lines: Vec<MountEntry> = core::mem::take(&mut *built.ns.table().lock());
+    {
+        let mut table = ns.table().lock();
+        for m in lines {
+            let to = match (target_norm.as_str(), m.target.as_str()) {
+                (to, "/") => String::from(to),
+                ("/", below) => String::from(below),
+                (to, below) => alloc::format!("{}{}", to, below),
+            };
+            super::record_mount(&mut table, MountEntry { target: to, ..m });
+        }
+    }
     if let Some(parent) = parent {
         propagation::after_mount(&ns, &parent, &target_norm);
     }
-    super::mount_fd::note_attached(built.id, &target_norm);
+    let named = match super::mount_fd::in_tree(target) {
+        Some(_) => String::from(target),
+        None => target_norm,
+    };
+    super::mount_fd::note_attached(built.id, &named);
+    super::mount_event();
     super::dcache::invalidate();
     Ok(())
 }
@@ -1445,7 +1571,20 @@ fn tmpfs_size(value: &str) -> Option<usize> {
 /// each goes on the copy of the one it was on (`copy_tree`). A mount the
 /// kernel only records (a line) is copied as a line.
 fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> LxResult<()> {
-    let mut below: Vec<String> = table
+    bind_submounts_between(root, table, source, root, table, target)
+}
+
+/// [`bind_submounts`] from one tree into another ([`bind_between`]).
+fn bind_submounts_between(
+    src_root: &Arc<MNode>,
+    src_table: &Table,
+    source: &str,
+    root: &Arc<MNode>,
+    table: &Table,
+    target: &str,
+) -> LxResult<()> {
+    let same = core::ptr::eq(src_table, table);
+    let mut below: Vec<String> = src_table
         .lock()
         .iter()
         .filter(|m| m.target != source && super::path_is_under(&m.target, source))
@@ -1461,13 +1600,13 @@ fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) 
         let to = normalize_target(&alloc::format!("{}{}", target.trim_end_matches('/'), rest));
         // A bind of `/` at `/newroot` has `/newroot` itself below `/`: what
         // is being made is not copied into itself.
-        if super::path_is_under(&at, target) {
+        if same && super::path_is_under(&at, target) {
             continue;
         }
         // Every line at the place: the tree has a mount there if any of them
         // is one (init's `mount -t devtmpfs dev /dev` is a line over the
         // kernel's devfs), and the lines over it are copied as lines.
-        let here: Vec<MountEntry> = table
+        let here: Vec<MountEntry> = src_table
             .lock()
             .iter()
             .filter(|m| m.target == at)
@@ -1482,7 +1621,7 @@ fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) 
             // A place the copy has nothing at (a mount on a directory the
             // filesystem under the bind does not have) is left out, where
             // Linux's copy hangs on a dentry no path reaches.
-            match bind_from(root, table, &at, &to) {
+            match bind_between(src_root, src_table, &at, root, table, &to) {
                 Ok(_) => {}
                 Err(LxError::ENOENT) | Err(LxError::ENOTDIR) => continue,
                 Err(e) => return Err(e),

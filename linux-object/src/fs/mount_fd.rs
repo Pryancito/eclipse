@@ -3,7 +3,7 @@
 //! `linux-syscall`'s `file/mount_api.rs`.
 
 use crate::error::{LxError, LxResult};
-use crate::fs::{FileLike, MountEntry, OpenFlags, PollEvents, PollStatus};
+use crate::fs::{FileLike, OpenFlags, PollEvents, PollStatus};
 use crate::process::LinuxProcess;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -29,19 +29,13 @@ pub enum Pending {
         flags: usize,
         attrs: SetAttr,
     },
-    /// A copy of the tree at `path` (`open_tree(OPEN_TREE_CLONE)`).
-    Tree {
-        path: String,
-        recursive: bool,
-        attrs: SetAttr,
-    },
 }
 
 impl Pending {
     /// What `mount_setattr` asked of it so far, made when it is attached.
     pub fn attrs_mut(&mut self) -> &mut SetAttr {
         match self {
-            Pending::New { attrs, .. } | Pending::Tree { attrs, .. } => attrs,
+            Pending::New { attrs, .. } => attrs,
         }
     }
 }
@@ -185,39 +179,53 @@ impl DetachedMount {
         else {
             return Ok(None);
         };
-        let built = Arc::new(built);
         let mut slot = self.built.lock();
         // Two walks at once: the first one's mount is the one.
         Ok(Some(slot.get_or_insert(built).clone()))
     }
 }
 
-/// A mount `fsmount` made and nobody has put anywhere yet: the mount itself
-/// while it is nowhere, and the line it gets in the table where it goes.
+/// A tree of mounts nobody has put anywhere yet: a mount `fsmount` made,
+/// or the copy `open_tree(OPEN_TREE_CLONE)` made. The tree itself while it
+/// is nowhere, and the anonymous namespace whose table has its lines, with
+/// the targets they have in the tree (`/` its root), until `move_mount`
+/// puts them where it goes.
 pub struct Built {
     pub id: u64,
     mount: Mutex<Option<Arc<MountFS>>>,
     /// Kept for the root, after the mount went to its place.
     at: Arc<MountFS>,
-    pub(super) entry: MountEntry,
+    /// The namespace nobody is in that it was made in: its table is the
+    /// tree's lines while it is nowhere, and who made it is its origin.
+    pub(super) ns: Arc<super::mnt_ns::MountNamespace>,
 }
 
 static NEXT_DETACHED: AtomicU64 = AtomicU64::new(1);
 
+lazy_static! {
+    /// Every tree nowhere yet, by its number, while something holds it.
+    static ref TREES: Mutex<BTreeMap<u64, alloc::sync::Weak<Built>>> =
+        Mutex::new(BTreeMap::new());
+}
+
 impl Built {
-    pub(super) fn new(mount: Arc<MountFS>, entry: MountEntry) -> Self {
+    pub(super) fn new(mount: Arc<MountFS>, ns: Arc<super::mnt_ns::MountNamespace>) -> Arc<Self> {
         let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
         let mut known = KNOWN.lock();
         // The ones no file holds any longer go.
         known.retain(|_, (root, _)| root.alive());
         known.insert(id, (Root::Mount(Arc::downgrade(&mount)), None));
         drop(known);
-        Built {
+        let built = Arc::new(Built {
             id,
             mount: Mutex::new(Some(mount.clone())),
             at: mount,
-            entry,
-        }
+            ns,
+        });
+        let mut trees = TREES.lock();
+        trees.retain(|_, b| b.strong_count() > 0);
+        trees.insert(id, Arc::downgrade(&built));
+        built
     }
 
     /// The mount itself, wherever it is now.
@@ -227,7 +235,46 @@ impl Built {
 
     /// Its root.
     fn root(&self) -> LxResult<Arc<dyn INode>> {
-        Ok(self.at.mountpoint_root_inode())
+        Ok(self.root_node())
+    }
+
+    /// Its root, as the node a walk in it starts from: the top of what is
+    /// mounted on it, as a mount put on it goes on top of it.
+    pub(super) fn root_node(&self) -> Arc<rcore_fs_mountfs::MNode> {
+        top_of(self.at.mountpoint_root_inode())
+    }
+
+    /// Whether `move_mount` put it somewhere already.
+    pub fn is_attached(&self) -> bool {
+        self.mount.lock().is_none()
+    }
+
+    /// Whether `ns` is the namespace that made it, the only one that may
+    /// copy from it or put it anywhere.
+    pub fn made_in(&self, ns: &Arc<super::mnt_ns::MountNamespace>) -> bool {
+        self.ns.origin().is_some_and(|o| Arc::ptr_eq(&o, ns))
+    }
+
+    /// The namespace of its own it is in while it is nowhere, whose table
+    /// has its lines.
+    pub fn namespace(&self) -> &Arc<super::mnt_ns::MountNamespace> {
+        &self.ns
+    }
+
+    /// Its root and the path the files found from it go by: what an
+    /// `O_PATH` descriptor of it is made of.
+    pub fn opened(&self) -> (Arc<dyn INode>, String) {
+        (self.root_node(), detached_root_name(self.id))
+    }
+
+    /// Whether the caller's namespace made it.
+    pub fn made_here(&self) -> bool {
+        self.made_in(&super::mnt_ns::current())
+    }
+
+    /// The user namespace of whoever made it.
+    pub fn user_ns(&self) -> Arc<crate::process::UserNamespace> {
+        self.ns.user_ns().clone()
     }
 
     /// The mount, for `move_mount` to put somewhere: `None` once it was.
@@ -241,6 +288,44 @@ impl Built {
     }
 }
 
+/// What a walk from `node` starts from: the root of the last of the mounts
+/// on it, each on the one before.
+pub(super) fn top_of(mut node: Arc<rcore_fs_mountfs::MNode>) -> Arc<rcore_fs_mountfs::MNode> {
+    while let Some(up) = node.mounted_root() {
+        node = up;
+    }
+    node
+}
+
+/// Whether `inode` is in the caller's namespace's tree: a descriptor kept
+/// from before an `unshare(CLONE_NEWNS)` is in the tree that was left.
+pub fn in_caller_tree(inode: &Arc<dyn INode>) -> bool {
+    let Some(node) = (&**inode as &dyn core::any::Any).downcast_ref::<rcore_fs_mountfs::MNode>()
+    else {
+        return true;
+    };
+    match super::mnt_ns::current().root() {
+        Some(root) => Arc::ptr_eq(&node.vfs().top(), &root.vfs().top()),
+        None => true,
+    }
+}
+
+/// The tree nowhere yet numbered `id`, while something holds it.
+pub fn tree(id: u64) -> Option<Arc<Built>> {
+    TREES.lock().get(&id)?.upgrade()
+}
+
+/// The tree nowhere yet that `node` is in, if it is in one (a layer of an
+/// overlay given from a copied tree).
+pub fn tree_of(node: &rcore_fs_mountfs::MNode) -> Option<Arc<Built>> {
+    let top = node.vfs().top();
+    TREES
+        .lock()
+        .values()
+        .filter_map(|b| b.upgrade())
+        .find(|b| !b.is_attached() && Arc::ptr_eq(&b.at, &top))
+}
+
 lazy_static! {
     /// Each mount `fsmount` made, by its number, and where it was put: for
     /// as long as anything (its descriptor, a file opened in it) holds it.
@@ -250,48 +335,22 @@ lazy_static! {
 
 /// What a detached mount's paths start from.
 enum Root {
-    /// A mount `fsmount` made.
+    /// A mount `fsmount` made, or the top of a tree `open_tree` copied.
     Mount(alloc::sync::Weak<MountFS>),
-    /// The root of a tree `open_tree(OPEN_TREE_CLONE)` copied: the copy
-    /// is made only when it is attached, so until then it is the directory
-    /// it copies.
-    Node(alloc::sync::Weak<dyn INode>),
 }
 
 impl Root {
     fn alive(&self) -> bool {
         match self {
             Root::Mount(m) => m.strong_count() > 0,
-            Root::Node(n) => n.strong_count() > 0,
         }
     }
 
     fn get(&self) -> Option<Arc<dyn INode>> {
         match self {
-            Root::Mount(m) => Some(m.upgrade()?.mountpoint_root_inode()),
-            Root::Node(n) => n.upgrade(),
+            // What is mounted on the root is what a walk from it sees.
+            Root::Mount(m) => Some(top_of(m.upgrade()?.mountpoint_root_inode())),
         }
-    }
-}
-
-/// The path the root of a tree `open_tree(OPEN_TREE_CLONE)` copied goes by,
-/// `root` being the directory it copies: the files found from it are named
-/// from it (`/upper`), as Linux names those of a detached mount, until
-/// [`note_attached`] says where the copy went.
-pub fn note_clone(root: &Arc<dyn INode>) -> (u64, String) {
-    let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
-    let mut known = KNOWN.lock();
-    known.retain(|_, (root, _)| root.alive());
-    known.insert(id, (Root::Node(Arc::downgrade(root)), None));
-    (id, detached_root_name(id))
-}
-
-/// The root of the copy `id` is now `root`: a copy given a mount of its own
-/// (an idmapping) after `open_tree` handed it out.
-pub fn replace_clone_root(id: u64, root: &Arc<dyn INode>) {
-    let mut known = KNOWN.lock();
-    if let Some(entry) = known.get_mut(&id) {
-        entry.0 = Root::Node(Arc::downgrade(root));
     }
 }
 
@@ -363,10 +422,30 @@ pub fn note_attached(id: u64, target: &str) {
 /// where it is now if that is somewhere, else the path the kernel finds it
 /// by from its detached mount ([`lookup_detached`]).
 pub fn kept_path(path: &str) -> String {
-    match detached_id(path) {
-        Some(id) if KNOWN.lock().get(&id).is_some_and(|(_, at)| at.is_none()) => String::from(path),
-        _ => path_now(path),
+    let mut path = String::from(path);
+    // A tree put on another tree that is nowhere is named from that one.
+    for _ in 0..16 {
+        let Some(rest) = path.strip_prefix(MARK) else {
+            break;
+        };
+        let (id, below) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let at = id
+            .parse::<u64>()
+            .ok()
+            .and_then(|id| KNOWN.lock().get(&id).and_then(|(_, at)| at.clone()));
+        let Some(at) = at else {
+            break;
+        };
+        path = match below {
+            "" => at,
+            below if at == "/" => String::from(below),
+            below => at + below,
+        };
     }
+    path
 }
 
 /// Where the file whose path is `path` is now (`d_path`): a path from a
@@ -374,24 +453,26 @@ pub fn kept_path(path: &str) -> String {
 /// the mount's own root (`/name`) while it is nowhere. Any other path is
 /// what it was.
 pub fn path_now(path: &str) -> String {
+    let path = kept_path(path);
     let Some(rest) = path.strip_prefix(MARK) else {
-        return String::from(path);
+        return path;
     };
+    match rest.find('/') {
+        Some(i) => String::from(&rest[i..]),
+        None => String::from("/"),
+    }
+}
+
+/// The tree nowhere yet a kept path ([`kept_path`]) is in, and the path in
+/// it (`/` its root).
+pub fn in_tree(path: &str) -> Option<(Arc<Built>, String)> {
+    let rest = path.strip_prefix(MARK)?;
     let (id, below) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
+        None => (rest, "/"),
     };
-    let at = id
-        .parse::<u64>()
-        .ok()
-        .and_then(|id| KNOWN.lock().get(&id).and_then(|(_, at)| at.clone()));
-    match (at, below) {
-        (Some(at), "") => at,
-        (Some(at), below) if at == "/" => String::from(below),
-        (Some(at), below) => at + below,
-        (None, "") => String::from("/"),
-        (None, below) => String::from(below),
-    }
+    let built = tree(id.parse().ok()?)?;
+    Some((built, String::from(below)))
 }
 
 macro_rules! anon_file {
@@ -437,42 +518,3 @@ macro_rules! anon_file {
 
 anon_file!(FsContext, "anon_inode:[fscontext]");
 anon_file!(DetachedMount, "anon_inode:[mount]");
-
-/// The roots of the trees `open_tree(OPEN_TREE_CLONE)` copied, with the
-/// user namespace of the caller that copied each. A copy is lazy here (its
-/// descriptor stands on the original tree), so an overlay given one as a
-/// layer asks this to tell it from a path of another mount namespace.
-static CLONE_ROOTS: Mutex<
-    Vec<(
-        alloc::sync::Weak<dyn rcore_fs::vfs::INode>,
-        alloc::sync::Arc<crate::process::UserNamespace>,
-    )>,
-> = Mutex::new(Vec::new());
-
-/// Note that `root` is the root of a copied tree, made by a caller in `ns`.
-pub fn note_clone_root(
-    root: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
-    ns: alloc::sync::Arc<crate::process::UserNamespace>,
-) {
-    let mut roots = CLONE_ROOTS.lock();
-    roots.retain(|(w, _)| w.strong_count() > 0);
-    roots.push((alloc::sync::Arc::downgrade(root), ns));
-}
-
-/// The user namespace that copied the tree `inode` is the root of, if it is one.
-pub fn clone_root_owner(
-    inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
-) -> Option<alloc::sync::Arc<crate::process::UserNamespace>> {
-    let roots = CLONE_ROOTS.lock();
-    roots.iter().find_map(|(w, ns)| {
-        let r = w.upgrade()?;
-        let same = core::ptr::eq(
-            alloc::sync::Arc::as_ptr(&r) as *const u8,
-            alloc::sync::Arc::as_ptr(inode) as *const u8,
-        ) || match (r.metadata(), inode.metadata()) {
-            (Ok(a), Ok(b)) => (a.dev, a.inode) == (b.dev, b.inode),
-            _ => false,
-        };
-        same.then(|| ns.clone())
-    })
-}

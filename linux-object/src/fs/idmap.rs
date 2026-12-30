@@ -216,6 +216,10 @@ pub fn prepare(
     if !admin(&map) {
         return Err(LxError::EPERM);
     }
+    // A namespace nobody wrote a mapping for maps nothing.
+    if !map.has_maps() {
+        return Err(LxError::EINVAL);
+    }
     let owner = owner_of(fs);
     if Arc::ptr_eq(&owner, &map) {
         return Err(LxError::EINVAL);
@@ -270,83 +274,61 @@ pub fn idmap_detached(
     Ok(())
 }
 
-/// The mount of its own `open_tree(OPEN_TREE_CLONE)` makes of the tree whose
-/// root is `root`: no flags of its own, but another mount, so a link or a
-/// rename between it and the tree it copies is `EXDEV`, and an idmapping
-/// given to it is its own. The filesystem must be kept for as long as the
-/// copy's descriptor is.
-pub fn clone_mount(root: &Arc<dyn rcore_fs::vfs::INode>) -> Arc<dyn FileSystem> {
-    let state = Arc::new(super::mount_state::MountState::from_options(0, ""));
-    super::flagged_fs::wrap_fs_at(root.fs(), root.clone(), state)
-}
-
 /// `mount_setattr(MOUNT_ATTR_IDMAP)` of the copy `open_tree(OPEN_TREE_CLONE)`
-/// made of the tree at `path`, `mount` being the copy's mount
-/// ([`clone_mount`]): idmapped from now on. The mapping comes back for the
-/// mount the copy becomes where it is attached.
-pub fn idmap_clone(
+/// made (`built`), at `below` in it: the mount there and, with `recursive`,
+/// every mount under it, each through its own state, which goes with the
+/// copy where `move_mount` puts it. `EINVAL` once the copy is somewhere.
+pub fn idmap_tree(
     proc: &crate::process::LinuxProcess,
-    mount: &Arc<dyn FileSystem>,
-    path: &str,
+    built: &super::mount_fd::Built,
+    below: &str,
     recursive: bool,
     map: Arc<UserNamespace>,
-) -> LxResult<Arc<MntIdmap>> {
-    let state = super::flagged_fs::state_of(mount).ok_or(LxError::EINVAL)?;
-    let path = super::mount_ops::normalize_target(path);
-    let (fstype, entry_idmapped) = {
-        let mnt_ns = proc.mnt_ns();
-        let table = mnt_ns.table().lock();
-        let top = covering(&table, &path).ok_or(LxError::EINVAL)?;
-        // `mount_setattr_prepare` asks it of every mount of the tree.
-        if recursive
-            && table.iter().any(|m| {
-                m.target != path
-                    && super::path_is_under(&m.target, &path)
-                    && !type_allows(&m.fstype)
-            })
-        {
-            return Err(LxError::EINVAL);
-        }
-        (top.fstype.clone(), top.state.is_idmapped())
-    };
-    // What the copy wraps is a node of the mount it copies.
-    let inner = super::flagged_fs::inner_root(mount).ok_or(LxError::EINVAL)?;
-    let node = (&*inner as &dyn core::any::Any)
-        .downcast_ref::<rcore_fs_mountfs::MNode>()
-        .ok_or(LxError::EINVAL)?;
-    let (raw, chain_idmapped) = super::flagged_fs::unwrap_chain(&node.backing_fs());
-    let m = prepare(
-        map,
-        &raw,
-        &fstype,
-        state.is_idmapped() || entry_idmapped || chain_idmapped,
-        &admin_of(proc),
-    )?;
-    state.set_idmap(m.clone());
-    Ok(m)
-}
-
-/// The copy attached at `target` shows its ids through `m`: the mount there
-/// and, for a copy of a whole tree, every mount under it.
-pub fn attach_idmap(ns: &super::MountNamespace, target: &str, recursive: bool, m: &Arc<MntIdmap>) {
-    let target = super::mount_ops::normalize_target(target);
-    let mut table = ns.table().lock();
-    let Some(top) = table.iter().rposition(|e| e.target == target) else {
-        return;
-    };
-    let mut picked = alloc::vec![top];
-    if recursive {
-        picked.extend(table.iter().enumerate().filter_map(|(i, e)| {
-            (e.target != target && super::path_is_under(&e.target, &target)).then_some(i)
-        }));
+) -> LxResult<()> {
+    if built.is_attached() || !built.made_here() {
+        return Err(LxError::EINVAL);
     }
-    for i in picked {
+    let below = super::mount_ops::normalize_target(below);
+    let root = built.root_node();
+    let admin = admin_of(proc);
+    let mut table = built.namespace().table().lock();
+    let top = covering(&table, &below)
+        .ok_or(LxError::EINVAL)?
+        .target
+        .clone();
+    let mut picked: Vec<usize> = Vec::new();
+    for (i, e) in table.iter().enumerate() {
+        let under = e.target != top && super::path_is_under(&e.target, &top);
+        if e.target == top || (recursive && under) {
+            // Only what is on top at a target is seen.
+            picked.retain(|&k| table[k].target != e.target);
+            picked.push(i);
+        }
+    }
+    // Every mount is checked before any is changed (`mount_setattr_prepare`).
+    let mut maps = Vec::new();
+    for &i in &picked {
+        let e = &table[i];
+        let mut node = root.clone();
+        for comp in e.target.split('/').filter(|c| !c.is_empty()) {
+            node = node.find(false, comp).map_err(LxError::from)?;
+        }
+        let (raw, chain) = super::flagged_fs::unwrap_chain(&node.backing_fs());
+        let m = prepare(
+            map.clone(),
+            &raw,
+            &e.fstype,
+            chain || e.state.is_idmapped(),
+            &admin,
+        )?;
+        maps.push(m);
+    }
+    for (&i, m) in picked.iter().zip(maps) {
         let e = &mut table[i];
-        if !e.state.is_idmapped() {
-            e.state.set_idmap(m.clone());
-            e.options = with_idmapped_word(core::mem::take(&mut e.options), true);
-        }
+        e.state.set_idmap(m);
+        e.options = with_idmapped_word(core::mem::take(&mut e.options), true);
     }
+    Ok(())
 }
 
 /// The idmapping of the mount `inode` was reached through, if it has one.

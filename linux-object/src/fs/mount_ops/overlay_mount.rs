@@ -43,7 +43,7 @@ fn layer(ns: &MountNamespace, proc: &LinuxProcess, path: &str) -> LxResult<Arc<d
         if !Arc::ptr_eq(&node.vfs().top(), &root.vfs().top()) {
             // A tree `open_tree(OPEN_TREE_CLONE)` copied may be a layer,
             // but not for a caller in another user namespace.
-            match crate::fs::mount_fd::clone_root_owner(&inode) {
+            match crate::fs::mount_fd::tree_of(node).map(|t| t.user_ns()) {
                 Some(owner) if Arc::ptr_eq(&owner, &proc.credentials().user_ns) => {}
                 Some(_) => return Err(LxError::EPERM),
                 None => return Err(LxError::EINVAL),

@@ -203,6 +203,13 @@ pub trait INode: Any + Sync + Send {
         false
     }
 
+    /// What stands for the mount this node was reached through, if a mount
+    /// wrapper is in its chain: what a file opened for writing counts as a
+    /// writer of (`mnt_get_write_access`).
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
+
     /// The whole of a file that is written out when it is read, as a
     /// `seq_file` of `/proc` is on Linux: an open file reads one copy of it
     /// until a read starts elsewhere than where the last one ended, and it
