@@ -22,6 +22,8 @@ const FIEMAP_EXTENT_DELALLOC: u32 = 0x4;
 const FIEMAP_EXTENT_ENCODED: u32 = 0x8;
 const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x100;
 const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
+const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
+const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
 
 fn get64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
@@ -77,6 +79,12 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
                 }
                 if e.compressed {
                     f |= FIEMAP_EXTENT_ENCODED;
+                }
+                if e.shared {
+                    f |= FIEMAP_EXTENT_SHARED;
+                }
+                if e.unwritten {
+                    f |= FIEMAP_EXTENT_UNWRITTEN;
                 }
                 (e.logical, e.physical, e.length, f)
             })

@@ -4,6 +4,7 @@ pub mod acl;
 mod block_mount;
 mod btrfs_fiemap;
 mod btrfs_mount;
+mod btrfs_remap;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
@@ -290,6 +291,9 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_remap::{
+    btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
+};
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,

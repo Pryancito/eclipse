@@ -405,6 +405,17 @@ fn a_fresh_extent_does_not_hand_back_what_the_disk_held_before() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Append bytes to `ino` until it is `to` long.
+fn fill_to(fs: &mut Btrfs, ino: u64, to: u64) {
+    let size = fs.stat(ino).unwrap().size;
+    if to > size {
+        let n = fs
+            .write(ino, size, &vec![0x11u8; (to - size) as usize])
+            .unwrap();
+        assert_eq!(n as u64, to - size);
+    }
+}
+
 #[test]
 fn a_growing_file_preallocates_geometrically_and_stops_at_a_megabyte() {
     const SECTOR: u64 = 4096;
@@ -415,22 +426,35 @@ fn a_growing_file_preallocates_geometrically_and_stops_at_a_megabyte() {
         .unwrap();
     let byte = [0x7eu8];
 
-    // One byte takes one sector. The speculative run past the requested range
-    // grows with the file, so on a file that has nothing yet there is nothing
-    // to speculate: a floor under it instead would make every small file on
-    // the image claim a megabyte of blocks, and nbytes is what du prints.
+    // One byte stays inline, in the tree, as on Linux: its one byte is all
+    // it accounts for.
     assert_eq!(fs.write(ino, 0, &byte).unwrap(), 1);
     assert_eq!(
         fs.stat(ino).unwrap().nbytes,
+        1,
+        "a one-byte file is not inline"
+    );
+
+    // A sector's worth takes one sector. The speculative run past the
+    // requested range grows with the file, so on a file that has nothing
+    // yet there is nothing to speculate: a floor under it instead would
+    // make every small file on the image claim a megabyte of blocks, and
+    // nbytes is what du prints.
+    assert_eq!(fs.write(ino, SECTOR - 1, &byte).unwrap(), 1);
+    assert_eq!(
+        fs.stat(ino).unwrap().nbytes,
         SECTOR,
-        "a one-byte file does not account for exactly one sector"
+        "a one-sector file does not account for exactly one sector"
     );
 
     // Appending at the end of the coverage doubles it, which is the point:
     // the next few thousand small sequential writes land in space that is
-    // already covered and insert no extent at all.
+    // already covered and insert no extent at all. (The file is filled up
+    // to the coverage first: a write that skips past the end leaves a
+    // hole, and the room it skips goes.)
     let mut covered = SECTOR;
     while covered < MIB {
+        fill_to(&mut fs, ino, covered);
         assert_eq!(fs.write(ino, covered, &byte).unwrap(), 1);
         covered *= 2;
         assert_eq!(
@@ -444,12 +468,14 @@ fn a_growing_file_preallocates_geometrically_and_stops_at_a_megabyte() {
     // And then it stops doubling. Past a megabyte the run is capped, so the
     // growth turns linear and a file that is already big stops reserving as
     // much again as it holds.
+    fill_to(&mut fs, ino, MIB);
     assert_eq!(fs.write(ino, MIB, &byte).unwrap(), 1);
     assert_eq!(
         fs.stat(ino).unwrap().nbytes,
         2 * MIB,
         "the first append past a megabyte did not add exactly a megabyte"
     );
+    fill_to(&mut fs, ino, 2 * MIB);
     assert_eq!(fs.write(ino, 2 * MIB, &byte).unwrap(), 1);
     assert_eq!(
         fs.stat(ino).unwrap().nbytes,

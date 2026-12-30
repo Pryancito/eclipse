@@ -269,7 +269,15 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Invalid => FsError::InvalidParam,
         // The VFS's `EROFS`.
         BtrfsError::ReadOnly => FsError::ReadOnly,
+        BtrfsError::Interrupted => FsError::Interrupted,
     }
+}
+
+/// Whether the calling thread is being killed: a long clone stops then.
+fn fatal_signal_pending() -> bool {
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .is_some_and(|t| crate::process::fatal_signal_pending(&t))
 }
 
 fn wall_clock() -> (u64, u32) {
@@ -439,6 +447,7 @@ impl BtrfsMountFs {
         );
         let mut fs = Btrfs::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
+        fs.set_interrupt(fatal_signal_pending);
         let live: Arc<Mutex<BTreeMap<u64, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let seen = live.clone();
         fs.set_open_check(alloc::boxed::Box::new(move |ino| {
@@ -673,6 +682,81 @@ impl BtrfsMountFs {
             Some(pw) if pw.ino == ino => Some((pw.end(), pw.at)),
             _ => None,
         }
+    }
+}
+
+/// The kernel's btrfs mount and the inode number behind `inode`, if it is
+/// a file of one.
+pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
+    let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
+    Some((b.fs.clone(), b.ino))
+}
+
+impl BtrfsMountFs {
+    /// The volume's sector size: what reflink offsets are aligned to.
+    pub(super) fn sector_size(&self) -> u64 {
+        self.inner.lock().sectorsize() as u64
+    }
+
+    /// Share `[src_off, src_off + len)` of file `src` into `dst` at
+    /// `dst_off` (`FICLONE`, `FICLONERANGE`; `len` 0 runs to the end of
+    /// `src`), or with `dedupe` only if both ranges hold the same bytes
+    /// (`FIDEDUPERANGE`: `None` when they differ). Buffered writes of both
+    /// files go down first. Returns the bytes shared.
+    pub(super) fn remap(
+        &self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+        dedupe: bool,
+    ) -> Result<Option<u64>> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.flush_inode(&mut fs, src)?;
+        self.flush_inode(&mut fs, dst)?;
+        if dedupe {
+            fs.dedupe_range(src, src_off, dst, dst_off, len)
+        } else {
+            fs.clone_range(src, src_off, dst, dst_off, len).map(Some)
+        }
+        .map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
+    /// its buffered writes down first.
+    pub(super) fn defrag(&self, ino: u64, start: u64, len: u64, thresh: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.defrag_range(ino, start, len, thresh).map_err(map_err)
+    }
+
+    /// `FALLOC_FL_ZERO_RANGE` on file `ino` (see `Btrfs::zero_range`), its
+    /// buffered writes down first.
+    pub(super) fn zero(&self, ino: u64, offset: u64, len: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.zero_range(ino, offset, len).map_err(map_err)
+    }
+
+    /// `FALLOC_FL_COLLAPSE_RANGE` (`collapse`) or `FALLOC_FL_INSERT_RANGE`
+    /// on file `ino`, its buffered writes down first.
+    pub(super) fn shift(&self, ino: u64, collapse: bool, offset: u64, len: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        if collapse {
+            fs.collapse_range(ino, offset, len)
+        } else {
+            fs.insert_range(ino, offset, len)
+        }
+        .map_err(map_err)
     }
 }
 
@@ -982,6 +1066,24 @@ impl INode for BtrfsMountINode {
             return Some(Err(e));
         }
         match fs.punch_hole(self.ino, offset as u64, len as u64) {
+            Err(BtrfsError::Unsupported(_)) => None,
+            r => Some(r.map_err(map_err)),
+        }
+    }
+
+    /// `fallocate` mode 0 / `KEEP_SIZE`: preallocated extents, which stay
+    /// holes to `SEEK_DATA` and are unwritten to `FS_IOC_FIEMAP` until
+    /// written (generic/009); the caller grows the length.
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        match fs.fallocate(self.ino, offset as u64, len as u64, true) {
             Err(BtrfsError::Unsupported(_)) => None,
             r => Some(r.map_err(map_err)),
         }

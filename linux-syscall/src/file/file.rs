@@ -1244,6 +1244,7 @@ impl Syscall<'_> {
         }
         let keep_size = match op {
             FallocateOp::Allocate { keep_size } | FallocateOp::ZeroRange { keep_size } => keep_size,
+            FallocateOp::Shift { .. } => true,
         };
         let grows = resizable && !keep_size;
         // Only a call that grows the file answers to `RLIMIT_FSIZE`
@@ -1274,6 +1275,9 @@ impl Syscall<'_> {
         // set-group-ID and file-capability marks as a write does (xfstests
         // generic/683-688).
         linux_object::fs::setid::remove_privs_of(self.linux_process(), &file.inode(), &meta)?;
+        if let FallocateOp::Shift { collapse } = op {
+            return shift(&file, collapse, offset, len, meta.size);
+        }
         // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
@@ -1289,6 +1293,11 @@ impl Syscall<'_> {
             let inode = file.inode();
             linux_object::fs::grow_cached(&inode, end)
                 .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
+        }
+        if mode & FALLOC_FL_ZERO_RANGE != 0 {
+            if let Some(res) = zero_on_fs(&file, offset, len) {
+                return res;
+            }
         }
         // A punch gives the blocks back where the filesystem can (a tmpfs):
         // zeros written over the range kept them, so it was still data to
@@ -1399,13 +1408,9 @@ impl Syscall<'_> {
                     Some(off) => off,
                     None => dst.seek(SeekFrom::Current(0))?,
                 };
-                if let Some(res) = linux_object::fs::eclipsefs_copy_reflink(
-                    src,
-                    src_pos,
-                    dst,
-                    dst_pos,
-                    count as u64,
-                ) {
+                let reflinked =
+                    linux_object::fs::copy_reflink(src, src_pos, dst, dst_pos, count as u64);
+                if let Some(res) = reflinked {
                     let n = res?;
                     match read_offset {
                         Some(_) => put_offset(in_offset, src_pos + n)?,
@@ -2113,15 +2118,18 @@ impl Syscall<'_> {
                 }
             }
         }
-        // The filesystem ioctls of an EclipseFS mount (chattr, reflink,
-        // snapshots, quotas, scrub, devices): some carry another descriptor
-        // or a device path, which only the process can resolve.
+        // fs-verity's ioctls (enable, measure, read metadata).
         if let Some(res) = verity::ioctl(self, proc, &file_like, request as u32, arg1).await {
             return res;
         }
+        // The filesystem ioctls of an EclipseFS mount (chattr, reflink, snapshots,
+        // quotas, scrub, devices) and reflink/dedupe on a btrfs one: some carry
+        // another descriptor or a device path, which only the process resolves.
         if let Some(file) = file_like.downcast_ref::<File>() {
-            let ctx = FsIoctlCtx { proc };
-            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
+            let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
+            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
+                .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
+            {
                 return res;
             }
             if let Some(res) = fs_flags_ioctl(proc, file, request as u32, arg1) {
@@ -3408,8 +3416,10 @@ numeric_enum_macro::numeric_enum! {
 mod flock_abi;
 pub use flock_abi::Flock;
 
+mod fallocate;
 mod pipe_size;
 mod sync_all;
+use fallocate::*;
 use pipe_size::pipe_size_round;
 
 /// What `write(2)`/`writev(2)` do with an error from the file, given what
@@ -3602,91 +3612,6 @@ pub(crate) fn fadvise_advice_known(advice: usize) -> bool {
             | POSIX_FADV_DONTNEED
             | POSIX_FADV_NOREUSE
     )
-}
-
-/// How many zero bytes `fallocate` hands the file per write.
-const FALLOCATE_ZERO_CHUNK: usize = 64 * 1024;
-
-/// `fallocate(2)` modes (`include/uapi/linux/falloc.h`).
-const FALLOC_FL_KEEP_SIZE: usize = 0x01;
-const FALLOC_FL_PUNCH_HOLE: usize = 0x02;
-const FALLOC_FL_COLLAPSE_RANGE: usize = 0x08;
-const FALLOC_FL_ZERO_RANGE: usize = 0x10;
-const FALLOC_FL_INSERT_RANGE: usize = 0x20;
-const FALLOC_FL_UNSHARE_RANGE: usize = 0x40;
-
-/// `FALLOC_FL_SUPPORTED_MASK` (`fs/open.c`). `FALLOC_FL_NO_HIDE_STALE` (0x04)
-/// is deliberately NOT in it: no upstream filesystem implements it, so Linux
-/// turns it away like any bit it does not know.
-const FALLOC_FL_SUPPORTED_MASK: usize = FALLOC_FL_KEEP_SIZE
-    | FALLOC_FL_PUNCH_HOLE
-    | FALLOC_FL_COLLAPSE_RANGE
-    | FALLOC_FL_ZERO_RANGE
-    | FALLOC_FL_INSERT_RANGE
-    | FALLOC_FL_UNSHARE_RANGE;
-
-/// What a `fallocate(2)` `mode` word is asking for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FallocateOp {
-    /// Make sure `[offset, offset + len)` is backed, growing the file to reach
-    /// it unless `keep_size`.
-    Allocate {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length must not change.
-        keep_size: bool,
-    },
-    /// The range must read back as zeros afterwards. `FALLOC_FL_PUNCH_HOLE`
-    /// (which Linux requires to carry `KEEP_SIZE`) and `FALLOC_FL_ZERO_RANGE`
-    /// both land here; only the second may grow the file.
-    ZeroRange {
-        /// `FALLOC_FL_KEEP_SIZE`: the file's length must not change.
-        keep_size: bool,
-    },
-}
-
-/// Read a `fallocate(2)` `mode` word, as `vfs_fallocate` does.
-///
-/// The three refusals that carry `EOPNOTSUPP` rather than `EINVAL` are not a
-/// slip of the pen upstream: they say "this kernel could define that
-/// combination and does not", which is what a caller probing for a feature
-/// needs to hear, while `EINVAL` says "that combination will never mean
-/// anything".
-pub(crate) fn fallocate_op(mode: usize) -> Result<FallocateOp, LxError> {
-    if mode & !FALLOC_FL_SUPPORTED_MASK != 0 {
-        return Err(LxError::EOPNOTSUPP);
-    }
-    let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
-    if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-        // Punching and zeroing the same range are two different orders, and a
-        // punch that is allowed to change the size is not a punch.
-        if mode & FALLOC_FL_ZERO_RANGE != 0 || !keep_size {
-            return Err(LxError::EOPNOTSUPP);
-        }
-    }
-    // Collapse and insert must each be the only flag in the word; unshare
-    // admits `KEEP_SIZE` beside it and nothing else.
-    if mode & FALLOC_FL_COLLAPSE_RANGE != 0 && mode & !FALLOC_FL_COLLAPSE_RANGE != 0 {
-        return Err(LxError::EINVAL);
-    }
-    if mode & FALLOC_FL_INSERT_RANGE != 0 && mode & !FALLOC_FL_INSERT_RANGE != 0 {
-        return Err(LxError::EINVAL);
-    }
-    if mode & FALLOC_FL_UNSHARE_RANGE != 0
-        && mode & !(FALLOC_FL_UNSHARE_RANGE | FALLOC_FL_KEEP_SIZE) != 0
-    {
-        return Err(LxError::EINVAL);
-    }
-    // Shifting every byte after `offset` is not something these filesystems
-    // can do, and `EOPNOTSUPP` is exactly what a Linux filesystem without
-    // support for it answers -- which is most of them.
-    if mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE) != 0 {
-        return Err(LxError::EOPNOTSUPP);
-    }
-    if mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE) != 0 {
-        return Ok(FallocateOp::ZeroRange { keep_size });
-    }
-    // `UNSHARE_RANGE` asks for the range to stop being shared with a snapshot.
-    // Nothing here shares extents, so plain allocation is the whole of it.
-    Ok(FallocateOp::Allocate { keep_size })
 }
 
 /// The `flags` word of `copy_file_range(2)`, which defines none.

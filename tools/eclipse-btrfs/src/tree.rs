@@ -293,6 +293,7 @@ mod btrfs_tree {
             E::NotEmpty => libc::ENOTEMPTY,
             E::NoSpace => libc::ENOSPC,
             E::ReadOnly => libc::EROFS,
+            E::Interrupted => libc::EINTR,
         }
     }
 
