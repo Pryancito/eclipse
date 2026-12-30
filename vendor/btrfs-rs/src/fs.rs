@@ -581,15 +581,33 @@ impl Btrfs {
             }
             PendingOp::DelData { bytenr, len, .. } => {
                 let key = Key::new(bytenr, EXTENT_ITEM_KEY, len);
-                match t.get(EXTENT_TREE, key)? {
+                let last = match t.get(EXTENT_TREE, key)? {
                     Some(data) if get_u64(&data, 0) > 1 => {
+                        // Another mapping still refers to it (a punched
+                        // extent cut in two): one ref less, the space stays.
+                        let one_inline = data.len() == EXTENT_ITEM_LEN + 1 + 28
+                            && data[24] == EXTENT_DATA_REF_KEY;
                         t.update_in_place(EXTENT_TREE, key, |d| {
                             let refs = get_u64(d, 0);
                             put_u64(d, 0, refs - 1);
+                            if one_inline {
+                                put_u32(d, 49, get_u32(d, 49).saturating_sub(1));
+                            }
                         })?;
+                        false
                     }
-                    Some(_) => t.delete(EXTENT_TREE, key)?,
-                    None => warn!("btrfs: freed data extent {} has no extent item", bytenr),
+                    Some(_) => {
+                        t.delete(EXTENT_TREE, key)?;
+                        true
+                    }
+                    None => {
+                        warn!("btrfs: freed data extent {} has no extent item", bytenr);
+                        true
+                    }
+                };
+                drop(t);
+                if last {
+                    self.alloc.release_data(bytenr, len)?;
                 }
             }
         }
@@ -1572,6 +1590,143 @@ impl Btrfs {
 
     /// All file extents of `ino` overlapping `[start, end)` as
     /// (file_offset, extent).
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE)`: `[offset, offset + len)` reads
+    /// as zeros, its whole sectors become a hole and give their space back
+    /// when nothing else maps it; the size stays. `Unsupported` (nothing
+    /// changed) for what this driver cannot cut: a volume without NO_HOLES,
+    /// a compressed or inline extent in the range, a data extent shared
+    /// with another file.
+    pub fn punch_hole(&mut self, ino: u64, offset: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES == 0 {
+            return Err(Error::Unsupported("punch without NO_HOLES"));
+        }
+        self.prepare_mutation()?;
+        let size = self.read_inode(ino)?.size;
+        let end = offset.saturating_add(len).min(size);
+        if offset >= end {
+            return Ok(());
+        }
+        let sector = self.vol.sectorsize as u64;
+        let a = offset.div_ceil(sector) * sector;
+        // A cut that reaches the end takes the end's partial sector too.
+        let b = if end == size {
+            end.div_ceil(sector) * sector
+        } else {
+            end / sector * sector
+        };
+        let extents = if a < b {
+            self.extents_in_range(ino, a, b)?
+        } else {
+            Vec::new()
+        };
+        let mut cuts = Vec::new();
+        for (file_off, ext, raw) in extents {
+            match ext {
+                FileExtent::Inline { ram_bytes, .. } => {
+                    if file_off + ram_bytes > a {
+                        return Err(Error::Unsupported("punch into an inline extent"));
+                    }
+                }
+                FileExtent::Regular {
+                    disk_bytenr,
+                    disk_num_bytes,
+                    offset: ext_off,
+                    num_bytes,
+                    compression,
+                    ..
+                } => {
+                    let e = file_off + num_bytes;
+                    if e <= a || file_off >= b {
+                        continue;
+                    }
+                    if compression != COMPRESS_NONE {
+                        return Err(Error::Unsupported("punch into a compressed extent"));
+                    }
+                    if disk_bytenr != 0 {
+                        // Only an extent this file alone refers to, through
+                        // the one inline ref this driver writes.
+                        let key = Key::new(disk_bytenr, EXTENT_ITEM_KEY, disk_num_bytes);
+                        let item = self.tree().get(EXTENT_TREE, key)?;
+                        let ours = match &item {
+                            Some(d) => {
+                                d.len() == EXTENT_ITEM_LEN + 1 + 28
+                                    && d[24] == EXTENT_DATA_REF_KEY
+                                    && get_u64(d, 25) == FS_TREE
+                                    && get_u64(d, 33) == ino
+                                    && get_u64(d, 41) == file_off.wrapping_sub(ext_off)
+                            }
+                            None => false,
+                        };
+                        if !ours {
+                            return Err(Error::Unsupported("punch into a shared extent"));
+                        }
+                    }
+                    cuts.push((file_off, e, disk_bytenr, disk_num_bytes, ext_off, raw));
+                }
+            }
+        }
+        // The partial sectors at the edges: zeros, where there are bytes.
+        for (lo, hi) in [(offset, a.min(end)), (b.max(offset).max(a), end)] {
+            if lo < hi && self.has_disk_bytes_at(ino, lo)? {
+                self.write(ino, lo, &alloc::vec![0u8; (hi - lo) as usize])?;
+            }
+        }
+        let mut inode = self.read_inode(ino)?;
+        for (s, e, disk_bytenr, disk_num_bytes, ext_off, raw) in cuts {
+            let head = s < a;
+            let tail = e > b;
+            let key = Key::new(ino, EXTENT_DATA_KEY, s);
+            if head {
+                let mut t = self.tree();
+                t.update_in_place(FS_TREE, key, |d| put_u64(d, 45, a - s))?;
+            } else {
+                let mut t = self.tree();
+                t.delete(FS_TREE, key)?;
+            }
+            if tail {
+                let mut d = raw.clone();
+                put_u64(&mut d, 37, ext_off + (b - s));
+                put_u64(&mut d, 45, e - b);
+                let mut t = self.tree();
+                t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, b), &d)?;
+            }
+            inode.nbytes = inode.nbytes.saturating_sub(e.min(b) - s.max(a));
+            if disk_bytenr == 0 {
+                continue;
+            }
+            let ekey = Key::new(disk_bytenr, EXTENT_ITEM_KEY, disk_num_bytes);
+            match (head, tail) {
+                // One mapping became two: one more ref.
+                (true, true) => {
+                    let mut t = self.tree();
+                    t.update_in_place(EXTENT_TREE, ekey, |d| {
+                        put_u64(d, 0, get_u64(d, 0) + 1);
+                        put_u32(d, 49, get_u32(d, 49) + 1);
+                    })?;
+                }
+                // Gone whole: one ref less; the last frees the extent.
+                (false, false) => self.alloc.free_data(
+                    disk_bytenr,
+                    disk_num_bytes,
+                    FS_TREE,
+                    ino,
+                    s.wrapping_sub(ext_off),
+                )?,
+                // Trimmed: the same one mapping, the same ref.
+                _ => {}
+            }
+        }
+        self.apply_pending()?;
+        let now = self.now();
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(ino, &inode)?;
+        self.commit(false)
+    }
+
     /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`:
     /// where the next data or hole starts, or `None` (`ENXIO`) at or past
     /// the end. Data is what an extent with bytes maps (inline included);

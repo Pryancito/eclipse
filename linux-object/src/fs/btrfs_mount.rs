@@ -675,6 +675,20 @@ impl INode for BtrfsMountINode {
         }
     }
 
+    /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);
+    /// what the volume cannot cut is left to the caller's zeros.
+    fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        match fs.punch_hole(self.ino, offset as u64, len as u64) {
+            Err(BtrfsError::Unsupported(_)) => None,
+            r => Some(r.map_err(map_err)),
+        }
+    }
+
     /// btrfs knows its holes: `SEEK_DATA`/`SEEK_HOLE` answer from the
     /// extents (generic/285).
     fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
