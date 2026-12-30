@@ -2271,7 +2271,11 @@ fn mmap_offset(
 /// The ceiling a `MAP_32BIT` mapping is placed under: 2 GiB, as Linux's
 /// `find_start_end` keeps it, or `max` when lower or not asked for.
 fn map_32bit_ceiling(map_32bit: bool, max: usize) -> usize {
-    if map_32bit { max.min(MAP_32BIT_END) } else { max }
+    if map_32bit {
+        max.min(MAP_32BIT_END)
+    } else {
+        max
+    }
 }
 
 /// The end of the window `MAP_32BIT` places in.

@@ -854,7 +854,7 @@ impl Syscall<'_> {
             Sys::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3.into(), a4),
             Sys::GETSOCKOPT => {
                 self.tcp_refresh(a0, a1, a2).await;
-                self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into())
+                self.sys_getsockopt(a0, a1, a2, a3.into(), UserInOutPtr::<u32>::from(a4))
             }
 
             // process

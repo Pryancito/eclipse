@@ -223,10 +223,42 @@ fn peer_cred_of(socket: &dyn Socket) -> Option<[u8; 12]> {
         .or_else(|| socket.peer_pid().map(ucred_of))
 }
 
+/// Where `getsockopt` reads the caller's buffer size and writes back how
+/// much it wrote: the caller's `optlen` in user memory, or, for an io_uring
+/// `SOCKET_URING_OP_GETSOCKOPT`, a value the kernel holds
+/// (`KERNEL_SOCKPTR(&optlen)`).
+pub trait OptLen {
+    fn read(&self) -> LxResult<u32>;
+    fn write(&mut self, v: u32) -> LxResult<()>;
+}
+
+impl OptLen for UserInOutPtr<u32> {
+    fn read(&self) -> LxResult<u32> {
+        Ok(UserInOutPtr::read(self)?)
+    }
+    fn write(&mut self, v: u32) -> LxResult<()> {
+        Ok(UserInOutPtr::write(self, v)?)
+    }
+}
+
+/// An `optlen` the kernel holds.
+#[derive(Clone, Copy)]
+pub struct KernelOptLen<'a>(pub &'a core::sync::atomic::AtomicU32);
+
+impl OptLen for KernelOptLen<'_> {
+    fn read(&self) -> LxResult<u32> {
+        Ok(self.0.load(core::sync::atomic::Ordering::Relaxed))
+    }
+    fn write(&mut self, v: u32) -> LxResult<()> {
+        self.0.store(v, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 fn write_sockopt_out(
     out: OptOut,
     optval: UserOutPtr<u32>,
-    mut optlen: UserInOutPtr<u32>,
+    mut optlen: impl OptLen,
     value: &[u8],
 ) -> SysResult {
     // The caller's width first, the caller's buffer second, and in that
@@ -1049,11 +1081,11 @@ impl Syscall<'_> {
         level: usize,
         optname: usize,
         optval: UserOutPtr<u32>,
-        optlen: UserInOutPtr<u32>,
+        optlen: impl OptLen,
     ) -> SysResult {
         info!(
-            "sys_getsockopt: sockfd:{}, level:{}, optname:{}, optval:{:?} , optlen:{:?}",
-            sockfd, level, optname, optval, optlen
+            "sys_getsockopt: sockfd:{}, level:{}, optname:{}, optval:{:?}",
+            sockfd, level, optname, optval
         );
         // Before `level` is shadowed by the enum, and before any early
         // return: what this option owes the caller's width, asked of the
@@ -1142,6 +1174,20 @@ impl Syscall<'_> {
                     let bytes: alloc::vec::Vec<u8> =
                         v.iter().flat_map(|w| w.to_ne_bytes()).collect();
                     return write_sockopt_out(out, optval, optlen, &bytes);
+                }
+                // SO_PEERNAME (28): the peer's address, as `getpeername`
+                // gives it; a buffer longer than the name is EINVAL, and
+                // no peer is ENOTCONN (`sk_getsockopt`).
+                if optname == 28 {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let ep = peer_endpoint(file_like.as_socket()?.remote_endpoint())
+                        .map_err(|_| LxError::ENOTCONN)?;
+                    let name = SockName::of(ep)?.to_bytes();
+                    let len = optlen.read()? as usize;
+                    if name.len() < len {
+                        return Err(LxError::EINVAL);
+                    }
+                    return write_sockopt_out(out, optval, optlen, &name[..len]);
                 }
                 if optname == SO_TYPE {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;

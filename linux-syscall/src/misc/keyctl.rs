@@ -33,7 +33,10 @@ impl Syscall<'_> {
                 } else {
                     Some(UserInPtr::<u8>::from(a2).as_c_str()?)
                 };
-                let key = keys::join_session_keyring(&self.linux_process().credentials(), name.as_deref());
+                let key = keys::join_session_keyring(
+                    &self.linux_process().credentials(),
+                    name.as_deref(),
+                );
                 let serial = key.serial();
                 self.thread.lock_linux().session_keyring = Some(key);
                 Ok(serial as usize)

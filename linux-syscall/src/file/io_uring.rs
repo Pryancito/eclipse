@@ -86,6 +86,7 @@ mod op {
     pub const FGETXATTR: u8 = 43;
     pub const GETXATTR: u8 = 44;
     pub const SOCKET: u8 = 45;
+    pub const URING_CMD: u8 = 46;
     pub const READ_MULTISHOT: u8 = 49;
     pub const WAITID: u8 = 50;
     pub const FUTEX_WAIT: u8 = 51;
@@ -104,7 +105,7 @@ mod op {
 fn supported(opcode: u8) -> bool {
     matches!(
         opcode,
-        0..=45
+        0..=46
             | op::READ_MULTISHOT
             | op::WAITID
             | op::FUTEX_WAIT
@@ -121,6 +122,7 @@ fn needs_file(opcode: u8) -> bool {
     matches!(
         opcode,
         READV
+            | URING_CMD
             | READ_MULTISHOT
             | EPOLL_WAIT
             | WRITEV
@@ -261,12 +263,42 @@ struct PollArm {
 /// Whether `req`'s file is an O_NONBLOCK pipe or FIFO, which the ring
 /// still waits on (see `must_wait`).
 fn nb_pipe(req: &Req) -> bool {
-    req.file.as_ref().is_some_and(|f| {
-        f.flags().non_block()
-            && f.clone()
-                .downcast_arc::<linux_object::fs::File>()
-                .is_ok_and(|f| f.is_pipe_or_fifo())
-    })
+    req.file
+        .as_ref()
+        .is_some_and(|f| f.flags().non_block() && nowait_file(f))
+}
+
+/// A file Linux marks `FMODE_NOWAIT` that the ring still waits on when its
+/// descriptor is O_NONBLOCK: a pipe, a FIFO, a socket. The ring tries it
+/// without blocking and, on `EAGAIN`, arms a poll and tries again; only
+/// `MSG_DONTWAIT` (or `IORING_ACCEPT_DONTWAIT`) asks for the `EAGAIN`.
+/// `IORING_ACCEPT_DONTWAIT` (in `ioprio`).
+const IORING_ACCEPT_DONTWAIT: u32 = 1 << 1;
+/// `IORING_ACCEPT_MULTISHOT`, `IORING_ACCEPT_POLL_FIRST` (in `ioprio`).
+const IORING_ACCEPT_MULTISHOT: u32 = 1 << 0;
+const IORING_ACCEPT_POLL_FIRST: u32 = 1 << 2;
+
+/// On the worker, an O_NONBLOCK socket's `EAGAIN` (without
+/// `MSG_DONTWAIT`) is waited out: what [`nowait_file`] says.
+fn nb_retry(req: &Req, inline: bool, r: &LxResult<usize>) -> bool {
+    if inline || *r != Err(LxError::EAGAIN) || !nb_pipe(req) {
+        return false;
+    }
+    let sqe = &req.sqe;
+    match sqe.opcode() {
+        op::SEND | op::RECV | op::SENDMSG | op::RECVMSG => {
+            sqe.op_flags() as usize & MSG_DONTWAIT == 0
+        }
+        op::ACCEPT => sqe.ioprio() as u32 & IORING_ACCEPT_DONTWAIT == 0,
+        _ => true,
+    }
+}
+
+fn nowait_file(f: &Arc<dyn FileLike>) -> bool {
+    f.as_socket().is_ok()
+        || f.clone()
+            .downcast_arc::<linux_object::fs::File>()
+            .is_ok_and(|f| f.is_pipe_or_fifo())
 }
 
 /// What a bus publication says, as poll events.
@@ -1166,6 +1198,26 @@ impl Syscall<'_> {
                 return Err(LxError::EINVAL);
             }
         }
+        if opcode == op::ACCEPT {
+            // `io_accept_prep`.
+            let iou = sqe.ioprio() as u32;
+            let slot = sqe.file_index();
+            const SOCK_CLOEXEC: u32 = 0o2000000;
+            const SOCK_NONBLOCK: u32 = 0o4000;
+            if sqe.len() != 0
+                || sqe.buf_index() != 0
+                || iou
+                    & !(IORING_ACCEPT_MULTISHOT | IORING_ACCEPT_DONTWAIT | IORING_ACCEPT_POLL_FIRST)
+                    != 0
+                || sqe.op_flags() & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0
+                || (slot != 0 && sqe.op_flags() & SOCK_CLOEXEC != 0)
+                || (slot != 0
+                    && iou & IORING_ACCEPT_MULTISHOT != 0
+                    && slot != IORING_FILE_INDEX_ALLOC)
+            {
+                return Err(LxError::EINVAL);
+            }
+        }
         let p = sqe.personality();
         if p != 0 && !ring.personalities.lock().contains_key(&p) {
             return Err(LxError::EINVAL);
@@ -1428,6 +1480,7 @@ impl Syscall<'_> {
             op::RECV | op::RECVMSG if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => {
                 return true
             }
+            op::ACCEPT if sqe.ioprio() as u32 & IORING_ACCEPT_MULTISHOT != 0 => return true,
             op::EPOLL_WAIT => {
                 let file = req.file.as_ref().unwrap();
                 return ready_now(file, PollEvents::IN).is_empty();
@@ -1451,7 +1504,9 @@ impl Syscall<'_> {
                 PollEvents::IN
             }
             op::WRITE | op::WRITEV | op::WRITE_FIXED | op::SEND | op::SENDMSG => PollEvents::OUT,
-            op::CONNECT => return !file.flags().non_block(),
+            // A non-blocking connect too: `io_connect` takes its
+            // `EINPROGRESS` as a cue to poll, and completes with the result.
+            op::CONNECT => return true,
             op::SPLICE | op::TEE => {
                 let fin = req.file_in.as_ref().unwrap();
                 let nb = sqe.op_flags() as usize & SPLICE_F_NONBLOCK != 0;
@@ -1471,13 +1526,9 @@ impl Syscall<'_> {
         // A pipe or FIFO read or written through the ring waits for its
         // data even when its descriptor is O_NONBLOCK: Linux arms a poll and
         // retries (`io_rw_should_retry`, pipes having `FMODE_NOWAIT`).
-        let ring_waits = matches!(
-            opcode,
-            op::READ | op::READV | op::READ_FIXED | op::WRITE | op::WRITEV | op::WRITE_FIXED
-        ) && file
-            .clone()
-            .downcast_arc::<linux_object::fs::File>()
-            .is_ok_and(|f| f.is_pipe_or_fifo());
+        let accept_dontwait =
+            opcode == op::ACCEPT && sqe.ioprio() as u32 & IORING_ACCEPT_DONTWAIT != 0;
+        let ring_waits = !accept_dontwait && nowait_file(file);
         if msg_dontwait || (file.flags().non_block() && !ring_waits) || !can_wait(file) {
             return false;
         }
@@ -1487,6 +1538,64 @@ impl Syscall<'_> {
             return true;
         }
         ready_now(file, dir).is_empty()
+    }
+
+    /// `IORING_OP_URING_CMD` on a socket (`io_uring_cmd_sock`): `cmd_op` in
+    /// the low half of `off`, `level` and `optname` in `addr`, `optlen` in
+    /// `file_index`'s place, `optval` in `addr3`. A file with no command of
+    /// its own is `EOPNOTSUPP`.
+    fn socket_cmd(&mut self, req: &Req, fd: usize) -> Issued {
+        const GETSOCKOPT: u32 = 2;
+        const SETSOCKOPT: u32 = 3;
+        const GETSOCKNAME: u32 = 5;
+        const SOL_SOCKET: usize = 1;
+        let sqe = &req.sqe;
+        if !req.file.as_ref().is_some_and(|f| f.as_socket().is_ok()) {
+            return Issued::Done(neg(LxError::EOPNOTSUPP), 0);
+        }
+        let cmd = sqe.off() as u32;
+        let level = sqe.addr() as u32 as usize;
+        let optname = (sqe.addr() >> 32) as usize;
+        let optlen = sqe.file_index();
+        let optval = sqe.addr3() as usize;
+        let r = match cmd {
+            GETSOCKOPT => {
+                if level != SOL_SOCKET {
+                    return Issued::Done(neg(LxError::EOPNOTSUPP), 0);
+                }
+                let len = core::sync::atomic::AtomicU32::new(optlen);
+                match self.sys_getsockopt(
+                    fd,
+                    level,
+                    optname,
+                    optval.into(),
+                    crate::net::KernelOptLen(&len),
+                ) {
+                    Ok(_) => Ok(len.load(Ordering::Relaxed) as usize),
+                    Err(e) => Err(e),
+                }
+            }
+            SETSOCKOPT => self.sys_setsockopt(fd, level, optname, optval.into(), optlen as usize),
+            GETSOCKNAME => {
+                if sqe.ioprio() != 0
+                    || (sqe.off() >> 32) != 0
+                    || sqe.len() != 0
+                    || sqe.op_flags() != 0
+                {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                match optlen {
+                    0 => self.sys_getsockname(fd, (sqe.addr() as usize).into(), optval.into()),
+                    1 => self.sys_getpeername(fd, (sqe.addr() as usize).into(), optval.into()),
+                    _ => Err(LxError::EINVAL),
+                }
+            }
+            _ => Err(LxError::EOPNOTSUPP),
+        };
+        match r {
+            Ok(v) => Issued::Done(v as i32, 0),
+            Err(e) => Issued::Done(neg(e), 0),
+        }
     }
 
     /// Carry out one request. `inline` in the submitter, where nothing may
@@ -1697,8 +1806,22 @@ impl Syscall<'_> {
                 }
                 done(self.sys_ftruncate(fdn(), off as usize))
             }
-            op::SENDMSG => done(self.sys_sendmsg(fdu(), addr.into(), opf as usize).await),
-            op::RECVMSG => done(self.sys_recvmsg(fdu(), addr.into(), opf as usize).await),
+            op::SENDMSG => loop {
+                let r = self.sys_sendmsg(fdu(), addr.into(), opf as usize).await;
+                if nb_retry(req, inline, &r) {
+                    let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
+                    continue;
+                }
+                return done(r);
+            },
+            op::RECVMSG => loop {
+                let r = self.sys_recvmsg(fdu(), addr.into(), opf as usize).await;
+                if nb_retry(req, inline, &r) {
+                    let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::IN).await;
+                    continue;
+                }
+                return done(r);
+            },
             op::SEND => {
                 let dest = sqe.off() as usize;
                 let dlen = sqe.addr_len() as usize;
@@ -1720,24 +1843,94 @@ impl Syscall<'_> {
                     );
                     return done(self.sendmsg_hdr(fdu(), &hdr, opf as usize).await);
                 }
-                done(
-                    self.sys_sendto(fdu(), addr.into(), len, opf as usize, dest.into(), dlen)
-                        .await,
-                )
+                loop {
+                    let r = self
+                        .sys_sendto(fdu(), addr.into(), len, opf as usize, dest.into(), dlen)
+                        .await;
+                    if nb_retry(req, inline, &r) {
+                        let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
+                        continue;
+                    }
+                    return done(r);
+                }
             }
-            op::RECV => done(
-                self.sys_recvfrom(fdu(), addr.into(), len, opf as usize, 0.into(), 0.into())
-                    .await,
-            ),
+            op::RECV => loop {
+                let r = self
+                    .sys_recvfrom(fdu(), addr.into(), len, opf as usize, 0.into(), 0.into())
+                    .await;
+                if nb_retry(req, inline, &r) {
+                    let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::IN).await;
+                    continue;
+                }
+                return done(r);
+            },
+            op::ACCEPT if sqe.ioprio() as u32 & IORING_ACCEPT_MULTISHOT != 0 && !inline => {
+                // A completion per connection, flagged MORE, until an error
+                // or a full CQ ends it (`io_accept` with
+                // `IORING_ACCEPT_MULTISHOT`).
+                let inf = req.inflight.clone().unwrap();
+                loop {
+                    if let Some(r) = inf.is_cancelled() {
+                        return Issued::Done(r, 0);
+                    }
+                    let r = self
+                        .sys_accept4(fdu(), addr.into(), addr2.into(), opf as usize)
+                        .await;
+                    if r == Err(LxError::EAGAIN) {
+                        let seen = inf.notify.gen();
+                        let wait = Ready::new(req.file.as_ref().unwrap(), PollEvents::IN);
+                        futures::pin_mut!(wait);
+                        let _ = select(wait, inf.notify.changed(seen)).await;
+                        continue;
+                    }
+                    let res = match self.direct_install(ring, sqe.file_index(), r) {
+                        Issued::Done(res, _) => res,
+                        other => return other,
+                    };
+                    if res < 0 {
+                        return Issued::Done(res, 0);
+                    }
+                    let cqe = Cqe {
+                        user_data: req.user_data(),
+                        res,
+                        flags: IORING_CQE_F_MORE,
+                        big: [0; 2],
+                    };
+                    if !ring.post_more(cqe) {
+                        return Issued::Done(res, 0);
+                    }
+                }
+            }
             op::ACCEPT => {
                 // `accept_flags`; `ioprio` holds IORING_ACCEPT_* (multishot,
                 // dontwait, poll first), none of which changes one accept.
-                let r = self
-                    .sys_accept4(fdu(), addr.into(), addr2.into(), opf as usize)
-                    .await;
+                let r = loop {
+                    let r = self
+                        .sys_accept4(fdu(), addr.into(), addr2.into(), opf as usize)
+                        .await;
+                    if nb_retry(req, inline, &r) {
+                        let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::IN).await;
+                        continue;
+                    }
+                    break r;
+                };
                 self.direct_install(ring, sqe.file_index(), r)
             }
-            op::CONNECT => done(self.sys_connect(fdu(), addr.into(), addr2).await),
+            op::URING_CMD => self.socket_cmd(req, fdu()),
+            op::CONNECT => {
+                let r = self.sys_connect(fdu(), addr.into(), addr2).await;
+                // A non-blocking socket's connect in progress completes when
+                // it is writable, with its outcome (`io_connect`'s
+                // `in_progress`: `sock_error`).
+                if r == Err(LxError::EINPROGRESS) && !inline {
+                    if let Some(f) = req.file.as_ref() {
+                        let _ = Ready::new(f, PollEvents::OUT).await;
+                        let e = f.as_socket().map(|s| s.take_so_error()).unwrap_or(0);
+                        return Issued::Done(-(e as i32).abs(), 0);
+                    }
+                }
+                done(r)
+            }
             op::BIND => done(self.sys_bind(fdu(), addr.into(), addr2).await),
             op::LISTEN => done(self.sys_listen(fdu(), len)),
             op::SHUTDOWN => done(self.sys_shutdown(fdu(), len)),

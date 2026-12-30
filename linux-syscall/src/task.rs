@@ -53,11 +53,11 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
-mod set_tid;
 /// The keep-caps, securebits and ambient `prctl` options.
 mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
+mod set_tid;
 /// `unshare(2)` without namespaces.
 mod setns;
 mod thread_start;
@@ -937,8 +937,16 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let pidfd_slot = UserOutPtr::from(parent_tid.as_addr());
-        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid, Vec::new())
-            .await
+        self.clone_with(
+            flags,
+            newsp,
+            parent_tid,
+            pidfd_slot,
+            newtls,
+            child_tid,
+            Vec::new(),
+        )
+        .await
     }
 
     /// [`Self::sys_clone`] with the pidfd's word apart from `parent_tid`, as
@@ -1401,7 +1409,8 @@ impl Syscall<'_> {
         let set_tid = match v1 > CLONE_ARGS_SIZE_VER0 {
             true => {
                 let n = (v1 - CLONE_ARGS_SIZE_VER0) / 8;
-                let mut w = UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
+                let mut w =
+                    UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
                 w.resize(2, 0);
                 set_tid::read_set_tid(w[0], w[1])?
             }
