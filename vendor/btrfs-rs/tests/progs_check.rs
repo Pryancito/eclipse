@@ -384,3 +384,28 @@ fn file_extents_map_the_data_and_skip_the_holes() {
     // Past the asked range: nothing.
     assert!(fs.file_extents(a, 16384, 65536).unwrap().is_empty());
 }
+
+#[test]
+fn the_largest_xattr_fits_beside_others() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("bigxattr", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        for i in 0..30 {
+            fs.set_xattr(a, format!("user.s{}", i).as_bytes(), b"v", 0).unwrap();
+        }
+        // BTRFS_MAX_XATTR_SIZE: a leaf of its own, between the others.
+        let name = b"user.long_attr";
+        let n = fs.nodesize() - 156 - name.len();
+        fs.set_xattr(a, name, &vec![7u8; n], 0).unwrap();
+        assert_eq!(fs.get_xattr(a, name).unwrap().map(|v| v.len()), Some(n));
+        assert!(fs.set_xattr(a, b"user.longer_attr", &vec![7u8; n], 0).is_err());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}

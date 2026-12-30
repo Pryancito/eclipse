@@ -434,10 +434,22 @@ impl<'a> Tree<'a> {
         if ITEM_SIZE + data.len() > self.leaf_capacity() {
             return Err(Error::Invalid);
         }
+        // A leaf with no room on either side of the new item is split
+        // where it goes, without it, and the insert made again: the item
+        // then starts or ends a leaf, alone if it must.
+        for _ in 0..3 {
+            if self.insert_once(tree, key, data)? {
+                return Ok(());
+            }
+        }
+        Err(Error::Corrupt("unsplittable leaf"))
+    }
+
+    /// One descent of [`Self::insert`]: `false` when the leaf was only split.
+    fn insert_once(&mut self, tree: u64, key: Key, data: &[u8]) -> Result<bool> {
         let (root_bytenr, root_level) = self.root(tree)?;
-        if let Some((split_key, split_ptr)) =
-            self.insert_rec(tree, root_bytenr, root_level, key, data)?
-        {
+        let (split, inserted) = self.insert_rec(tree, root_bytenr, root_level, key, data)?;
+        if let Some((split_key, split_ptr)) = split {
             // Grow the tree: new root with the old root and the new sibling.
             let old = self.vol.read_block(root_bytenr)?;
             let old_key0 = if root_level == 0 {
@@ -463,7 +475,7 @@ impl<'a> Tree<'a> {
             )?;
             self.set_tree_root(tree, new_root, root_level + 1)?;
         }
-        Ok(())
+        Ok(inserted)
     }
 
     /// Recursive insert; returns `Some((first_key, bytenr))` when the block at
@@ -475,7 +487,7 @@ impl<'a> Tree<'a> {
         level: u8,
         key: Key,
         data: &[u8],
-    ) -> Result<Option<(Key, u64)>> {
+    ) -> Result<(Option<(Key, u64)>, bool)> {
         // The level this descent expects, checked before the block is read
         // as a leaf or as a node: see `read_at_level`.
         let block = self.read_at_level(bytenr, level)?;
@@ -498,7 +510,7 @@ impl<'a> Tree<'a> {
         let child = node::blockptr(&block, slot);
         drop(block);
 
-        let split = self.insert_rec(tree, child, level - 1, key, data)?;
+        let (split, inserted) = self.insert_rec(tree, child, level - 1, key, data)?;
 
         // Refresh the separator key for the child (covers inserts at slot 0).
         let child_block = self.vol.read_block(child)?;
@@ -534,7 +546,7 @@ impl<'a> Tree<'a> {
             None
         };
         self.write_node(tree, bytenr, generation, level, &ptrs)?;
-        Ok(result)
+        Ok((result, inserted))
     }
 
     fn leaf_insert(
@@ -543,7 +555,7 @@ impl<'a> Tree<'a> {
         bytenr: u64,
         key: Key,
         data: &[u8],
-    ) -> Result<Option<(Key, u64)>> {
+    ) -> Result<(Option<(Key, u64)>, bool)> {
         let mut items = self.leaf_items(bytenr)?;
         let generation = {
             let b = self.vol.read_block(bytenr)?;
@@ -557,7 +569,7 @@ impl<'a> Tree<'a> {
         let capacity = self.leaf_capacity();
         if Self::items_size(&items) <= capacity {
             self.write_leaf(tree, bytenr, generation, &items)?;
-            return Ok(None);
+            return Ok((None, true));
         }
         // Split. Sequential append (slot at the end) keeps the left leaf full;
         // otherwise split around half of the byte usage.
@@ -576,9 +588,25 @@ impl<'a> Tree<'a> {
             }
             at.max(1)
         };
-        let right: Vec<_> = items.split_off(split_at);
+        let mut right: Vec<_> = items.split_off(split_at);
+        let mut inserted = true;
         if Self::items_size(&items) > capacity || Self::items_size(&right) > capacity {
-            return Err(Error::Corrupt("unsplittable leaf"));
+            // No cut fits with the new item in: cut where it goes, leave it
+            // out, and let the caller insert it again.
+            items.append(&mut right);
+            if slot == 0 || slot == items.len() - 1 {
+                // First or last: alone in a leaf of its own, the old
+                // items (which fitted) in the other.
+                let at = if slot == 0 { 1 } else { slot };
+                right = items.split_off(at);
+            } else {
+                items.remove(slot);
+                right = items.split_off(slot);
+                inserted = false;
+            }
+            if Self::items_size(&items) > capacity || Self::items_size(&right) > capacity {
+                return Err(Error::Corrupt("unsplittable leaf"));
+            }
         }
         let right_key0 = right[0].0;
         let gen = self.vol.sb.generation();
@@ -587,7 +615,7 @@ impl<'a> Tree<'a> {
             .alloc_tree_block(tree, 0, self.meta_flags(tree))?;
         self.write_leaf(tree, right_bytenr, gen, &right)?;
         self.write_leaf(tree, bytenr, generation, &items)?;
-        Ok(Some((right_key0, right_bytenr)))
+        Ok((Some((right_key0, right_bytenr)), inserted))
     }
 
     // -- deletion -------------------------------------------------------------

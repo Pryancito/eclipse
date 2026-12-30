@@ -857,6 +857,32 @@ impl INode for BtrfsMountINode {
         Some(found.map(|at| at as usize))
     }
 
+    /// The inode made at `otime` (`STATX_BTIME`).
+    fn birth_time(&self) -> Option<Timespec> {
+        let mut fs = self.fs.inner.lock();
+        let st = fs.stat(self.ino).ok()?;
+        Some(Timespec {
+            sec: st.otime.0 as i64,
+            nsec: st.otime.1 as i32,
+        })
+    }
+
+    /// `open_by_handle_at`: any inode the volume still has (NFS export).
+    fn find_by_ino(&self, ino: usize) -> Option<Result<Arc<dyn INode>>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        Some(match fs.stat(ino as u64) {
+            Ok(st) if st.nlink > 0 || fs.is_orphan(ino as u64) => {
+                drop(fs);
+                Ok(self.fs.inode(ino as u64) as Arc<dyn INode>)
+            }
+            _ => Err(FsError::EntryNotFound),
+        })
+    }
+
     /// A device node opens the device its number names (generic/306).
     fn device_number(&self) -> Option<usize> {
         let mut fs = self.fs.inner.lock();
@@ -1962,6 +1988,7 @@ mod mount_glue_tests {
             atime: (11, 111),
             mtime: (22, 222),
             ctime: (33, 333),
+            otime: (0, 0),
         }
     }
 
