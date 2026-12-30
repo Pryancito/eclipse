@@ -389,7 +389,9 @@ impl Notifier {
             addfd: VecDeque::new(),
             bell: bell.clone(),
         });
-        self.publish(&st);
+        // A sync wake of the supervisor: the poster waits for the answer
+        // next ([`ask`]).
+        kernel_hal::thread::wake_sync(|| self.publish(&st));
         Some(Ticket {
             notifier: self.clone(),
             id,
@@ -409,8 +411,9 @@ impl Notifier {
             .map(|s| {
                 s.stage = Stage::Sent;
                 // A thread that waits killably once read waits so from here:
-                // it is told to look again.
-                s.bell.ring();
+                // it is told to look again. A sync wake: it only waits again,
+                // and the supervisor goes on to answer it.
+                kernel_hal::thread::wake_sync(|| s.bell.ring());
                 Notif {
                     id: s.id,
                     tid: s.tid,
@@ -510,8 +513,13 @@ impl Notifier {
         }
         s.addfd.try_reserve(1).map_err(|_| LxError::ENOMEM)?;
         s.addfd.push_back(req.clone());
-        s.bell.ring();
-        self.publish(&st);
+        // Sync wakes: the supervisor waits for the descriptor next
+        // ([`Self::addfd`]).
+        let bell = s.bell.clone();
+        kernel_hal::thread::wake_sync(|| {
+            bell.ring();
+            self.publish(&st);
+        });
         Ok(())
     }
 
