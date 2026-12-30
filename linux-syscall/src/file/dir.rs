@@ -168,7 +168,7 @@ impl Syscall<'_> {
         }
         missing_in_proc(&inode)?;
         // `security_path_mkdir`, between `filename_create` and `vfs_mkdir`.
-        landlock_in_dir(proc, &walked, linux_object::landlock::access_fs::MAKE_DIR)?;
+        landlock_in_dir(proc, &walked, &inode, linux_object::landlock::access_fs::MAKE_DIR)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
@@ -218,6 +218,7 @@ impl Syscall<'_> {
         landlock_in_dir(
             proc,
             &walked,
+            &inode,
             if whiteout_node {
                 linux_object::landlock::access_fs::MAKE_REG
             } else {
@@ -403,9 +404,9 @@ impl Syscall<'_> {
             let old_dir = parent_of_walk(proc, olddirfd, oldpath, flags.contains(AtFlags::EMPTY_PATH) && oldpath.is_empty());
             linux_object::landlock::fs::refer_check(
                 &proc.root_inode(),
-                &old_dir,
+                (&old_dir, None),
                 &inode,
-                &new_dir_walked.path(),
+                (&new_dir_walked.path(), Some(&new_dir_inode)),
                 None,
                 false,
                 false,
@@ -484,6 +485,7 @@ impl Syscall<'_> {
         landlock_in_dir(
             proc,
             &dir_walked,
+            &dir_inode,
             if remove_dir {
                 linux_object::landlock::access_fs::REMOVE_DIR
             } else {
@@ -559,6 +561,16 @@ impl Syscall<'_> {
         // followed, as everywhere else (`mv x /tmp/link-to-dir/y`).
         let (old_dir_inode, old_dir_walked) = proc.lookup_parent_walked(olddirfd, old_dir_path)?;
         let (new_dir_inode, new_dir_walked) = proc.lookup_parent_walked(newdirfd, new_dir_path)?;
+        // `do_renameat2`: `if (old_path.mnt != new_path.mnt) goto exit2;`
+        // (`EXDEV`), right after the two parents: a bind of the same
+        // filesystem is another mount.
+        let (from_mnt, to_mnt) = (
+            linux_object::fs::mount_id_of(&old_dir_inode),
+            linux_object::fs::mount_id_of(&new_dir_inode),
+        );
+        if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
+            return Err(LxError::EXDEV);
+        }
         let old_dir_metadata = old_dir_inode.metadata()?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // The source name first: `do_renameat2` resolves both sides before
@@ -624,9 +636,9 @@ impl Syscall<'_> {
         // `vfs_rename` looks at whether anything moves at all.
         linux_object::landlock::fs::refer_check(
             &proc.root_inode(),
-            &old_dir_walked.path(),
+            (&old_dir_walked.path(), Some(&old_dir_inode)),
             &old_inode,
-            &new_dir_walked.path(),
+            (&new_dir_walked.path(), Some(&new_dir_inode)),
             new_dir_inode.find(new_file_name).ok().as_ref(),
             true,
             false,
@@ -704,9 +716,9 @@ impl Syscall<'_> {
             let new_inode = new_dir.find(new_name)?;
             linux_object::landlock::fs::refer_check(
                 &proc.root_inode(),
-                &old_walked.path(),
+                (&old_walked.path(), Some(old_dir)),
                 &old_inode,
-                &new_walked.path(),
+                (&new_walked.path(), Some(new_dir)),
                 Some(&new_inode),
                 true,
                 true,
@@ -852,7 +864,7 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&inode)?;
-        landlock_in_dir(proc, &walked, linux_object::landlock::access_fs::MAKE_SYM)?;
+        landlock_in_dir(proc, &walked, &inode, linux_object::landlock::access_fs::MAKE_SYM)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
@@ -3136,11 +3148,19 @@ mod proc_create_tests;
 
 /// Landlock's check of an access that makes or removes a name in the
 /// directory `walked` ended at (`current_check_access_path`).
-pub(crate) fn landlock_in_dir(proc: &LinuxProcess, walked: &Walked, request: u32) -> LxResult {
+///
+/// `dir` is that directory: what the walk starts from when its name no
+/// longer leads to it.
+pub(crate) fn landlock_in_dir(
+    proc: &LinuxProcess,
+    walked: &Walked,
+    dir: &Arc<dyn INode>,
+    request: u32,
+) -> LxResult {
     if linux_object::landlock::current().is_none() {
         return Ok(());
     }
-    linux_object::landlock::fs::path_check(&proc.root_inode(), &walked.path(), None, request)
+    linux_object::landlock::fs::path_check(&proc.root_inode(), &walked.path(), Some(dir), request)
 }
 
 /// The directory a `linkat` source is named in, as a path from the root:

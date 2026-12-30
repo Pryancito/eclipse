@@ -1805,6 +1805,7 @@ impl Syscall<'_> {
             &proc.root_inode(),
             &target.mount_at,
             inode,
+            None,
             linux_object::landlock::access_fs::EXECUTE | linux_object::landlock::access_fs::READ_FILE,
             false,
         )?;
@@ -1844,6 +1845,12 @@ impl Syscall<'_> {
         // ordinary userspace command.
         exec_args::check_exec_args(self.linux_process(), path_str, &args, &envs)
             .inspect_err(|_| warn!("execve: argv+envp too large for {:?} -> E2BIG", path_str))?;
+        // `bprm_execve`: `if (bprm->is_check) goto out_unmark;`, once the
+        // file is open and the arguments copied, before any loader looks at
+        // what the file is.
+        if flags & execveat::AT_EXECVE_CHECK != 0 {
+            return Ok(0);
+        }
         info!(
             "execve: path: {:?}, args: {:?}, envs: {:?}",
             path_str, args, envs

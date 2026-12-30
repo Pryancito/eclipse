@@ -84,7 +84,7 @@ impl Syscall<'_> {
         // unprivileged `mount` of a target that is not there is `ENOENT`.
         let target = mount_path(proc, target, true)?;
         may_mount(self)?;
-        linux_object::landlock::fs::topology_check()?;
+        landlock_topology(proc, &target, false)?;
         // `do_new_mount`: `if (!fstype) return -EINVAL;`. A NULL type is no
         // type, which only a request that is not a new mount may leave out;
         // an EMPTY one is a type nobody has, and `parse_fstype` answers it
@@ -131,13 +131,14 @@ impl Syscall<'_> {
     pub fn sys_pivot_root(&self, new_root: UserInPtr<u8>, put_old: UserInPtr<u8>) -> SysResult {
         // `may_mount` first, then the two lookups (`SYSCALL_DEFINE2(pivot_root)`).
         may_mount(self)?;
-        linux_object::landlock::fs::topology_check()?;
         let new_root = &*new_root.as_c_path()?;
         let put_old = &*put_old.as_c_path()?;
         info!("pivot_root: new_root={:?}, put_old={:?}", new_root, put_old);
         let proc = self.linux_process();
         let new_root = mount_path(proc, new_root, true)?;
         let put_old = mount_path(proc, put_old, true)?;
+        // `security_sb_pivotroot`, once both are looked up.
+        landlock_topology(proc, &new_root, false)?;
         pivot_root(proc, &new_root, &put_old)?;
         Ok(0)
     }
@@ -153,7 +154,7 @@ impl Syscall<'_> {
         let follow = flags & UMOUNT_NOFOLLOW == 0;
         let target = mount_path(self.linux_process(), target, follow)?;
         may_mount(self)?;
-        linux_object::landlock::fs::topology_check()?;
+        landlock_topology(self.linux_process(), &target, true)?;
         umount_fs(&target, flags)?;
         linux_object::fs::dcache_invalidate();
         Ok(0)
@@ -514,4 +515,18 @@ mod tests {
         assert_eq!(got[5], Ok(0), "a tmpfs with no source");
         assert_eq!(got[6], Err(LxError::EINVAL), "a vfat with no source");
     }
+}
+
+/// Landlock's mount-topology hooks, naming `path` (for an unmount, the root
+/// of the mount that goes) in the log.
+pub(crate) fn landlock_topology(
+    proc: &linux_object::process::LinuxProcess,
+    path: &str,
+    dentry: bool,
+) -> LxResult {
+    if linux_object::landlock::current().is_none() {
+        return Ok(());
+    }
+    let inode = proc.lookup_inode(path).ok();
+    linux_object::landlock::fs::topology_check(Some((path, inode.as_ref(), dentry)))
 }

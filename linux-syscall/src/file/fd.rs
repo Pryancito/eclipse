@@ -817,6 +817,7 @@ impl Syscall<'_> {
                             super::dir::landlock_in_dir(
                                 proc,
                                 &walked,
+                                &dir_inode,
                                 linux_object::landlock::access_fs::MAKE_REG,
                             )?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
@@ -1016,14 +1017,32 @@ impl Syscall<'_> {
                     request |= linux_object::landlock::access_fs::WRITE_FILE;
                 }
                 let device = matches!(metadata.type_, FileType::CharDevice | FileType::BlockDevice);
-                linux_object::landlock::fs::open_check(&proc.root_inode(), &opened, &inode, request, device)?
+                // The directory the file was found in, for a walk that has
+                // to go by parents (its name no longer leads to it).
+                let parent = (linux_object::landlock::current().is_some()
+                    && metadata.type_ != FileType::Dir)
+                    .then(|| proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true).ok())
+                    .flatten();
+                linux_object::landlock::fs::open_check(
+                    &proc.root_inode(),
+                    &opened,
+                    &inode,
+                    parent.as_ref(),
+                    request,
+                    device,
+                )?
             };
             let truncated = truncates_on_open(flags, metadata.type_, created);
-            if truncated
-                && landlock_allowed
-                    .is_some_and(|a| a & linux_object::landlock::access_fs::TRUNCATE == 0)
-            {
-                return Err(LxError::EACCES);
+            if truncated {
+                if let Some(g) = landlock_allowed.as_ref() {
+                    let trunc = linux_object::landlock::access_fs::TRUNCATE;
+                    if g.allowed & trunc == 0 {
+                        if let Some(d) = &g.denied {
+                            d.log(trunc, &opened, None);
+                        }
+                        return Err(LxError::EACCES);
+                    }
+                }
             }
             if truncated {
                 proc.check_access(&metadata, 0o2, true)?;
@@ -1047,8 +1066,8 @@ impl Syscall<'_> {
             if let Some(node) = fifo.filter(|_| !flags.is_path()) {
                 let (end, partner) = Pipe::open_fifo(node, flags)?;
                 let file = File::new(Arc::new(end), flags, opened);
-                if let Some(a) = landlock_allowed {
-                    file.set_landlock_allowed(a);
+                if let Some(g) = &landlock_allowed {
+                    file.set_landlock_grant(g);
                 }
                 if let (Some(partner), Some(waits)) = (partner, waits.as_deref_mut()) {
                     *waits = Some((file, partner));
@@ -1122,8 +1141,8 @@ impl Syscall<'_> {
                 return Ok(fd.into());
             }
             let file = File::new(inode, flags, abs_path.clone());
-            if let Some(a) = landlock_allowed {
-                file.set_landlock_allowed(a);
+            if let Some(g) = &landlock_allowed {
+                file.set_landlock_grant(g);
             }
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.

@@ -202,6 +202,11 @@ impl MountFS {
         }
     }
 
+    /// The node this filesystem is mounted on, if it is mounted.
+    pub fn mountpoint(&self) -> Option<Arc<MNode>> {
+        self.self_mountpoint.read().clone()
+    }
+
     /// Strong type version of `root_inode`
     pub fn mountpoint_root_inode(&self) -> Arc<MNode> {
         MNode {
@@ -563,6 +568,11 @@ impl MNode {
         }
     }
 
+    /// This node, as the `Arc` it lives in.
+    pub fn this(&self) -> Option<Arc<MNode>> {
+        self.self_ref.upgrade()
+    }
+
     /// Whether this node is the root of the mount it was reached through:
     /// where a walk up the tree leaves this mount for the one it is mounted
     /// on (`dentry == mnt->mnt_root`).
@@ -631,7 +641,7 @@ impl MNode {
                 } else {
                     let parent = self.inode.find(name)?;
                     if !self.vfs.reaches_root(&parent) {
-                        return Err(FsError::EntryNotFound);
+                        return Err(FsError::DirRemoved);
                     }
                     Ok(MNode {
                         poison: MNODE_POISON,

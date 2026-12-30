@@ -74,11 +74,24 @@ impl Walk {
         }
         let mut nouser = false;
         if let Some(leaf) = leaf {
-            nouser = rcore_fs::vfs::is_no_fs(&leaf.fs());
             let mine = Node::of(&**leaf);
+            let named = matches!(nodes.last(), Some(last) if whole && last.key == mine.key);
+            // Of no file system, and not what its name leads to: an
+            // anonymous inode (a pipe or a socket through
+            // `/proc/<pid>/fd`). A device node of devfs is of no file
+            // system here either, but its name is its own.
+            nouser = rcore_fs::vfs::is_no_fs(&leaf.fs()) && !named;
             match nodes.last() {
-                Some(last) if whole && last.key == mine.key => {}
-                _ => nodes.push(mine),
+                Some(_) if named => {}
+                _ => {
+                    // The name no longer leads to it (it was moved, out
+                    // from under a bind mount too): its own ancestors, as
+                    // Linux walks them.
+                    if let Some(m) = (&**leaf as &dyn core::any::Any).downcast_ref::<MNode>() {
+                        return Walk { nodes: Self::up_from(m), nouser };
+                    }
+                    nodes.push(mine)
+                }
             }
         }
         nodes.reverse();
@@ -95,6 +108,66 @@ impl Walk {
             up = parent;
         }
         Walk { nodes, nouser }
+    }
+
+    /// [`Walk::of`] the node `leaf` at `path`, found in the directory
+    /// `parent`: when the name no longer leads to it, the walk goes by
+    /// `parent`'s parents (a file has no `..` of its own to climb).
+    pub fn of_child(
+        root: &Arc<dyn INode>,
+        path: &str,
+        leaf: &Arc<dyn INode>,
+        parent: Option<&Arc<dyn INode>>,
+    ) -> Walk {
+        let walk = Walk::of(root, path, Some(leaf));
+        let Some(parent) = parent else { return walk };
+        let Some(m) = (&**parent as &dyn core::any::Any).downcast_ref::<MNode>() else { return walk };
+        // Only a walk that had to climb from the leaf alone needs it.
+        if walk.nouser || walk.nodes.len() != 1 {
+            return walk;
+        }
+        let mut nodes = walk.nodes;
+        nodes.extend(Self::up_from(m));
+        Walk { nodes, nouser: false }
+    }
+
+    /// `is_access_to_paths_allowed`'s walk from `leaf` by its parents: the
+    /// root of a mount is followed by the parent of where it is mounted (the
+    /// mount point itself is hidden), and the top of a file system reached
+    /// without going through the root of the mount (a directory moved out
+    /// from under a bind) by that mount's root.
+    fn up_from(leaf: &MNode) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        let Some(mut at) = leaf.this() else { return alloc::vec![Node::of(leaf)] };
+        for _ in 0..4096 {
+            nodes.push(Node::of(&*at));
+            // `jump_up`: from the root of a mount to where it is mounted,
+            // over mounts stacked on the same point.
+            let mut hops = 0;
+            while at.is_mount_root() {
+                match at.vfs().mountpoint() {
+                    Some(point) if hops < 64 => {
+                        at = point;
+                        hops += 1;
+                    }
+                    _ => return nodes,
+                }
+            }
+            let Ok(parent) = at.backing_find("..") else { return nodes };
+            let here = at.backing_inode().node_identity();
+            if here.is_some() && parent.backing_inode().node_identity() == here {
+                // `IS_ROOT`: a disconnected top. Linux carries on from the
+                // root of the mount it was reached through.
+                let root = at.vfs().mountpoint_root_inode();
+                if root.backing_inode().node_identity() == here {
+                    return nodes;
+                }
+                at = root;
+            } else {
+                at = parent;
+            }
+        }
+        nodes
     }
 
     /// The walk of `path`'s parent directory, for the accesses that make or
@@ -281,7 +354,9 @@ pub struct Refer<'a> {
 
 /// `current_check_refer_path`: `Ok` if `domain` allows the link or rename,
 /// else `EACCES` or `EXDEV` (the source would gain rights by moving).
-pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<Denial>)> {
+/// Each denial says whether it is of the old parent (`true`) or the new one,
+/// in the order `is_access_to_paths_allowed` logs them: the old one first.
+pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<(bool, Denial)>)> {
     let mut parent1 = if r.exchange {
         make_access(r.new_type.unwrap_or(FileType::File))
     } else {
@@ -298,7 +373,7 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<Denia
     if r.same_dir {
         // No reparenting: `REFER` is not needed.
         return check(domain, r.new_dir, parent1 | parent2)
-            .map_err(|d| (LxError::EACCES, vec![d]));
+            .map_err(|d| (LxError::EACCES, vec![(false, d)]));
     }
     parent1 |= access_fs::REFER;
     parent2 |= access_fs::REFER;
@@ -362,21 +437,22 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<Denia
     if allowed1 && allowed2 {
         return Ok(());
     }
+    let eacces = |m: &LayerMasks, req: u32| m.access.iter().any(|a| a & req & !access_fs::REFER != 0);
+    let refused = eacces(&lm1, parent1) || eacces(&lm2, parent2);
     let mut denials = Vec::new();
     if !allowed1 {
-        denials.push(Denial {
+        denials.push((true, Denial {
             access: masked1,
             masks: lm1,
-        });
+        }));
     }
     if !allowed2 {
-        denials.push(Denial {
+        denials.push((false, Denial {
             access: masked2,
             masks: lm2,
-        });
+        }));
     }
-    let eacces = |m: &LayerMasks, req: u32| m.access.iter().any(|a| a & req & !access_fs::REFER != 0);
-    if eacces(&lm1, parent1) || eacces(&lm2, parent2) {
+    if refused {
         Err((LxError::EACCES, denials))
     } else {
         Err((LxError::EXDEV, denials))
@@ -401,24 +477,69 @@ pub fn open_check(
     root: &Arc<dyn INode>,
     path: &str,
     inode: &Arc<dyn INode>,
+    parent: Option<&Arc<dyn INode>>,
     request: u32,
     device: bool,
-) -> LxResult<Option<u32>> {
+) -> LxResult<Option<OpenGrant>> {
     let Some(subject) = current() else { return Ok(None) };
     let Some((domain, _)) = subject.applicable(ANY_FS) else { return Ok(None) };
     let optional = access_fs::TRUNCATE | if device { access_fs::IOCTL_DEV } else { 0 };
     let full = request | optional;
-    let walk = Walk::of(root, path, Some(inode));
+    let walk = Walk::of_child(root, path, inode, parent);
     let masks = unfulfilled(domain, &walk, full);
     let mut allowed = full;
     for a in masks.access.iter() {
         allowed &= !a;
     }
     if request & !allowed == 0 {
-        return Ok(Some(allowed));
+        // `landlock_get_deny_masks` and `landlock_get_quiet_optional_accesses`:
+        // the youngest layer refusing each optional access, and whether a
+        // quiet rule was on its way.
+        let by = |access: u32| {
+            (full & !allowed & access != 0)
+                .then(|| (0..crate::landlock::MAX_LAYERS).rev().find(|i| masks.access[*i] & access != 0))
+                .flatten()
+                .map(|i| (i, masks.quiet[i]))
+        };
+        let (truncate, ioctl) = (by(access_fs::TRUNCATE), by(access_fs::IOCTL_DEV));
+        let denied = (truncate.is_some() || ioctl.is_some()).then(|| {
+            Arc::new(OptionalDenied {
+                subject: subject.clone(),
+                truncate,
+                ioctl,
+                node: node_of(inode),
+            })
+        });
+        return Ok(Some(OpenGrant { allowed, denied }));
     }
     super::log::denied_fs(&subject, &masks, request & !allowed, path, node_of(inode));
     Err(LxError::EACCES)
+}
+
+/// What an open was granted, for the open file to keep.
+pub struct OpenGrant {
+    /// The accesses allowed (`landlock_file_security::allowed_access`).
+    pub allowed: u32,
+    /// Who refused the optional ones, when one was.
+    pub denied: Option<Arc<OptionalDenied>>,
+}
+
+/// The opener of a file and the layers that refused it `TRUNCATE` and
+/// `IOCTL_DEV` (and whether a quiet rule was on their way).
+pub struct OptionalDenied {
+    subject: Subject,
+    truncate: Option<(usize, bool)>,
+    ioctl: Option<(usize, bool)>,
+    node: Option<(u64, u64)>,
+}
+
+impl OptionalDenied {
+    /// Log the refusal of `access` to the file at `path`.
+    pub fn log(&self, access: u32, path: &str, ioctl: Option<u32>) {
+        let by = if access == access_fs::TRUNCATE { self.truncate } else { self.ioctl };
+        let Some((layer, quiet)) = by else { return };
+        super::log::denied_optional(&self.subject, layer, quiet, access, path, self.node, ioctl);
+    }
 }
 
 /// `current_check_access_path`: whether the calling thread may make the
@@ -493,9 +614,9 @@ pub fn unix_find(
 #[allow(clippy::too_many_arguments)]
 pub fn refer_check(
     root: &Arc<dyn INode>,
-    old_dir: &str,
+    (old_dir, old_dir_node): (&str, Option<&Arc<dyn INode>>),
     old: &Arc<dyn INode>,
-    new_dir: &str,
+    (new_dir, new_dir_node): (&str, Option<&Arc<dyn INode>>),
     new: Option<&Arc<dyn INode>>,
     removable: bool,
     exchange: bool,
@@ -503,11 +624,17 @@ pub fn refer_check(
 ) -> LxResult {
     let Some(subject) = current() else { return Ok(()) };
     let Some((domain, _)) = subject.applicable(ANY_FS) else { return Ok(()) };
-    let old_walk = Walk::of(root, old_dir, None);
-    let new_walk = Walk::of(root, new_dir, None);
-    let old_type = old.metadata()?.type_;
+    let old_walk = Walk::of(root, old_dir, old_dir_node);
+    let new_walk = Walk::of(root, new_dir, new_dir_node);
+    // `get_mode_access`: a whiteout (character 0:0) is guarded as a
+    // regular file.
+    let kind = |m: rcore_fs::vfs::Metadata| match m.type_ {
+        FileType::CharDevice if m.rdev == 0 => FileType::File,
+        t => t,
+    };
+    let old_type = kind(old.metadata()?);
     let new_type = match new {
-        Some(n) => Some(n.metadata()?.type_),
+        Some(n) => Some(kind(n.metadata()?)),
         None => None,
     };
     let same_dir = match (old_walk.nodes.first(), new_walk.nodes.first()) {
@@ -529,9 +656,10 @@ pub fn refer_check(
     match check_refer(domain, &r) {
         Ok(()) => Ok(()),
         Err((e, denials)) => {
-            for d in &denials {
-                let node = new_walk.nodes.first().and_then(|n| n.key).map(|k| (0, k.1 as u64));
-                super::log::denied_fs(&subject, &d.masks, d.access, new_dir, node);
+            for (old_side, d) in &denials {
+                let (walk, dir) = if *old_side { (&old_walk, old_dir) } else { (&new_walk, new_dir) };
+                let node = walk.nodes.first().and_then(|n| n.key).map(|k| (0, k.1 as u64));
+                super::log::denied_fs(&subject, &d.masks, d.access, dir, node);
             }
             Err(e)
         }
@@ -541,11 +669,25 @@ pub fn refer_check(
 /// `hook_sb_mount` and the rest of the mount-topology hooks: a thread in a
 /// domain that handles any file system access may not change what is
 /// mounted where.
-pub fn topology_check() -> LxResult {
+///
+/// `at` is the path the log names and its node, when there is one:
+/// `dentry` for an unmount, which names the root of the mount that goes.
+pub fn topology_check(at: Option<(&str, Option<&Arc<dyn INode>>, bool)>) -> LxResult {
     let Some(subject) = current() else { return Ok(()) };
     match subject.applicable(ANY_FS) {
         Some(_) => {
-            super::log::denied_topology(&subject);
+            let topo = at.map(|(path, inode, dentry)| super::log::Topo {
+                path: if dentry {
+                    path.rsplit('/').find(|c| !c.is_empty()).unwrap_or("/")
+                } else if path.is_empty() {
+                    "/"
+                } else {
+                    path
+                },
+                node: inode.and_then(node_of),
+                dentry,
+            });
+            super::log::denied_topology(&subject, topo);
             Err(LxError::EPERM)
         }
         None => Ok(()),

@@ -319,6 +319,10 @@ pub struct File {
     /// (`landlock_file_security::allowed_access`). All of them for a file
     /// opened outside any domain.
     landlock_allowed: core::sync::atomic::AtomicU32,
+    /// Who opened it and which layer refused `TRUNCATE` or `IOCTL_DEV`,
+    /// for the log of a later refusal (`landlock_file_security::deny_masks`
+    /// and the opener's credentials).
+    landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
 }
 
 impl_kobject!(File);
@@ -1601,6 +1605,7 @@ impl File {
             served_write: TurnGate::new(),
             watch: lock::Mutex::new(None),
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
+            landlock_denied: lock::Mutex::new(None),
         })
     }
 
@@ -1613,6 +1618,26 @@ impl File {
     pub fn set_landlock_allowed(&self, allowed: u32) {
         self.landlock_allowed
             .store(allowed, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record what Landlock answered its open with.
+    pub fn set_landlock_grant(&self, grant: &crate::landlock::fs::OpenGrant) {
+        self.set_landlock_allowed(grant.allowed);
+        *self.landlock_denied.lock() = grant.denied.clone();
+    }
+
+    /// `hook_file_truncate` / `hook_file_ioctl`: whether `access`
+    /// (`TRUNCATE` or `IOCTL_DEV`) was allowed when it was opened; a
+    /// refusal is logged against the opener's domain. `ioctl` is the
+    /// request, for an `IOCTL_DEV` refusal.
+    pub fn landlock_optional(&self, access: u32, ioctl: Option<u32>) -> bool {
+        if self.landlock_allowed() & access != 0 {
+            return true;
+        }
+        if let Some(d) = self.landlock_denied.lock().clone() {
+            d.log(access, &self.path(), ioctl);
+        }
+        false
     }
 
     /// Returns the file path.

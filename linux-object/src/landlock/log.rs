@@ -38,10 +38,14 @@ impl Details {
 
 /// What was refused, and the fields its record carries.
 pub enum Request<'a> {
-    /// A file system access, to the node at `path` (`dev`, `ino`).
+    /// A file system access, to the node at `path` (`dev`, `ino`), with
+    /// the request of a refused `ioctl`.
     Fs { path: &'a str, node: Option<(u64, u64)> },
-    /// A mount, unmount or pivot (`fs.change_topology`).
-    Topology,
+    /// A refused device `ioctl` (`LSM_AUDIT_DATA_IOCTL_OP`).
+    Ioctl { path: &'a str, node: Option<(u64, u64)>, cmd: u32 },
+    /// A mount, unmount or pivot (`fs.change_topology`), of the path where
+    /// it is (`path=`), or of the root of the mount that goes (`name=`).
+    Topology(Option<Topo<'a>>),
     /// A network access, with its address fields already written.
     Net(&'a str),
     /// A trace of the process `opid`, named `ocomm`.
@@ -112,8 +116,8 @@ fn denied_with(subject: &Subject, layer: usize, quiet: bool, missing: u32, req: 
     }
     let mut body = alloc::format!("domain={:x} blockers=", l.id);
     match &req {
-        Request::Fs { .. } => blockers(&mut body, "fs.", &FS_NAMES, missing),
-        Request::Topology => body.push_str("fs.change_topology"),
+        Request::Fs { .. } | Request::Ioctl { .. } => blockers(&mut body, "fs.", &FS_NAMES, missing),
+        Request::Topology(_) => body.push_str("fs.change_topology"),
         Request::Net(_) => blockers(&mut body, "net.", &NET_NAMES, missing),
         Request::Ptrace { .. } => body.push_str("ptrace"),
         Request::Signal { .. } => body.push_str("scope.signal"),
@@ -130,7 +134,21 @@ fn denied_with(subject: &Subject, layer: usize, quiet: bool, missing: u32, req: 
                 let _ = write!(body, " dev=\"{}:{}\" ino={}", dev >> 8, dev & 0xff, ino);
             }
         }
-        Request::Topology => {}
+        Request::Ioctl { path, node, cmd } => {
+            let _ = write!(body, " path={}", audit::untrusted(path.as_bytes()));
+            if let Some((dev, ino)) = node {
+                let _ = write!(body, " dev=\"{}:{}\" ino={}", dev >> 8, dev & 0xff, ino);
+            }
+            let _ = write!(body, " ioctlcmd={:#x}", *cmd);
+        }
+        Request::Topology(Some(t)) => {
+            let key = if t.dentry { "name" } else { "path" };
+            let _ = write!(body, " {}={}", key, audit::untrusted(t.path.as_bytes()));
+            if let Some((dev, ino)) = t.node {
+                let _ = write!(body, " dev=\"{}:{}\" ino={}", dev >> 8, dev & 0xff, ino);
+            }
+        }
+        Request::Topology(None) => {}
         Request::Net(fields) => body.push_str(fields),
         Request::Ptrace { opid, ocomm } | Request::Signal { opid, ocomm } => {
             let _ = write!(body, " opid={} ocomm={}", opid, audit::untrusted(ocomm.as_bytes()));
@@ -176,6 +194,42 @@ fn denied_layer(masks: &LayerMasks, access: u32) -> Option<(usize, u32)> {
         .or_else(|| masks.youngest_denying().map(|i| (i, masks.access[i])))
 }
 
+/// `is_denial_quieted`: a quiet rule on the way silences a denial only
+/// when the denying layer keeps quiet about every access it refused.
+fn object_quiet(
+    subject: &Subject,
+    layer: usize,
+    flag: bool,
+    missing: u32,
+    mask: impl Fn(&super::Masks) -> u32,
+) -> bool {
+    flag && subject
+        .domain
+        .as_ref()
+        .and_then(|d| d.layers.get(layer))
+        .is_some_and(|l| mask(&l.quiet) & missing == missing)
+}
+
+/// A refused `TRUNCATE` or `IOCTL_DEV` of an open file, by the layer that
+/// refused it at the open (`hook_file_truncate`, `hook_file_ioctl`).
+pub fn denied_optional(
+    subject: &Subject,
+    layer: usize,
+    flag: bool,
+    access: u32,
+    path: &str,
+    node: Option<(u64, u64)>,
+    ioctl: Option<u32>,
+) {
+    let quiet = object_quiet(subject, layer, flag, access, |q| q.fs);
+    let path = if path.is_empty() { "/" } else { path };
+    let req = match ioctl {
+        Some(cmd) => Request::Ioctl { path, node, cmd },
+        None => Request::Fs { path, node },
+    };
+    denied_with(subject, layer, quiet, access, req);
+}
+
 /// A refused file system access.
 pub fn denied_fs(
     subject: &Subject,
@@ -186,22 +240,35 @@ pub fn denied_fs(
 ) {
     let Some((layer, missing)) = denied_layer(masks, access) else { return };
     let path = if path.is_empty() { "/" } else { path };
-    denied_with(subject, layer, masks.quiet[layer], missing, Request::Fs { path, node });
+    let quiet = object_quiet(subject, layer, masks.quiet[layer], missing, |q| q.fs);
+    denied_with(subject, layer, quiet, missing, Request::Fs { path, node });
 }
 
 /// A refused mount-topology change, by the youngest layer handling the
 /// file system.
-pub fn denied_topology(subject: &Subject) {
+pub fn denied_topology(subject: &Subject, at: Option<Topo<'_>>) {
     let Some(d) = subject.domain.as_ref() else { return };
     let Some(layer) = d.handles(ANY_FS) else { return };
-    denied(subject, layer, false, Request::Topology);
+    denied(subject, layer, false, Request::Topology(at));
+}
+
+/// Where a refused topology change is.
+#[derive(Debug, Clone, Copy)]
+pub struct Topo<'a> {
+    /// The path, or the name of the mount's root.
+    pub path: &'a str,
+    /// Its device and inode number.
+    pub node: Option<(u64, u64)>,
+    /// A dentry (`name=`, `log_fs_change_topology_dentry`) and not a path.
+    pub dentry: bool,
 }
 
 /// A network denial (`LANDLOCK_REQUEST_NET_ACCESS`), with its address
 /// fields.
 pub fn denied_net(subject: &Subject, masks: &LayerMasks, access: u32, fields: &str) {
     let Some((layer, missing)) = denied_layer(masks, access) else { return };
-    denied_with(subject, layer, masks.quiet[layer], missing, Request::Net(fields));
+    let quiet = object_quiet(subject, layer, masks.quiet[layer], missing, |q| q.net);
+    denied_with(subject, layer, quiet, missing, Request::Net(fields));
 }
 
 /// A scope denial (signal, abstract unix socket, ptrace): Linux blames the

@@ -547,6 +547,14 @@ impl Walked {
             }
         }
         let found = dir.find("..");
+        // A directory that is no longer under the root of the mount it was
+        // reached through (renamed out from under a bind) has no `..` to
+        // climb: `follow_dotdot` answers `ENOENT`, and the names it was
+        // reached by lead somewhere else now. (`EntryNotFound` is what a
+        // file system's top says when it does not know what is above it.)
+        if let Err(FsError::DirRemoved) = found {
+            return found;
+        }
         let (Some(root), Some((_, parent))) = (&self.root, self.names.split_last()) else {
             return found;
         };

@@ -179,10 +179,17 @@ impl Syscall<'_> {
             .map_err(|_| LxError::EBADF)?;
         let file = file.downcast_arc::<File>().map_err(|_| LxError::EBADFD)?;
         let inode = file.inode();
-        if rcore_fs::vfs::is_no_fs(&inode.fs()) {
+        // A device node of devfs is of no file system here, but it is a
+        // node of `/dev` all the same (`/dev/zero`).
+        let type_ = inode.metadata()?.type_;
+        let device = matches!(
+            type_,
+            rcore_fs::vfs::FileType::CharDevice | rcore_fs::vfs::FileType::BlockDevice
+        );
+        if rcore_fs::vfs::is_no_fs(&inode.fs()) && !device {
             return Err(LxError::EBADFD);
         }
-        let is_dir = inode.metadata()?.type_ == rcore_fs::vfs::FileType::Dir;
+        let is_dir = type_ == rcore_fs::vfs::FileType::Dir;
         ruleset.add_fs_rule(inode, is_dir, allowed as u32, flags & ll::ADD_RULE_QUIET != 0)?;
         Ok(0)
     }

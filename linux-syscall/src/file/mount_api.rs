@@ -422,7 +422,7 @@ impl Syscall<'_> {
             flags & MOVE_MOUNT_T_SYMLINKS != 0,
         )?;
         let _ = (MOVE_MOUNT_F_AUTOMOUNTS, MOVE_MOUNT_T_AUTOMOUNTS);
-        linux_object::landlock::fs::topology_check()?;
+        super::mount::landlock_topology(self.linux_process(), &to_name, false)?;
         if flags & MOVE_MOUNT_SET_GROUP != 0 {
             // Every mount here is in the one peer group there is.
             return Ok(0);
