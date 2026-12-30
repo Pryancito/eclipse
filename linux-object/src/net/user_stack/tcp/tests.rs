@@ -2089,6 +2089,34 @@ fn the_out_queue_is_what_the_stack_has_not_given_back() {
     assert_eq!(l.unsent(), 0);
 }
 
+/// `SO_SNDBUF` on a connection within this machine: what goes before
+/// `EAGAIN` is that, doubled, and a receive window of `tcp_rmem[1]`
+/// (liburing's recvsend_bundle "test d"); reading gives back no more.
+#[test]
+fn a_send_buffer_set_bounds_what_waits_unread_on_this_machine() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let l = listener(&stack, any(8087));
+    let c = stream(&stack);
+    assert_eq!(connect(&c, at(HERE, 8087)), Err(LxError::EINPROGRESS));
+    let (s, _) = accepted(&l);
+    assert_eq!(Socket::write(&c, &[1u8; 1000], None), Ok(1000));
+    assert_eq!(Socket::setsockopt(&c, 1, 7, &int(128 * 1024)), Ok(0));
+    let chunk = [2u8; 128];
+    let mut total = 1000;
+    while let Ok(n) = Socket::write(&c, &chunk, None) {
+        total += n;
+    }
+    assert_eq!(total, 256 * 1024 + 128 * 1024);
+    let mut buf = alloc::vec![0u8; 512 * 1024];
+    assert_eq!(read(&s, &mut buf), Ok(total));
+    let mut again = 0;
+    while let Ok(n) = Socket::write(&c, &chunk, None) {
+        again += n;
+    }
+    assert_eq!(again, total);
+}
+
 /// `TCP_USER_TIMEOUT` reads back what was set (liburing's
 /// socket-getsetsock-cmd.t), and a negative one is refused.
 #[test]
