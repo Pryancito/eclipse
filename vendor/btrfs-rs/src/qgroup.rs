@@ -320,7 +320,7 @@ impl Btrfs {
     }
 
     /// The fs trees of the volume: the top one and every subvolume root.
-    fn subvolume_ids(&mut self) -> Result<Vec<u64>> {
+    pub(crate) fn subvolume_ids(&mut self) -> Result<Vec<u64>> {
         let mut ids = Vec::new();
         self.tree().iter_from(ROOT_TREE, Key::MIN, |k, _| {
             if k.item_type == ROOT_ITEM_KEY && is_fstree(k.objectid) {

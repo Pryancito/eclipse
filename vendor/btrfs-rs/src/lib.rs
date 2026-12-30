@@ -75,6 +75,8 @@ pub enum Error {
     Busy,
     /// A write past the limit of a qgroup it counts in: `EDQUOT`.
     QuotaExceeded,
+    /// A link or rename between two subvolumes: `EXDEV`.
+    CrossDevice,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

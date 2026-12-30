@@ -65,6 +65,9 @@ pub const EINVAL: i32 = 22;
 pub const ENOSPC: i32 = 28;
 pub const EROFS: i32 = 30;
 pub const EDQUOT: i32 = 122;
+pub const EXDEV: i32 = 18;
+pub const ENOTEMPTY: i32 = 39;
+pub const ENOTDIR: i32 = 20;
 pub const EOVERFLOW: i32 = 75;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ENOTCONN: i32 = 107;
@@ -141,7 +144,10 @@ pub fn errno(e: Error) -> i32 {
         Error::NotConfigured => ENOTCONN,
         Error::Busy => EBUSY,
         Error::QuotaExceeded => EDQUOT,
-        Error::NotDir | Error::IsDir | Error::NotEmpty | Error::Invalid => EINVAL,
+        Error::CrossDevice => EXDEV,
+        Error::NotEmpty => ENOTEMPTY,
+        Error::NotDir => ENOTDIR,
+        Error::IsDir | Error::Invalid => EINVAL,
     }
 }
 
