@@ -46,6 +46,11 @@ impl Device for MemBuf {
     fn sync(&self) -> Result<()> {
         Ok(())
     }
+    // A slice of memory never grows: SFS fences off any block its super
+    // block counts past this, so a full root is ENOSPC.
+    fn capacity(&self) -> Option<usize> {
+        Some(self.0.read().len())
+    }
 }
 
 /// Block device implements [`BlockScheme`].
