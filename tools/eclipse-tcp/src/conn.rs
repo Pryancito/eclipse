@@ -1116,6 +1116,26 @@ impl Conn {
                 }
             }
         }
+        // `tcp_validate_incoming`: of a simultaneous open, the peer's
+        // SYN-ACK of all we sent is taken as the ACK that ends the
+        // handshake, its SYN D-SACKed as a duplicate.
+        if self.state == State::SynReceived
+            && seg.has(SYN)
+            && seg.has(ACK)
+            && !seg.has(RST)
+            && seg.seq + 1 == self.rcv_nxt
+            && seg.ack == self.snd_max
+            && seg.ack.after(self.snd_una)
+        {
+            self.dsack_set(seg.seq, seg.seq + 1);
+            let mut ack_only = seg.clone();
+            ack_only.flags &= !SYN;
+            ack_only.seq = self.rcv_nxt;
+            ack_only.payload = &[];
+            self.input_synchronized(&ack_only, now);
+            self.ack_now = true;
+            return;
+        }
         if !self.acceptable(seg) {
             if !seg.has(RST) {
                 // RFC 9293: an unacceptable segment is answered with an
