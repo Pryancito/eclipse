@@ -38,6 +38,7 @@ use linux_object::time::TimeSpec;
 use lock::Mutex;
 use zircon_object::task::Thread;
 
+mod bpf_filter;
 mod bufs;
 mod register;
 mod waitid;
@@ -1353,7 +1354,17 @@ impl Syscall<'_> {
             done_io: core::sync::atomic::AtomicUsize::new(0),
             dest: Mutex::new(None),
         };
-        if let Err(e) = self.prep_check(ring, &mut req) {
+        // `io_submit_sqe`: the BPF filters run once the request is
+        // prepared, out of the lock: they may read the request's memory.
+        let r = self.prep_check(ring, &mut req).and_then(|_| {
+            let f = ring
+                .restrictions
+                .lock()
+                .as_ref()
+                .and_then(|r| r.bpf.get(req.sqe.opcode() as usize).cloned());
+            f.map_or(Ok(()), |f| bpf_filter::run_filters(&f, &req.sqe))
+        });
+        if let Err(e) = r {
             req.fail = Some(neg(e));
         }
         req
@@ -3188,6 +3199,11 @@ impl Syscall<'_> {
         let sqe = Sqe(b);
         if sqe.flags() != 0 || sqe.opcode() != op::MSG_RING {
             return Err(LxError::EINVAL);
+        }
+        if let Some(r) = self.linux_process().io_uring_restrict() {
+            if let Some(f) = r.bpf.get(sqe.opcode() as usize) {
+                bpf_filter::run_filters(f, &sqe)?;
+            }
         }
         let flags = sqe.op_flags();
         if flags & !(IORING_MSG_RING_CQE_SKIP | IORING_MSG_RING_FLAGS_PASS) != 0

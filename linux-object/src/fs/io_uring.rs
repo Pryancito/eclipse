@@ -821,6 +821,20 @@ pub struct Restrictions {
     /// From the task (`IO_RING_F_RESTRICT_INHERITED`): they hold while the
     /// ring is still disabled too.
     pub inherited: bool,
+    /// `IORING_REGISTER_BPF_FILTER`: the filters of each opcode; empty
+    /// until one is registered. A copy shares the programs, and what is
+    /// added to one copy (a child's, a ring's) is not in the others
+    /// (`io_bpf_filter_cow`).
+    pub bpf: Vec<OpFilter>,
+}
+
+/// The classic-BPF filters of one opcode, newest first, and whether
+/// `IO_URING_BPF_FILTER_DENY_REST` closed it (`dummy_filter`), which still
+/// denies after any filter put on it later.
+#[derive(Debug, Clone, Default)]
+pub struct OpFilter {
+    pub progs: Vec<Arc<[crate::seccomp::Insn]>>,
+    pub deny: bool,
 }
 
 impl Default for Restrictions {
@@ -833,6 +847,7 @@ impl Default for Restrictions {
             op_registered: false,
             reg_registered: false,
             inherited: false,
+            bpf: Vec::new(),
         }
     }
 }

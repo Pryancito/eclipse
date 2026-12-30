@@ -2238,6 +2238,24 @@ impl LinuxProcess {
         Ok(())
     }
 
+    /// Change them, starting from none (`IORING_REGISTER_BPF_FILTER` with
+    /// no ring): the change goes into a copy, so a child that shares them
+    /// keeps its own.
+    pub fn update_io_uring_restrict(
+        &self,
+        f: impl FnOnce(&mut crate::fs::io_uring::Restrictions) -> LxResult<()>,
+    ) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        let mut r = inner
+            .io_uring_restrict
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut r)?;
+        inner.io_uring_restrict = Some(Arc::new(r));
+        Ok(())
+    }
+
     /// Get lowest free fd
     pub fn get_free_fd(&self) -> FileDesc {
         self.inner.lock().fds.lock().get_free_fd()

@@ -25,6 +25,7 @@ impl Syscall<'_> {
             }
             return match opcode {
                 11 => self.task_restrictions(arg, nr),
+                37 => self.task_bpf_filter(arg, nr),
                 IORING_REGISTER_SEND_MSG_RING => self.sync_msg_ring(arg, nr),
                 IORING_REGISTER_QUERY => query(arg, nr),
                 _ => Err(LxError::EINVAL),
@@ -142,6 +143,7 @@ impl Syscall<'_> {
                 }
             }
             11 => register_restrictions(&ring, arg, nr),
+            37 => super::bpf_filter::ring_bpf_filter(&ring, arg, nr),
             12 => {
                 if arg != 0 || nr != 0 {
                     return Err(LxError::EINVAL);
