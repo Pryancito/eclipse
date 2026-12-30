@@ -609,9 +609,14 @@ impl NewChild for Process {
         // The parent's address-space LAYOUT stays frozen across the copy
         // regardless: that is `aspace_lock`'s job, and it is still held.
         drop(linux_parent_inner);
+        // `set_tid`'s last number is the machine's pid when it reaches that
+        // far (one per level, the child's own namespace first).
+        let set_tid = core::mem::take(&mut reserved.set_tid);
+        let levels = new_linux_proc.pid.ns().level() as usize + 1;
+        let koid = (set_tid.len() == levels).then(|| set_tid[levels - 1] as KoID);
         let new_proc = match memory {
             ChildMemory::Copy => {
-                let new_proc = Process::create_with_ext(&parent.job(), "", new_linux_proc)?;
+                let new_proc = Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep
                 // being true for the copy below rather than being a sample.
                 let alone = alone_in_its_address_space(parent);
@@ -654,14 +659,18 @@ impl NewChild for Process {
             // the parent's behind; vfork(2) allows it only `execve` and
             // `_exit`, and no libc's `posix_spawn` child calls anything else.
             ChildMemory::Parents => {
-                Process::create_sharing_address_space(&parent.job(), "", parent, new_linux_proc)?
+                Process::create_sharing_address_space_at(&parent.job(), "", parent, new_linux_proc, koid)?
             }
         };
         // Its number in its PID namespace and the ones above it (`alloc_pid`):
-        // refused (`ENOMEM`) in one whose init has died.
-        if new_proc.linux().pid.attach(new_proc.id(), true).is_err() {
+        // refused (`ENOMEM`) in one whose init has died, `EEXIST` for a
+        // `set_tid` number somebody has.
+        if let Err(e) = new_proc.linux().pid.attach_at(new_proc.id(), true, &set_tid) {
             new_proc.exit(0);
-            return Err(ZxError::NO_MEMORY);
+            return Err(match e {
+                LxError::EEXIST => ZxError::ALREADY_EXISTS,
+                _ => ZxError::NO_MEMORY,
+            });
         }
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());

@@ -116,6 +116,15 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// `fallocate(2)` mode 0 past the end: the length becomes `len` if it is
+    /// shorter, judged and set in one step against a write growing the file
+    /// meanwhile (a separate `metadata` then `resize` cut such a write off
+    /// again: xfstests generic/586). `None` where the filesystem has no
+    /// such step; the caller then compares and resizes itself.
+    fn grow(&self, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
     /// When the inode was made, for a filesystem that records it
     /// (`STATX_BTIME`); `None` for one that does not.
     fn birth_time(&self) -> Option<Timespec> {

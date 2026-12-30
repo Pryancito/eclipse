@@ -56,6 +56,13 @@ pub trait FrameTaker: Send + Sync {
     ///
     /// [`NetScheme::poll`]: crate::scheme::NetScheme::poll
     fn interrupted(&self) {}
+    /// Whether the borrower has done with every frame given: none waits
+    /// for it, and it holds none it has not given back. A program that
+    /// hands frames to a stack (packetdrill through TUN) waits for this
+    /// as it would for a stack in the kernel.
+    fn idle(&self) -> bool {
+        true
+    }
 }
 
 /// Where a driver keeps the taker of its card: empty while the card is the

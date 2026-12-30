@@ -27,6 +27,9 @@ use crate::seq::Seq;
 use crate::time::{Duration, Instant};
 use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
 
+mod fastopen;
+pub use fastopen::SynAck;
+
 /// `TCP_TIMEOUT_INIT`.
 pub const RTO_INIT: Duration = Duration::from_secs(1);
 /// `TCP_RTO_MIN`.
@@ -313,6 +316,8 @@ pub struct Conn {
     syn_opts: Options,
     /// A RST to send, then nothing more.
     rst: Option<Out>,
+    /// Fast Open, of either side ([`fastopen`]).
+    fo: fastopen::Fo,
 }
 
 impl Conn {
@@ -379,6 +384,7 @@ impl Conn {
             stats: Stats::default(),
             syn_opts: Options::default(),
             rst: None,
+            fo: fastopen::Fo::default(),
             state: State::Closed,
             cfg,
         }
@@ -856,6 +862,20 @@ impl Conn {
             }
             return;
         }
+        // `tcp_rcv_synsent_state_process`: an echo of a time we never
+        // said is a reset (RFC 7323 section 4.3).
+        if let (true, Some((_, ecr)), Some(stamp)) =
+            (seg.has(ACK), seg.options.timestamp, self.fo.retrans_stamp)
+        {
+            let now_ts = self.tsval(now);
+            if ecr != 0 && ecr.wrapping_sub(stamp) > now_ts.wrapping_sub(stamp) {
+                if !seg.has(RST) {
+                    self.send_rst_for(seg);
+                }
+                return;
+            }
+        }
+        let retried = self.retries > 0;
         if seg.has(RST) {
             if seg.has(ACK) {
                 self.state = State::Closed;
@@ -869,6 +889,17 @@ impl Conn {
         }
         self.take_syn(seg);
         if seg.has(ACK) {
+            // What the SYN carried and the peer took.
+            let took = ((seg.ack - self.iss) as usize)
+                .saturating_sub(1)
+                .min(self.tx.len());
+            if took > 0 {
+                self.tx.drain(..took);
+                while self.push_at.front().is_some_and(|&p| !p.after(seg.ack)) {
+                    self.push_at.pop_front();
+                }
+                self.events.push(Event::Acked(took as u32));
+            }
             self.snd_una = seg.ack;
             self.rto_at = None;
             self.backoff = 0;
@@ -881,6 +912,7 @@ impl Conn {
             }
             self.state = State::Established;
             self.snd_wl2 = seg.ack;
+            self.fastopen_synack(seg, retried);
             self.events.push(Event::Connected);
             // `tcp_rcv_synsent_state_process`: the third packet of the
             // handshake goes at once.
@@ -944,11 +976,12 @@ impl Conn {
             if seg.seq == self.rcv_nxt {
                 let was = self.state;
                 self.state = State::Closed;
-                self.events.push(if was == State::SynReceived {
-                    Event::Refused
-                } else {
-                    Event::Reset
-                });
+                self.events
+                    .push(if was == State::SynReceived && !self.fo.child {
+                        Event::Refused
+                    } else {
+                        Event::Reset
+                    });
                 self.events.push(Event::Closed);
             } else {
                 self.ack_now = true;
@@ -1308,9 +1341,17 @@ impl Conn {
         let mut options = self.syn_opts.clone();
         if let Some((_, ecr)) = options.timestamp {
             options.timestamp = Some((self.tsval(now), if synack { self.ts_recent } else { ecr }));
+            if !synack && self.fo.retrans_stamp.is_none() {
+                self.fo.retrans_stamp = Some(self.tsval(now));
+            }
         }
+        // The Fast Open cookie goes in the first only, and so do the
+        // bytes of a SYN with data: one sent again is a plain SYN (the
+        // `fastopen_req` is gone by then), and so is a SYN-ACK.
+        self.syn_opts.fastopen = None;
+        let data = core::mem::take(&mut self.fo.syn_len);
         let window = self.window_field(true);
-        self.snd_nxt = self.iss + 1;
+        self.snd_nxt = self.iss + 1 + data as u32;
         if self.snd_max.before(self.snd_nxt) {
             self.snd_max = self.snd_nxt;
         }
@@ -1323,14 +1364,15 @@ impl Conn {
             self.rcv_adv = self.rcv_nxt + window as u32;
             self.last_ack_sent = self.rcv_nxt;
         }
+        let (payload, data) = self.payload(0, data);
         Out {
             seq: self.iss,
             ack: if synack { self.rcv_nxt } else { Seq(0) },
             flags: if synack { SYN | ACK } else { SYN },
             window,
             options,
-            payload: Vec::new(),
-            data: None,
+            payload,
+            data,
         }
     }
 
@@ -1359,14 +1401,19 @@ impl Conn {
     /// The next segment of data (or the FIN), as much as the windows and
     /// Nagle allow.
     fn data_out(&mut self, now: Instant) -> Option<Out> {
-        if !matches!(
-            self.state,
-            State::Established
-                | State::CloseWait
-                | State::FinWait1
-                | State::Closing
-                | State::LastAck
-        ) {
+        // A Fast Open child sends before the handshake is done, once its
+        // SYN-ACK went (`tcp_passive_fastopen`).
+        let child = self.state == State::SynReceived && self.fo.child && self.snd_nxt != self.iss;
+        if !child
+            && !matches!(
+                self.state,
+                State::Established
+                    | State::CloseWait
+                    | State::FinWait1
+                    | State::Closing
+                    | State::LastAck
+            )
+        {
             return None;
         }
         let mss = self.send_mss();
@@ -1568,7 +1615,10 @@ impl Conn {
             State::LastAck => 9,
             State::Closing => 11,
         };
-        let options = (self.ts_ok as u8) | (self.sack_ok as u8) << 1 | (self.ws_ok as u8) << 2;
+        let options = (self.ts_ok as u8)
+            | (self.sack_ok as u8) << 1
+            | (self.ws_ok as u8) << 2
+            | (self.fo.syn_data_acked as u8) << 5;
         let sent = self.snd_una.before(self.snd_nxt);
         let in_flight = if sent {
             (self.snd_nxt - self.snd_una).div_ceil(self.send_mss())

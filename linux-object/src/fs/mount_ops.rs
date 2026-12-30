@@ -355,8 +355,13 @@ pub fn mount_fs(
     // A devpts with `newinstance` is one of its own, with its own `ptmx`,
     // wherever it goes (`/dev/pts` itself stays the kernel's).
     let new_devpts = fstype == "devpts" && super::pty::devpts::wants_new_instance(data);
+    // A procfs anywhere but `/proc`, or one with options the machine's
+    // `/proc` does not have, is a mount of its own too.
+    let new_proc = fstype == "proc"
+        && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
-        || new_devpts)
+        || new_devpts
+        || new_proc)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
@@ -1064,8 +1069,18 @@ fn mount_pseudo_in(
     let fs: Option<Arc<dyn FileSystem>> = match fstype.as_str() {
         "tmpfs" | "ramfs" => Some(tmpfs_for(owner, data)),
         // The PID namespace of whoever mounts it (`proc_get_tree`).
-        "proc" if pid_ns.is_initial() => Some(Arc::new(super::procfs::ProcFS::new())),
-        "proc" => Some(Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))),
+        // Each mount a superblock of its own: its device, and its options
+        // (`hidepid=`, `subset=pid`), over the files of the PID namespace of
+        // whoever mounts it (`proc_get_tree`).
+        "proc" => {
+            let opts = super::procfs::ViewOptions::parse(data).ok_or(LxError::EINVAL)?;
+            let inner: Arc<dyn FileSystem> = if pid_ns.is_initial() {
+                Arc::new(super::procfs::ProcFS::new())
+            } else {
+                Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))
+            };
+            Some(Arc::new(super::procfs::ProcViewFS::new(inner, opts)))
+        }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,

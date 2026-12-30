@@ -203,7 +203,7 @@ pub enum UserSlot {
 /// The word of `struct user` at `offset`; `None` (`EIO`) when it is not a
 /// whole word inside it.
 pub fn user_slot(offset: u64) -> Option<UserSlot> {
-    if offset % 8 != 0 || offset >= USER_SIZE as u64 {
+    if !offset.is_multiple_of(8) || offset >= USER_SIZE as u64 {
         return None;
     }
     let off = offset as usize;

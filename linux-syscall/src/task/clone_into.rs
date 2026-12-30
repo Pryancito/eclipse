@@ -29,17 +29,17 @@ pub(super) fn take(tid: KoID) -> Option<Arc<Cgroup>> {
 
 impl Syscall<'_> {
     /// The part of `clone_args` past version 0, of a `size` the caller gave:
-    /// `set_tid` and anything past the `cgroup` field must be zero
-    /// (`E2BIG`), and `CLONE_INTO_CGROUP` in `flags` (taken out of it here)
+    /// anything past the `cgroup` field must be zero (`E2BIG`; `set_tid` is
+    /// read by the caller), and `CLONE_INTO_CGROUP` in `flags` (taken out of it here)
     /// needs a `cgroup` field naming a cgroup2 directory.
     pub(super) fn clone3_tail(&self, uargs: usize, size: usize, flags: &mut u64) -> LxResult<()> {
         let mut cgroup_fd = None;
         if size > CLONE_ARGS_SIZE_VER0 {
             let tail = UserInPtr::<u8>::from(uargs + CLONE_ARGS_SIZE_VER0)
                 .read_array(size - CLONE_ARGS_SIZE_VER0)?;
-            let (set_tid, rest) = tail.split_at(16.min(tail.len()));
+            let (_set_tid, rest) = tail.split_at(16.min(tail.len()));
             let (cgroup, rest) = rest.split_at(8.min(rest.len()));
-            if !extensible_tail_is_empty(set_tid) || !extensible_tail_is_empty(rest) {
+            if !extensible_tail_is_empty(rest) {
                 return Err(LxError::E2BIG);
             }
             if cgroup.len() == 8 {

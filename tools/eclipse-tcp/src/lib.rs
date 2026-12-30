@@ -19,6 +19,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod conn;
+pub mod fastopen;
 pub mod seq;
 pub mod time;
 pub mod wire;

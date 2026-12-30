@@ -3285,7 +3285,7 @@ async fn handle_user_trap(
             let mut fault_result = vmar.handle_page_fault(vaddr, flags);
             // Below a `MAP_GROWSDOWN` mapping: grow it and take the fault again.
             if fault_result == Err(ZxError::NOT_FOUND)
-                && linux_object::process::grow_down_to(&thread.proc(), vaddr)
+                && linux_object::process::grow_down_to(thread.proc(), vaddr)
             {
                 fault_result = vmar.handle_page_fault(vaddr, flags);
             }

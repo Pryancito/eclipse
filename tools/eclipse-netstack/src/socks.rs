@@ -144,6 +144,15 @@ pub const OP_SOCKOPT: u32 = 44;
 /// [`EV_INFO`] record of its bytes.
 pub const OP_INFO: u32 = 45;
 pub const EV_INFO: u16 = 10;
+/// `OP_FASTOPEN`: what the next `CONNECT` of the socket opens with, as
+/// `sendto(MSG_FASTOPEN)` says it: `16 u8 with an option  17 u8 the old
+/// one  18 u8 the cookie's length  19 u8 0`, the cookie, then the bytes
+/// its SYN carries. The kernel keeps the cookies, and is told what each
+/// SYN-ACK said with an [`EV_FASTOPEN`] before the connection's
+/// `CONNECTED`: `number` the peer's MSS, `0 u8 bit 0 the old option, bit
+/// 1 the SYN with data was lost  1 u8 try_exp`, then the cookie.
+pub const OP_FASTOPEN: u32 = 46;
+pub const EV_FASTOPEN: u16 = 11;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -614,6 +623,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             OP_INFO if self.own.is_some() && m.len() == HEADER_LEN => self.own_info(sock),
             // smoltcp's says nothing of the kind: the kernel answers alone.
             OP_INFO => Ok(false),
+            OP_FASTOPEN => self.fastopen(sock, m),
             OP_HEAR if m.len() == HEADER_LEN => self.hear(sock),
             OP_HEAR6 if m.len() == HEADER_LEN => self.hear6(sock),
             OP_JOIN => self.member(m, true),
