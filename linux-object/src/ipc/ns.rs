@@ -92,20 +92,20 @@ impl IpcKind {
     }
 }
 
-/// An id for a new object of a kind: the one `next_id` asked for (`ENOSPC`
-/// when that one is taken, as `idr_alloc` of one slot answers), or else the
-/// first from `counter` up that `taken` does not hold.
+/// An id for a new object of a kind: from the one `next_id` asked for, or
+/// else from `counter`, the first one up that `taken` does not hold. Asked
+/// for an id that is in use, Linux's `ipc_idr_alloc` takes the next free
+/// slot after it (`idr_alloc(idx, 0)`), and so does this.
 pub fn pick_id(
     next_id: Option<usize>,
     counter: &mut usize,
     taken: impl Fn(usize) -> bool,
 ) -> crate::error::LxResult<usize> {
-    if let Some(want) = next_id {
-        return if taken(want) {
-            Err(crate::error::LxError::ENOSPC)
-        } else {
-            Ok(want)
-        };
+    if let Some(mut want) = next_id {
+        while taken(want) {
+            want += 1;
+        }
+        return Ok(want);
     }
     while taken(*counter) {
         *counter += 1;

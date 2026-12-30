@@ -156,11 +156,12 @@ mod tests {
         assert_eq!(limits.take_next_id(crate::ipc::IpcKind::Shm), Some(4242));
         assert_eq!(limits.next_id(crate::ipc::IpcKind::Shm), -1);
         assert_eq!(limits.take_next_id(crate::ipc::IpcKind::Msg), None);
-        // The id asked for, ENOSPC when it is taken, or the next free one.
+        // The id asked for or the next free one after it, else the
+        // counter's next free one.
         let mut counter = 5;
         let taken = |i: usize| i == 5 || i == 7;
         assert_eq!(crate::ipc::pick_id(Some(9), &mut counter, taken), Ok(9));
-        assert!(crate::ipc::pick_id(Some(7), &mut counter, taken).is_err());
+        assert_eq!(crate::ipc::pick_id(Some(7), &mut counter, taken), Ok(8));
         assert_eq!(crate::ipc::pick_id(None, &mut counter, taken), Ok(6));
         assert_eq!(crate::ipc::pick_id(None, &mut counter, taken), Ok(8));
         assert_eq!(read("msg_next_id"), "-1\n");
