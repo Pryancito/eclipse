@@ -61,7 +61,6 @@ fn fsmount_descriptor_is_a_directory_until_it_is_moved() {
                 at(&Some(c(&target))),
                 MOVE_MOUNT_F_EMPTY_PATH,
             );
-            let after = path_of(sys, wfd);
             let seen = sys
                 .linux_process()
                 .lookup_inode(&format!("{}/w/f", target))
@@ -73,6 +72,9 @@ fn fsmount_descriptor_is_a_directory_until_it_is_moved() {
                 at(&Some(c(&format!("/{}/run/c", top)))),
                 MOVE_MOUNT_F_EMPTY_PATH,
             );
+            // The descriptor of the mount goes; the files keep it.
+            sys.sys_close(m).unwrap();
+            let after = path_of(sys, wfd);
             // Not a layer option of a tmpfs.
             let ctx = FileDesc::from(sys.sys_fsopen(at(&Some(c("tmpfs"))), 0).unwrap());
             let set_fd = sys.sys_fsconfig(

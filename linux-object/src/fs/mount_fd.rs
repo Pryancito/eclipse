@@ -186,7 +186,11 @@ static NEXT_DETACHED: AtomicU64 = AtomicU64::new(1);
 impl Built {
     pub(super) fn new(mount: Arc<MountFS>, entry: MountEntry) -> Self {
         let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
-        ROOTS.lock().insert(id, Arc::downgrade(&mount));
+        let mut known = KNOWN.lock();
+        // The ones no file holds any longer go.
+        known.retain(|_, (mount, _)| mount.strong_count() > 0);
+        known.insert(id, (Arc::downgrade(&mount), None));
+        drop(known);
         Built {
             id,
             mount: Mutex::new(Some(mount.clone())),
@@ -211,18 +215,10 @@ impl Built {
     }
 }
 
-impl Drop for Built {
-    fn drop(&mut self) {
-        PLACED.lock().remove(&self.id);
-        ROOTS.lock().remove(&self.id);
-    }
-}
-
 lazy_static! {
-    /// Where each mount `fsmount` made was put, by its number.
-    static ref PLACED: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
-    /// Each such mount, by its number, while its descriptor is open.
-    static ref ROOTS: Mutex<BTreeMap<u64, alloc::sync::Weak<MountFS>>> =
+    /// Each mount `fsmount` made, by its number, and where it was put: for
+    /// as long as anything (its descriptor, a file opened in it) holds it.
+    static ref KNOWN: Mutex<BTreeMap<u64, (alloc::sync::Weak<MountFS>, Option<String>)>> =
         Mutex::new(BTreeMap::new());
 }
 
@@ -233,14 +229,14 @@ pub fn is_detached_path(path: &str) -> bool {
 
 /// The file `path` ([`is_detached_path`]) names, found from the mount
 /// itself and not by a walk from any root: a mount that is nowhere has no
-/// path to it. `None` once its descriptor is closed.
+/// path to it. `None` once nothing holds it.
 pub fn lookup_detached(path: &str) -> Option<Arc<dyn INode>> {
     let rest = path.strip_prefix(MARK)?;
     let (id, below) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i + 1..]),
         None => (rest, ""),
     };
-    let mount = ROOTS.lock().get(&id.parse::<u64>().ok()?)?.upgrade()?;
+    let mount = KNOWN.lock().get(&id.parse::<u64>().ok()?)?.0.upgrade()?;
     let root: Arc<dyn INode> = mount.mountpoint_root_inode();
     if below.is_empty() {
         return Some(root);
@@ -260,7 +256,9 @@ const MARK: &str = "/\0mnt:";
 
 /// Built `id` is now at `target`.
 pub(crate) fn note_attached(id: u64, target: &str) {
-    PLACED.lock().insert(id, String::from(target));
+    if let Some((_, at)) = KNOWN.lock().get_mut(&id) {
+        *at = Some(String::from(target));
+    }
 }
 
 /// Where the file whose path is `path` is now (`d_path`): a path from a
@@ -278,7 +276,7 @@ pub fn path_now(path: &str) -> String {
     let at = id
         .parse::<u64>()
         .ok()
-        .and_then(|id| PLACED.lock().get(&id).cloned());
+        .and_then(|id| KNOWN.lock().get(&id).and_then(|(_, at)| at.clone()));
     match (at, below) {
         (Some(at), "") => at,
         (Some(at), below) if at == "/" => String::from(below),
