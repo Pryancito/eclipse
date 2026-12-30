@@ -428,6 +428,39 @@ impl FileLike for Inotify {
         String::from("anon_inode:inotify")
     }
 
+    /// `inotify_show_fdinfo`: a line per watch, with the handle
+    /// `name_to_handle_at` would give its inode.
+    fn fdinfo(&self) -> String {
+        use core::fmt::Write;
+        let watches: alloc::vec::Vec<(i32, Watch)> = self
+            .inner
+            .lock()
+            .watches
+            .iter()
+            .map(|(wd, w)| (*wd, *w))
+            .collect();
+        let mut out = String::new();
+        for (wd, w) in watches {
+            let (dev, ino) = w.key;
+            let fh = crate::fs::fanotify::handle_of(w.key);
+            let _ = write!(
+                out,
+                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 fhandle-bytes:{:x} fhandle-type:{:x} f_handle:",
+                wd,
+                ino,
+                dev,
+                w.mask,
+                crate::fs::fanotify::HANDLE_BYTES,
+                fh.ty
+            );
+            for b in fh.bytes.iter() {
+                let _ = write!(out, "{:02x}", b);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     fn set_flags(&self, f: OpenFlags) -> LxResult {
         self.flags.lock().take_settable(f);
         Ok(())

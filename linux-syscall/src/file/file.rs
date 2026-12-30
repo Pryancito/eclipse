@@ -2727,7 +2727,7 @@ impl Syscall<'_> {
         if cmd == super::lease::F_SETLEASE || cmd == super::lease::F_GETLEASE {
             return self.fcntl_lease(fd, &file_like, cmd, arg);
         }
-        if let Some(done) = super::fown::fcntl(&file_like, proc, cmd, arg) {
+        if let Some(done) = super::fown::fcntl(&file_like, proc, fd, cmd, arg) {
             return done;
         }
         // Pipe capacity (fcntl(2), F_SETPIPE_SZ/F_GETPIPE_SZ): valid only on

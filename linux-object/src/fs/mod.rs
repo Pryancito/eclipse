@@ -29,6 +29,8 @@ mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
+pub mod dnotify;
+pub mod fanotify;
 pub mod inotify;
 pub mod ioctl;
 mod kbd_layout;

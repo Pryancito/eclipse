@@ -70,6 +70,8 @@ mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
+mod fanotify_sysctl;
+mod user_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -2000,7 +2002,7 @@ impl INode for ProcSysDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(40, 4))
+        Ok(dir_metadata(40, 5))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2016,6 +2018,7 @@ impl INode for ProcSysDirINode {
             "vm" => Ok(PROC_SYS_VM_DIR.clone()),
             "fs" => Ok(PROC_SYS_FS_DIR.clone()),
             "net" => Ok(Arc::new(net_sysctl::ProcSysNetDirINode)),
+            "user" => Ok(Arc::new(user_sysctl::ProcSysUserDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2027,6 +2030,7 @@ impl INode for ProcSysDirINode {
             3 => Ok("vm".into()),
             4 => Ok("fs".into()),
             5 => Ok("net".into()),
+            6 => Ok("user".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2263,6 +2267,7 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
+            "vfs_cache_pressure" => Ok(fanotify_sysctl::vfs_cache_pressure()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2274,6 +2279,7 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
+            6 => Ok("vfs_cache_pressure".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2298,7 +2304,7 @@ impl INode for ProcSysFsDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(65, 2))
+        Ok(dir_metadata(65, 3))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2316,6 +2322,7 @@ impl INode for ProcSysFsDirINode {
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
+            "fanotify" => Ok(Arc::new(fanotify_sysctl::ProcSysFsFanotifyDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2329,6 +2336,7 @@ impl INode for ProcSysFsDirINode {
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
+            8 => Ok("fanotify".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2837,6 +2845,8 @@ fn store_drop_caches(value: &str) -> Result<()> {
     }
     if others {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
+        // The inodes reclaim lets go take their evictable fanotify marks.
+        crate::fs::fanotify::marks::drop_evictable();
     }
     use core::sync::atomic::Ordering;
     if value.trim() == "4" {
@@ -5702,74 +5712,8 @@ mod stat_file_tests {
     }
 }
 
-/// `ipcs` walks `/proc/sysvipc/{msg,sem,shm}`; a table that is not there is
-/// a mechanism whose objects nobody can list or clean up.
 #[cfg(test)]
-mod sysvipc_dir_tests {
-    use super::*;
-
-    fn read_all(inode: &Arc<dyn INode>) -> String {
-        let mut buf = alloc::vec![0u8; 4096];
-        let n = inode.read_at(0, &mut buf).unwrap();
-        String::from_utf8(buf[..n].to_vec()).unwrap()
-    }
-
-    #[test]
-    fn the_directory_lists_and_resolves_all_three_tables() {
-        let dir = PROC_SYSVIPC_DIR.clone();
-        let mut names = alloc::vec::Vec::new();
-        let mut i = 0;
-        while let Ok(name) = dir.get_entry(i) {
-            names.push(name);
-            i += 1;
-        }
-        for table in ["msg", "sem", "shm"] {
-            assert!(names.iter().any(|n| n == table), "{} is listed", table);
-            let inode = dir
-                .find(table)
-                .unwrap_or_else(|_| panic!("{} resolves", table));
-            let text = read_all(&inode);
-            assert!(
-                text.starts_with("       key "),
-                "{} reads as a kernel table:\n{}",
-                table,
-                text
-            );
-        }
-        assert!(dir.find("nope").is_err());
-    }
-
-    #[test]
-    fn each_table_has_its_own_inode() {
-        let sem = PROC_SYSVIPC_DIR
-            .find("sem")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let shm = PROC_SYSVIPC_DIR
-            .find("shm")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let msg = PROC_SYSVIPC_DIR
-            .find("msg")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        assert!(sem != shm && shm != msg && sem != msg);
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("sem").unwrap()).contains("semid"),
-            "sem is the semaphore table"
-        );
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("shm").unwrap()).contains("shmid"),
-            "shm is the shared-memory table"
-        );
-    }
-}
+mod sysvipc_dir_tests;
 
 #[cfg(test)]
 mod dir_shape_tests {
@@ -5834,7 +5778,7 @@ mod dir_shape_tests {
     }
 
     /// And a directory that holds directories says so: `/proc/sys` has
-    /// `kernel`, `vm`, `fs` and `net` under it, so 2 + 4.
+    /// `kernel`, `vm`, `fs`, `net` and `user` under it, so 2 + 5.
     /// `0o555`, not `0o755`: nothing creates a file in `/proc`, and the write
     /// bit is what makes `cp -r`, `rsync` and `rm -r` try before being told
     /// no by the directory itself.
@@ -5849,7 +5793,7 @@ mod dir_shape_tests {
 
     #[test]
     fn a_directory_counts_its_subdirectories_in_its_links() {
-        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 6);
+        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 7);
         assert_eq!(
             PROC_SYS_DIR
                 .find("kernel")

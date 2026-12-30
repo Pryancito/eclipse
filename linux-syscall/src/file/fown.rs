@@ -126,6 +126,7 @@ const NOBODY: Fown = Fown {
 pub(super) fn fcntl(
     file: &Arc<dyn FileLike>,
     proc: &LinuxProcess,
+    fd: linux_object::fs::FileDesc,
     cmd: usize,
     arg: usize,
 ) -> Option<LxResult<usize>> {
@@ -169,8 +170,45 @@ pub(super) fn fcntl(
                 Ok(0)
             }
         }
+        F_NOTIFY => dnotify(file, proc, fd, arg as u32).map(|_| 0),
         _ => return None,
     })
+}
+
+/// `F_NOTIFY` (dnotify).
+const F_NOTIFY: usize = 1026;
+
+/// `fcntl_dirnotify`: watch the directory `file` is, with the caller as
+/// its owner (`__f_setown(filp, task_pid(current), PIDTYPE_TGID)`).
+fn dnotify(
+    file: &Arc<dyn FileLike>,
+    proc: &LinuxProcess,
+    fd: linux_object::fs::FileDesc,
+    arg: u32,
+) -> LxResult<()> {
+    use linux_object::fs::dnotify;
+    if arg & !dnotify::DN_MULTISHOT == 0 {
+        dnotify::flush(file);
+        return Ok(());
+    }
+    let inode = file
+        .downcast_ref::<linux_object::fs::File>()
+        .map(|f| f.inode())
+        .ok_or(LxError::ENOTDIR)?;
+    if inode.metadata()?.type_ != linux_object::fs::vfs::FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let key = linux_object::fs::inotify::registry::key_of(&*inode).ok_or(LxError::ENOTDIR)?;
+    let me = linux_object::landlock::current_pid() as i32;
+    let cred = proc.credentials();
+    set_owner(file, me, |_| true, || (cred.ruid, cred.euid))?;
+    dnotify::set(key, file, i32::from(fd), arg, send_dnotify);
+    Ok(())
+}
+
+/// `send_sigio(&filp->f_owner, fd, POLL_MSG)` for dnotify.
+fn send_dnotify(file: &Arc<dyn FileLike>, fd: i32) {
+    sigio::send(&get(file), fd, linux_object::signal::SignalCode::POLL_MSG);
 }
 
 /// The owners and signals set, by description.
