@@ -23,16 +23,32 @@ use kernel_hal::sync::Mutex;
 pub struct SemProc {
     /// Semaphore arrays
     arrays: BTreeMap<SemId, Arc<SemArray>>,
+    /// The `SEM_UNDO` list, which `clone(CLONE_SYSVSEM)` shares between
+    /// processes (`struct sem_undo_list`): it is replayed when the last of
+    /// them lets go of it, as `exit_sem` does when the count drops to 0.
+    undo: Arc<UndoList>,
+}
+
+/// A `SEM_UNDO` list, shared by every process `clone(CLONE_SYSVSEM)` made
+/// from the one that has it. Dropping the last reference replays it.
+#[derive(Default)]
+pub struct UndoList {
+    inner: Mutex<UndoRecords>,
+}
+
+#[derive(Default)]
+struct UndoRecords {
     /// Undo operations when process terminates, each with the semaphore's
     /// adjustment epoch it was recorded in: a record from an older epoch
     /// was cleared by a `SETVAL` or `SETALL` (see
     /// [`Semaphore::clear_adjustments`](crate::sync::Semaphore::clear_adjustments))
-    /// and counts as 0.
-    undos: BTreeMap<(SemId, SemNum), (SemOp, u64)>,
-    /// Whether the process has a `SEM_UNDO` list, which Linux makes at its
-    /// first `semop` with `SEM_UNDO` and keeps until it exits, whatever
-    /// becomes of the records in it. Only `kcmp(KCMP_SYSVSEM)` can tell.
-    undo_list: bool,
+    /// and counts as 0. Each holds its set, as a process sharing the list
+    /// need not know every set another one recorded against.
+    undos: BTreeMap<(SemId, SemNum), (SemOp, u64, Arc<SemArray>)>,
+    /// Whether the list has been made, which Linux does at the first `semop`
+    /// with `SEM_UNDO` and keeps until it exits, whatever becomes of the
+    /// records in it. Only `kcmp(KCMP_SYSVSEM)` can tell.
+    made: bool,
 }
 
 /// A process's own view of the System V shared memory it is using: the
@@ -232,7 +248,11 @@ impl SemProc {
     /// followed by `semctl(.., IPC_RMID)` and `exit`.
     pub fn remove(&mut self, id: SemId) {
         self.arrays.remove(&id);
-        self.undos.retain(|&(undo_id, _), _| undo_id != id);
+        self.undo
+            .inner
+            .lock()
+            .undos
+            .retain(|&(undo_id, _), _| undo_id != id);
     }
 
     /// Get an semaphore set by `id`
@@ -245,34 +265,46 @@ impl SemProc {
     /// A `fork(2)` child must owe none: a plain fork does not share SEM_UNDO
     /// state, only `CLONE_SYSVSEM` does. The sets themselves do come along.
     pub fn owes_no_undo(&self) -> bool {
-        self.undos.is_empty()
+        self.undo.inner.lock().undos.is_empty()
+    }
+
+    /// The table of a `clone(CLONE_SYSVSEM)` child: the sets, and the same
+    /// `SEM_UNDO` list, which now goes back only when both have let go.
+    pub fn shared(&self) -> Self {
+        SemProc {
+            arrays: self.arrays.clone(),
+            undo: self.undo.clone(),
+        }
+    }
+
+    /// Take `other`'s `SEM_UNDO` list as this process's own, giving back the
+    /// one it had, which the caller drops outside the process lock.
+    pub fn join_undo_list(&mut self, other: &SemProc) -> Arc<UndoList> {
+        core::mem::replace(&mut self.undo, other.undo.clone())
+    }
+
+    /// Who has this `SEM_UNDO` list, for `kcmp(KCMP_SYSVSEM)`: the same
+    /// number for every process sharing it, `None` while it is not made.
+    pub fn undo_list_id(&self) -> Option<usize> {
+        self.has_undo_list()
+            .then_some(Arc::as_ptr(&self.undo) as usize)
     }
 
     /// Make the `SEM_UNDO` list, as `find_alloc_undo` does before it looks
     /// for the set: a `semop` with `SEM_UNDO` that then fails makes it too.
     pub fn make_undo_list(&mut self) {
-        self.undo_list = true;
+        self.undo.inner.lock().made = true;
     }
 
     /// Whether [`make_undo_list`](Self::make_undo_list) has been called.
     pub fn has_undo_list(&self) -> bool {
-        self.undo_list
+        self.undo.inner.lock().made
     }
 
     /// The adjustment recorded so far for semaphore `num` of set `id`
     /// (`semadj`), 0 when there is none.
     pub fn undo(&self, id: SemId, num: SemNum) -> SemOp {
-        match self.undos.get(&(id, num)) {
-            Some(&(adj, epoch)) if Some(epoch) == self.adj_epoch(id, num) => adj,
-            _ => 0,
-        }
-    }
-
-    /// The adjustment epoch of semaphore `num` of set `id`, `None` when this
-    /// process knows no such semaphore.
-    fn adj_epoch(&self, id: SemId, num: SemNum) -> Option<u64> {
-        let sem = self.arrays.get(&id)?.get_sem(num as usize)?;
-        Some(sem.adj_epoch())
+        self.undo.inner.lock().undo(id, num)
     }
 
     /// Add an undo operation
@@ -289,10 +321,27 @@ impl SemProc {
     /// set's `semop_guard`, as `semctl` bumps the epoch under it, so the two
     /// cannot cross.
     pub fn add_undo(&mut self, id: SemId, num: SemNum, op: SemOp) {
-        let old_val = self.undo(id, num);
-        let new_val = old_val.saturating_sub(op);
-        let epoch = self.adj_epoch(id, num).unwrap_or(0);
-        self.undos.insert((id, num), (new_val, epoch));
+        let Some(array) = self.arrays.get(&id).cloned() else {
+            return;
+        };
+        let mut list = self.undo.inner.lock();
+        let new_val = list.undo(id, num).saturating_sub(op);
+        let epoch = array.get_sem(num as usize).map_or(0, |s| s.adj_epoch());
+        list.undos.insert((id, num), (new_val, epoch, array));
+    }
+}
+
+impl UndoRecords {
+    /// See [`SemProc::undo`].
+    fn undo(&self, id: SemId, num: SemNum) -> SemOp {
+        match self.undos.get(&(id, num)) {
+            Some((adj, epoch, array))
+                if array.get_sem(num as usize).map(|s| s.adj_epoch()) == Some(*epoch) =>
+            {
+                *adj
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -301,8 +350,7 @@ impl Clone for SemProc {
     fn clone(&self) -> Self {
         SemProc {
             arrays: self.arrays.clone(),
-            undos: BTreeMap::default(),
-            undo_list: false,
+            undo: Arc::default(),
         }
     }
 }
@@ -330,13 +378,15 @@ const SEMVMX: isize = 32767;
 /// lock: `exit` and `unshare(CLONE_SYSVSEM)` take it out and drop it after.
 /// The exit paths used to drop it in place (`inner.semaphores =
 /// Default::default()`), which was the reverse order.
-impl Drop for SemProc {
+///
+/// It is the list's last reference that replays it: a process that shares
+/// it with another (`clone(CLONE_SYSVSEM)`) leaves its adjustments to the
+/// one still running, as `exit_sem` returns while `refcnt` is not 0.
+impl Drop for UndoList {
     fn drop(&mut self) {
-        for (&(id, num), &(adj, epoch)) in self.undos.iter() {
+        let records = core::mem::take(&mut self.inner.get_mut().undos);
+        for ((id, num), (adj, epoch, sem_array)) in records {
             debug!("semundo: id: {}, num: {}, adj: {}", id, num, adj);
-            let Some(sem_array) = self.arrays.get(&id) else {
-                continue;
-            };
             let Some(sem) = sem_array.get_sem(num as usize) else {
                 continue;
             };
@@ -656,8 +706,9 @@ mod sem_proc_tests {
         proc.add_undo(a, 0, -1);
         proc.add_undo(b, 0, -1);
         proc.remove(a);
-        assert_eq!(proc.undos.len(), 1);
-        assert!(proc.undos.contains_key(&(b, 0)));
+        let list = proc.undo.inner.lock();
+        assert_eq!(list.undos.len(), 1);
+        assert!(list.undos.contains_key(&(b, 0)));
     }
 
     #[test]
@@ -842,6 +893,74 @@ mod sem_proc_tests {
         drop(proc);
     }
 
+    /// `clone(CLONE_SYSVSEM)` without `CLONE_THREAD`, as xfstests'
+    /// `t_ofd_locks` does: both processes record into one list, and it goes
+    /// back once, when the last of them lets go (`exit_sem`).
+    #[test]
+    fn a_shared_undo_list_goes_back_when_the_last_one_lets_go() {
+        let _guard = test_lock();
+        let array = set(1);
+        let mut parent = SemProc::default();
+        let id = 7;
+        parent.add(id, array.clone());
+        parent.make_undo_list();
+        let mut child = parent.shared();
+        assert_eq!(child.undo_list_id(), parent.undo_list_id());
+        assert!(child.undo_list_id().is_some());
+        array.get_sem(0).unwrap().set(5);
+        parent.add_undo(id, 0, -1);
+        child.add_undo(id, 0, -2);
+        assert_eq!(parent.undo(id, 0), 3, "one semadj for both");
+        drop(parent);
+        assert_eq!(array.get_sem(0).unwrap().get(), 5, "the child still has it");
+        drop(child);
+        assert_eq!(array.get_sem(0).unwrap().get(), 8, "undone once, by the last");
+    }
+
+    /// A child that joins after it was made: the list it had is given back
+    /// and the one it joins is not replayed by that.
+    #[test]
+    fn joining_an_undo_list_gives_back_the_one_it_had() {
+        let _guard = test_lock();
+        let array = set(1);
+        let mut parent = SemProc::default();
+        let id = 7;
+        parent.add(id, array.clone());
+        array.get_sem(0).unwrap().set(2);
+        parent.add_undo(id, 0, -1);
+        let mut child = parent.clone();
+        assert_ne!(
+            Arc::as_ptr(&child.undo),
+            Arc::as_ptr(&parent.undo),
+            "a plain fork has a list of its own"
+        );
+        let own = child.join_undo_list(&parent);
+        drop(own);
+        assert_eq!(array.get_sem(0).unwrap().get(), 2);
+        assert_eq!(child.undo(id, 0), 1);
+        drop(parent);
+        drop(child);
+        assert_eq!(array.get_sem(0).unwrap().get(), 3);
+    }
+
+    /// A set the other process never looked up is still undone: the record
+    /// holds its set.
+    #[test]
+    fn a_shared_record_on_a_set_only_one_side_knows_still_goes_back() {
+        let _guard = test_lock();
+        let parent = SemProc::default();
+        let mut child = parent.shared();
+        let array = set(1);
+        let id = 9;
+        child.add(id, array.clone());
+        child.add_undo(id, 0, -1);
+        drop(child);
+        assert_eq!(array.get_sem(0).unwrap().get(), 0);
+        assert_eq!(parent.undo(id, 0), 1);
+        drop(parent);
+        assert_eq!(array.get_sem(0).unwrap().get(), 1);
+    }
+
     #[test]
     fn fork_shares_the_sets_but_inherits_no_undo_records() {
         let _guard = test_lock();
@@ -853,7 +972,7 @@ mod sem_proc_tests {
         parent.add(id, array.clone());
         parent.add_undo(id, 0, -1);
         let child = parent.clone();
-        assert!(child.undos.is_empty());
+        assert!(child.owes_no_undo());
         assert!(Arc::ptr_eq(&child.get(id).unwrap(), &array));
         drop(child);
         assert_eq!(

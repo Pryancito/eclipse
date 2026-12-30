@@ -37,6 +37,8 @@ pub(super) struct CloneShare {
     files: bool,
     fs: bool,
     sighand: bool,
+    /// `CLONE_SYSVSEM`: the `SEM_UNDO` list.
+    sysvsem: bool,
     /// `CLONE_CLEAR_SIGHAND`: the copy's caught signals go back to default.
     clear_sighand: bool,
 }
@@ -48,6 +50,7 @@ impl CloneShare {
             files: f.contains(CloneFlags::FILES),
             fs: f.contains(CloneFlags::FS),
             sighand: f.contains(CloneFlags::SIGHAND),
+            sysvsem: f.contains(CloneFlags::SYSVSEM),
             clear_sighand: f.contains(CloneFlags::CLEAR_SIGHAND),
         }
     }
@@ -63,12 +66,25 @@ impl Syscall<'_> {
         words: &mut ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
     ) -> LxResult<Arc<Process>> {
+        if !words.set_tid.is_empty() {
+            let ns = match &words.pid_ns {
+                Some(ns) => ns.clone(),
+                None => self.linux_process().pid_ns_for_children(),
+            };
+            super::set_tid::check(self.linux_process(), &ns, &words.set_tid)?;
+            reserved.set_tid = core::mem::take(&mut words.set_tid);
+        }
+        // `cgroup_can_fork`: counted where the child goes, `EAGAIN` past
+        // a `pids.max`.
+        let into = super::clone_into::take(self.thread.id());
+        let charge = linux_object::cgroup::charge_fork(self.zircon_process(), into)?;
         let new_proc = Process::fork_reserved(
             self.zircon_process(),
             shares_memory,
             words.pid_ns.take(),
             reserved,
         )?;
+        charge.commit(&new_proc);
         if let Some(ns) = words.user_ns.take() {
             new_proc.linux().enter_user_ns(ns);
         }
@@ -76,7 +92,7 @@ impl Syscall<'_> {
             new_proc.linux().enter_mnt_ns(copy);
         }
         if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns);
+            new_proc.linux().set_nsproxy(ns.forked());
         }
         // Before the child's first thread exists: it runs with them shared
         // from its first instruction.
@@ -88,6 +104,9 @@ impl Syscall<'_> {
             new_proc.linux().share_signal_actions_of(parent);
         } else if words.share.clear_sighand {
             new_proc.linux().clear_signal_handlers();
+        }
+        if words.share.sysvsem {
+            new_proc.linux().share_undo_list_of(parent);
         }
         if words.share.fs {
             LinuxProcess::join_fs_of(self.zircon_process(), &new_proc);

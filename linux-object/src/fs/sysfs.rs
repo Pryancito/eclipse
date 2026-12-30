@@ -24,15 +24,21 @@ use crate::fs::pseudo::Pseudo as BasePseudo;
 /// It is kept apart from the ones [`rcore_fs::vfs::anon_dev`] hands out.
 const SYSFS_DEV: usize = rcore_fs::vfs::SYSFS_DEV;
 
-struct Pseudo(BasePseudo);
+struct Pseudo(BasePseudo, usize);
 
 impl Pseudo {
     fn new(s: &str, type_: FileType) -> Self {
-        Self(BasePseudo::new(s, type_))
+        Self(BasePseudo::new(s, type_), 0)
     }
 
     fn new_bytes(content: Vec<u8>, type_: FileType) -> Self {
-        Self(BasePseudo::new_bytes(content, type_))
+        Self(BasePseudo::new_bytes(content, type_), 0)
+    }
+
+    /// This node, numbered `ino`: one found again by a later lookup is the
+    /// same node (what a Landlock rule on it is tied to).
+    fn numbered(self, ino: usize) -> Self {
+        Self(self.0, ino)
     }
 }
 
@@ -52,6 +58,7 @@ impl INode for Pseudo {
     fn metadata(&self) -> Result<Metadata> {
         let mut md = self.0.metadata()?;
         md.dev = SYSFS_DEV;
+        md.inode = self.1;
         Ok(md)
     }
 
@@ -60,8 +67,17 @@ impl INode for Pseudo {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
+}
+
+lazy_static::lazy_static! {
+    static ref SYS_FS: Arc<SysFS> = Arc::new(SysFS);
+}
+
+/// The one sysfs object its nodes answer for `fs()` (see `procfs::proc_fs`).
+pub fn sys_fs() -> Arc<dyn FileSystem> {
+    SYS_FS.clone()
 }
 
 pub struct SysFS;
@@ -133,6 +149,8 @@ mod ino {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub const FIRMWARE_EFI: usize = 25;
     pub const MODULE: usize = 26;
+    pub const KERNEL: usize = 30;
+    pub const KERNEL_NOTES: usize = 31;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -169,7 +187,14 @@ mod ino {
     /// [`super::usb::MAX_BUSES`] = 64 buses, so the slices neither overlap
     /// each other nor reach past this range into the next.
     pub const USB_DEV: usize = 0x10000;
+    /// Plus three times the loop device's index (`/sys/block/loopN`, its
+    /// `queue/` and its `loop/`), for up to `loopdev::MAX_DEVICES`.
+    pub const LOOP_DEV: usize = 0x20000;
+    pub const DEV_BLOCK: usize = 29;
 }
+
+/// `/sys/block/loopN`.
+mod loopdev;
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
@@ -339,9 +364,9 @@ fn cpumap_text(cpu_count: usize) -> String {
 struct SysRootINode;
 
 impl SysRootINode {
-    fn entries() -> [&'static str; 8] {
+    fn entries() -> [&'static str; 9] {
         [
-            "class", "block", "bus", "dev", "devices", "power", "firmware", "module",
+            "class", "block", "bus", "dev", "devices", "power", "firmware", "kernel", "module",
         ]
     }
 }
@@ -373,7 +398,7 @@ impl INode for SysRootINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -386,6 +411,7 @@ impl INode for SysRootINode {
             "devices" => Ok(Arc::new(SysDevicesDirINode)),
             "power" => Ok(Arc::new(SysPowerDirINode)),
             "firmware" => Ok(Arc::new(SysFirmwareDirINode)),
+            "kernel" => Ok(Arc::new(SysKernelDirINode)),
             "module" => Ok(Arc::new(module::ModuleDirINode(module::ModuleDir::Root))),
             _ => Err(FsError::EntryNotFound),
         }
@@ -393,6 +419,51 @@ impl INode for SysRootINode {
 
     fn get_entry(&self, id: usize) -> Result<String> {
         nth_entry(id, &Self::entries())
+    }
+}
+
+/// `/sys/kernel`: what the kernel says of itself. Only `notes`, the ELF
+/// notes of the running image (none here: an empty file, as a kernel built
+/// without any would have), which tools and tests open to find a sysfs file
+/// that every kernel has.
+struct SysKernelDirINode;
+
+impl INode for SysKernelDirINode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(ino::KERNEL))
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        crate::fs::sysfs::sys_fs()
+    }
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        match name {
+            "." => Ok(Arc::new(SysKernelDirINode)),
+            ".." => Ok(SYS_ROOT.clone()),
+            "notes" => Ok(Arc::new(
+                Pseudo::new_bytes(Vec::new(), FileType::File).numbered(ino::KERNEL_NOTES),
+            )),
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+    fn get_entry(&self, id: usize) -> Result<String> {
+        nth_entry(id, &["notes"])
     }
 }
 
@@ -445,7 +516,7 @@ impl INode for SysFirmwareDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -503,7 +574,7 @@ impl INode for SysFirmwareEfiDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -553,7 +624,7 @@ impl INode for SysClassINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -604,7 +675,7 @@ impl INode for SysBlockDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -614,6 +685,8 @@ impl INode for SysBlockDirINode {
             _ => {
                 if let Some(index) = block_index_by_name(name) {
                     Ok(Arc::new(SysBlockDevINode { index }))
+                } else if let Some(dir) = loopdev::find(name) {
+                    Ok(dir)
                 } else {
                     Err(FsError::EntryNotFound)
                 }
@@ -622,7 +695,7 @@ impl INode for SysBlockDirINode {
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &list_block_devices())
+        nth_entry(id, &block_and_loop_names())
     }
 }
 
@@ -683,7 +756,7 @@ impl INode for SysBlockDeviceINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -744,7 +817,7 @@ impl INode for SysBlockDevINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -818,7 +891,7 @@ impl INode for SysClassBlockDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -826,7 +899,7 @@ impl INode for SysClassBlockDirINode {
             "." => Ok(Arc::new(SysClassBlockDirINode)),
             ".." => Ok(Arc::new(SysClassINode)),
             _ => {
-                if block_index_by_name(name).is_some() {
+                if block_index_by_name(name).is_some() || loopdev::find(name).is_some() {
                     Ok(Arc::new(Pseudo::new(
                         &format!("../../block/{}", name),
                         FileType::SymLink,
@@ -839,8 +912,15 @@ impl INode for SysClassBlockDirINode {
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &list_block_devices())
+        nth_entry(id, &block_and_loop_names())
     }
+}
+
+/// What `/sys/block` lists: the disks, then the loop devices.
+fn block_and_loop_names() -> Vec<String> {
+    let mut names = list_block_devices();
+    names.extend(loopdev::names());
+    names
 }
 
 struct SysBusDirINode;
@@ -867,7 +947,7 @@ impl INode for SysBusDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -907,7 +987,7 @@ impl INode for SysBusPciDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -946,7 +1026,7 @@ impl INode for SysDevicesDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -986,7 +1066,7 @@ impl INode for SysDevicesSystemDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1026,7 +1106,7 @@ impl INode for SysDevicesSystemNodeDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1071,7 +1151,7 @@ impl INode for SysDevicesSystemNode0DirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1117,7 +1197,7 @@ impl INode for SysDevicesPciBusDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         log::trace!("SysDevicesPciBusDirINode::find name={}", name);
@@ -1170,7 +1250,7 @@ impl INode for SysPciDevicesDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         log::trace!("SysPciDevicesDirINode::find name={}", name);
@@ -1244,7 +1324,7 @@ impl INode for SysPciDevDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         log::trace!(
@@ -1856,7 +1936,7 @@ impl INode for SysClassDrmDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1924,7 +2004,7 @@ impl INode for SysDrmNodeINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2007,7 +2087,7 @@ impl INode for SysDrmDeviceDrmDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2066,18 +2146,19 @@ impl INode for SysDevDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
             "." => Ok(Arc::new(SysDevDirINode)),
             ".." => Ok(Arc::new(SysRootINode)),
             "char" => Ok(Arc::new(SysDevCharDirINode)),
+            "block" => Ok(Arc::new(loopdev::SysDevBlockDir)),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["char"])
+        nth_entry(id, &["block", "char"])
     }
 }
 
@@ -2105,7 +2186,7 @@ impl INode for SysDevCharDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         if name == "." {
@@ -2303,7 +2384,7 @@ impl INode for SysClassInputDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2363,7 +2444,7 @@ impl INode for SysInputEventINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         let minor = EVDEV_EVENT_MINOR_BASE + self.id;
@@ -2420,7 +2501,7 @@ impl INode for SysClassNetDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2525,7 +2606,7 @@ impl INode for NetLinkAttrINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 }
 
@@ -2612,7 +2693,7 @@ impl INode for SysNetIfaceINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2684,7 +2765,7 @@ impl INode for SysClassPowerSupplyDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2839,7 +2920,7 @@ impl INode for ThermalAttrINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 }
 
@@ -2878,7 +2959,7 @@ impl INode for SysClassThermalDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2935,7 +3016,7 @@ impl INode for SysThermalZoneDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2995,7 +3076,7 @@ impl INode for SysThermalCoolingDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -3204,7 +3285,7 @@ impl INode for PmAttrINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 }
 
@@ -3238,7 +3319,7 @@ impl INode for SysPowerDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -3283,7 +3364,7 @@ impl INode for SysDevicesSystemCpuDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         let count = kernel_hal::cpu::cpu_count() as usize;
@@ -3354,7 +3435,7 @@ impl INode for SysCpuNDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {

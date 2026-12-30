@@ -44,6 +44,10 @@ libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
 # La paleta del escritorio, la crate sin dependencias.
 lunacolor = { path = "../lunacolor" }
+# El aspecto del escritorio (`lunarbar::look::Look`), para que el terminal
+# vista el mismo que la barra y el panel: Corona o `tecno`. No es una crate
+# nueva en el arbol: `helios` ya la trae.
+lunarbar = { path = "../lunarbar" }
 
 # El cliente de ollama, el mismo que usan Helios y LunarAI: lleva el HTTP, el
 # destroceado del *chunked* de Go (ollama no manda `Content-Length`), la cuenta

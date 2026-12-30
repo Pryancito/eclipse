@@ -49,4 +49,8 @@ impl AioContexts {
     pub fn len(&self) -> usize {
         self.0.lock().len()
     }
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().is_empty()
+    }
 }

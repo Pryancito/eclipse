@@ -373,6 +373,21 @@ impl Syscall<'_> {
         };
         capset_target(hdr.pid, self.zircon_process().id())?;
         let new = CapSets::from_user(&data.read_array(elems)?);
+        // Landlock's `hook_capset`: an inheritable set that only
+        // `CAP_SETPCAP` lets through is a use of `CAP_SETPCAP` (commoncap's
+        // `cap_inh_is_capped` asked `cap_capable` alone, which no LSM sees).
+        let old = self.linux_process().capabilities();
+        let old_sets = CapSets {
+            effective: old.effective,
+            permitted: old.permitted,
+            inheritable: old.inheritable,
+        };
+        if new.inheritable & !(old.inheritable | old.permitted) != 0
+            && capset_sets_verdict(&old_sets, old.bounding, &new).is_ok()
+            && !linux_object::landlock::cap_allowed(CAP_SETPCAP)
+        {
+            return Err(LxError::EPERM);
+        }
         self.linux_process()
             .change_capabilities(|caps| capset_apply(caps, &new))?;
         Ok(0)
@@ -3812,8 +3827,11 @@ mod sysinfo_layout_tests {
 #[cfg(test)]
 mod rlimit_wiring_tests;
 
+mod bpf;
 mod reboot_ns;
 mod swap;
+mod keyctl;
+mod acct;
 /// The machine a program asks about: the two names it can set and the
 /// `utsname` it reads them back from, its execution domain, which CPU it is
 /// on, and the numbers `uptime` and `top` print.

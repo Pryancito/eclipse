@@ -64,10 +64,16 @@ pub struct FsStat {
     pub bytes_used: u64,
 }
 
+/// Commit rounds after which the free space tree is given up (see `commit`).
+const FST_MAX_ROUNDS: u32 = 64;
+
 pub struct Btrfs {
-    vol: Volume,
+    pub(crate) vol: Volume,
     roots: RootCache,
-    alloc: FreeSpace,
+    pub(crate) alloc: FreeSpace,
+    /// The volume has a free space tree and this mount keeps it in step
+    /// (see `crate::fst`).
+    pub(crate) fst_enabled: bool,
     next_ino: u64,
     generation: u64,
     read_only: bool,
@@ -198,6 +204,7 @@ impl Btrfs {
             next_ino: FIRST_FREE_OBJECTID,
             generation,
             read_only,
+            fst_enabled: false,
             sb_dirty: false,
             deferred_sb_commits: 0,
             commit_interval: SUPERBLOCK_COMMIT_INTERVAL,
@@ -209,6 +216,7 @@ impl Btrfs {
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
         fs.load_space_info()?;
         fs.load_next_ino()?;
+        fs.fst_enabled = !read_only && fs.has_free_space_tree();
         Ok(fs)
     }
 
@@ -261,6 +269,12 @@ impl Btrfs {
         }
     }
 
+    /// Bytes still free in DATA block groups, and what new chunks could
+    /// add: what a write that allocates can count on.
+    pub fn data_room(&self) -> u64 {
+        self.alloc.data_free() + self.alloc.dev_free.iter().map(|(_, l)| l).sum::<u64>()
+    }
+
     fn writable(&self) -> Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -297,6 +311,26 @@ impl Btrfs {
     /// allocator honest.
     fn invalidate_free_space_tree(&mut self) -> Result<()> {
         let flags = self.vol.sb.compat_ro_flags();
+        if self.fst_enabled {
+            // We keep this tree in step. One a writer left stale (an older
+            // Eclipse cleared VALID) is rebuilt whole, then trusted again.
+            if flags & COMPAT_RO_FREE_SPACE_TREE_VALID == 0 {
+                let groups: alloc::vec::Vec<(u64, u64)> = self
+                    .alloc
+                    .bgs
+                    .values()
+                    .map(|bg| (bg.start, bg.len))
+                    .collect();
+                for (s, l) in groups {
+                    self.alloc.fst_touched.insert(s, l);
+                }
+                self.vol
+                    .sb
+                    .set_compat_ro_flags(flags | COMPAT_RO_FREE_SPACE_TREE_VALID);
+                self.sb_dirty = true;
+            }
+            return Ok(());
+        }
         if flags & COMPAT_RO_FREE_SPACE_TREE == 0 || flags & COMPAT_RO_FREE_SPACE_TREE_VALID == 0 {
             return Ok(());
         }
@@ -318,7 +352,7 @@ impl Btrfs {
         Ok(())
     }
 
-    fn tree(&mut self) -> Tree<'_> {
+    pub(crate) fn tree(&mut self) -> Tree<'_> {
         Tree {
             vol: &mut self.vol,
             roots: &mut self.roots,
@@ -364,6 +398,13 @@ impl Btrfs {
             // Tolerate extents recorded outside any block group (corrupt
             // foreign images): they simply are not usable space.
             let _ = self.alloc.free.take(*start, *len);
+        }
+        // Superblock mirrors that fall inside a block group (64 MiB is inside
+        // the first chunks `mkfs.btrfs` makes): no extent item covers them,
+        // but writing there would be overwritten by the next superblock
+        // write, and the superblock by the data.
+        for (start, len) in self.super_stripes() {
+            self.alloc.free.remove_overlap(start, len);
         }
 
         // Device free space: device minus dev extents minus reserved areas.
@@ -545,9 +586,24 @@ impl Btrfs {
     /// Flush dirty block-group items and (when needed) the superblock.
     fn commit(&mut self, force_sb: bool) -> Result<()> {
         self.apply_pending()?;
+        let mut rounds = 0u32;
         loop {
+            // Free space tree edits allocate and free blocks of their own:
+            // run them inside the loop so that what they touch is written too.
+            rounds += 1;
+            if rounds > FST_MAX_ROUNDS && self.fst_enabled {
+                // Never spin here: give the tree up as Linux would find a
+                // stale one, marked for rebuild.
+                warn!("btrfs: free space tree did not settle; marking it for rebuild");
+                self.fst_enabled = false;
+                self.alloc.fst_touched = Default::default();
+                self.invalidate_free_space_tree()?;
+            }
+            if self.sync_free_space_tree()? {
+                self.apply_pending()?;
+            }
             let dirty = self.alloc.take_dirty_bgs();
-            if dirty.is_empty() {
+            if dirty.is_empty() && self.alloc.fst_touched.is_empty() {
                 break;
             }
             for (start, len, item) in dirty {
@@ -709,6 +765,7 @@ impl Btrfs {
             },
         );
         self.alloc.free.insert(logical, size);
+        self.alloc.fst_touched.insert(logical, size);
         self.alloc.dev_used_delta += size as i64;
 
         let chunk_key = Key::new(FIRST_CHUNK_TREE_OBJECTID, CHUNK_ITEM_KEY, logical);

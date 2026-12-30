@@ -188,6 +188,11 @@ impl INode for FlaggedINode {
         }
     }
 
+    /// The node it wraps: a bind of a directory is that directory.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        self.inner.node_identity()
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(
@@ -261,6 +266,13 @@ impl INode for FlaggedINode {
             return Some(Err(e));
         }
         self.inner.preallocate(offset, len)
+    }
+
+    fn grow(&self, len: usize) -> Option<Result<()>> {
+        if let Err(e) = self.check_write() {
+            return Some(Err(e));
+        }
+        self.inner.grow(len)
     }
 
     fn birth_time(&self) -> Option<rcore_fs::vfs::Timespec> {

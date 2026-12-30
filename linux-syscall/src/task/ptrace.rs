@@ -7,6 +7,11 @@
 //! tracer and the tracee in a ptrace-stop (`ESRCH` otherwise, except for
 //! `PTRACE_KILL` and `PTRACE_INTERRUPT`) -- then the request itself, where
 //! an unknown one is `EIO`.
+//!
+//! The register requests, the single step and `PTRACE_GET_SYSCALL_INFO`
+//! are x86_64's only so far: on aarch64 and riscv64 they are `EIO`, and
+//! the numbers and helpers they use are left unused there.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 
 use super::*;
 use linux_object::process::ptrace::thread_of_tid;
@@ -132,6 +137,9 @@ impl Syscall<'_> {
         if !ptrace::yama::may_traceme(parent_cap) {
             return Err(LxError::EPERM);
         }
+        if !linux_object::landlock::may_be_traced_by(&parent) {
+            return Err(LxError::EPERM);
+        }
         let thread = self.thread.inner();
         let t = ptrace::attach(&thread, parent.id(), false, 0)?;
         t.state().cap_at_attach = parent_cap;
@@ -165,13 +173,14 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             false,
             target_linux.dumpable(),
-        ) {
+        ) || !linux_object::landlock::may_ptrace_process(&target)
+        {
             return Err(LxError::EPERM);
         }
         let creds = self.linux_process().credentials();
         if !ptrace::yama::may_attach(
             self.zircon_process(),
-            &target,
+            target,
             creds.capable(linux_object::process::CAP_SYS_PTRACE),
         ) {
             return Err(LxError::EPERM);
@@ -185,7 +194,7 @@ impl Syscall<'_> {
         // A job-stopped process re-enters its stop as a group-stop the
         // tracer sees, with no `SIGSTOP` of its own.
         if target_linux.is_job_stopped() {
-            linux_object::process::ptrace::wake_job_stopped(&target);
+            linux_object::process::ptrace::wake_job_stopped(target);
         } else if !seize {
             let info = linux_object::signal::SigInfo::from_user(
                 LinuxSignal::SIGSTOP,
@@ -281,7 +290,7 @@ impl Syscall<'_> {
                     return Err(LxError::EINVAL);
                 }
                 let mask = thread.lock_linux().signal_mask();
-                UserOutPtr::<u64>::from(data).write(mask.val() as u64)?;
+                UserOutPtr::<u64>::from(data).write(mask.val())?;
                 Ok(0)
             }
             req::SETSIGMASK => {
@@ -295,6 +304,8 @@ impl Syscall<'_> {
                 thread.lock_linux().set_signal_mask(mask);
                 Ok(0)
             }
+            super::sud::PTRACE_GET_CONFIG => super::sud::ptrace_get_config(thread, addr, data),
+            super::sud::PTRACE_SET_CONFIG => super::sud::ptrace_set_config(thread, addr, data),
             _ => self.ptrace_regs(thread, t, request, addr, data),
         }
     }

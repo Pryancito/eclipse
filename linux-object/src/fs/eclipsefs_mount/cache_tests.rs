@@ -11,8 +11,8 @@ use super::*;
 static STATS_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// And so is the one that decides what a reader does with a writer
-/// waiting.
-static READ_WAIT_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// waiting, which the module's own tests switch too: one lock for all.
+use super::tests::READ_WAIT_TESTS as READ_WAIT_SWITCH;
 
 fn a_stat(ino: u64, size: u64) -> eclipsefs::InodeStat {
     eclipsefs::InodeStat {

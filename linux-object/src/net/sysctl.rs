@@ -136,6 +136,10 @@ pub static KNOBS: &[Knob] = &[
     k("ipv4", "tcp_fack", "0", BOOL),
     k("ipv4", "tcp_fastopen", "1", INT),
     k("ipv4", "tcp_fastopen_blackhole_timeout_sec", "0", INT),
+    // The most servers whose Fast Open cookies are kept; writing it
+    // forgets them all, as `ip tcp_metrics flush` does (what packetdrill's
+    // scripts write to start afresh).
+    k("ipv4", "tcp_fastopen_cookies", "1024", Kind::Int(0, U32)),
     k(
         "ipv4",
         "tcp_fastopen_key",
@@ -210,6 +214,16 @@ pub static KNOBS: &[Knob] = &[
     k("ipv6", "bindv6only", "0", BOOL),
     k("ipv6", "flowlabel_consistency", "1", BOOL),
     k("ipv6", "ip_nonlocal_bind", "0", BOOL),
+    // `tcp_cubic`'s module parameters (`/sys/module/tcp_cubic/parameters`),
+    // not under `/proc/sys/net`.
+    k("tcp_cubic", "beta", "717", Kind::Int(1, 1023)),
+    k("tcp_cubic", "bic_scale", "41", Kind::Int(1, I32)),
+    k("tcp_cubic", "fast_convergence", "1", INT),
+    k("tcp_cubic", "hystart", "1", INT),
+    k("tcp_cubic", "hystart_ack_delta_us", "2000", INT),
+    k("tcp_cubic", "hystart_detect", "3", Kind::Int(0, 3)),
+    k("tcp_cubic", "hystart_low_window", "16", INT),
+    k("tcp_cubic", "tcp_friendliness", "1", INT),
 ];
 
 /// The directories under `/proc/sys/net`, in the order Linux lists them.
@@ -323,10 +337,41 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
             }
             word.to_string()
         }
+        // `proc_tcp_fastopen_key`: four words of hex, and a backup.
+        Kind::Text if knob.name == "tcp_fastopen_key" => {
+            let key = crate::net::user_stack::fastopen_key_bytes(text).ok_or(Refused::Invalid)?;
+            crate::net::user_stack::fastopen_key_text(&key)
+        }
         Kind::Text => text.trim().to_string(),
     };
     SET.lock().insert(at, stored);
     Ok(())
+}
+
+/// Whether the stack process wants to hear of a write to knob `at`: its
+/// TCP's ([`stack_text`]).
+pub fn for_stack(at: usize) -> bool {
+    let knob = &KNOBS[at];
+    (knob.dir == "ipv4" && knob.name.starts_with("tcp_"))
+        || knob.dir == "tcp_cubic"
+        || (knob.dir == "core" && matches!(knob.name, "rmem_max" | "wmem_max"))
+}
+
+/// What the stack process is told of the knobs its TCP reads: one
+/// `dir/name=value` line each.
+pub fn stack_text() -> String {
+    let mut text = String::new();
+    for (at, knob) in KNOBS.iter().enumerate() {
+        if for_stack(at) {
+            text.push_str(knob.dir);
+            text.push('/');
+            text.push_str(knob.name);
+            text.push('=');
+            text.push_str(&value(at));
+            text.push('\n');
+        }
+    }
+    text
 }
 
 #[cfg(test)]

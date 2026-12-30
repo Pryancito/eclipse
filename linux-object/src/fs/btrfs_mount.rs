@@ -309,6 +309,12 @@ fn worth_buffering(len: usize) -> bool {
     len < WRITE_BUF_FLUSH
 }
 
+/// Whether `len` buffered bytes are sure to fit when flushed: free data
+/// space with a margin for what the flush itself allocates.
+fn has_room_for(fs: &Btrfs, len: usize) -> bool {
+    fs.data_room() >= len as u64 + 2 * WRITE_BUF_FLUSH as u64
+}
+
 /// Serve `buf` from a fixed run of bytes starting at `offset`, the way
 /// `read(2)` pages through one: nothing at or past the end, never more than
 /// what is left. Returns how many bytes were copied.
@@ -618,7 +624,7 @@ impl INode for BtrfsMountINode {
         {
             let mut wb = self.fs.write_buf.lock();
             let hit = matches!(&*wb, Some(pw) if appends_to(pw, self.ino, off));
-            if hit {
+            if hit && has_room_for(&fs, wb.as_ref().unwrap().data.len() + buf.len()) {
                 let pw = wb.as_mut().unwrap();
                 pw.data.extend_from_slice(buf);
                 if worth_buffering(pw.data.len()) {
@@ -644,7 +650,11 @@ impl INode for BtrfsMountINode {
         }
         self.fs.flush_any(&mut fs)?;
         // Small write: start a fresh buffer. Large write: straight through.
-        if worth_buffering(buf.len()) {
+        // Near full, straight through too: a buffered write is answered at
+        // once, and one that then finds no room fails at the next sync (an
+        // umount refused with ENOSPC, generic/013), where Linux answers the
+        // write(2) itself with ENOSPC.
+        if worth_buffering(buf.len()) && has_room_for(&fs, buf.len()) {
             *self.fs.write_buf.lock() = Some(PendingWrite {
                 ino: self.ino,
                 start: off,

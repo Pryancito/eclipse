@@ -351,6 +351,7 @@ pub use icmp::ServedIcmpSocket;
 pub use raw::ServedRawSocket;
 pub use raw6::{packet6_message, raw6_message, OP_PACKET6, OP_RAW6};
 pub use tcp::ServedTcpSocket;
+pub use tcp::{fastopen_key_bytes, fastopen_key_text, forget_fastopen_cookies};
 
 /// The operations of a message.
 pub const OP_BIND: u32 = 1;
@@ -388,6 +389,52 @@ pub const OP_PING: u32 = 41;
 /// TAP interface that came up (`crate::net::tun`) -- and the stack borrows
 /// what it finds, as it did at its start.
 pub const OP_CARDS: u32 = 42;
+/// The knobs of `/proc/sys/net` that the stack's TCP reads, after one of
+/// them changed: `dir/name=value` lines.
+pub const OP_KNOBS: u32 = 43;
+/// A socket option the stack's TCP follows, for a connection or a
+/// listener the stack has: `16 u32 level  20 u32 option  24 i32 value`.
+pub const OP_SOCKOPT: u32 = 44;
+/// Ask the stack for a connection's `struct tcp_info`: it answers with
+/// an `INFO` record, of the bytes.
+pub const OP_INFO: u32 = 45;
+/// What the next `CONNECT` of a socket opens with, by TCP Fast Open:
+/// `16 u8 with an option  17 u8 the old one  18 u8 the cookie's length
+/// 19 u8 0`, the cookie, then the bytes its SYN carries
+/// ([`fastopen_message`]).
+pub const OP_FASTOPEN: u32 = 46;
+
+/// `FASTOPEN`: the next connect of `sock` says `option` (a cookie, empty
+/// to ask for one, `true` for the old option; none for data without a
+/// cookie) and carries `data` in its SYN.
+pub fn fastopen_message(sock: u64, option: Option<(&[u8], bool)>, data: &[u8]) -> Vec<u8> {
+    let (cookie, exp) = option.unwrap_or((&[], false));
+    let mut m = header(OP_FASTOPEN, sock, 4 + cookie.len() + data.len());
+    m.extend_from_slice(&[option.is_some() as u8, exp as u8, cookie.len() as u8, 0]);
+    m.extend_from_slice(cookie);
+    m.extend_from_slice(data);
+    m
+}
+
+/// `SOCKOPT` of an option that is bytes (`TCP_FASTOPEN_KEY`): the value
+/// is their length, and they follow.
+pub fn sockopt_bytes_message(sock: u64, level: u32, opt: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut m = header(OP_SOCKOPT, sock, 12 + bytes.len());
+    m.extend_from_slice(&level.to_le_bytes());
+    m.extend_from_slice(&opt.to_le_bytes());
+    m.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+    m.extend_from_slice(bytes);
+    m
+}
+
+/// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
+pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
+    let mut m = header(OP_SOCKOPT, sock, 12);
+    m.extend_from_slice(&level.to_le_bytes());
+    m.extend_from_slice(&opt.to_le_bytes());
+    m.extend_from_slice(&value.to_le_bytes());
+    m
+}
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -404,6 +451,11 @@ pub const EV_CREDIT: u16 = 6;
 pub const EV_UNDELIVERED: u16 = 7;
 pub const EV_ACCEPTED6: u16 = 8;
 pub const EV_UNDELIVERED6: u16 = 9;
+pub const EV_INFO: u16 = 10;
+/// What the SYN-ACK of a Fast Open said, before the `CONNECTED`:
+/// `number` the MSS, `0 u8 bit 0 the old option, bit 1 the SYN with data
+/// was lost  1 u8 try_exp`, then the cookie.
+pub const EV_FASTOPEN: u16 = 11;
 
 /// Why a connection `FAILED`.
 pub const WHY_REFUSED: u32 = 1;
@@ -1044,12 +1096,13 @@ impl Hears {
 /// its length: a loop of empty datagrams added nothing to `queued_bytes`, so
 /// a socket nobody read queued them without end, a heap entry each.
 /// `queued_bytes` stays the payload, which is what `/proc/net/udp` shows.
-const DATAGRAM_COST: usize = core::mem::size_of::<(IpEndpoint, Vec<u8>, u8)>();
+const DATAGRAM_COST: usize = core::mem::size_of::<(IpEndpoint, Vec<u8>, u8, Ipv4Address)>();
 
 struct Inner {
-    /// What arrived: who sent it, the bytes, and the hops it had left
-    /// when that is known (ICMPv6), else 0.
-    queue: VecDeque<(IpEndpoint, Vec<u8>, u8)>,
+    /// What arrived: who sent it, the bytes, the hops it had left when
+    /// that is known (ICMPv6), else 0, and the address of IPv4 it was
+    /// sent to when that is known, else 0.0.0.0.
+    queue: VecDeque<(IpEndpoint, Vec<u8>, u8, Ipv4Address)>,
     queued_bytes: usize,
     /// The port, once bound.
     port: Option<u16>,
@@ -1069,6 +1122,9 @@ struct Inner {
     last_msg_flags: i32,
     /// The hops of the last read, for `recvmsg`.
     last_hops: u8,
+    /// Where the last read was sent to, for `recvmsg` (`IP_PKTINFO`):
+    /// 0.0.0.0 when not known.
+    last_to: Ipv4Address,
     /// The types of ICMPv6 a raw socket does not want (`ICMP6_FILTER`):
     /// a bit each, set for one that is not, as the program wrote them
     /// (words of 32 bits, the lowest byte first on every machine this
@@ -1086,6 +1142,9 @@ struct Inner {
     /// The address was asked for (`SOCK_BINDADDR_LOCK`): a disconnect
     /// keeps the one a connect picked as well.
     addr_asked: bool,
+    /// This machine was said to it as `::1`, bound to or connected to:
+    /// shown so ([`shown_lo6`]).
+    lo6: bool,
     /// The broadcast address it was bound to: it hears what is sent
     /// there, says it (`inet_rcv_saddr`) and is in the way of nobody bound
     /// to another one, while it sends as one bound to none.
@@ -1112,6 +1171,15 @@ impl Shared {
 
     /// [`deliver`](Self::deliver), of what had `hops` left.
     fn deliver_with(&self, from: IpEndpoint, data: &[u8], hops: u8) -> bool {
+        self.deliver_all(from, data, hops, Ipv4Address::UNSPECIFIED)
+    }
+
+    /// [`deliver`](Self::deliver), of what was sent to `to`.
+    fn deliver_to(&self, from: IpEndpoint, to: Ipv4Address, data: &[u8]) -> bool {
+        self.deliver_all(from, data, 0, to)
+    }
+
+    fn deliver_all(&self, from: IpEndpoint, data: &[u8], hops: u8, to: Ipv4Address) -> bool {
         let mut inner = self.inner.lock();
         if self.hears == Hears::Datagrams && !hears_from(inner.remote, from) {
             return false;
@@ -1131,7 +1199,7 @@ impl Shared {
         }
         copy.extend_from_slice(data);
         inner.queued_bytes += data.len();
-        inner.queue.push_back((from, copy, hops));
+        inner.queue.push_back((from, copy, hops, to));
         self.bus.lock().set(Event::READABLE);
         true
     }
@@ -1154,11 +1222,13 @@ impl Shared {
                 flags: OpenFlags::RDWR,
                 last_msg_flags: 0,
                 last_hops: 0,
+                last_to: Ipv4Address::UNSPECIFIED,
                 blocked: [0; 32],
                 read_closed: false,
                 write_closed: false,
                 port_asked: false,
                 addr_asked: false,
+                lo6: false,
                 named: None,
                 source: None,
                 patience: Patience::default(),
@@ -1293,17 +1363,18 @@ impl Shared {
                 // A connected socket hears its peer and nobody else. One of
                 // datagrams is told so as they arrive (`compute_score`),
                 // and what was queued before the connect stays to be read.
-                while matches!((inner.queue.front(), remote), (Some((from, _, _)), Some(peer)) if *from != peer)
+                while matches!((inner.queue.front(), remote), (Some((from, ..)), Some(peer)) if *from != peer)
                 {
-                    if let Some((_, dropped, _)) = inner.queue.pop_front() {
+                    if let Some((_, dropped, ..)) = inner.queue.pop_front() {
                         inner.queued_bytes -= dropped.len();
                     }
                 }
-                if let Some((from, datagram, hops)) = inner.queue.front() {
-                    let (from, len, hops) = (*from, datagram.len(), *hops);
+                if let Some((from, datagram, hops, to)) = inner.queue.front() {
+                    let (from, len, hops, to) = (*from, datagram.len(), *hops, *to);
                     let n = data.len().min(len);
                     data[..n].copy_from_slice(&datagram[..n]);
                     inner.last_hops = hops;
+                    inner.last_to = to;
                     // MSG_TRUNC = 0x20: the datagram was longer than the buffer.
                     inner.last_msg_flags = if len > n { 0x20 } else { 0 };
                     if take {
@@ -1361,7 +1432,7 @@ impl Shared {
         if !here.is_none_or(|here| here == to) || !hears_from(remote, from) {
             return false;
         }
-        self.deliver(from, data);
+        self.deliver_to(from, to, data);
         true
     }
 
@@ -1822,6 +1893,10 @@ pub struct StackLink {
     up: AtomicBool,
     /// How many stacks there have been.
     turns: AtomicU64,
+    /// The last fence asked for, and the last the stack answered
+    /// ([`fence`](Self::fence)).
+    fences: AtomicU64,
+    fenced: AtomicU64,
     /// The longest datagram the stack carries: what fits one frame of its
     /// card, for a stack that does not fragment.
     max_datagram: AtomicUsize,
@@ -1954,6 +2029,40 @@ pub fn cards_arrived() {
     let _ = machine().tell(header(OP_CARDS, 0, 0), true);
 }
 
+/// Wait (50 ms at most) until the stack that serves this machine has done
+/// every message told it before: a `PING` that carries a number comes
+/// back after them.
+pub async fn fence() {
+    machine().fence().await
+}
+
+impl StackLink {
+    async fn fence(&self) {
+        if !self.up.load(Ordering::Acquire) {
+            return;
+        }
+        let fence = self.fences.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.tell(header(OP_PING, fence, 0), true).is_err() {
+            return;
+        }
+        for _ in 0..500 {
+            if self.fenced.load(Ordering::Acquire) >= fence {
+                return;
+            }
+            let at = kernel_hal::timer::timer_now() + core::time::Duration::from_micros(100);
+            kernel_hal::thread::sleep_until(at).await;
+        }
+        warn!("user stack: fence {fence} not answered in 50 ms");
+    }
+}
+
+/// Tell the stack the knobs its TCP reads ([`OP_KNOBS`]).
+pub fn knobs(text: alloc::string::String) {
+    let mut m = header(OP_KNOBS, 0, text.len());
+    m.extend_from_slice(text.as_bytes());
+    let _ = machine().tell(m, true);
+}
+
 /// Tell the stack that serves this machine whether to say the frames its
 /// card receives. Nothing happens where no stack runs: the card is the
 /// kernel's and its frames are already everyone's.
@@ -2026,6 +2135,22 @@ fn shown(takes: Takes, endpoint: IpEndpoint) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv6(addr), endpoint.port)
 }
 
+/// Whether `addr` is `::1`, which is 127.0.0.1 here.
+fn is_lo6(addr: IpAddress) -> bool {
+    matches!(addr, IpAddress::Ipv6(six) if six.is_loopback())
+}
+
+/// [`shown`], of a socket this machine was said to as `::1` when `lo6`:
+/// 127.0.0.1 is `::1` to it again.
+fn shown_lo6(takes: Takes, endpoint: IpEndpoint, lo6: bool) -> IpEndpoint {
+    match endpoint.addr {
+        IpAddress::Ipv4(addr) if lo6 && takes != Takes::Four && addr.is_loopback() => {
+            IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOOPBACK), endpoint.port)
+        }
+        _ => shown(takes, endpoint),
+    }
+}
+
 impl StackLink {
     /// Sockets that no stack serves yet.
     pub fn new() -> Arc<StackLink> {
@@ -2033,6 +2158,8 @@ impl StackLink {
             served: Mutex::new(None),
             up: AtomicBool::new(false),
             turns: AtomicU64::new(0),
+            fences: AtomicU64::new(0),
+            fenced: AtomicU64::new(0),
             max_datagram: AtomicUsize::new(0),
             address: AtomicU32::new(0),
             table: Mutex::new(Table::default()),
@@ -2320,7 +2447,10 @@ impl StackLink {
     fn take(&self, m: &[u8]) {
         match parse_header(m) {
             // What the watch hears is any message: this one says no more.
-            Some((OP_PING, _)) => {}
+            Some((OP_PING, 0)) => {}
+            Some((OP_PING, fence)) => {
+                self.fenced.fetch_max(fence, Ordering::AcqRel);
+            }
             Some((OP_DATA, _)) => self.take_datagrams(&m[HEADER_LEN..]),
             Some((OP_DATA6, _)) => self.take_datagrams6(&m[HEADER_LEN..]),
             Some((OP_EVENTS, _)) => self.take_events(&m[HEADER_LEN..]),
@@ -2844,7 +2974,23 @@ pub struct ServedUdpSocket {
     /// The same, of the options that are IPv6's: how many hops what
     /// travels as IPv6 may (`IPV6_UNICAST_HOPS`, `IPV6_MULTICAST_HOPS`).
     six: Mutex<icmp6::Opts>,
+    /// What each read says beside its bytes, as the program asked:
+    /// `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
+    says: Mutex<Says>,
 }
+
+/// The control messages of IPv4 a datagram socket was asked for
+/// (`ip_cmsg_recv_offset`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Says {
+    pktinfo: bool,
+    origdst: bool,
+}
+
+/// `IPPROTO_IP` options that ask a datagram socket to say where what it
+/// reads was sent to.
+const IP_PKTINFO: usize = 8;
+const IP_RECVORIGDSTADDR: usize = 20;
 
 impl ServedUdpSocket {
     /// A socket of `link`, `AF_INET6` when `v6`.
@@ -2865,7 +3011,42 @@ impl ServedUdpSocket {
             shared,
             opts: Mutex::new(StoredInetOpts::default()),
             six: Mutex::new(icmp6::Opts::default()),
+            says: Mutex::new(Says::default()),
         })
+    }
+
+    /// `IP_PKTINFO`, `IP_RECVORIGDSTADDR`: an `int`, or a byte, that
+    /// turns the message on or off (`do_ip_setsockopt`).
+    fn set_says(&self, opt: usize, data: &[u8]) -> SysResult {
+        let on = match data.len() {
+            0 => return Err(LxError::EINVAL),
+            1..=3 => data[0] != 0,
+            _ => i32::from_ne_bytes([data[0], data[1], data[2], data[3]]) != 0,
+        };
+        let mut says = self.says.lock();
+        if opt == IP_PKTINFO {
+            says.pktinfo = on;
+        } else {
+            says.origdst = on;
+        }
+        Ok(0)
+    }
+
+    /// Where the last datagram read went: the address it was sent to,
+    /// or, of one from the stack, which does not say, the address the
+    /// socket has, and the port.
+    fn last_destination(&self) -> (Ipv4Address, u16) {
+        let inner = self.shared.inner.lock();
+        let to = if !inner.last_to.is_unspecified() {
+            inner.last_to
+        } else if let Some(here) = inner.here {
+            here
+        } else if let Some(IpAddress::Ipv4(bound)) = inner.bound {
+            bound
+        } else {
+            self.link.address()
+        };
+        (to, inner.port.unwrap_or(0))
     }
 
     /// How many hops a datagram for `to` may travel: `IP_TTL`, or
@@ -3095,6 +3276,43 @@ impl Socket for ServedUdpSocket {
         (read, from, Vec::new())
     }
 
+    /// `ip_cmsg_recv_offset`, of a datagram of IPv4: `IP_PKTINFO` first,
+    /// then `IP_ORIGDSTADDR`, as each was asked for.
+    fn recv_cmsg_bytes(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        let says = *self.says.lock();
+        if !says.pktinfo && !says.origdst {
+            return Vec::new();
+        }
+        let (to, port) = self.last_destination();
+        let mut said = Vec::new();
+        if says.pktinfo {
+            // `struct in_pktinfo`: the interface it came in by, the
+            // address this end has there, and the one it was sent to.
+            let index = if to.is_loopback() {
+                let cards = crate::net::get_net_device();
+                let lo = cards.iter().position(|card| card.is_loopback());
+                lo.map_or(1, |at| at as u32 + 1)
+            } else {
+                crate::net::link_scope_index()
+            };
+            let mut info = Vec::with_capacity(12);
+            info.extend_from_slice(&index.to_ne_bytes());
+            info.extend_from_slice(&to.0);
+            info.extend_from_slice(&to.0);
+            said.push((0, IP_PKTINFO as i32, info));
+        }
+        if says.origdst {
+            // `struct sockaddr_in` of where it went.
+            let mut addr = Vec::with_capacity(16);
+            addr.extend_from_slice(&2u16.to_ne_bytes());
+            addr.extend_from_slice(&port.to_be_bytes());
+            addr.extend_from_slice(&to.0);
+            addr.extend_from_slice(&[0; 8]);
+            said.push((0, IP_RECVORIGDSTADDR as i32, addr));
+        }
+        said
+    }
+
     fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
         // Where to, and whether that was said as an address of IPv6.
         let (to, six) = match sendto_endpoint {
@@ -3210,6 +3428,7 @@ impl Socket for ServedUdpSocket {
             return Err(LxError::EAFNOSUPPORT);
         };
         let six = said_as_six(peer.addr);
+        let lo6 = is_lo6(peer.addr);
         // `ip6_datagram_connect`: a socket that is for IPv6 only has no
         // way to an address of IPv4.
         peer.addr = self.way(peer.addr, LxError::ENETUNREACH)?;
@@ -3244,6 +3463,7 @@ impl Socket for ServedUdpSocket {
         let mut inner = self.shared.inner.lock();
         inner.remote = Some(peer);
         inner.remote_six = six;
+        inner.lo6 |= lo6;
         // `ip4_datagram_connect`: the address it speaks from is picked
         // once, and kept until a disconnect.
         if let (IpAddress::Ipv4(to), None, None, None) =
@@ -3269,6 +3489,7 @@ impl Socket for ServedUdpSocket {
             inner.remote_six = false;
             if !inner.addr_asked {
                 inner.source = None;
+                inner.lo6 = false;
             }
             let port = inner.port.filter(|_| !inner.port_asked);
             if port.is_some() {
@@ -3288,6 +3509,7 @@ impl Socket for ServedUdpSocket {
         };
         // `inet6_bind`: an address of IPv4 is none for a socket that is
         // for IPv6 only.
+        let lo6 = is_lo6(local.addr);
         local.addr = self.way(local.addr, LxError::EINVAL)?;
         // An address has to be one the machine has (`inet_bind`,
         // `inet6_bind`). At one of a card's the socket hears what arrives
@@ -3341,6 +3563,7 @@ impl Socket for ServedUdpSocket {
                 inner.port = Some(port);
                 inner.port_asked = local.port != 0;
                 inner.addr_asked = !local.addr.is_unspecified();
+                inner.lo6 = lo6;
             }
             Err(e) => {
                 inner.here = None;
@@ -3393,14 +3616,18 @@ impl Socket for ServedUdpSocket {
             from.unwrap_or(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)),
             inner.port.unwrap_or(0),
         );
-        Some(Endpoint::Ip(shown(self.shared.takes(), local)))
+        let lo6 = inner.lo6;
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), local, lo6)))
     }
 
     /// A peer at port 0 is none to say (`inet_getname`), though what the
     /// socket hears is still only its.
     fn remote_endpoint(&self) -> Option<Endpoint> {
-        let remote = self.shared.inner.lock().remote.filter(|r| r.port != 0)?;
-        Some(Endpoint::Ip(shown(self.shared.takes(), remote)))
+        let (remote, lo6) = {
+            let inner = self.shared.inner.lock();
+            (inner.remote.filter(|r| r.port != 0)?, inner.lo6)
+        };
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), remote, lo6)))
     }
 
     fn is_inet(&self) -> bool {
@@ -3431,6 +3658,9 @@ impl Socket for ServedUdpSocket {
         // The two timeouts are kept where the waits look.
         if let Some(kept) = self.shared.inner.lock().patience.set(level, opt, data) {
             return kept;
+        }
+        if level == 0 && matches!(opt, IP_PKTINFO | IP_RECVORIGDSTADDR) {
+            return self.set_says(opt, data);
         }
         if let Some(done) = self.membership(level, opt, data) {
             return done;
@@ -3629,7 +3859,7 @@ impl FileLike for ServedUdpSocket {
     /// `FIONREAD`: the size of the next datagram, 0 when there is none.
     fn readable_bytes(&self) -> Option<usize> {
         let inner = self.shared.inner.lock();
-        Some(inner.queue.front().map_or(0, |(_, d, _)| d.len()))
+        Some(inner.queue.front().map_or(0, |(_, d, ..)| d.len()))
     }
 
     fn as_socket(&self) -> LxResult<&dyn Socket> {

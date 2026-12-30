@@ -197,6 +197,12 @@ pub(crate) fn is_virtual_fstype(fstype: &str) -> bool {
         .any(|t| fstype.eq_ignore_ascii_case(t))
 }
 
+/// Whether `fstype` is a filesystem type this kernel can mount
+/// (`get_fs_type`), for `fsopen(2)`.
+pub fn fstype_known(fstype: &str) -> bool {
+    is_virtual_fstype(fstype) || parse_fstype(fstype).is_ok()
+}
+
 /// The types a mount makes a new, empty filesystem of in the initial
 /// namespace too.
 fn is_fresh_tmpfs(fstype: &str) -> bool {
@@ -300,6 +306,12 @@ pub fn mount_fs(
         return Ok(());
     }
 
+    if let Some(done) =
+        cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
+    {
+        return done;
+    }
+
     // A namespace of its own makes the pseudo-filesystems it is asked for:
     // there is no kernel tree under its paths to stand in for them.
     // procfs too, for one whose PID namespace belongs to its user
@@ -346,8 +358,16 @@ pub fn mount_fs(
     // mounts there hide nothing the kernel put in them.
     // (A target outside the namespace's tree -- a process whose root is
     // not the namespace's -- is still only recorded.)
-    if is_fresh_tmpfs(fstype)
-        && !tmpfs_already_at(&ns.table().lock(), &target_norm)
+    // A devpts with `newinstance` is one of its own, with its own `ptmx`,
+    // wherever it goes (`/dev/pts` itself stays the kernel's).
+    let new_devpts = fstype == "devpts" && super::pty::devpts::wants_new_instance(data);
+    // A procfs anywhere but `/proc`, or one with options the machine's
+    // `/proc` does not have, is a mount of its own too.
+    let new_proc =
+        fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
+        || new_devpts
+        || new_proc)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
@@ -881,6 +901,12 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
     mount_state::check_umount_flags(flags)?;
     let ns = mnt_ns::current();
     let root = ns.root().ok_or(LxError::EINVAL)?;
+    // `propagate_mount_busy`: a cgroup mount with files open stays.
+    if flags & MNT_DETACH == 0 && cgroup_mount::busy_at(&ns, &normalize_target(target)) {
+        return Err(LxError::EBUSY);
+    }
+    let target_cg = normalize_target(target);
+    let _detach = cgroup_mount::Detaching::at(&ns, &target_cg);
     if !ns.is_initial() {
         // The filesystems of a namespace's copies are still mounted where
         // they were copied from, and are synced there: a copy is taken off
@@ -1049,10 +1075,20 @@ fn mount_pseudo_in(
     let fs: Option<Arc<dyn FileSystem>> = match fstype.as_str() {
         "tmpfs" | "ramfs" => Some(tmpfs_for(owner, data)),
         // The PID namespace of whoever mounts it (`proc_get_tree`).
-        "proc" if pid_ns.is_initial() => Some(Arc::new(super::procfs::ProcFS::new())),
-        "proc" => Some(Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))),
+        // Each mount a superblock of its own: its device, and its options
+        // (`hidepid=`, `subset=pid`), over the files of the PID namespace of
+        // whoever mounts it (`proc_get_tree`).
+        "proc" => {
+            let opts = super::procfs::ViewOptions::parse(data).ok_or(LxError::EINVAL)?;
+            let inner: Arc<dyn FileSystem> = if pid_ns.is_initial() {
+                Arc::new(super::procfs::ProcFS::new())
+            } else {
+                Arc::new(super::procfs::ProcNsFS::new(pid_ns.clone()))
+            };
+            Some(Arc::new(super::procfs::ProcViewFS::new(inner, opts)))
+        }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
-        "devpts" => super::dev_pts_fs(),
+        "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,
     };
     let opts = build_options_string(flags, data);
@@ -1645,6 +1681,7 @@ mod move_tests {
     }
 }
 
+mod cgroup_mount;
 #[cfg(test)]
 mod mount_tree_tests;
 

@@ -513,8 +513,15 @@ fn a_disk_is_the_same_disk_from_both_places_that_show_it() {
     let _disks = test_bus::disks(&_bus, &["nvme0", "ahci0"], 2048);
 
     let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
+    // The disks, then the loop devices (other tests make some).
+    let disks = |dir: &Arc<dyn INode>| -> Vec<String> {
+        listing(dir)
+            .into_iter()
+            .filter(|n| !n.starts_with("loop"))
+            .collect()
+    };
     assert_eq!(
-        listing(&block),
+        disks(&block),
         vec![
             String::from("."),
             String::from(".."),
@@ -525,7 +532,7 @@ fn a_disk_is_the_same_disk_from_both_places_that_show_it() {
 
     // `/sys/class/block` shows the same names, as links to those.
     let class_block = SYS_ROOT.lookup_follow("class/block", 4).unwrap();
-    assert_eq!(listing(&class_block), listing(&block));
+    assert_eq!(disks(&class_block), disks(&block));
     let link = class_block.find("nvme0n1").unwrap();
     assert_eq!(link.metadata().unwrap().type_, FileType::SymLink);
     assert_eq!(contents(&link), b"../../block/nvme0n1");

@@ -59,6 +59,8 @@ pub fn complete_signal_for_job_control(process: &Arc<Process>, signal: LinuxSign
 /// After the queueing, as Linux does it, so the thread that wakes already has
 /// the signal to act on.
 pub(super) fn wake_for_job_control(process: &Arc<Process>, signal: LinuxSignal) {
+    // A frozen process lets a signal that kills it run (`cgroup.freeze`).
+    crate::cgroup::freezer::signal_sent(process, signal);
     let lp = match process.try_linux() {
         Some(lp) => lp,
         None => return,

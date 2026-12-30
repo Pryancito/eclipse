@@ -1619,10 +1619,17 @@ async fn run_user(thread: CurrentThread) {
             None => thread.wait_for_run().await,
         };
         if thread_should_stop(&thread) {
+            thread.put_context(ctx);
             break;
         }
         if linux_object::process::ptrace::any_traced() {
             ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
+        }
+        // A frozen cgroup (`cgroup.freeze`): parked before any signal is taken.
+        if linux_object::cgroup::freezer::must_park(thread.proc()) {
+            thread.put_context(ctx);
+            linux_object::cgroup::freezer::park(&thread).await;
+            continue;
         }
 
         // check the signal and handle
@@ -1673,7 +1680,11 @@ async fn run_user(thread: CurrentThread) {
                         thread.put_context(ctx);
                         continue;
                     }
-                    ctx = handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
+                    ctx = if coredump::takes(&thread, signal) {
+                        coredump::dump(&thread, ctx, signal, info).await
+                    } else {
+                        handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
+                    }
                 }
                 None => {
                     taken_without_handler(&thread, sigmask, &mut interrupted);
@@ -1688,6 +1699,7 @@ async fn run_user(thread: CurrentThread) {
             }
         }
         if thread_should_stop(&thread) {
+            thread.put_context(ctx);
             break;
         }
         // Job-control stop: do not re-enter uspace until SIGCONT (or death).
@@ -1824,6 +1836,9 @@ async fn run_user(thread: CurrentThread) {
     // thread is gone, and `execve` waits for every sibling to be gone before
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
+    // A sibling of a thread that dumps core waits for the dump, registers
+    // and all (`coredump_wait`).
+    coredump::park(&thread).await;
     thread.release_robust_locks();
     // Its tracer, if it has one, hears of the death: first the exit stop it
     // asked for, then the death itself.
@@ -2678,6 +2693,7 @@ fn fault_code_name(signal: Signal, code: SignalCode) -> &'static str {
         (Signal::SIGILL, SignalCode::ILL_ILLOPC) => "ILL_ILLOPC",
         (Signal::SIGFPE, SignalCode::FPE_INTDIV) => "FPE_INTDIV",
         (Signal::SIGSYS, SignalCode::SYS_SECCOMP) => "SYS_SECCOMP",
+        (Signal::SIGSYS, SignalCode::SYS_USER_DISPATCH) => "SYS_USER_DISPATCH",
         _ => "si_code",
     }
 }
@@ -2686,7 +2702,11 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
     let action = thread.proc().linux().signal_action(signal);
     let inner = thread.inner();
     let undeliverable = fault_signal_kills(&inner.lock_linux(), signal, action.handler);
-    if undeliverable {
+    // `force_sig_info_to_task`: a fault signal it cannot deliver goes back
+    // to its default, unblocked, and a default that dumps core is the run
+    // loop's to carry out.
+    let dumps = undeliverable && coredump::forced(thread, signal);
+    if undeliverable && !dumps {
         // error!, not warn!, and for the same reason the sibling path above
         // spells out: this is a process DYING, and at `LOG=error` — what a
         // desktop actually boots with — a warn! line is not printed at all.
@@ -2883,6 +2903,7 @@ fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
 
 mod seccomp_gate;
 use seccomp_gate::*;
+mod sud_gate;
 
 async fn handle_user_trap(
     thread: &CurrentThread,
@@ -2912,6 +2933,13 @@ async fn handle_user_trap(
         ctx.advance_pc(reason);
         let ip = ctx.get_field(UserContextField::InstrPointer);
         thread.put_context(ctx);
+        // Syscall User Dispatch first: a call it sends back is shown to
+        // nobody else, tracer and seccomp included.
+        if thread.linux_ext().is_some_and(LinuxThreadExt::sud_is_on)
+            && sud_gate::sud_dispatches(thread, num, ip)
+        {
+            return Ok(None);
+        }
         // The syscall-entry stop of a traced thread, where its tracer may
         // change the call or skip it. It comes before seccomp, which then
         // judges the call the tracer left.
@@ -3277,6 +3305,12 @@ async fn handle_user_trap(
             );
             let vmar = thread.proc().vmar();
             let mut fault_result = vmar.handle_page_fault(vaddr, flags);
+            // Below a `MAP_GROWSDOWN` mapping: grow it and take the fault again.
+            if fault_result == Err(ZxError::NOT_FOUND)
+                && linux_object::process::grow_down_to(thread.proc(), vaddr)
+            {
+                fault_result = vmar.handle_page_fault(vaddr, flags);
+            }
             // Under test frame fault injection (`FAILPAGE`), a refused frame is
             // not a shortage: retry it before the OOM killer is asked, or the
             // test measures whom the killer picks instead of the kernel's own
@@ -3703,6 +3737,7 @@ fn syscall_args(ctx: &UserContext) -> [usize; 6] {
 // LAYOUTS it uses stay compiled everywhere, in
 // `linux_object::signal::ucontext`, so their tests still run on any host.
 /// The stops of a traced thread (`ptrace(2)`).
+mod coredump;
 mod ptrace_stops;
 #[cfg(target_arch = "x86_64")]
 mod sigframe32;

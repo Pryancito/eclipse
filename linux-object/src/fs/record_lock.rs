@@ -210,6 +210,12 @@ pub fn listing() -> Vec<Listed> {
     all
 }
 
+/// Whether any process ever took a POSIX lock: until one has, `close`
+/// has no lock to drop and need not look for whom it closes.
+pub fn posix_ever_taken() -> bool {
+    POSIX_EVER_TAKEN.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// `close(2)`'s share of `locks_remove_posix`: drop the locks `owner`
 /// holds on `file`. One load, and no `metadata()` and no table lock, while
 /// no process ever took a POSIX lock.

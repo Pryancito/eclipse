@@ -6,6 +6,8 @@ use linux_object::fs::vfs::{FileType, FsError};
 use linux_object::fs::*;
 
 mod aio;
+mod copy_checks;
+mod core_open;
 mod ctty;
 mod dir;
 mod drm_prime;
@@ -17,6 +19,7 @@ mod hunter_gate;
 pub(crate) mod inotify_hooks;
 pub(crate) mod io_count;
 mod lease;
+mod loopdev;
 mod openat2;
 mod tmpfile;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386
@@ -56,6 +59,7 @@ pub(crate) use file::{F_OFD_SETLKW, F_SETLKW};
 ))]
 mod kvm;
 mod mount;
+mod mount_api;
 #[cfg(target_arch = "x86_64")]
 mod nvidia;
 mod pidfd;

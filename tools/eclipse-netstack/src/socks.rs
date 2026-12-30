@@ -107,6 +107,7 @@ pub mod lease;
 pub mod mld;
 pub mod more;
 pub mod neigh;
+pub mod own;
 pub mod raw;
 pub mod raw6;
 pub mod six;
@@ -137,6 +138,21 @@ pub const OP_FRAMES: u32 = 28;
 /// watch of a stack that has said nothing for a while, to tell a quiet one
 /// from a hung one (frozen, deadlocked), which it kills.
 pub const OP_PING: u32 = 41;
+/// `linux-object/src/net/user_stack.rs` `OP_SOCKOPT`.
+pub const OP_SOCKOPT: u32 = 44;
+/// `OP_INFO`: the `struct tcp_info` of a connection, answered with an
+/// [`EV_INFO`] record of its bytes.
+pub const OP_INFO: u32 = 45;
+pub const EV_INFO: u16 = 10;
+/// `OP_FASTOPEN`: what the next `CONNECT` of the socket opens with, as
+/// `sendto(MSG_FASTOPEN)` says it: `16 u8 with an option  17 u8 the old
+/// one  18 u8 the cookie's length  19 u8 0`, the cookie, then the bytes
+/// its SYN carries. The kernel keeps the cookies, and is told what each
+/// SYN-ACK said with an [`EV_FASTOPEN`] before the connection's
+/// `CONNECTED`: `number` the peer's MSS, `0 u8 bit 0 the old option, bit
+/// 1 the SYN with data was lost  1 u8 try_exp`, then the cookie.
+pub const OP_FASTOPEN: u32 = 46;
+pub const EV_FASTOPEN: u16 = 11;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -309,6 +325,8 @@ pub struct Stack<D: for<'d> Device<'d> + crate::port::Listened> {
     /// hears, all of it goes to the kernel.
     ear: SocketHandle,
     streams: tcp::Streams,
+    /// The own TCP, when it is the one ([`own::on`]).
+    own: Option<own::Own>,
     /// When the last [`poll`](Self::poll) was.
     now: Instant,
     /// Whether [`arrived`](Self::arrived) has given the kernel bytes for a
@@ -346,6 +364,8 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     pub fn new(iface: Interface<'static, D>) -> Stack<D> {
         let mut set = SocketSet::new(vec![]);
         let ear = set.add(ear(iface.device().capabilities().ip_mtu()));
+        let own =
+            own::on().then(|| own::Own::new(&mut set, iface.device().capabilities().ip_mtu()));
         Stack {
             iface,
             set,
@@ -353,6 +373,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             hearing: BTreeMap::new(),
             ear,
             streams: tcp::Streams::default(),
+            own,
             now: Instant::from_millis(0),
             brought: false,
             gateway: None,
@@ -409,6 +430,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             || self.raws.knows(sock)
             || self.raws6.knows(sock)
             || self.streams.knows(sock)
+            || self.own.as_ref().is_some_and(|own| own.knows(sock))
     }
 
     /// The longest ICMP message this stack carries: what fits one frame.
@@ -573,7 +595,12 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     /// Whether `sock` is a connection or a listener here.
     pub fn has_stream(&self, sock: u64) -> bool {
-        self.streams.knows(sock)
+        self.streams.knows(sock) || self.own.as_ref().is_some_and(|own| own.knows(sock))
+    }
+
+    /// Whether no stream socket has anything here.
+    fn streams_empty(&self) -> bool {
+        self.streams.is_empty() && self.own.as_ref().is_none_or(|own| own.is_empty())
     }
 
     /// Do what a message from the kernel says. `Ok(true)` when that left
@@ -590,6 +617,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             OP_WRITE => self.write(sock, m),
             OP_SHUTDOWN if m.len() == HEADER_LEN => self.shutdown(sock),
             OP_WINDOW => self.window(sock, m),
+            OP_SOCKOPT if self.own.is_some() => self.own_sockopt(sock, m),
+            // smoltcp's TCP follows none of them.
+            OP_SOCKOPT => Ok(false),
+            OP_INFO if self.own.is_some() && m.len() == HEADER_LEN => self.own_info(sock),
+            // smoltcp's says nothing of the kind: the kernel answers alone.
+            OP_INFO => Ok(false),
+            OP_FASTOPEN => self.fastopen(sock, m),
             OP_HEAR if m.len() == HEADER_LEN => self.hear(sock),
             OP_HEAR6 if m.len() == HEADER_LEN => self.hear6(sock),
             OP_JOIN => self.member(m, true),
@@ -763,6 +797,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         // What poll has to say about a frame it did not understand is not
         // news.
         let _ = self.iface.poll(&mut self.set, now);
+        self.own_turn();
         self.lease_turn();
         self.six_turn();
         self.raw6_turn();
@@ -783,7 +818,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             Arrived::Nothing => match self.datagrams(m) {
                 Arrived::Nothing => self.events(m),
                 // The connections have not been asked yet.
-                Arrived::All if !self.streams.is_empty() => Arrived::More,
+                Arrived::All if !self.streams_empty() => Arrived::More,
                 arrived => arrived,
             },
         }
@@ -946,9 +981,16 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// when there is nothing of the kind.
     pub fn idle_for(&self, now: Instant) -> Option<Duration> {
         let sockets = self.iface.poll_delay(&self.set, now);
+        let own = self.own.as_ref().and_then(|own| own.poll_at()).map(|at| {
+            if at > now {
+                at - now
+            } else {
+                Duration::ZERO
+            }
+        });
         let six = self.six_idle(now);
         let mld = self.mld_idle(now);
-        [sockets, six, mld].into_iter().flatten().min()
+        [sockets, own, six, mld].into_iter().flatten().min()
     }
 }
 

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use rcore_fs::vfs::{FileSystem, FsError, INode, Metadata, PollStatus, Result};
 
-use super::{file_metadata, seq_read_at, ProcFS};
+use super::{file_metadata, seq_read_at};
 
 /// `/proc/hunter` — security subsystem status and recent intrusion-detection
 /// event ring, rendered on each read by the `hunter` crate.
@@ -85,7 +85,7 @@ impl INode for ProcHunterINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -159,7 +159,7 @@ impl INode for ProcHunterScanINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -247,6 +247,6 @@ impl INode for ProcHunterBootINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }

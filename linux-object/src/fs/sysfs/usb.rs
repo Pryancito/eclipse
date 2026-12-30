@@ -318,7 +318,7 @@ impl INode for SysBusUsbDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -359,7 +359,7 @@ impl INode for SysUsbDevicesDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -492,7 +492,7 @@ impl INode for UsbDevDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         if name == "." {

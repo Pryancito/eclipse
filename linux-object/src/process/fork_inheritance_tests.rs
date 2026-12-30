@@ -248,6 +248,8 @@ fn a_child_starts_with_no_children_of_its_own() {
             pgid: 0,
             ruid: 0,
             clone_child: false,
+            traced: false,
+            forker: 0,
             _wears_pid: None,
         },
     );

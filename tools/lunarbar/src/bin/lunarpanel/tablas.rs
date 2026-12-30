@@ -598,7 +598,7 @@ fn draw_marco(
     }
     cv.hline(rx, t.head_y + HEAD_ROW_H - 2, rw, ink().hairline, 1.0);
     let dr = t.detalle;
-    glass::cell(cv, dr.0, dr.1, dr.2, dr.3, ink().well, 1.0);
+    forma::celda(cv, dr.0, dr.1, dr.2, dr.3, ink().well, 1.0);
     frame(cv, dr, ink().hairline);
     let (px, py, pw, ph) = l.panel;
     cv.hline(
@@ -613,8 +613,8 @@ fn draw_marco(
 fn draw_fila_marco(cv: &mut Canvas, r: Rect, focused: bool) {
     let (x, y, fw, fh) = r;
     if focused {
-        glass::cell(cv, x - 6, y + 1, fw + 12, fh - 2, ink().cyan, 0.08);
-        cv.brackets(x - 8, y - 1, fw + 16, fh + 2, 8, 2, ink().gold);
+        forma::celda(cv, x - 6, y + 1, fw + 12, fh - 2, ink().cyan, 0.08);
+        forma::foco(cv, x - 6, y + 1, fw + 12, fh - 2, 2, 8);
     }
     cv.hline(x, y + fh - 1, fw, ink().hairline, 0.5);
 }

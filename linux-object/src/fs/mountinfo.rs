@@ -136,10 +136,19 @@ pub(super) fn mounts_text(mounts: &[MountEntry]) -> String {
             escape(&m.source),
             escape(&m.target),
             m.fstype,
-            escape(&m.options)
+            escape(&cgroup_options(m))
         );
     }
     out
+}
+
+/// The options of `m` as they are shown: a `cgroup2` mount says
+/// `nsdelegate` while the hierarchy has it, whoever mounted it so.
+fn cgroup_options(m: &MountEntry) -> String {
+    if m.fstype == "cgroup2" && crate::cgroup::nsdelegate() {
+        return alloc::format!("{},nsdelegate", m.options);
+    }
+    m.options.clone()
 }
 
 /// The lines of `mounts`, each with the `st_dev` that `dev_of` finds at its
@@ -148,7 +157,12 @@ fn render(mounts: &[MountEntry], dev_of: impl Fn(&str) -> u64) -> String {
     let mut out = String::new();
     for m in mounts {
         let (major, minor) = major_minor(dev_of(&m.target));
-        let (mount, filesystem) = split_options(&m.options);
+        let options = cgroup_options(m);
+        let (mount, filesystem) = split_options(&options);
+        let root = match m.fstype.as_str() {
+            "cgroup2" => super::cgroupfs::mount_root_for_reader(&m.root),
+            _ => m.root.clone(),
+        };
         let _ = writeln!(
             out,
             "{} {} {}:{} {} {} {} - {} {} {}",
@@ -156,7 +170,7 @@ fn render(mounts: &[MountEntry], dev_of: impl Fn(&str) -> u64) -> String {
             m.parent,
             major,
             minor,
-            escape(&m.root),
+            escape(&root),
             escape(&m.target),
             escape(&mount),
             m.fstype,

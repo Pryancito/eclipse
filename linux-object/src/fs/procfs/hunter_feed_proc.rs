@@ -9,7 +9,7 @@ use core::any::Any;
 use rcore_fs::vfs::{FileSystem, FsError, INode, Metadata, PollStatus, Result};
 
 use super::hunter_proc::may_control_hunter;
-use super::{file_metadata, seq_read_at, ProcFS};
+use super::{file_metadata, seq_read_at};
 use crate::fs::hunter_feeds::{install_from, Install};
 
 /// Read: the last install's outcome, `require-signed-feeds`, the trusted
@@ -156,7 +156,7 @@ impl INode for ProcHunterFeedINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

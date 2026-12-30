@@ -148,6 +148,37 @@ impl MNode {
 }
 
 impl MountFS {
+    /// `path_connected`: whether `node`, reached by climbing `..` in the
+    /// filesystem, is still beneath this mount's root. Only a bind of a
+    /// directory below its filesystem's root can lose a node that way (it
+    /// was renamed out from under the bind), so a mount whose root has no
+    /// parent answers at once. Linux's `follow_dotdot` then says `ENOENT`.
+    pub fn reaches_root(&self, node: &Arc<dyn INode>) -> bool {
+        let root = self.inner.root_inode();
+        let Some(root_id) = root.node_identity() else {
+            return true;
+        };
+        match root.find("..").ok().and_then(|p| p.node_identity()) {
+            Some(up) if up != root_id => {}
+            _ => return true,
+        }
+        let mut at = node.clone();
+        for _ in 0..4096 {
+            let Some(id) = at.node_identity() else {
+                return true;
+            };
+            if id == root_id {
+                return true;
+            }
+            let Ok(up) = at.find("..") else { return true };
+            if up.node_identity() == Some(id) {
+                return false;
+            }
+            at = up;
+        }
+        true
+    }
+
     /// The filesystem mounted at this mount point (not nested children).
     pub fn inner_fs(&self) -> Arc<dyn FileSystem> {
         self.inner.clone()
@@ -173,6 +204,11 @@ impl MountFS {
             (*ptr).self_ref = weak;
             Arc::from_raw(ptr)
         }
+    }
+
+    /// The node this filesystem is mounted on, if it is mounted.
+    pub fn mountpoint(&self) -> Option<Arc<MNode>> {
+        self.self_mountpoint.read().clone()
     }
 
     /// Strong type version of `root_inode`
@@ -536,6 +572,22 @@ impl MNode {
         }
     }
 
+    /// This node, as the `Arc` it lives in.
+    pub fn this(&self) -> Option<Arc<MNode>> {
+        self.self_ref.upgrade()
+    }
+
+    /// Whether this node is the root of the mount it was reached through:
+    /// where a walk up the tree leaves this mount for the one it is mounted
+    /// on (`dentry == mnt->mnt_root`).
+    pub fn is_mount_root(&self) -> bool {
+        let root = self.vfs.inner_fs().root_inode();
+        match (root.node_identity(), self.inode.node_identity()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Look up a direct child on the backing inode (no mount-overlay walk).
     pub fn backing_find(&self, name: &str) -> Result<Arc<Self>> {
         Ok(MNode::from_backing(
@@ -591,9 +643,13 @@ impl MNode {
                         None => Ok(self.self_ref.upgrade().unwrap()),
                     }
                 } else {
+                    let parent = self.inode.find(name)?;
+                    if !self.vfs.reaches_root(&parent) {
+                        return Err(FsError::DirRemoved);
+                    }
                     Ok(MNode {
                         poison: MNODE_POISON,
-                        inode: self.inode.find(name)?,
+                        inode: parent,
                         vfs: self.vfs.clone(),
                         self_ref: Weak::default(),
                     }
@@ -790,6 +846,10 @@ impl INode for MNode {
         self.inode.preallocate(offset, len)
     }
 
+    fn grow(&self, len: usize) -> Option<Result<()>> {
+        self.inode.grow(len)
+    }
+
     fn birth_time(&self) -> Option<Timespec> {
         self.inode.birth_time()
     }
@@ -870,6 +930,11 @@ impl INode for MNode {
 
     fn fs(&self) -> Arc<dyn FileSystem> {
         self.vfs.clone()
+    }
+
+    /// What the node really is, not the mount it was reached through.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        self.inode.node_identity()
     }
 
     fn as_any_ref(&self) -> &dyn Any {

@@ -52,6 +52,7 @@ pub use self::restart::{
 };
 pub use self::rseq::{rseq_before_user, RseqResume};
 pub use self::time::run_cpu_timers;
+pub use self::task::ExecArrays;
 
 mod consts {
     // generated from syscall.h.in
@@ -758,6 +759,7 @@ impl Syscall<'_> {
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
             Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::ACCT => self.sys_acct(a0.into()),
             Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {
@@ -777,6 +779,8 @@ impl Syscall<'_> {
             Sys::MINCORE => self.sys_mincore(a0, a1, a2.into()),
             Sys::MLOCK => self.sys_mlock(a0, a1),
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
+            Sys::MSEAL => self.sys_mseal(a0, a1, a2),
+            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),
@@ -840,7 +844,10 @@ impl Syscall<'_> {
             Sys::GETSOCKNAME => self.sys_getsockname(a0, a1.into(), a2.into()),
             Sys::GETPEERNAME => self.sys_getpeername(a0, a1.into(), a2.into()),
             Sys::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3.into(), a4),
-            Sys::GETSOCKOPT => self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into()),
+            Sys::GETSOCKOPT => {
+                self.tcp_refresh(a0, a1, a2).await;
+                self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into())
+            }
 
             // process
             Sys::EXECVE => self.sys_execve(a0.into(), a1.into(), a2.into()).await,
@@ -1006,6 +1013,16 @@ impl Syscall<'_> {
             Sys::GETPRIORITY => self.sys_getpriority(a0, a1),
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
+            Sys::LANDLOCK_CREATE_RULESET => self.sys_landlock_create_ruleset(a0, a1, a2),
+            Sys::FSOPEN => self.sys_fsopen(a0.into(), a1),
+            Sys::FSCONFIG => self.sys_fsconfig(a0.into(), a1, a2.into(), a3.into(), a4),
+            Sys::FSMOUNT => self.sys_fsmount(a0.into(), a1, a2),
+            Sys::OPEN_TREE => self.sys_open_tree(a0.into(), a1.into(), a2),
+            Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
+            Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
+            Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,
+            // eBPF maps and programs: see `misc/bpf.rs`.
+            Sys::BPF => self.sys_bpf(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
             // Restartable sequences: see `rseq.rs`. Native callers only; the
             // 32-bit table leaves `rseq` out and answers `ENOSYS`.
@@ -1172,8 +1189,15 @@ impl Syscall<'_> {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
         self.check_ext_intact("after", num);
+        // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
+        // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
+        // `copy_file_range` towards 8 EiB), which comes without one.
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
+            && self
+                .linux_process()
+                .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)
+                .is_ok_and(|l| l.cur != linux_object::process::RLIM_INFINITY)
         {
             self.raise_sigxfsz();
         }

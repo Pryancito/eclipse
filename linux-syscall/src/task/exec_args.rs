@@ -140,7 +140,8 @@ pub(super) fn pointer_size(_abi: linux_object::process::Abi) -> usize {
 /// of it away cost a large allocation and a copy on every exec.
 pub(super) const ARGV_LOG_CAP: usize = 480;
 
-/// `argv` as `{:?}` would print it, cut at [`ARGV_LOG_CAP`] bytes and ending
+/// `argv` as `{:?}` would print it (but with `\x20` for a space in an
+/// argument), cut at [`ARGV_LOG_CAP`] bytes and ending
 /// with how many arguments there were when it is cut. Never formats more
 /// than the cap, however long the arguments are.
 pub(super) fn argv_for_log(args: &[String]) -> String {
@@ -162,8 +163,34 @@ pub(super) fn argv_for_log(args: &[String]) -> String {
             Err(core::fmt::Error)
         }
     }
+    /// Each argument's spaces as `\x20`, so that the line never carries
+    /// the words of an argument as the words of a message: `dmesg | grep -c
+    /// "kernel BUG"` (xfstests' check for a kernel bug) found the `grep`'s
+    /// own exec line and counted it.
+    struct NoSpaces<'a>(&'a mut Capped);
+    impl Write for NoSpaces<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for (i, piece) in s.split(' ').enumerate() {
+                if i > 0 {
+                    self.0.write_str("\\x20")?;
+                }
+                self.0.write_str(piece)?;
+            }
+            Ok(())
+        }
+    }
     let mut out = Capped(String::with_capacity(ARGV_LOG_CAP + 32));
-    if write!(out, "{:?}", args).is_ok() {
+    let whole = (|| {
+        out.write_str("[")?;
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                out.write_str(", ")?;
+            }
+            write!(NoSpaces(&mut out), "{:?}", arg)?;
+        }
+        out.write_str("]")
+    })();
+    if whole.is_ok() {
         return out.0;
     }
     let mut line = out.0;
@@ -175,3 +202,11 @@ pub(super) fn argv_for_log(args: &[String]) -> String {
 mod abi_tests;
 #[cfg(test)]
 mod tests;
+
+/// Where [`Syscall::exec_path`] takes `argv` and `envp` from.
+pub enum ExecArrays {
+    /// The caller's own arrays of string pointers.
+    User(UserInPtr<UserInPtr<u8>>, UserInPtr<UserInPtr<u8>>),
+    /// Strings the kernel made: `call_usermodehelper`'s.
+    Kernel(Vec<String>, Vec<String>),
+}
