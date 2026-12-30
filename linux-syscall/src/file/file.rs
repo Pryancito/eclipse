@@ -3584,9 +3584,9 @@ pub(crate) fn sigpipe_after_partial(e: LxError, pipe: bool) -> bool {
 /// call sends the signal only when that is its answer: a call that wrote
 /// some bytes before reaching the limit returns their count, and no signal.
 ///
-/// An `EFBIG` a filesystem gives for its own largest file comes with the
-/// signal here too, which Linux does not send; no filesystem this kernel
-/// mounts has a largest file this side of the 64-bit offsets.
+/// An `EFBIG` for a filesystem's own largest file (`MAX_LFS_FILESIZE`)
+/// comes without it when there is no `RLIMIT_FSIZE`, as in Linux: the
+/// dispatcher asks for a limit before it sends the signal.
 pub(crate) fn writes_a_file(sys: &crate::Sys) -> bool {
     use crate::Sys;
     matches!(

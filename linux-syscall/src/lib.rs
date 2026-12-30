@@ -1172,8 +1172,15 @@ impl Syscall<'_> {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
         self.check_ext_intact("after", num);
+        // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
+        // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
+        // `copy_file_range` towards 8 EiB), which comes without one.
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
+            && self
+                .linux_process()
+                .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)
+                .is_ok_and(|l| l.cur != linux_object::process::RLIM_INFINITY)
         {
             self.raise_sigxfsz();
         }
