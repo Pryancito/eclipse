@@ -151,6 +151,28 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
     )
 }
 
+/// Whether `cmd` (one of [`is_btrfs_ioctl`]) changes the volume: all but
+/// the ones that only read it.
+pub fn changes_volume(cmd: u32) -> bool {
+    !matches!(
+        cmd,
+        BTRFS_IOC_SYNC
+            | BTRFS_IOC_TREE_SEARCH
+            | BTRFS_IOC_TREE_SEARCH_V2
+            | BTRFS_IOC_INO_LOOKUP
+            | BTRFS_IOC_INO_LOOKUP_USER
+            | BTRFS_IOC_FS_INFO
+            | BTRFS_IOC_DEV_INFO
+            | BTRFS_IOC_SPACE_INFO
+            | BTRFS_IOC_GET_FSLABEL
+            | BTRFS_IOC_SUBVOL_GETFLAGS
+            | BTRFS_IOC_GET_SUBVOL_INFO
+            | BTRFS_IOC_GET_SUBVOL_ROOTREF
+            | BTRFS_IOC_QUOTA_RESCAN_STATUS
+            | BTRFS_IOC_QUOTA_RESCAN_WAIT
+    )
+}
+
 /// Whether `cmd` adds or removes a name in the directory it came on (the
 /// mount then forgets what it cached of that directory).
 pub fn changes_dir(cmd: u32) -> bool {

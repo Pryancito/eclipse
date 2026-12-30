@@ -342,7 +342,9 @@ pub(crate) fn ioctl(
     ctx: &dyn FsIoctlContext,
 ) -> Option<LxResult<usize>> {
     let inode = file.inode();
-    let served = served_of(&inode)?;
+    let served = (*inode)
+        .downcast_ref::<ServedINode>()
+        .filter(|i| i.fs.ioctls)?;
     Some(served.user_ioctl(file, cmd, arg, ctx))
 }
 
