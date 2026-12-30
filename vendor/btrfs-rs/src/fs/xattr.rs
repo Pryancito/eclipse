@@ -71,6 +71,7 @@ impl Btrfs {
             return Err(Error::NoSpace);
         }
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
         self.qgroup_reserve_meta(ino)?;
         let mut inode = self.read_inode(ino)?;
         let key = Self::xattr_key(ino, name);

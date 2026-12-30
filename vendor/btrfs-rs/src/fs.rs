@@ -974,6 +974,7 @@ impl Btrfs {
         mtime: Option<(u64, u32)>,
     ) -> Result<()> {
         self.begin_write()?;
+        self.check_subvol_writable(ino)?;
         self.qgroup_reserve_meta(ino)?;
         let mut inode = self.read_inode(ino)?;
         if let Some(mode) = mode {
@@ -1003,7 +1004,7 @@ impl Btrfs {
         self.begin_write()?;
         // Over a qgroup limit the access time stays, as Linux's
         // `touch_atime` gives up when it cannot start a transaction.
-        if self.qgroup_reserve_meta(ino).is_err() {
+        if self.qgroup_reserve_meta(ino).is_err() || self.check_subvol_writable(ino).is_err() {
             return Ok(());
         }
         let mut inode = self.read_inode(ino)?;
@@ -1287,6 +1288,7 @@ impl Btrfs {
         if parent.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
+        self.check_subvol_writable(dir)?;
         self.qgroup_reserve_meta(dir)?;
         if self.lookup_raw(dir, name)?.is_some() {
             return Err(Error::Exists);
@@ -1444,6 +1446,7 @@ impl Btrfs {
         if inode.kind() == FileKind::Dir {
             return Err(Error::IsDir);
         }
+        self.check_subvol_writable(dir)?;
         self.qgroup_reserve_meta(dir)?;
         if self.lookup_raw(dir, name)?.is_some() {
             return Err(Error::Exists);
@@ -1458,6 +1461,7 @@ impl Btrfs {
     pub fn unlink(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         let name = check_name(name)?;
         self.prepare_mutation()?;
+        self.check_subvol_writable(dir)?;
         let ino = self.lookup_raw(dir, name)?.ok_or(Error::NotFound)?;
         if rt(ino) != rt(dir) {
             // `rmdir` of an empty subvolume deletes it, as Linux's
@@ -1659,6 +1663,8 @@ impl Btrfs {
         if old_dir == new_dir && old_name == new_name {
             return Ok(());
         }
+        self.check_subvol_writable(old_dir)?;
+        self.check_subvol_writable(new_dir)?;
         self.qgroup_reserve_meta(new_dir)?;
         // Replace an existing destination (like rename(2)).
         if let Some(existing) = self.lookup_raw(new_dir, new_name)? {
@@ -2523,6 +2529,7 @@ impl Btrfs {
             return Ok(0);
         }
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
         let mut inode = self.read_inode(ino)?;
         match inode.kind() {
             FileKind::Dir => return Err(Error::IsDir),
@@ -2616,6 +2623,7 @@ impl Btrfs {
 
     pub fn truncate(&mut self, ino: u64, new_size: u64) -> Result<()> {
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
         let mut inode = self.read_inode(ino)?;
         match inode.kind() {
             FileKind::Dir => return Err(Error::IsDir),

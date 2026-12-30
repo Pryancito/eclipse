@@ -189,6 +189,14 @@ fn a_snapshot_keeps_what_was_there() {
         let snap = fs.subvol_snapshot(id, root, "snap", false).unwrap();
         let ro = fs.subvol_snapshot(id, root, "ro", true).unwrap();
         assert!(fs.subvol_read_only(ro).unwrap());
+        let r = fs.lookup(root, "ro").unwrap();
+        let ra = fs.lookup(r, "a").unwrap();
+        assert_eq!(fs.write(ra, 0, b"x"), Err(Error::ReadOnly));
+        assert_eq!(
+            fs.create(r, "new", FileKind::Regular, 0o644, 0),
+            Err(Error::ReadOnly)
+        );
+        assert_eq!(fs.unlink(r, "a"), Err(Error::ReadOnly));
         assert_eq!(
             fs.subvol_info(snap).unwrap().parent_uuid,
             fs.subvol_info(id).unwrap().uuid
