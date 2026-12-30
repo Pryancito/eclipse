@@ -307,9 +307,18 @@ impl Syscall<'_> {
         if name == ACL_ACCESS || name == ACL_DEFAULT {
             return self.stored_acl(inode, &meta, name, request, owner, buf, size);
         }
+        let caps = name == fscaps::NAME;
+        let converted = match request {
+            XattrRequest::Set { value, .. } if caps => fscaps::on_set(value, &proc.user_ns())?,
+            _ => None,
+        };
         let call = match request {
             XattrRequest::Get(n) => XattrCall::Get(n),
-            XattrRequest::Set { name, value, flags } => XattrCall::Set { name, value, flags },
+            XattrRequest::Set { name, value, flags } => XattrCall::Set {
+                name,
+                value: converted.as_deref().unwrap_or(value),
+                flags,
+            },
             XattrRequest::Remove(n) => XattrCall::Remove(n),
             XattrRequest::List => XattrCall::List,
         };
@@ -318,6 +327,9 @@ impl Syscall<'_> {
             .unwrap_or(Err(FsError::NotSupported))
             .map_err(absent)?
         {
+            XattrOut::Value(v) if caps => {
+                xattr_copy_out(&fscaps::on_get(v, &proc.user_ns())?, buf, size)
+            }
             XattrOut::Value(v) | XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
             XattrOut::Done => Ok(0),
         }
@@ -473,6 +485,7 @@ fn xattr_copy_out(bytes: &[u8], buf: usize, size: usize) -> SysResult {
 /// each number names (the `l*` forms differ by one `bool`, and only a dangling
 /// symlink can tell them apart), the order the arguments are judged in, and
 /// which of the two user buffers each call touches.
+mod fscaps;
 #[cfg(test)]
 mod wiring_tests;
 
