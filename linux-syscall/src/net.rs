@@ -2370,7 +2370,7 @@ impl Syscall<'_> {
             // and writing eight there carried half the answer into
             // `msg_flags`. What it reports is the room each message took
             // ([`RecvControl::put`]).
-            rec[1] = ctl.used as usize;
+            rec[1] = ctl.used;
             if let Some(m) = msg_addr {
                 self.write_msg_controllen(m, ctl.used)?;
             }

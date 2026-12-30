@@ -429,7 +429,7 @@ impl Syscall<'_> {
         if flags & !(SRC_REGISTERED | DST_REPLACE) != 0 || a[5..].iter().any(|&w| w != 0) {
             return Err(LxError::EINVAL);
         }
-        if ring.buffers.lock().len() != 0 && flags & DST_REPLACE == 0 {
+        if !ring.buffers.lock().is_empty() && flags & DST_REPLACE == 0 {
             return Err(LxError::EBUSY);
         }
         let src = ring_of(
@@ -466,7 +466,7 @@ impl Syscall<'_> {
             _ => return Err(LxError::EOVERFLOW),
         }
         let mut b = ring.buffers.lock();
-        if b.len() != 0 && flags & DST_REPLACE == 0 {
+        if !b.is_empty() && flags & DST_REPLACE == 0 {
             return Err(LxError::EBUSY);
         }
         let size = (end as usize).max(b.len());

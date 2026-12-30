@@ -1272,13 +1272,12 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         if let Some(r) = ring.restrictions.lock().as_ref() {
-            if ring.enabled.load(Ordering::Acquire) {
-                if !r.sqe_op[opcode as usize]
+            if ring.enabled.load(Ordering::Acquire)
+                && (!r.sqe_op[opcode as usize]
                     || sqe.flags() & !r.sqe_flags_allowed & !r.sqe_flags_required != 0
-                    || sqe.flags() & r.sqe_flags_required != r.sqe_flags_required
-                {
-                    return Err(LxError::EACCES);
-                }
+                    || sqe.flags() & r.sqe_flags_required != r.sqe_flags_required)
+            {
+                return Err(LxError::EACCES);
             }
         }
         if sqe.flags() & IOSQE_BUFFER_SELECT != 0
@@ -1321,7 +1320,7 @@ impl Syscall<'_> {
             let slot = sqe.file_index();
             const SOCK_CLOEXEC: u32 = 0o2000000;
             const SOCK_NONBLOCK: u32 = 0o4000;
-            if sqe.len() != 0
+            if !sqe.is_empty()
                 || sqe.buf_index() != 0
                 || iou
                     & !(IORING_ACCEPT_MULTISHOT | IORING_ACCEPT_DONTWAIT | IORING_ACCEPT_POLL_FIRST)
@@ -1791,7 +1790,7 @@ impl Syscall<'_> {
             GETSOCKNAME => {
                 if sqe.ioprio() != 0
                     || (sqe.off() >> 32) != 0
-                    || sqe.len() != 0
+                    || !sqe.is_empty()
                     || sqe.op_flags() != 0
                 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
@@ -2065,7 +2064,7 @@ impl Syscall<'_> {
                 }
                 if rflags & IORING_RECVSEND_FIXED_BUF != 0 {
                     let r = if sqe.opcode() == op::SEND_ZC && rflags & IORING_SEND_VECTORIZED == 0 {
-                        fixed_range(ring, sqe.buf_index(), addr, len as usize)
+                        fixed_range(ring, sqe.buf_index(), addr, len)
                     } else if (sqe.buf_index() as usize) < ring.buffers.lock().len() {
                         Ok(())
                     } else {
@@ -2191,7 +2190,7 @@ impl Syscall<'_> {
                     if let Some(f) = req.file.as_ref() {
                         let _ = Ready::new(f, PollEvents::OUT).await;
                         let e = f.as_socket().map(|s| s.take_so_error()).unwrap_or(0);
-                        return Issued::Done(-(e as i32).abs(), 0);
+                        return Issued::Done(-e.abs(), 0);
                     }
                 }
                 done(r)
@@ -3143,10 +3142,7 @@ impl Cancel {
         }
         let by_data = self.flags & IORING_ASYNC_CANCEL_USERDATA != 0
             || self.flags & (IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_OP) == 0;
-        if by_data && i.user_data.load(Ordering::Acquire) != self.user_data {
-            return false;
-        }
-        true
+        !(by_data && i.user_data.load(Ordering::Acquire) != self.user_data)
     }
 }
 
@@ -3210,7 +3206,7 @@ fn poll_remove(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
 
 fn timeout_remove(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
     let flags = sqe.op_flags();
-    if sqe.buf_index() != 0 || sqe.len() != 0 || sqe.splice_fd_in() != 0 {
+    if sqe.buf_index() != 0 || !sqe.is_empty() || sqe.splice_fd_in() != 0 {
         return Err(LxError::EINVAL);
     }
     let update = flags & (IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE) != 0;

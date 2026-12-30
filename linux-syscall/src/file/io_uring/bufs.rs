@@ -614,7 +614,7 @@ pub(super) fn commit_bundle(ring: &Ring, picks: &[Pick], used: usize) -> (u32, b
             .provided
             .lock()
             .get(&first.group)
-            .map_or(true, |q| q.is_empty());
+            .is_none_or(|q| q.is_empty());
         return (f, empty);
     }
     let mut rings = ring.buf_rings.lock();
@@ -705,7 +705,7 @@ pub(super) fn remove_buffers(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
     if n <= 0
         || n > u16::MAX as i32
         || sqe.addr() != 0
-        || sqe.len() != 0
+        || !sqe.is_empty()
         || sqe.off() != 0
         || sqe.op_flags() != 0
     {

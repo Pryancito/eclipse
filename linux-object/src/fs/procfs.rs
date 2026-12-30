@@ -3777,6 +3777,7 @@ fn proc_stat_content() -> String {
 /// columns can be swapped, or the sum taken over the wrong one, without a
 /// single test changing its answer.
 /// Each CPU's columns are `user`, `system`, `idle` and `iowait`.
+#[allow(clippy::type_complexity)]
 fn cpu_times_text_iowait(times: &[(usize, (u64, u64, u64, u64))]) -> String {
     let (mut total_user, mut total_sys, mut total_idle, mut total_io) = (0u64, 0u64, 0u64, 0u64);
     let mut per_cpu = String::new();

@@ -1161,12 +1161,7 @@ impl<P: Policy> IoVecs<P> {
     /// One buffer the kernel picked, `len` bytes at `addr` of the current
     /// address space (an io_uring provided buffer).
     pub fn single(addr: usize, len: usize) -> Self {
-        let mut vec = Vec::new();
-        vec.push(IoVec {
-            ptr: addr.into(),
-            len,
-        });
-        Self { vec }
+        Self::parts(&[(addr, len)])
     }
 
     /// Buffers the kernel picked, in order (an io_uring bundle).

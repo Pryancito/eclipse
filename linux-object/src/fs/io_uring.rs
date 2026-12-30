@@ -316,7 +316,7 @@ impl RingMem {
         addr: usize,
         len: usize,
     ) -> LxResult<Self> {
-        if addr % PAGE != 0 {
+        if !addr.is_multiple_of(PAGE) {
             return Err(LxError::EINVAL);
         }
         if addr == 0 || len == 0 {
@@ -363,6 +363,11 @@ impl RingMem {
         self.len
     }
 
+    /// Whether the region holds no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     fn ptr(&self, off: usize) -> *mut u8 {
         let va = kernel_hal::mem::phys_to_virt(self.pages[off / PAGE]);
         (va + off % PAGE) as *mut u8
@@ -370,7 +375,7 @@ impl RingMem {
 
     /// The 32-bit word at `off`, which must be 4-aligned and in the region.
     pub fn word(&self, off: usize) -> &AtomicU32 {
-        assert!(off % 4 == 0 && off + 4 <= self.pages.len() * PAGE);
+        assert!(off.is_multiple_of(4) && off + 4 <= self.pages.len() * PAGE);
         // SAFETY: the page is pinned for the life of `self`, the word is
         // aligned and inside one page, and every access to it is atomic.
         unsafe { &*(self.ptr(off) as *const AtomicU32) }
@@ -535,6 +540,10 @@ impl Sqe {
     }
     pub fn len(&self) -> u32 {
         self.u32_at(24)
+    }
+    /// Whether `len` is 0.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
     /// `rw_flags`, `fsync_flags`, `poll32_events`, `timeout_flags`, ...
     pub fn op_flags(&self) -> u32 {
@@ -877,6 +886,8 @@ pub struct Ring {
     /// moves to new ones, and the old stay (pinned, and mapped by the
     /// process until it unmaps them) for as long as the ring.
     regs: core::sync::atomic::AtomicPtr<Regions>,
+    // Boxed: the `AtomicPtr` points into each box, which must not move.
+    #[allow(clippy::vec_box)]
     all_regs: Mutex<Vec<Box<Regions>>>,
     /// The kernel's copy of the SQ head: the next entry to take.
     sq_head: Mutex<u32>,
