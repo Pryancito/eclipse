@@ -3776,16 +3776,7 @@ fn proc_stat_content() -> String {
 /// scheduler this build does not run: on the host every column is 0, and two
 /// columns can be swapped, or the sum taken over the wrong one, without a
 /// single test changing its answer.
-#[cfg(test)]
-fn cpu_times_text(times: &[(usize, (u64, u64, u64))]) -> String {
-    let t: Vec<(usize, (u64, u64, u64, u64))> = times
-        .iter()
-        .map(|&(c, (u, s, i))| (c, (u, s, i, 0)))
-        .collect();
-    cpu_times_text_iowait(&t)
-}
-
-/// [`cpu_times_text`] with each CPU's `iowait` column too.
+/// Each CPU's columns are `user`, `system`, `idle` and `iowait`.
 fn cpu_times_text_iowait(times: &[(usize, (u64, u64, u64, u64))]) -> String {
     let (mut total_user, mut total_sys, mut total_idle, mut total_io) = (0u64, 0u64, 0u64, 0u64);
     let mut per_cpu = String::new();
@@ -6037,7 +6028,7 @@ mod sysctl_tests {
 /// division by 1024, printing system time in the idle column and the run queue
 /// upside down all passed. Taking the counters as arguments is what makes the
 /// difference visible at all -- see [`meminfo_text`], [`uptime_text`],
-/// [`loadavg_text`], [`cpu_times_text`] and [`route_row`].
+/// [`loadavg_text`], [`cpu_times_text_iowait`] and [`route_row`].
 #[cfg(test)]
 mod proc_numbers_tests;
 
