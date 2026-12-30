@@ -248,3 +248,77 @@ pub(super) fn ring_bpf_filter(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResul
     install_filter(slot.get_or_insert_with(Restrictions::default), f)?;
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ret(k: u32) -> Arc<[Insn]> {
+        Arc::from(alloc::vec![Insn {
+            code: 0x06,
+            jt: 0,
+            jf: 0,
+            k
+        }])
+    }
+
+    fn sqe(opcode: u8) -> Sqe {
+        let mut b = [0u8; 128];
+        b[0] = opcode;
+        Sqe(b)
+    }
+
+    fn filter(opcode: usize, flags: u32, prog: Arc<[Insn]>) -> NewFilter {
+        NewFilter {
+            opcode,
+            flags,
+            prog,
+        }
+    }
+
+    #[test]
+    fn every_filter_of_an_opcode_must_allow_and_deny_rest_closes_the_others() {
+        let mut r = Restrictions::default();
+        install_filter(&mut r, filter(0, IO_URING_BPF_FILTER_DENY_REST, ret(1))).unwrap();
+        assert_eq!(run_filters(&r.bpf[0], &sqe(0)), Ok(()));
+        assert_eq!(
+            run_filters(&r.bpf[op::SOCKET as usize], &sqe(op::SOCKET)),
+            Err(LxError::EACCES)
+        );
+        // A filter put on a closed opcode later does not open it.
+        install_filter(&mut r, filter(op::SOCKET as usize, 0, ret(1))).unwrap();
+        assert_eq!(
+            run_filters(&r.bpf[op::SOCKET as usize], &sqe(op::SOCKET)),
+            Err(LxError::EACCES)
+        );
+        install_filter(&mut r, filter(0, 0, ret(0))).unwrap();
+        assert_eq!(run_filters(&r.bpf[0], &sqe(0)), Err(LxError::EACCES));
+    }
+
+    #[test]
+    fn a_child_copy_keeps_its_own_filters() {
+        let mut parent = Restrictions::default();
+        install_filter(&mut parent, filter(0, 0, ret(1))).unwrap();
+        let mut child = parent.clone();
+        install_filter(&mut child, filter(0, 0, ret(0))).unwrap();
+        assert_eq!(run_filters(&parent.bpf[0], &sqe(0)), Ok(()));
+        assert_eq!(run_filters(&child.bpf[0], &sqe(0)), Err(LxError::EACCES));
+    }
+
+    #[test]
+    fn the_socket_context_is_laid_out_as_struct_io_uring_bpf_ctx() {
+        let mut s = sqe(op::SOCKET);
+        s.0[1] = IOSQE_ASYNC;
+        s.0[4..8].copy_from_slice(&10u32.to_ne_bytes());
+        s.0[8..16].copy_from_slice(&(1u64 | 0o4000).to_ne_bytes());
+        s.0[24..28].copy_from_slice(&6u32.to_ne_bytes());
+        s.0[32..40].copy_from_slice(&0x1234u64.to_ne_bytes());
+        let w = bpf_ctx(&s);
+        assert_eq!(w[0], 0x1234);
+        assert_eq!(w[2] & 0xff, op::SOCKET as u32);
+        assert_eq!(w[2] >> 8 & 0xff, IOSQE_ASYNC as u32);
+        assert_eq!(w[2] >> 16 & 0xff, 12, "pdu_size");
+        // family, type without its flags, protocol.
+        assert_eq!(&w[4..7], &[10, 1, 6]);
+    }
+}
