@@ -526,3 +526,33 @@ fn output_each_says_what_output_all_says() {
 mod ecn_tests;
 #[path = "sack_tests.rs"]
 mod sack_tests;
+
+/// `slow_start/slow-start-after-idle.pkt`: a window of 36 idle for two
+/// seconds starts again from 10 (`tcp_cwnd_restart`), and the first GSO
+/// packet is half of it.
+#[test]
+fn a_window_idle_for_longer_than_an_rto_starts_again() {
+    let mut c = established(false);
+    // As the script sets it.
+    c.cfg.min_tso_segs = 10;
+    c.cwnd = 36;
+    let rto = c.rto;
+    let data = vec![0u8; 20000];
+    assert_eq!(c.send(&data), 20000);
+    let at = t(50) + rto + rto + rto;
+    let sent = c.output_all(at);
+    assert_eq!(c.cwnd, 10);
+    assert_eq!(sent.len(), 10);
+    assert!(sent[4].flags & PSH != 0, "a GSO packet of half the window");
+    assert!(c.ssthresh >= 27);
+}
+
+#[test]
+fn a_window_idle_for_less_than_an_rto_is_kept() {
+    let mut c = established(false);
+    c.cwnd = 36;
+    let data = vec![0u8; 20000];
+    c.send(&data);
+    c.output_all(t(60));
+    assert_eq!(c.cwnd, 36);
+}

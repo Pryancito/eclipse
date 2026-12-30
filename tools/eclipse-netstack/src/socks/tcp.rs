@@ -189,6 +189,8 @@ pub(super) struct Streams {
 pub(super) struct FastOpen {
     pub(super) option: Option<(Vec<u8>, bool)>,
     pub(super) data: Vec<u8>,
+    /// The send that opens the connection waits for it.
+    pub(super) waits: bool,
 }
 
 impl Streams {
@@ -411,12 +413,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let head = m
             .get(HEADER_LEN..HEADER_LEN + 4)
             .ok_or(Refused::Malformed)?;
-        let (with, exp, len) = (head[0] != 0, head[1] != 0, head[2] as usize);
+        let (with, exp, len, waits) = (head[0] != 0, head[1] != 0, head[2] as usize, head[3] != 0);
         let at = HEADER_LEN + 4;
         let cookie = m.get(at..at + len).ok_or(Refused::Malformed)?;
         let fo = FastOpen {
             option: with.then(|| (cookie.to_vec(), exp)),
             data: m[at + len..].to_vec(),
+            waits,
         };
         self.streams.fastopen = Some((sock, fo));
         Ok(false)

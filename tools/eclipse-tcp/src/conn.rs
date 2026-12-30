@@ -95,6 +95,9 @@ pub struct Config {
     pub reordering: u32,
     /// `tcp_min_tso_segs`.
     pub min_tso_segs: u32,
+    /// `tcp_slow_start_after_idle`: a window idle for longer than an RTO
+    /// starts again from the initial one, halved for each RTO idle.
+    pub slow_start_after_idle: bool,
     /// `tcp_ecn`: 1 asks for ECN and agrees to it, 2 only agrees, 0
     /// neither.
     pub ecn: u8,
@@ -121,6 +124,7 @@ impl Default for Config {
             dsack: true,
             reordering: 3,
             min_tso_segs: 2,
+            slow_start_after_idle: true,
             ecn: 2,
         }
     }
@@ -968,11 +972,30 @@ impl Conn {
             }
             self.state = State::Established;
             self.snd_wl2 = seg.ack;
+            // `tcp_finish_connect` takes the SYN-ACK as the last that
+            // arrived. A writer that waited for the connection
+            // (`sk_write_pending`: data queued past what the SYN took)
+            // puts the connection in quick-ACK mode, which starts the ACK
+            // timeout: the data that then goes at once is an answer, and
+            // the connection interactive. Without one the timeout is not
+            // started until data arrives, and nothing is an answer yet.
+            let ever_sent = ((self.snd_max - self.iss) as usize).saturating_sub(1);
+            let pending = core::mem::take(&mut self.fo.write_pending);
+            if pending || self.tx.len() > ever_sent.saturating_sub(took) {
+                self.lrcvtime = Some(now);
+            }
+            self.lsndtime = now;
             self.fastopen_synack(seg, retried);
             self.events.push(Event::Connected);
             // `tcp_rcv_synsent_state_process`: the third packet of the
-            // handshake goes at once.
-            self.ack_now = true;
+            // handshake goes at once, but for a writer that waits: its
+            // data takes the ACK, which waits for it as long as the
+            // longest delayed ACK.
+            if pending {
+                self.delack_at = Some(now + DELACK_MAX);
+            } else {
+                self.ack_now = true;
+            }
             self.after_data(seg, now);
         } else {
             // A simultaneous open.
@@ -1074,6 +1097,9 @@ impl Conn {
                 return;
             }
             self.state = State::Established;
+            // `tcp_rcv_state_process`: the time of the last send starts
+            // with the connection.
+            self.lsndtime = now;
             self.snd_wnd = (seg.window as u32) << self.snd_wscale;
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = seg.ack;
@@ -1111,7 +1137,11 @@ impl Conn {
             || (seg.seq == self.snd_wl1 && (wnd > self.snd_wnd || wnd == 0))
         {
             flag.win_update = true;
-            self.snd_wnd = wnd;
+            if wnd != self.snd_wnd {
+                self.snd_wnd = wnd;
+                // A window that opens after a long wait is a window idle.
+                self.idle_restart_check(now);
+            }
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = ack;
         }
@@ -1367,6 +1397,7 @@ impl Conn {
     /// The next segment to send at `now`, if any. Call until `None`.
     pub fn output(&mut self, now: Instant) -> Option<Out> {
         let max = self.snd_max;
+        self.idle_restart_check(now);
         let out = self.output_inner(now)?;
         let st = &mut self.stats;
         st.segs_out += 1;

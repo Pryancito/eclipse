@@ -965,6 +965,9 @@ struct TcpOpts {
     fo_connect: bool,
     fo_no_cookie: bool,
     fo_key: Option<Vec<u8>>,
+    /// The send that opens the connection waits for it
+    /// (`sk_write_pending` while the SYN is out).
+    fo_waits: bool,
 }
 
 impl TcpOpts {
@@ -1275,9 +1278,9 @@ impl ServedTcpSocket {
                 _ => {}
             }
             // Fast Open: what the SYN says and carries.
-            let (no_cookie, user_mss) = {
+            let (no_cookie, user_mss, waits) = {
                 let opts = self.opts.lock();
-                (opts.fo_no_cookie, opts.maxseg)
+                (opts.fo_no_cookie, opts.maxseg, opts.fo_waits)
             };
             let (first, took) = match fo {
                 Fo::None => (None, 0),
@@ -1296,7 +1299,7 @@ impl ServedTcpSocket {
                     };
                     let plan = fastopen::plan(peer.addr, data.len(), no_cookie, user_mss);
                     let option = plan.option.as_ref().map(|(c, exp)| (&c[..], *exp));
-                    let m = fastopen_message(self.sock, option, &data[..plan.take]);
+                    let m = fastopen_message(self.sock, option, &data[..plan.take], waits);
                     (Some(m), plan.take)
                 }
             };

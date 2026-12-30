@@ -104,6 +104,7 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_dsack", Some(n)) => cfg.dsack = n != 0,
             ("ipv4/tcp_ecn", Some(n)) => cfg.ecn = n.min(2) as u8,
             ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
+            ("ipv4/tcp_slow_start_after_idle", Some(n)) => cfg.slow_start_after_idle = n != 0,
             ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
             ("tcp_cubic/bic_scale", Some(n)) => cfg.cubic.bic_scale = n.max(1),
             ("tcp_cubic/fast_convergence", Some(n)) => cfg.cubic.fast_convergence = n != 0,
@@ -941,7 +942,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let fo = own_fastopen(&mut self.streams.fastopen, sock);
         let own = self.own();
         let conn = match fo {
-            Some(fo) => Conn::connect_fastopen(cfg, iss, now, fo.option, &fo.data),
+            Some(fo) => {
+                let mut conn = Conn::connect_fastopen(cfg, iss, now, fo.option, &fo.data);
+                conn.set_write_pending(fo.waits);
+                conn
+            }
             None => Conn::connect(cfg, iss, now),
         };
         let mut link = Link::new(conn, local, remote, window);

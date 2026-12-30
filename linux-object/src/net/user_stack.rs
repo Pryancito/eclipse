@@ -407,10 +407,20 @@ pub const OP_FASTOPEN: u32 = 46;
 /// `FASTOPEN`: the next connect of `sock` says `option` (a cookie, empty
 /// to ask for one, `true` for the old option; none for data without a
 /// cookie) and carries `data` in its SYN.
-pub fn fastopen_message(sock: u64, option: Option<(&[u8], bool)>, data: &[u8]) -> Vec<u8> {
+pub fn fastopen_message(
+    sock: u64,
+    option: Option<(&[u8], bool)>,
+    data: &[u8],
+    waits: bool,
+) -> Vec<u8> {
     let (cookie, exp) = option.unwrap_or((&[], false));
     let mut m = header(OP_FASTOPEN, sock, 4 + cookie.len() + data.len());
-    m.extend_from_slice(&[option.is_some() as u8, exp as u8, cookie.len() as u8, 0]);
+    m.extend_from_slice(&[
+        option.is_some() as u8,
+        exp as u8,
+        cookie.len() as u8,
+        waits as u8,
+    ]);
     m.extend_from_slice(cookie);
     m.extend_from_slice(data);
     m
