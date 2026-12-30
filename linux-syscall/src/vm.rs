@@ -318,17 +318,22 @@ impl Syscall<'_> {
         if !offset.is_multiple_of(PAGE_SIZE as u64) {
             return Err(LxError::EINVAL);
         }
-        if flags & MMAP_ANONYMOUS == 0 {
-            self.linux_process().get_open_file_like(fd)?;
-        }
+        let huge_file = if flags & MMAP_ANONYMOUS == 0 {
+            let file_like = self.linux_process().get_open_file_like(fd)?;
+            hugetlb::huge_file_of(&file_like).map(|inode| (file_like, inode, offset as usize))
+        } else {
+            None
+        };
         let shared = mmap_shared(flags, flags & MMAP_ANONYMOUS != 0)?;
         shared_validate_flags(flags)?;
         // Huge pages come from their own pool (`vm/hugetlb.rs`).
         // `MAP_HUGETLB` is in `LEGACY_MAP_MASK`, so `MAP_SHARED_VALIDATE`
         // does not refuse it, and `from_bits_truncate` below would drop the
         // bit and hand back a normal mapping.
-        if flags & MAP_HUGETLB != 0 {
-            return self.mmap_hugetlb(addr, len, prot, flags, shared).await;
+        if flags & MAP_HUGETLB != 0 || huge_file.is_some() {
+            return self
+                .mmap_hugetlb(addr, len, prot, flags, shared, huge_file)
+                .await;
         }
         // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
         #[cfg(target_arch = "x86_64")]
@@ -1400,6 +1405,8 @@ impl Syscall<'_> {
         // BELOW the address space; now that it is the address space, the two
         // refuse exactly the same lengths and the second one can never fire.
         let (old_len, new_len) = mremap_args(old_addr, old_len, new_len, at_new_addr)?;
+        let (old_len, new_len) =
+            hugetlb::mremap_lens(&self.zircon_process().vmar(), old_addr, old_len, new_len)?;
         self.refuse_sealed(old_addr, old_len)?;
         if at_new_addr {
             self.refuse_sealed(new_addr, new_len)?;

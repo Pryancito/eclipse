@@ -321,6 +321,7 @@ const VIRTUAL_FSTYPES: &[&str] = &[
     "configfs",
     "tracefs",
     "fusectl",
+    "hugetlbfs",
 ];
 
 /// True for a [`VIRTUAL_FSTYPES`] pseudo-filesystem (case-insensitive).
@@ -561,10 +562,13 @@ fn mount_fs_in(
     // tree, so what is mounted inside it stays its own (gVisor's
     // LockedMountStopsOverlayOfSysfs puts a tmpfs on `<it>/kernel`).
     let new_sysfs = fstype == "sysfs" && target_norm != "/sys";
+    // A hugetlbfs is always one of its own (its files are huge pages).
+    let new_huge = fstype.eq_ignore_ascii_case("hugetlbfs");
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
         || new_proc
-        || new_sysfs)
+        || new_sysfs
+        || new_huge)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         propagate(mount_pseudo_in(
@@ -1707,6 +1711,10 @@ fn mount_pseudo_in(
             Some(Arc::new(super::procfs::ProcViewFS::new(inner, opts)))
         }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
+        "hugetlbfs" => Some(super::hugetlbfs::HugeFs::new(
+            &super::hugetlbfs::Options::parse(data)?,
+            owner,
+        )),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,
     };

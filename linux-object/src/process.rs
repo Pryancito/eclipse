@@ -4680,6 +4680,12 @@ impl LinuxProcess {
         self.inner.lock().shm_identifiers.get(id)
     }
 
+    /// Forget segment `id` unless this process still has it attached: an
+    /// `IPC_RMID` of it.
+    pub fn shm_forget(&self, id: usize) {
+        self.inner.lock().shm_identifiers.forget_if_unattached(id)
+    }
+
     /// Delete the ShmIdentifier from shm_identifiers
     pub fn shm_pop(&self, id: usize) {
         self.inner.lock().shm_identifiers.pop(id)

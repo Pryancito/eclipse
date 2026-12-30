@@ -198,6 +198,7 @@ fn mmap_hugetlb_check(b: &mut Bencher) {
             0,
             black_box(4096),
             MAP_PRIVATE | MMAP_ANONYMOUS | MAP_HUGETLB,
+            false,
         ))
     });
 }

@@ -934,8 +934,19 @@ impl Syscall<'_> {
         // A requested address is an offset into the process's root vmar, as
         // `sys_mmap` does for MAP_FIXED. `Anywhere` lets the kernel choose,
         // which is the MIT-SHM path and the only one that reached here before.
+        // A huge-page segment goes on a huge page (`hugetlb_get_unmapped_area`):
+        // anywhere on one, or `EINVAL` at an address off one.
+        let huge = linux_object::hugetlb::is_huge(&vmo);
+        let hp = linux_object::hugetlb::HPAGE_SIZE;
         let vmar_offset = match place {
+            ShmatPlace::Anywhere if huge => Some(
+                vmar.free_offset_aligned(vmo.len(), hp, crate::vm::MMAP_MIN_ADDR, self.task_max())
+                    .map_err(|_| LxError::ENOMEM)?,
+            ),
             ShmatPlace::Anywhere => None,
+            ShmatPlace::At(want) if huge && !want.is_multiple_of(hp) => {
+                return Err(LxError::EINVAL)
+            }
             ShmatPlace::At(want) => Some(want - vmar.addr()),
         };
         // Through `map_ext_min` with `MMAP_MIN_ADDR`, exactly as `sys_mmap`
@@ -968,7 +979,9 @@ impl Syscall<'_> {
             shmat_ceiling(shmflg),
             flags,
             false,
-            true,
+            // A huge-page segment is faulted in: its pages count as
+            // reserved until touched (`HugePages_Rsvd`).
+            !huge,
             false,
             crate::vm::MMAP_MIN_ADDR,
             self.task_max(),
@@ -1162,6 +1175,7 @@ impl Syscall<'_> {
                 if !linux_object::ipc::shm_unlink(id, &guard) {
                     return Err(LxError::EINVAL);
                 }
+                self.linux_process().shm_forget(id);
                 Ok(0)
             }
             ShmctlCmds::IPC_SET => {

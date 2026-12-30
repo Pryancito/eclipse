@@ -15,8 +15,7 @@ fn the_memfd_flags_have_their_linux_values() {
     assert_eq!(MFD_NAME_MAX_LEN, 249);
 }
 
-/// The four that this kernel can honour come through; `MFD_HUGETLB` and
-/// anything else is a caller asking for a feature, and answering
+/// The ones this kernel can honour come through; anything else is a caller asking for a feature, and answering
 /// "granted" to a feature this kernel does not have is the failure mode
 /// the check exists to stop.
 #[test]
@@ -25,23 +24,25 @@ fn a_bit_memfd_create_does_not_have_is_einval() {
     assert_eq!(memfd_args("x", 0), Ok(0));
     assert_eq!(memfd_args("x", all), Ok(all));
     assert_eq!(memfd_args("x", MFD_EXEC), Ok(MFD_EXEC));
-    for bad in [MFD_HUGETLB, 0x20usize, 0x40, 0x80, 0x100, 1 << 20, 1 << 25] {
+    for bad in [0x20usize, 0x40, 0x80, 0x100, 1 << 20, 1 << 25] {
         assert_eq!(memfd_args("x", bad), Err(LxError::EINVAL), "{bad:#x}");
     }
 }
 
-/// `MFD_HUGETLB` (and its size encoding) used to be accepted and then
-/// ignored — a normal ramfs memfd answered success. No hugepages here.
+/// `MFD_HUGETLB` is a file of 2 MiB pages; a size encoding without it, or
+/// another page size, is `EINVAL`.
 #[test]
-fn hugetlb_is_einval_not_a_silent_normal_memfd() {
+fn hugetlb_takes_only_two_megabyte_pages() {
     let size_2mb = 21usize << 26;
-    assert_eq!(memfd_args("x", MFD_HUGETLB), Err(LxError::EINVAL));
+    assert_eq!(memfd_args("x", MFD_HUGETLB), Ok(MFD_HUGETLB));
+    assert_eq!(memfd_args("x", MFD_HUGETLB | size_2mb), Ok(MFD_HUGETLB));
     assert_eq!(
-        memfd_args("x", MFD_HUGETLB | size_2mb),
+        memfd_args("x", MFD_HUGETLB | (30usize << 26)),
         Err(LxError::EINVAL)
     );
     assert_eq!(memfd_args("x", size_2mb), Err(LxError::EINVAL));
-    assert_eq!(new_memfd("huge", MFD_HUGETLB).err(), Some(LxError::EINVAL));
+    let f = new_memfd("huge", MFD_HUGETLB).unwrap();
+    assert!(super::super::hugetlbfs::huge_file(&f.inode()).is_some());
 }
 
 /// "executable" and "sealed shut against ever becoming executable" are not

@@ -208,6 +208,8 @@ mod ino {
 
 /// `/sys/block/dm-N`.
 mod dm;
+/// `/sys/kernel/mm/hugepages`.
+mod hugepages;
 /// `/sys/block/loopN`.
 mod loopdev;
 
@@ -551,11 +553,12 @@ impl INode for SysKernelDirINode {
             "notes" => Ok(Arc::new(
                 Pseudo::new_bytes(Vec::new(), FileType::File).numbered(ino::KERNEL_NOTES),
             )),
+            "mm" => Ok(hugepages::mm()),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["notes"])
+        nth_entry(id, &["mm", "notes"])
     }
 }
 
@@ -1221,8 +1224,8 @@ impl INode for SysDevicesSystemNodeDirINode {
 struct SysDevicesSystemNode0DirINode;
 
 impl SysDevicesSystemNode0DirINode {
-    fn entries() -> [&'static str; 2] {
-        ["cpulist", "cpumap"]
+    fn entries() -> [&'static str; 3] {
+        ["cpulist", "cpumap", "hugepages"]
     }
 }
 
@@ -1262,6 +1265,7 @@ impl INode for SysDevicesSystemNode0DirINode {
                 let cpumap = cpumap_text(kernel_hal::cpu::cpu_count() as usize);
                 Ok(Arc::new(Pseudo::new(&cpumap, FileType::File)))
             }
+            "hugepages" => Ok(hugepages::node0()),
             _ => Err(FsError::EntryNotFound),
         }
     }
