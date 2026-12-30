@@ -1690,7 +1690,7 @@ impl Socket for ServedTcpSocket {
             if data.is_empty() {
                 return Ok(0);
             }
-            let n = data.len().min(inner.credit).min(WRITE_MAX);
+            let n = data.len().min(inner.credit);
             inner.credit -= n;
             inner.outq += n;
             self.stream.sync(&inner, Event::empty());
@@ -1699,7 +1699,20 @@ impl Socket for ServedTcpSocket {
         if n == 0 {
             return Err(LxError::EAGAIN);
         }
-        self.link.stream_write(self.sock, &data[..n])?;
+        // All the room allows, as `tcp_sendmsg` takes it, in as many
+        // `WRITE`s as that needs: a send that does not wait is not cut
+        // at the size of one message.
+        for (i, chunk) in data[..n].chunks(WRITE_MAX).enumerate() {
+            if let Err(e) = self.link.stream_write(self.sock, chunk) {
+                // What went before is sent; the room the rest had is not
+                // used.
+                let done = i * WRITE_MAX;
+                let mut inner = self.stream.inner.lock();
+                inner.credit += n - done;
+                inner.outq -= n - done;
+                return if done > 0 { Ok(done) } else { Err(e) };
+            }
+        }
         Ok(n)
     }
 

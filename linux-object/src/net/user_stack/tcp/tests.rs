@@ -261,15 +261,14 @@ fn a_write_carries_what_the_stack_takes_and_no_more() {
     assert_eq!(Socket::write(&s, b"abcdef", None), Ok(4));
     assert_eq!(stack.told(), Some(write_message(sock, b"abcd")));
 
-    // However much the stack takes, a WRITE is one channel message.
+    // However much the stack takes, a WRITE is one channel message: a
+    // write the room holds goes in as many as it needs, all at once
+    // (liburing's vec-regbuf sends 81997 bytes without waiting).
     events(&stack, &[(sock, EV_CREDIT, 200_000, &[])]);
     let big = vec![7u8; 100_000];
-    assert_eq!(Socket::write(&s, &big, None), Ok(WRITE_MAX));
+    assert_eq!(Socket::write(&s, &big, None), Ok(100_000));
     assert_eq!(stack.told().unwrap().len(), 65536);
-    assert_eq!(
-        Socket::write(&s, &big[WRITE_MAX..], None),
-        Ok(100_000 - WRITE_MAX)
-    );
+    assert_eq!(stack.told(), Some(write_message(sock, &big[WRITE_MAX..])));
 }
 
 #[test]
@@ -1928,6 +1927,25 @@ fn a_stack_that_dies_takes_its_connections_and_leaves_the_rest() {
     assert_eq!(read(&again, &mut buf), Ok(5));
     assert_eq!(Socket::write(&*again, b"si", None), Ok(2));
     assert_eq!(next.told(), Some(write_message(one, b"si")));
+}
+
+#[test]
+fn a_joined_write_bigger_than_a_message_goes_in_whole() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let l = listener(&stack, any(8081));
+    let c = stream(&stack);
+    assert_eq!(connect(&c, at(HERE, 8081)), Err(LxError::EINPROGRESS));
+    let (s, _) = accepted(&l);
+    // liburing's vec-regbuf: 81997 bytes sent without waiting.
+    let data: Vec<u8> = (0..81997u32).map(|i| i as u8).collect();
+    assert_eq!(Socket::write(&c, &data, None), Ok(data.len()));
+    let mut buf = alloc::vec![0u8; data.len()];
+    let mut got = 0;
+    while got < buf.len() {
+        got += read(&s, &mut buf[got..]).unwrap();
+    }
+    assert_eq!(buf, data);
 }
 
 #[test]

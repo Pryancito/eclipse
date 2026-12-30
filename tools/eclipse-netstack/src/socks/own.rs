@@ -102,6 +102,7 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_retries2", Some(n)) => cfg.retries2 = n,
             ("ipv4/tcp_early_retrans", Some(n)) => cfg.tlp = n == 3 || n == 4,
             ("ipv4/tcp_dsack", Some(n)) => cfg.dsack = n != 0,
+            ("ipv4/tcp_ecn", Some(n)) => cfg.ecn = n.min(2) as u8,
             ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
             ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
             ("tcp_cubic/bic_scale", Some(n)) => cfg.cubic.bic_scale = n.max(1),
@@ -442,6 +443,7 @@ impl Own {
         let own = self;
         let found = own.find(local, remote);
         if let Some(link) = own.link(found) {
+            link.conn.set_arrival_ecn(ecn_of(p));
             link.conn.input(&seg, now);
             if let Touched::Conn(sock) = found {
                 own.hint = Some(sock);
@@ -773,6 +775,21 @@ fn put<D: for<'d> Device<'d>>(
     }
     if let Ok(buf) = set.get::<RawSocket>(handle).send(len) {
         packet_into(local, remote, &seg, more, buf);
+        // Its ECN codepoint, which the raw socket keeps for the header
+        // smoltcp writes again.
+        match buf[0] >> 4 {
+            4 => buf[1] = out.ecn & 3,
+            _ => buf[1] = (buf[1] & 0x0f) | ((out.ecn & 3) << 4),
+        }
+    }
+}
+
+/// The ECN field of IP packet `p`.
+fn ecn_of(p: &[u8]) -> u8 {
+    match p.first().map(|b| b >> 4) {
+        Some(4) => p.get(1).map_or(0, |tos| tos & 3),
+        Some(6) => p.get(1).map_or(0, |b| (b >> 4) & 3),
+        _ => 0,
     }
 }
 
