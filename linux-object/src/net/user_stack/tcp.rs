@@ -59,6 +59,10 @@ struct Inner {
     /// queue holds: ranges of sends the peer has, oldest first.
     zckey: u32,
     errq: VecDeque<(u32, u32)>,
+    /// What the SYN of a blocking `TCP_FASTOPEN_CONNECT` write took: the
+    /// write waits for the connection, and is that much once it is made,
+    /// or the error it ended with (`blocking-connect-bypass-errno.pkt`).
+    syn_took: Option<usize>,
     /// The last `struct tcp_info` the stack said, and how many it said.
     info: Option<Vec<u8>>,
     infos: u64,
@@ -187,6 +191,7 @@ impl Inner {
             info: None,
             zckey: 0,
             errq: VecDeque::new(),
+            syn_took: None,
             infos: 0,
             chunks: VecDeque::new(),
             read_at: 0,
@@ -979,7 +984,8 @@ struct TcpOpts {
     fo_no_cookie: bool,
     fo_key: Option<Vec<u8>>,
     /// The send that opens the connection waits for it
-    /// (`sk_write_pending` while the SYN is out).
+    /// (`sk_write_pending` while the SYN is out); the stack is told so
+    /// when it has more to write than the SYN took.
     fo_waits: bool,
     /// `TCP_CORK`.
     cork: bool,
@@ -1348,7 +1354,12 @@ impl ServedTcpSocket {
                     };
                     let plan = fastopen::plan(peer.addr, data.len(), no_cookie, user_mss);
                     let option = plan.option.as_ref().map(|(c, exp)| (&c[..], *exp));
-                    let m = fastopen_message(self.sock, option, &data[..plan.take], waits);
+                    let m = fastopen_message(
+                        self.sock,
+                        option,
+                        &data[..plan.take],
+                        waits && plan.take < data.len(),
+                    );
                     (Some(m), plan.take)
                 }
             };
@@ -1720,14 +1731,32 @@ impl Socket for ServedTcpSocket {
     fn write(&self, data: &[u8], _sendto_endpoint: Option<Endpoint>) -> SysResult {
         // The first write of a `TCP_FASTOPEN_CONNECT` connect sends its
         // SYN, with as much of `data` as that takes.
-        if self.stream.inner.lock().deferred.is_some() {
+        let (deferred, blocking) = {
+            let inner = self.stream.inner.lock();
+            (
+                inner.deferred.is_some(),
+                !inner.flags.contains(OpenFlags::NON_BLOCK),
+            )
+        };
+        if deferred {
             return match self.deferred_go(data)? {
                 0 => Err(LxError::EINPROGRESS),
+                // The system call waits for the connection, and comes back.
+                n if blocking => {
+                    self.stream.inner.lock().syn_took = Some(n);
+                    Err(LxError::EAGAIN)
+                }
                 n => Ok(n),
             };
         }
         let n = {
             let mut inner = self.stream.inner.lock();
+            if inner.syn_took.is_some() && inner.phase != Phase::Connecting {
+                let took = inner.syn_took.take().unwrap_or(0);
+                if inner.phase == Phase::Open {
+                    return Ok(took.min(data.len()));
+                }
+            }
             match inner.phase {
                 Phase::Open if !inner.write_closed => {}
                 Phase::Connecting => return Err(LxError::EAGAIN),

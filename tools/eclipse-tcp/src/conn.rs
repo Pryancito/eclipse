@@ -1089,8 +1089,9 @@ impl Conn {
             // handshake goes at once, but for a writer that waits: its
             // data takes the ACK, which waits for it as long as the
             // longest delayed ACK. One whose data all went in the SYN has
-            // none to take it (`blocking-sendto.pkt`).
-            if pending && unsent {
+            // none to take it (`blocking-sendto.pkt`), and the kernel says
+            // it waits only when it has more (`cookie-less-sendto.pkt`).
+            if pending || unsent {
                 self.delack_at = Some(now + DELACK_MAX);
             } else {
                 self.ack_now = true;

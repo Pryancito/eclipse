@@ -340,7 +340,12 @@ impl ServedTcpSocket {
         };
         let plan = plan(remote.addr, data.len(), no_cookie, user_mss);
         let option = plan.option.as_ref().map(|(c, exp)| (&c[..], *exp));
-        let m = fastopen_message(self.sock, option, &data[..plan.take], waits);
+        let m = fastopen_message(
+            self.sock,
+            option,
+            &data[..plan.take],
+            waits && plan.take < data.len(),
+        );
         self.send_connect(Some(m), connect)?;
         Ok(plan.take)
     }
