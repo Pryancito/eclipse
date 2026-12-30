@@ -31,7 +31,7 @@ impl Btrfs {
                 let mut b = alloc::vec![0u8; inode.size as usize];
                 self.read(ino, 0, &mut b)?;
                 let mut t = self.tree();
-                t.delete(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0))?;
+                t.delete(super::rt(ino), Key::new(super::ob(ino), EXTENT_DATA_KEY, 0))?;
                 b
             }
             _ => return Ok(None),
@@ -43,7 +43,11 @@ impl Btrfs {
         let item = FileExtent::encode_inline(self.generation, &buf);
         {
             let mut t = self.tree();
-            t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0), &item)?;
+            t.insert(
+                super::rt(ino),
+                Key::new(super::ob(ino), EXTENT_DATA_KEY, 0),
+                &item,
+            )?;
         }
         inode.nbytes = new_size;
         inode.size = new_size;

@@ -3,8 +3,10 @@
 pub mod acl;
 mod block_mount;
 mod btrfs_fiemap;
+mod btrfs_ioctl;
 mod btrfs_mount;
 mod btrfs_remap;
+mod btrfs_subvol_mount;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
@@ -291,6 +293,7 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_ioctl::btrfs_ioctl;
 pub use btrfs_remap::{
     btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
 };

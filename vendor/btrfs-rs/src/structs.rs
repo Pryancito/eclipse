@@ -92,6 +92,8 @@ pub const INCOMPAT_EXTENDED_IREF: u64 = 1 << 6;
 pub const INCOMPAT_RAID56: u64 = 1 << 7;
 pub const INCOMPAT_SKINNY_METADATA: u64 = 1 << 8;
 pub const INCOMPAT_NO_HOLES: u64 = 1 << 9;
+/// Simple quotas: data extents carry an owner ref, qgroups count by owner.
+pub const INCOMPAT_SIMPLE_QUOTA: u64 = 1 << 16;
 /// Incompat flags this driver understands; anything else fails the mount.
 pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_MIXED_BACKREF
     | INCOMPAT_DEFAULT_SUBVOL
@@ -99,7 +101,8 @@ pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_MIXED_BACKREF
     | INCOMPAT_BIG_METADATA
     | INCOMPAT_EXTENDED_IREF
     | INCOMPAT_SKINNY_METADATA
-    | INCOMPAT_NO_HOLES;
+    | INCOMPAT_NO_HOLES
+    | INCOMPAT_SIMPLE_QUOTA;
 
 // Compat-RO flags (must not write if unknown ones are set).
 pub const COMPAT_RO_FREE_SPACE_TREE: u64 = 1 << 0;
@@ -1159,6 +1162,9 @@ impl Superblock {
     pub fn incompat_flags(&self) -> u64 {
         get_u64(&self.raw, sb::OFF_INCOMPAT_FLAGS)
     }
+    pub fn set_incompat_flags(&mut self, v: u64) {
+        put_u64(&mut self.raw, sb::OFF_INCOMPAT_FLAGS, v)
+    }
     pub fn csum_type(&self) -> u16 {
         get_u16(&self.raw, sb::OFF_CSUM_TYPE)
     }
@@ -1406,6 +1412,7 @@ mod tests {
             (INCOMPAT_EXTENDED_IREF, "extended-iref"),
             (INCOMPAT_SKINNY_METADATA, "skinny-metadata"),
             (INCOMPAT_NO_HOLES, "no-holes"),
+            (INCOMPAT_SIMPLE_QUOTA, "simple-quota"),
         ] {
             assert_ne!(
                 INCOMPAT_SUPPORTED & flag,
@@ -1426,7 +1433,7 @@ mod tests {
                 name
             );
         }
-        // Nothing outside the ten flags the format defines.
+        // Nothing outside the flags the format defines.
         let defined = INCOMPAT_MIXED_BACKREF
             | INCOMPAT_DEFAULT_SUBVOL
             | INCOMPAT_MIXED_GROUPS
@@ -1436,7 +1443,8 @@ mod tests {
             | INCOMPAT_EXTENDED_IREF
             | INCOMPAT_RAID56
             | INCOMPAT_SKINNY_METADATA
-            | INCOMPAT_NO_HOLES;
+            | INCOMPAT_NO_HOLES
+            | INCOMPAT_SIMPLE_QUOTA;
         assert_eq!(INCOMPAT_SUPPORTED & !defined, 0);
     }
 

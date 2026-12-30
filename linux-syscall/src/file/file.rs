@@ -2129,6 +2129,7 @@ impl Syscall<'_> {
             let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
                 .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
+                .or_else(|| linux_object::fs::btrfs_ioctl(file, cmd, arg1, &ctx))
             {
                 return res;
             }

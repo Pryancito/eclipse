@@ -1038,6 +1038,10 @@ pub enum FsError {
     /// An `errno` no other variant names, as the process that serves a
     /// filesystem said it (FUSE): `ENOTCONN`, `ECONNABORTED`, ... (positive).
     Errno(i32),
+    /// E_DQUOT (122): a quota of the filesystem would be exceeded -- a btrfs
+    /// write past its qgroup's limit. Distinct from `NoDeviceSpace`
+    /// (ENOSPC): the disk has room, this caller's share has not.
+    QuotaExceeded,
 }
 
 impl fmt::Display for FsError {

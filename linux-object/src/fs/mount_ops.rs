@@ -184,9 +184,17 @@ fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSy
         return None;
     }
     // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
-    // nothing more: the new mount reads the disk afresh.
+    // nothing more: the new mount reads the disk afresh. Nor does one whose
+    // disk a mkfs or a btrfstune made another volume since.
     let fs = o.fs.upgrade().filter(|fs| !fs.is_shut_down())?;
-    o.mounts += 1;
+    drop(opened);
+    if !super::btrfs_mount::btrfs_still_on_disk(&fs) {
+        return None;
+    }
+    let mut opened = OPENED_DISKS.lock();
+    if let Some(o) = opened.iter_mut().find(|o| o.disk == disk) {
+        o.mounts += 1;
+    }
     Some(fs)
 }
 
@@ -661,6 +669,11 @@ fn mount_fs_in(
             }
             fs
         }
+    };
+    let fs = if fstype == "btrfs" {
+        super::btrfs_subvol_mount::subvol_view(fs, data)?
+    } else {
+        fs
     };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;

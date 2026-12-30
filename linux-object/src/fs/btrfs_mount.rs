@@ -248,7 +248,7 @@ impl eclipsefs::BlockDevice for DevAdapter {
     }
 }
 
-fn map_err(e: BtrfsError) -> FsError {
+pub(super) fn map_err(e: BtrfsError) -> FsError {
     match e {
         BtrfsError::Io => FsError::DeviceError,
         BtrfsError::BadSuperblock => FsError::WrongFs,
@@ -269,6 +269,11 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Invalid => FsError::InvalidParam,
         // The VFS's `EROFS`.
         BtrfsError::ReadOnly => FsError::ReadOnly,
+        BtrfsError::NotConfigured => FsError::NotSupported,
+        BtrfsError::Busy => FsError::Busy,
+        BtrfsError::QuotaExceeded => FsError::QuotaExceeded,
+        BtrfsError::CrossDevice => FsError::NotSameFs,
+        BtrfsError::NotPermitted => FsError::NotPermitted,
         BtrfsError::Interrupted => FsError::Interrupted,
     }
 }
@@ -310,6 +315,9 @@ pub struct BtrfsMountFs {
     /// `fs_flags` an open or a `statx` asks right after costs, instead of a
     /// second tree lookup. Every change of flags here writes it.
     last_flags: Mutex<Option<(u64, u64)>>,
+    /// `st_dev` of each subvolume other than the top level: one anonymous
+    /// device each, as Linux gives them, made on first use.
+    subvol_devs: Mutex<BTreeMap<u64, usize>>,
     /// How many inode objects of each inode number are alive: an inode
     /// that loses its last name while one is (an open file) stays, as an
     /// orphan, until the last goes (`Btrfs::set_open_check`).
@@ -368,8 +376,13 @@ fn worth_buffering(len: usize) -> bool {
 
 /// Whether `len` buffered bytes are sure to fit when flushed: free data
 /// space with a margin for what the flush itself allocates.
-fn has_room_for(fs: &Btrfs, len: usize) -> bool {
-    fs.data_room() >= len as u64 + 2 * WRITE_BUF_FLUSH as u64
+fn has_room_for(fs: &Btrfs, ino: u64, len: usize) -> bool {
+    let need = len as u64 + 2 * WRITE_BUF_FLUSH as u64;
+    fs.data_room() >= need
+        // And within the subvolume's quota, with the same margin: a write
+        // past it is EDQUOT from write(2) itself, as on Linux, not from a
+        // later flush.
+        && !fs.qgroup_would_exceed(btrfs::ino_root(ino), need)
 }
 
 /// Serve `buf` from a fixed run of bytes starting at `offset`, the way
@@ -475,6 +488,7 @@ impl BtrfsMountFs {
             dev: stable_dev(fsid),
             verity: verity::VerityFiles::default(),
             last_flags: Mutex::new(None),
+            subvol_devs: Mutex::new(BTreeMap::new()),
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
@@ -561,7 +575,8 @@ impl BtrfsMountFs {
             for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
                 if let Ok(Some(v)) = fs.get_xattr(ino, name.as_bytes()) {
                     let acl = super::acl::Acl::parse(&v).ok().flatten();
-                    super::acl::remember(self.dev, ino as usize, name, acl);
+                    let (dev, obj) = self.ident(ino);
+                    super::acl::remember(dev, obj, name, acl);
                 }
             }
         }
@@ -687,6 +702,39 @@ impl BtrfsMountFs {
 
 /// The kernel's btrfs mount and the inode number behind `inode`, if it is
 /// a file of one.
+impl BtrfsMountFs {
+    /// Forget what is cached of directory entries: a subvolume ioctl added
+    /// or removed one, in `dir` or (`SNAP_DESTROY_V2` by id) elsewhere.
+    pub(super) fn forget_dirs(&self) {
+        self.dir_cache.lock().clear();
+    }
+}
+
+impl BtrfsMountFs {
+    /// The volume, with what was let go reaped first.
+    pub(super) fn locked(&self) -> impl core::ops::DerefMut<Target = Btrfs> + '_ {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        fs
+    }
+
+    /// The node of handle `ino` (a subvolume mount's root).
+    pub(super) fn inode_of(&self, ino: u64) -> Arc<dyn INode> {
+        self.inode(ino)
+    }
+}
+
+/// Whether `fs`, a btrfs opened on a disk earlier, is still what the disk
+/// holds: a `mkfs` or a `btrfstune` since its last mount made the disk
+/// another volume, which a new mount must open afresh. Anything that is
+/// not a btrfs of this kernel is taken as it is.
+pub(crate) fn btrfs_still_on_disk(fs: &Arc<dyn FileSystem>) -> bool {
+    match btrfs_of(&fs.root_inode()) {
+        Some((b, _)) => b.locked().device_superblock_is_ours(),
+        None => true,
+    }
+}
+
 pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
     let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
     Some((b.fs.clone(), b.ino))
@@ -797,7 +845,16 @@ impl FileSystem for BtrfsMountFs {
         if self.is_shut_down() {
             return Ok(());
         }
-        self.flush_any(&mut fs)?;
+        match self.flush_any(&mut fs) {
+            // Linux charges a write to its qgroup at write(2), so its
+            // writeback never meets the limit; a buffered tail that does here
+            // is lost as the write Linux refused, and the volume still syncs
+            // (an umount refused with EDQUOT kept it mounted: btrfs/232).
+            Err(FsError::QuotaExceeded) => {
+                warn!("btrfs: buffered write past a qgroup limit dropped at sync")
+            }
+            r => r?,
+        }
         fs.sync().map_err(map_err)
     }
 
@@ -948,6 +1005,31 @@ fn btrfs_kind(type_: FileType) -> Result<FileKind> {
 
 /// `blk_size` is `st_blksize`, the sectorsize as `btrfs_getattr` gives it;
 /// `blocks` is `st_blocks`, in 512-byte units whatever the sectorsize.
+impl BtrfsMountFs {
+    /// `(st_dev, st_ino)` of inode handle `ino`: inode numbers start again
+    /// in every subvolume, which has a device number of its own.
+    fn ident(&self, ino: u64) -> (usize, usize) {
+        let root = btrfs::ino_root(ino);
+        let dev = if root == btrfs::structs::FS_TREE {
+            self.dev
+        } else {
+            *self
+                .subvol_devs
+                .lock()
+                .entry(root)
+                .or_insert_with(rcore_fs::vfs::anon_dev)
+        };
+        (dev, btrfs::ino_objectid(ino) as usize)
+    }
+
+    /// Metadata of `st` as the VFS sees it, with its device.
+    fn metadata_of(&self, st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
+        let mut m = stat_to_metadata(st, blk_size);
+        (m.dev, m.inode) = self.ident(st.ino);
+        m
+    }
+}
+
 fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
     Metadata {
         dev: 0,
@@ -1160,10 +1242,12 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.up() {
             return Some(Err(e));
         }
-        Some(match fs.stat(ino as u64) {
-            Ok(st) if st.nlink > 0 || fs.is_orphan(ino as u64) => {
+        // A number of the subvolume this inode is in.
+        let ino = btrfs::ino_handle(btrfs::ino_root(self.ino), ino as u64);
+        Some(match fs.stat(ino) {
+            Ok(st) if st.nlink > 0 || fs.is_orphan(ino) => {
                 drop(fs);
-                Ok(self.fs.inode(ino as u64) as Arc<dyn INode>)
+                Ok(self.fs.inode(ino) as Arc<dyn INode>)
             }
             _ => Err(FsError::EntryNotFound),
         })
@@ -1222,7 +1306,7 @@ impl INode for BtrfsMountINode {
         {
             let mut wb = self.fs.write_buf.lock();
             let hit = matches!(&*wb, Some(pw) if appends_to(pw, self.ino, off));
-            if hit && has_room_for(&fs, wb.as_ref().unwrap().data.len() + buf.len()) {
+            if hit && has_room_for(&fs, self.ino, wb.as_ref().unwrap().data.len() + buf.len()) {
                 let pw = wb.as_mut().unwrap();
                 pw.data.extend_from_slice(buf);
                 pw.at = wall_clock();
@@ -1258,7 +1342,12 @@ impl INode for BtrfsMountINode {
         // once, and one that then finds no room fails at the next sync (an
         // umount refused with ENOSPC, generic/013), where Linux answers the
         // write(2) itself with ENOSPC.
-        if worth_buffering(buf.len()) && has_room_for(&fs, buf.len()) {
+        // A write past the end costs the whole run up to it: this driver
+        // fills the gap with zeroed extents.
+        let cost = (off + buf.len() as u64)
+            .saturating_sub(st.size)
+            .max(buf.len() as u64);
+        if worth_buffering(buf.len()) && has_room_for(&fs, self.ino, cost as usize) {
             *self.fs.write_buf.lock() = Some(PendingWrite {
                 ino: self.ino,
                 start: off,
@@ -1316,9 +1405,7 @@ impl INode for BtrfsMountINode {
             st.ctime = st.ctime.max(at);
         }
         *self.fs.last_flags.lock() = Some((self.ino, st.flags));
-        let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-        metadata.dev = self.fs.dev;
-        Ok(metadata)
+        Ok(self.fs.metadata_of(&st, fs.sectorsize()))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -1400,9 +1487,7 @@ impl INode for BtrfsMountINode {
                     self.fs.reap(&mut fs);
                     self.fs.up()?;
                     let st = fs.stat(entry.ino).map_err(map_err)?;
-                    let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-                    metadata.dev = self.fs.dev;
-                    metadata
+                    self.fs.metadata_of(&st, fs.sectorsize())
                 };
                 Ok((metadata, entry.name.clone()))
             }
@@ -1663,6 +1748,16 @@ fn fs_flags_of(flags: u64) -> u32 {
 /// command, which is why `File` queues them first (`disk_read_gate`).
 pub(super) fn owns(inode: &dyn INode) -> bool {
     inode.downcast_ref::<BtrfsMountINode>().is_some()
+}
+
+/// Run `f` on the volume behind `inode` (a file of a btrfs mount), with
+/// the mount's buffered writes flushed first: `None` for any other inode or
+/// when that flush fails.
+pub(super) fn with_volume<R>(inode: &dyn INode, f: impl FnOnce(&mut Btrfs) -> R) -> Option<R> {
+    let node = inode.downcast_ref::<BtrfsMountINode>()?;
+    let mut fs = node.fs.inner.lock();
+    node.fs.flush_any(&mut fs).ok()?;
+    Some(f(&mut fs))
 }
 
 /// Open a mount backend as a btrfs filesystem.
@@ -2575,14 +2670,14 @@ mod mount_glue_tests {
 }
 
 #[cfg(test)]
-mod byte_name_tests {
+pub(super) mod byte_name_tests {
     //! A name that is not UTF-8, through the VFS onto a btrfs disk and back.
 
     use super::*;
     use crate::fs::eclipsefs_mount::testdisk::RamDisk;
     use kernel_hal::user_path::bytes_to_path;
 
-    struct Formatter(Arc<RamDisk>);
+    pub(crate) struct Formatter(pub(crate) Arc<RamDisk>);
 
     impl btrfs::device::BlockDevice for Formatter {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {

@@ -688,8 +688,9 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     // writeback cannot fail ENOSPC, so its umount never does (generic/013 on
     // a btrfs fsstress filled). What does not fit is lost, as the write that
     // Linux would have refused. An I/O error is returned: `umount_from`
-    // then drops what could not be written, as Linux does.
-    let full = matches!(flushed, Err(LxError::ENOSPC));
+    // then drops what could not be written, as Linux does. A qgroup at its
+    // limit is the same as a full disk (btrfs charges at write(2)).
+    let full = matches!(flushed, Err(LxError::ENOSPC) | Err(LxError::EDQUOT));
     // A filesystem shut down (`FS_IOC_SHUTDOWN`) takes no more writes:
     // they are lost, as on Linux, and its unmount goes on.
     let down = fss.iter().any(|fs| fs.is_shut_down());

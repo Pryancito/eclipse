@@ -64,6 +64,9 @@ impl Btrfs {
             gaps.push((pos, b));
         }
         let total: u64 = gaps.iter().map(|(s, e)| e - s).sum();
+        if self.qgroup_would_exceed(super::rt(ino), total) {
+            return Err(Error::QuotaExceeded);
+        }
         let _ = self.ensure_data_space(total);
         let mut got_all: Vec<(u64, u64, u64)> = Vec::new();
         for &(s, e) in &gaps {
@@ -91,12 +94,17 @@ impl Btrfs {
         }
         for (at, bytenr, got) in got_all {
             self.unmap_range(ino, &mut inode, at, at + got)?;
-            self.alloc.note_data_extent(bytenr, got, FS_TREE, ino, at);
+            self.alloc
+                .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), at);
             let mut ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
             ext[20] = FILE_EXTENT_PREALLOC;
             {
                 let mut t = self.tree();
-                t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, at), &ext)?;
+                t.insert(
+                    super::rt(ino),
+                    Key::new(super::ob(ino), EXTENT_DATA_KEY, at),
+                    &ext,
+                )?;
             }
             inode.nbytes += got;
         }
@@ -160,18 +168,22 @@ impl Btrfs {
                 self.vol
                     .write_logical(at(end), &alloc::vec![0u8; (hi - end) as usize])?;
             }
-            let key = Key::new(ino, EXTENT_DATA_KEY, fo);
+            let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
             let mut pieces = 1;
             {
                 let mut t = self.tree();
                 if lo > fo {
-                    t.update_in_place(FS_TREE, key, |d| put_u64(d, 45, lo - fo))?;
+                    t.update_in_place(super::rt(ino), key, |d| put_u64(d, 45, lo - fo))?;
                     let mut d = remapped(&raw, generation, eo + (lo - fo), hi - lo);
                     d[20] = FILE_EXTENT_REG;
-                    t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, lo), &d)?;
+                    t.insert(
+                        super::rt(ino),
+                        Key::new(super::ob(ino), EXTENT_DATA_KEY, lo),
+                        &d,
+                    )?;
                     pieces += 1;
                 } else {
-                    t.update_in_place(FS_TREE, key, |d| {
+                    t.update_in_place(super::rt(ino), key, |d| {
                         put_u64(d, 0, generation);
                         d[20] = FILE_EXTENT_REG;
                         put_u64(d, 45, hi - fo);
@@ -179,7 +191,11 @@ impl Btrfs {
                 }
                 if hi < fe {
                     let d = remapped(&raw, generation, eo + (hi - fo), fe - hi);
-                    t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, hi), &d)?;
+                    t.insert(
+                        super::rt(ino),
+                        Key::new(super::ob(ino), EXTENT_DATA_KEY, hi),
+                        &d,
+                    )?;
                     pieces += 1;
                 }
             }

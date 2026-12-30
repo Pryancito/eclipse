@@ -138,6 +138,9 @@ pub const SERVE_POSIX: usize = 8;
 /// `eclipse_fs_serve` flag: the server answers [`OP_IOCTL`],
 /// [`OP_XATTR`], [`OP_FALLOCATE`] and [`OP_SEEK`] too.
 pub const SERVE_EXTRAS: usize = 16;
+/// `eclipse_fs_serve` flag: the server answers [`OP_IOCTL`] and nothing
+/// else of [`SERVE_EXTRAS`].
+pub const SERVE_IOCTLS: usize = 32;
 
 /// One entry of a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]

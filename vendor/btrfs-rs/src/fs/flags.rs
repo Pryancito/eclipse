@@ -34,6 +34,7 @@ impl Btrfs {
     /// Set the [`CHATTR_FLAGS`] part of the inode's flags to `flags`.
     pub fn set_inode_flags(&mut self, ino: u64, flags: u64) -> Result<()> {
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
         let mut inode = self.read_inode(ino)?;
         inode.flags = (inode.flags & !CHATTR_FLAGS) | (flags & CHATTR_FLAGS);
         inode.ctime = self.now();

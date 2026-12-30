@@ -24,7 +24,10 @@ pub mod crc;
 pub mod device;
 pub mod fs;
 pub mod fst;
+pub mod ioctl;
 pub mod mkfs;
+pub mod qgroup;
+mod squota;
 pub mod structs;
 pub mod tree;
 pub mod verity;
@@ -35,7 +38,7 @@ pub mod volume;
 mod kani_proofs;
 
 pub use device::BlockDevice;
-pub use fs::{Btrfs, DirEntry, FsStat, InodeStat};
+pub use fs::{ino_handle, ino_objectid, ino_root, Btrfs, DirEntry, FsStat, InodeStat, SubvolInfo};
 pub use verity::VerityItems;
 pub use structs::FileKind;
 
@@ -68,8 +71,19 @@ pub enum Error {
     /// `mnt_want_write` answers. It used to be `Unsupported`, which the
     /// kernel turns into `ENOSYS` ("Function not implemented").
     ReadOnly,
+    /// A quota operation with quotas off: Linux's `ENOTCONN`.
+    NotConfigured,
+    /// The object is in use (a qgroup with members, or of a live
+    /// subvolume): `EBUSY`.
+    Busy,
+    /// A write past the limit of a qgroup it counts in: `EDQUOT`.
+    QuotaExceeded,
+    /// A link or rename between two subvolumes: `EXDEV`.
+    CrossDevice,
     /// Stopped part way by the caller's interrupt check (`EINTR`).
     Interrupted,
+    /// Refused whoever asks, such as deleting the default subvolume: `EPERM`.
+    NotPermitted,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

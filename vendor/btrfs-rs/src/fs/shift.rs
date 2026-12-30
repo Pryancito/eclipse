@@ -62,10 +62,10 @@ impl Btrfs {
                     );
                     {
                         let mut t = self.tree();
-                        t.update_in_place(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, fo), |d| {
+                        t.update_in_place(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, fo), |d| {
                             put_u64(d, 45, offset - fo)
                         })?;
-                        t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, offset), &tail)?;
+                        t.insert(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, offset), &tail)?;
                     }
                     if disk_bytenr != 0 {
                         self.add_data_ref(disk_bytenr, disk_num_bytes, ino, fo.wrapping_sub(eo))?;
@@ -86,6 +86,8 @@ impl Btrfs {
 
     fn shift_prepare(&mut self, ino: u64, offset: u64, len: u64) -> Result<InodeItem> {
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
+        self.qgroup_reserve_meta(ino)?;
         let mut inode = self.read_inode(ino)?;
         match inode.kind() {
             FileKind::Dir => return Err(Error::IsDir),
@@ -127,8 +129,8 @@ impl Btrfs {
     ) -> Result<()> {
         {
             let mut t = self.tree();
-            t.delete(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, from))?;
-            t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, to), raw)?;
+            t.delete(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, from))?;
+            t.insert(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, to), raw)?;
         }
         if let FileExtent::Regular {
             disk_bytenr,

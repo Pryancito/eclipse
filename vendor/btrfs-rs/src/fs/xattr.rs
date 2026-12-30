@@ -21,13 +21,15 @@ const ITEM_HEADER: usize = 25;
 
 impl Btrfs {
     fn xattr_key(ino: u64, name: &[u8]) -> Key {
-        Key::new(ino, XATTR_ITEM_KEY, crate::crc::name_hash(name))
+        Key::new(super::ob(ino), XATTR_ITEM_KEY, crate::crc::name_hash(name))
     }
 
     /// The value of `name` on `ino`, `None` when it has none.
     pub fn get_xattr(&mut self, ino: u64, name: &[u8]) -> Result<Option<Vec<u8>>> {
         self.read_inode(ino)?;
-        let item = self.tree().get(FS_TREE, Self::xattr_key(ino, name))?;
+        let item = self
+            .tree()
+            .get(super::rt(ino), Self::xattr_key(ino, name))?;
         Ok(item.and_then(|b| {
             parse_dir_entries(&b)
                 .into_iter()
@@ -41,15 +43,19 @@ impl Btrfs {
         self.read_inode(ino)?;
         let mut names = Vec::new();
         let mut t = self.tree();
-        t.iter_from(FS_TREE, Key::new(ino, XATTR_ITEM_KEY, 0), |key, data| {
-            if key.objectid != ino || key.item_type != XATTR_ITEM_KEY {
-                return Ok(false);
-            }
-            for (_, e) in parse_dir_entries(data) {
-                names.push(e.name);
-            }
-            Ok(true)
-        })?;
+        t.iter_from(
+            super::rt(ino),
+            Key::new(super::ob(ino), XATTR_ITEM_KEY, 0),
+            |key, data| {
+                if key.objectid != super::ob(ino) || key.item_type != XATTR_ITEM_KEY {
+                    return Ok(false);
+                }
+                for (_, e) in parse_dir_entries(data) {
+                    names.push(e.name);
+                }
+                Ok(true)
+            },
+        )?;
         Ok(names)
     }
 
@@ -65,9 +71,11 @@ impl Btrfs {
             return Err(Error::NoSpace);
         }
         self.prepare_mutation()?;
+        self.check_subvol_writable(ino)?;
+        self.qgroup_reserve_meta(ino)?;
         let mut inode = self.read_inode(ino)?;
         let key = Self::xattr_key(ino, name);
-        let old = self.tree().get(FS_TREE, key)?;
+        let old = self.tree().get(super::rt(ino), key)?;
         let mut kept = Vec::new();
         let mut found = false;
         if let Some(b) = &old {
@@ -96,8 +104,8 @@ impl Btrfs {
         {
             let mut t = self.tree();
             match old {
-                Some(_) => t.set_item(FS_TREE, key, &kept)?,
-                None => t.insert(FS_TREE, key, &kept)?,
+                Some(_) => t.set_item(super::rt(ino), key, &kept)?,
+                None => t.insert(super::rt(ino), key, &kept)?,
             }
         }
         inode.ctime = self.now();
@@ -110,7 +118,7 @@ impl Btrfs {
         self.prepare_mutation()?;
         let mut inode = self.read_inode(ino)?;
         let key = Self::xattr_key(ino, name);
-        let Some(b) = self.tree().get(FS_TREE, key)? else {
+        let Some(b) = self.tree().get(super::rt(ino), key)? else {
             return Err(Error::NotFound);
         };
         let mut kept = Vec::new();
@@ -128,9 +136,9 @@ impl Btrfs {
         {
             let mut t = self.tree();
             if kept.is_empty() {
-                t.delete(FS_TREE, key)?;
+                t.delete(super::rt(ino), key)?;
             } else {
-                t.set_item(FS_TREE, key, &kept)?;
+                t.set_item(super::rt(ino), key, &kept)?;
             }
         }
         inode.ctime = self.now();

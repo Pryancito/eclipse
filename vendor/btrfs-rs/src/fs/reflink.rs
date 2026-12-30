@@ -81,7 +81,7 @@ pub(super) fn shared_item(item: &[u8]) -> bool {
     if refs <= 1 {
         return false;
     }
-    let p = EXTENT_ITEM_LEN;
+    let p = crate::squota::data_refs_start(item);
     !(item.len() == p + INLINE_DATA_REF_LEN
         && item[p] == EXTENT_DATA_REF_KEY
         && get_u32(item, p + 25) as u64 == refs)
@@ -105,11 +105,6 @@ pub(super) fn remapped(raw: &[u8], generation: u64, offset: u64, num_bytes: u64)
 }
 
 impl Btrfs {
-    /// Hook for quota accounting: called before the references of data
-    /// extent `bytenr` change. Quota groups are not kept by this driver.
-    #[allow(unused_variables)]
-    pub(crate) fn note_extent_touched(&mut self, bytenr: u64) {}
-
     /// Whether data extent `bytenr` has more than one reference (a write
     /// must not land on it in place).
     pub(crate) fn is_shared(&self, bytenr: u64) -> bool {
@@ -119,7 +114,7 @@ impl Btrfs {
     /// Add one reference from inode `ino`, backref offset `off`, to data
     /// extent `[bytenr, bytenr + len)`.
     pub(crate) fn add_data_ref(&mut self, bytenr: u64, len: u64, ino: u64, off: u64) -> Result<()> {
-        self.note_extent_touched(bytenr);
+        self.note_extent_touched(bytenr)?;
         // An extent allocated in this round has its item still queued.
         self.apply_pending()?;
         let key = Key::new(bytenr, EXTENT_ITEM_KEY, len);
@@ -131,7 +126,7 @@ impl Btrfs {
         if item.len() < EXTENT_ITEM_LEN {
             return Err(Error::Corrupt("extent item"));
         }
-        let inline = find_inline_data_ref(&item, FS_TREE, ino, off);
+        let inline = find_inline_data_ref(&item, super::rt(ino), super::ob(ino), off);
         {
             let mut t = self.tree();
             t.update_in_place(EXTENT_TREE, key, |d| {
@@ -162,17 +157,19 @@ impl Btrfs {
         Ok(())
     }
 
-    /// Count one more keyed backref `(FS_TREE, ino, off)` of extent
+    /// Count one more keyed backref `(super::rt(ino), super::ob(ino), off)` of extent
     /// `bytenr`, making the item if there is none. Hash collisions take the
     /// next key offset, as Linux does.
     fn bump_keyed_data_ref(&mut self, bytenr: u64, ino: u64, off: u64) -> Result<()> {
-        let mut h = hash_extent_data_ref(FS_TREE, ino, off);
+        let mut h = hash_extent_data_ref(super::rt(ino), super::ob(ino), off);
         loop {
             let key = Key::new(bytenr, EXTENT_DATA_REF_KEY, h);
             let mut t = self.tree();
             match t.get(EXTENT_TREE, key)? {
                 Some(d) if d.len() >= DATA_REF_ITEM_LEN => {
-                    if get_u64(&d, 0) == FS_TREE && get_u64(&d, 8) == ino && get_u64(&d, 16) == off
+                    if get_u64(&d, 0) == super::rt(ino)
+                        && get_u64(&d, 8) == super::ob(ino)
+                        && get_u64(&d, 16) == off
                     {
                         return t.update_in_place(EXTENT_TREE, key, |d| {
                             put_u32(d, 24, get_u32(d, 24) + 1);
@@ -182,8 +179,8 @@ impl Btrfs {
                 Some(_) => return Err(Error::Corrupt("extent data ref")),
                 None => {
                     let mut d = [0u8; DATA_REF_ITEM_LEN];
-                    put_u64(&mut d, 0, FS_TREE);
-                    put_u64(&mut d, 8, ino);
+                    put_u64(&mut d, 0, super::rt(ino));
+                    put_u64(&mut d, 8, super::ob(ino));
                     put_u64(&mut d, 16, off);
                     put_u32(&mut d, 24, 1);
                     return t.insert(EXTENT_TREE, key, &d);
@@ -204,7 +201,7 @@ impl Btrfs {
         off: u64,
         had_csums: bool,
     ) -> Result<()> {
-        self.note_extent_touched(bytenr);
+        self.note_extent_touched(bytenr)?;
         self.apply_pending()?;
         let key = Key::new(bytenr, EXTENT_ITEM_KEY, len);
         let item = {
@@ -225,6 +222,7 @@ impl Btrfs {
                 let mut t = self.tree();
                 t.delete(EXTENT_TREE, key)?;
             }
+            self.squota_data_freed(&item, len);
             self.drop_keyed_data_ref(bytenr, ino, off)?;
             self.shared.remove(&bytenr);
             self.alloc.unreserve_data(bytenr, len)?;
@@ -233,7 +231,7 @@ impl Btrfs {
             }
             return self.apply_pending();
         }
-        match find_inline_data_ref(&item, FS_TREE, ino, off) {
+        match find_inline_data_ref(&item, super::rt(ino), super::ob(ino), off) {
             Some(p) if get_u32(&item, p + 25) > 1 => {
                 let mut t = self.tree();
                 t.update_in_place(EXTENT_TREE, key, |d| {
@@ -264,16 +262,18 @@ impl Btrfs {
         self.apply_pending()
     }
 
-    /// Count one keyed backref `(FS_TREE, ino, off)` of extent `bytenr`
+    /// Count one keyed backref `(super::rt(ino), super::ob(ino), off)` of extent `bytenr`
     /// less (the item goes with its last count). Whether there was one.
     fn drop_keyed_data_ref(&mut self, bytenr: u64, ino: u64, off: u64) -> Result<bool> {
-        let mut h = hash_extent_data_ref(FS_TREE, ino, off);
+        let mut h = hash_extent_data_ref(super::rt(ino), super::ob(ino), off);
         loop {
             let key = Key::new(bytenr, EXTENT_DATA_REF_KEY, h);
             let mut t = self.tree();
             match t.get(EXTENT_TREE, key)? {
                 Some(d) if d.len() >= DATA_REF_ITEM_LEN => {
-                    if get_u64(&d, 0) == FS_TREE && get_u64(&d, 8) == ino && get_u64(&d, 16) == off
+                    if get_u64(&d, 0) == super::rt(ino)
+                        && get_u64(&d, 8) == super::ob(ino)
+                        && get_u64(&d, 16) == off
                     {
                         if get_u32(&d, 24) > 1 {
                             t.update_in_place(EXTENT_TREE, key, |d| {
@@ -306,12 +306,12 @@ impl Btrfs {
         let had_csums = inode.flags & INODE_NODATASUM == 0;
         let generation = self.generation;
         for (fo, ext, raw) in self.extents_in_range(ino, start, end)? {
-            let key = Key::new(ino, EXTENT_DATA_KEY, fo);
+            let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
             match ext {
                 FileExtent::Inline { ram_bytes, .. } => {
                     if start < ram_bytes.max(1) {
                         let mut t = self.tree();
-                        t.delete(FS_TREE, key)?;
+                        t.delete(super::rt(ino), key)?;
                         inode.nbytes = inode.nbytes.saturating_sub(ram_bytes);
                     }
                 }
@@ -331,13 +331,17 @@ impl Btrfs {
                     {
                         let mut t = self.tree();
                         if head {
-                            t.update_in_place(FS_TREE, key, |d| put_u64(d, 45, start - fo))?;
+                            t.update_in_place(super::rt(ino), key, |d| put_u64(d, 45, start - fo))?;
                         } else {
-                            t.delete(FS_TREE, key)?;
+                            t.delete(super::rt(ino), key)?;
                         }
                         if tail {
                             let d = remapped(&raw, generation, eo + (end - fo), fe - end);
-                            t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, end), &d)?;
+                            t.insert(
+                                super::rt(ino),
+                                Key::new(super::ob(ino), EXTENT_DATA_KEY, end),
+                                &d,
+                            )?;
                         }
                     }
                     if disk_bytenr == 0 {
@@ -432,6 +436,9 @@ impl Btrfs {
             self.read(ino, e - sector, &mut buf[at..])?;
         }
         buf[(offset - s) as usize..(end - s) as usize].copy_from_slice(data);
+        if self.qgroup_would_exceed(super::rt(ino), e - s) {
+            return Err(Error::QuotaExceeded);
+        }
         let _ = self.ensure_data_space(e - s);
         let mut got_all: Vec<(u64, u64)> = Vec::new();
         let mut total = 0;
@@ -456,11 +463,16 @@ impl Btrfs {
             let at = (pos - s) as usize;
             self.vol
                 .write_logical(bytenr, &buf[at..at + got as usize])?;
-            self.alloc.note_data_extent(bytenr, got, FS_TREE, ino, pos);
+            self.alloc
+                .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), pos);
             let ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
             {
                 let mut t = self.tree();
-                t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, pos), &ext)?;
+                t.insert(
+                    super::rt(ino),
+                    Key::new(super::ob(ino), EXTENT_DATA_KEY, pos),
+                    &ext,
+                )?;
             }
             inode.nbytes += got;
             pos += got;
@@ -472,10 +484,15 @@ impl Btrfs {
     pub(crate) fn mapped_end(&mut self, ino: u64) -> Result<u64> {
         let last = {
             let mut t = self.tree();
-            t.prev_item(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, u64::MAX))?
+            t.prev_item(
+                super::rt(ino),
+                Key::new(super::ob(ino), EXTENT_DATA_KEY, u64::MAX),
+            )?
         };
         Ok(match last {
-            Some((key, data)) if key.objectid == ino && key.item_type == EXTENT_DATA_KEY => {
+            Some((key, data))
+                if key.objectid == super::ob(ino) && key.item_type == EXTENT_DATA_KEY =>
+            {
                 match FileExtent::parse(&data) {
                     Some(FileExtent::Regular { num_bytes, .. }) => {
                         key.offset.saturating_add(num_bytes)
@@ -500,7 +517,11 @@ impl Btrfs {
         }
         let hole = FileExtent::encode_regular(self.generation, 0, 0, 0, end - start);
         let mut t = self.tree();
-        t.insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, start), &hole)
+        t.insert(
+            super::rt(ino),
+            Key::new(super::ob(ino), EXTENT_DATA_KEY, start),
+            &hole,
+        )
     }
 
     /// The checks of Linux's `generic_remap_checks` for a clone
@@ -725,7 +746,11 @@ impl Btrfs {
                     let d = remapped(&raw, generation, new_eo, hi - lo);
                     {
                         let mut t = self.tree();
-                        t.insert(FS_TREE, Key::new(dst, EXTENT_DATA_KEY, at), &d)?;
+                        t.insert(
+                            super::rt(dst),
+                            Key::new(super::ob(dst), EXTENT_DATA_KEY, at),
+                            &d,
+                        )?;
                     }
                     di.nbytes += hi - lo;
                     self.add_data_ref(disk_bytenr, disk_num_bytes, dst, at.wrapping_sub(new_eo))?;
