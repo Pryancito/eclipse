@@ -378,10 +378,9 @@ fn make_event(g: &Fanotify, call: &Call<'_>, mask: u32, matched: u32) -> Option<
             fsid,
             obj: id.map(handle_of),
         }
-    } else if let Some(t) = call.data.target {
-        Body::Path(t.clone())
     } else {
-        return None;
+        let t = call.data.target?;
+        Body::Path(t.clone())
     };
     Some(Event::new(mask, pid, body))
 }
@@ -415,6 +414,7 @@ pub async fn fsnotify_perm(src: Source<'_>) -> LxResult<()> {
     let call = decide(&src);
     // Held weakly while each answer is waited for: a listener that closes
     // its descriptor releases its group, and that answers the wait.
+    #[allow(clippy::type_complexity)]
     let list: Vec<(alloc::sync::Weak<Fanotify>, Vec<(IterType, Entry)>)> = collect(&call)
         .into_iter()
         .map(|gm| (Arc::downgrade(&gm.group), gm.marks))

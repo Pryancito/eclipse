@@ -472,7 +472,9 @@ pub async fn zone_range(
     if nr_sectors == 0 || end > capacity {
         return Err(LxError::EINVAL);
     }
-    if sector % g.zone_sectors != 0 || (nr_sectors % g.zone_sectors != 0 && end != capacity) {
+    if !sector.is_multiple_of(g.zone_sectors)
+        || (!nr_sectors.is_multiple_of(g.zone_sectors) && end != capacity)
+    {
         return Err(LxError::EINVAL);
     }
     if action == ZoneAction::Reset && sector == 0 && end == capacity {

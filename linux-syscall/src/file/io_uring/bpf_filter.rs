@@ -87,8 +87,8 @@ pub(super) fn import_filter(arg: usize) -> LxResult<NewFilter> {
     let raw = UserInPtr::<u8>::from(ptr).read_array(len * 8)?;
     let mut prog = Vec::new();
     prog.try_reserve_exact(len).map_err(|_| LxError::ENOMEM)?;
-    for c in raw.chunks_exact(8) {
-        prog.push(Insn::from_bytes(c.try_into().unwrap()));
+    for c in raw.as_chunks::<8>().0 {
+        prog.push(Insn::from_bytes(c));
     }
     check_ctx(&prog, CTX_LEN)?;
     Ok(NewFilter {
@@ -175,8 +175,8 @@ fn bpf_ctx(sqe: &Sqe) -> [u32; CTX_LEN as usize / 4] {
         _ => {}
     }
     let mut w = [0u32; CTX_LEN as usize / 4];
-    for (i, c) in b.chunks_exact(4).enumerate() {
-        w[i] = u32::from_ne_bytes(c.try_into().unwrap());
+    for (i, c) in b.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_ne_bytes(*c);
     }
     w
 }

@@ -112,11 +112,7 @@ pub(super) fn shift(
         .checked_add(len)
         .filter(|e| *e <= i64::MAX as usize)
         .ok_or(LxError::EFBIG)?;
-    if !collapse
-        && size
-            .checked_add(len)
-            .map_or(true, |s| s > i64::MAX as usize)
-    {
+    if !collapse && size.checked_add(len).is_none_or(|s| s > i64::MAX as usize) {
         return Err(LxError::EFBIG);
     }
     linux_object::fs::btrfs_shift(file, collapse, offset as u64, (end - offset) as u64)

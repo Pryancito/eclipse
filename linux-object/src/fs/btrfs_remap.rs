@@ -353,7 +353,7 @@ pub fn btrfs_copy_reflink(
     }
     let bs = s.fs.sector_size();
     let size = s.inode.metadata().ok()?.size as u64;
-    if src_off >= size || src_off % bs != 0 || dst_off % bs != 0 {
+    if src_off >= size || !src_off.is_multiple_of(bs) || !dst_off.is_multiple_of(bs) {
         return None;
     }
     let mut n = len.min(size - src_off);

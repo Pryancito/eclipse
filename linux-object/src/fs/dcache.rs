@@ -490,7 +490,7 @@ fn on_fuse(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
     walked.deps.as_ref().is_some_and(|d| {
         d.iter()
             .any(|(dev, _, _)| super::fuse::conn::is_fuse_dev(dev))
-    }) || inode.is_some_and(|i| super::fuse::is_fuse_inode(i))
+    }) || inode.is_some_and(super::fuse::is_fuse_inode)
 }
 
 fn store_found(

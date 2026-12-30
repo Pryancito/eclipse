@@ -41,8 +41,11 @@ pub struct TimerShown {
     pub clockid: i32,
 }
 
+/// What lists a process's timers.
+type TimersOf = fn(KoID) -> Vec<TimerShown>;
+
 lazy_static! {
-    static ref TIMERS_OF: lock::Mutex<Option<fn(KoID) -> Vec<TimerShown>>> = lock::Mutex::new(None);
+    static ref TIMERS_OF: lock::Mutex<Option<TimersOf>> = lock::Mutex::new(None);
 }
 
 /// Where `/proc/<pid>/timers` gets a process's timers from.

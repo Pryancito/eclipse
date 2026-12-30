@@ -1072,7 +1072,7 @@ impl Syscall<'_> {
                         // when it was loaded.
                         if let Some(t) = linux_object::fs::btrfs_verity_target(&inode) {
                             if let Some(file) = t.info()? {
-                                file.signature.clone()?;
+                                file.signature?;
                             }
                         }
                     }

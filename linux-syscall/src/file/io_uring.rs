@@ -1689,7 +1689,7 @@ impl Syscall<'_> {
             return match select(work, stop).await {
                 Either::Left((Issued::Done(r, f), _)) => (r, f),
                 Either::Left((Issued::WouldBlock, _)) => (neg(LxError::EAGAIN), 0),
-                Either::Right((r, work)) => {
+                Either::Right((r, _work)) => {
                     // A cancelled futex wait leaves its futex from task work
                     // (`io_futex_complete`): a wake later in the same
                     // submission still finds it. Kept queued until the
@@ -1704,7 +1704,6 @@ impl Syscall<'_> {
                             w.notify.changed(seen).await;
                         }
                     }
-                    drop(work);
                     (r, 0)
                 }
             };

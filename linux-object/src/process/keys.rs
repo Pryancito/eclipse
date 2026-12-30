@@ -156,6 +156,7 @@ impl Prepared {
 /// A keyring's restriction (`struct key_restriction`): what may be linked
 /// into it.
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub enum Restriction {
     /// Nothing (`restrict_link_reject`).
     RejectAll,
@@ -344,7 +345,7 @@ impl Key {
         if st.flags & F_REVOKED != 0 {
             return Err(LxError::EKEYREVOKED);
         }
-        if st.expiry.map_or(false, |e| e <= now_secs()) {
+        if st.expiry.is_some_and(|e| e <= now_secs()) {
             return Err(LxError::EKEYEXPIRED);
         }
         Ok(())
@@ -374,7 +375,7 @@ impl Key {
             (None, Some(e)) if e <= now => Some(e),
             _ => None,
         };
-        dead_since.map_or(false, |d| now >= d + delay)
+        dead_since.is_some_and(|d| now >= d + delay)
     }
 
     /// `KEYCTL_DESCRIBE`'s text, without its final NUL:
@@ -433,7 +434,7 @@ impl Key {
         let admin = creds.capable(super::CAP_SYS_ADMIN);
         let mut st = self.state.lock();
         if !admin {
-            if uid.map_or(false, |u| u != st.uid) {
+            if uid.is_some_and(|u| u != st.uid) {
                 return Err(LxError::EACCES);
             }
             if let Some(g) = gid {
@@ -800,7 +801,7 @@ impl KeyUser {
     fn charge(&self, bytes: usize, overrun: bool) -> LxResult<()> {
         let (maxkeys, maxbytes) = self.limits();
         let mut q = self.quota.lock();
-        if !overrun && (q.0 + 1 > maxkeys || q.1 + bytes > maxbytes || q.1 + bytes < q.1) {
+        if !overrun && (q.0 + 1 > maxkeys || q.1.checked_add(bytes).is_none_or(|t| t > maxbytes)) {
             return Err(LxError::EDQUOT);
         }
         q.0 += 1;
@@ -910,7 +911,7 @@ fn new_serial() -> i32 {
                 & 0x7fff_ffff;
         }
         let mut keys = KEYS.lock();
-        let taken = keys.get(&s).map_or(false, |w| w.strong_count() > 0);
+        let taken = keys.get(&s).is_some_and(|w| w.strong_count() > 0);
         if !taken && s != i32::MAX {
             keys.remove(&s);
             return s;
@@ -1395,12 +1396,9 @@ impl Caller {
             if !k.permits(&self.creds, possessed, KeyNeed::Search) {
                 continue;
             }
-            match k.validate() {
-                Err(e) => {
-                    *skipped = e;
-                    continue;
-                }
-                Ok(()) => {}
+            if let Err(e) = k.validate() {
+                *skipped = e;
+                continue;
             }
             if let Some(e) = k.negative() {
                 return Err(e);
@@ -1451,9 +1449,8 @@ impl Caller {
         ktype.vet_description(&description)?;
         ring.validate()?;
         // A restricted keyring is asked before anything is made.
-        match ring.state.lock().restriction.clone() {
-            Some(Restriction::RejectAll) => return Err(LxError::EPERM),
-            _ => {}
+        if let Some(Restriction::RejectAll) = ring.state.lock().restriction.clone() {
+            return Err(LxError::EPERM);
         }
         if !ring.permits(&self.creds, ring_possessed, KeyNeed::Write) {
             return Err(LxError::EACCES);

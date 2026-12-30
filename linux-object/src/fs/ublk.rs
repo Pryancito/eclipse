@@ -949,7 +949,7 @@ pub fn control_now(nr: u32, cmd: &CtrlCmd, caller: Caller) -> LxResult<usize> {
             Ok(0)
         }
         CMD_GET_QUEUE_AFFINITY => {
-            if cmd.queue_id >= dev.nr_queues || cmd.len < 8 || cmd.len % 8 != 0 {
+            if cmd.queue_id >= dev.nr_queues || cmd.len < 8 || !cmd.len.is_multiple_of(8) {
                 return Err(LxError::EINVAL);
             }
             // Every CPU, as one queue per CPU would not be here.
@@ -1174,7 +1174,7 @@ impl UblkChar {
     /// a whole table, mapped from its start.
     pub fn get_vmo(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
         let stride = MAX_QUEUE_DEPTH * IOD_SIZE;
-        if offset % stride != 0 {
+        if !offset.is_multiple_of(stride) {
             return Err(LxError::EINVAL);
         }
         let q = self

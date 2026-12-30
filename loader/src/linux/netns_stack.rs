@@ -28,6 +28,7 @@ use zircon_object::{
 const STACK: &str = "/bin/eclipse-netstack";
 
 /// The `argv` and `envp` each stack thread is to exec, until it runs.
+#[allow(clippy::type_complexity)]
 static PENDING: lock::Mutex<BTreeMap<KoID, (Vec<String>, Vec<String>)>> =
     lock::Mutex::new(BTreeMap::new());
 

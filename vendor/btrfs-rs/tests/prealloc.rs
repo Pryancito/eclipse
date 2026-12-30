@@ -533,9 +533,17 @@ fn fallocate_over_speculative_room_makes_it_preallocated() {
         let k = kinds(fs, a);
         for i in 0..4u64 {
             let at = (2 * i + 1) * 4096;
-            assert!(k.iter().any(|&(l, n, u)| u && l <= at && at + 4096 <= l + n), "{i}: {k:?}");
+            assert!(
+                k.iter()
+                    .any(|&(l, n, u)| u && l <= at && at + 4096 <= l + n),
+                "{i}: {k:?}"
+            );
             let at = 2 * i * 4096;
-            assert!(k.iter().any(|&(l, n, u)| !u && l <= at && at + 4096 <= l + n), "{i}: {k:?}");
+            assert!(
+                k.iter()
+                    .any(|&(l, n, u)| !u && l <= at && at + 4096 <= l + n),
+                "{i}: {k:?}"
+            );
         }
     });
 }

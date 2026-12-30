@@ -85,7 +85,7 @@ fn valid_master(new: &str, old: Option<&str>) -> LxResult<()> {
     if new.len() == prefix.len() {
         return Err(LxError::EINVAL);
     }
-    if old.map_or(false, |o| !o.starts_with(prefix)) {
+    if old.is_some_and(|o| !o.starts_with(prefix)) {
         return Err(LxError::EINVAL);
     }
     Ok(())
@@ -99,7 +99,7 @@ enum Cmd<'a> {
 
 /// `datablob_parse`.
 fn parse(text: &str, instantiate: bool) -> LxResult<(Cmd<'_>, Option<&str>, &str, Option<&str>)> {
-    let mut words = text.split(|c| c == ' ' || c == '\t');
+    let mut words = text.split([' ', '\t']);
     let keyword = words.next().ok_or(LxError::EINVAL)?;
     let p = words.next().ok_or(LxError::EINVAL)?;
     let (format, master) = match p {

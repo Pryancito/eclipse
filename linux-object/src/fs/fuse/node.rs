@@ -130,7 +130,7 @@ impl Drop for Node {
             let mut nodes = fs.nodes.lock();
             if nodes
                 .get(&self.nodeid)
-                .is_some_and(|w| w.as_ptr() == self as *const Node)
+                .is_some_and(|w| core::ptr::eq(w.as_ptr(), self))
             {
                 nodes.remove(&self.nodeid);
             }

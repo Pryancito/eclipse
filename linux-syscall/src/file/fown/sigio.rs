@@ -468,6 +468,7 @@ impl Future for Wait<'_> {
 /// there is a watch with an owner anywhere, looks at their counters too;
 /// whichever look comes first sends, and [`Watch::sending`] makes the other
 /// wait for its signal.
+#[allow(clippy::type_complexity)]
 static ARMED: Mutex<Vec<(Weak<dyn FileLike>, Arc<Watch>)>> = Mutex::new(Vec::new());
 static ANY_ARMED: AtomicBool = AtomicBool::new(false);
 

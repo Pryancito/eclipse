@@ -79,10 +79,11 @@ pub fn btrfs_ioctl(
             super::dcache_invalidate();
         }
         // `TREE_SEARCH_V2` says how much room it needed even when it fails.
-        if r.is_ok() || (cmd == shared::BTRFS_IOC_TREE_SEARCH_V2 && r == Err(shared::EOVERFLOW)) {
-            if shared::copies_out(cmd) && !buf.is_empty() {
-                UserOutPtr::<u8>::from(arg).write_array(&buf)?;
-            }
+        if (r.is_ok() || (cmd == shared::BTRFS_IOC_TREE_SEARCH_V2 && r == Err(shared::EOVERFLOW)))
+            && shared::copies_out(cmd)
+            && !buf.is_empty()
+        {
+            UserOutPtr::<u8>::from(arg).write_array(&buf)?;
         }
         r.map_err(LxError::from_errno)
     })())

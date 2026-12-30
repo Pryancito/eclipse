@@ -219,7 +219,7 @@ impl TimeNamespace {
             if now_nsec + nsec >= NSEC_PER_SEC {
                 s += 1;
             }
-            if s < 0 || s > KTIME_SEC_MAX / 2 {
+            if !(0..=KTIME_SEC_MAX / 2).contains(&s) {
                 return Err(LxError::ERANGE);
             }
         }
@@ -253,6 +253,7 @@ fn shift(t: Duration, by: i64) -> Duration {
 /// `EINVAL` for anything else, a page or more, or nanoseconds of a second or
 /// more. A third line and what follows it are not read, and the count of
 /// bytes the write takes is returned beside the requests.
+#[allow(clippy::type_complexity)]
 pub fn parse_offsets(buf: &[u8]) -> LxResult<(alloc::vec::Vec<(TimensClock, i64, i64)>, usize)> {
     if buf.len() >= 4096 {
         return Err(LxError::EINVAL);

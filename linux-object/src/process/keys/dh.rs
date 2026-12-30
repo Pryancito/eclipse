@@ -17,7 +17,7 @@ pub const KDF_MAX_OI: usize = 64;
 type Big = Vec<u64>;
 
 fn from_be(bytes: &[u8]) -> Big {
-    let mut v = vec![0u64; (bytes.len() + 7) / 8];
+    let mut v = vec![0u64; bytes.len().div_ceil(8)];
     for (i, b) in bytes.iter().rev().enumerate() {
         v[i / 8] |= (*b as u64) << (8 * (i % 8));
     }
@@ -106,6 +106,7 @@ impl<'a> Mont<'a> {
     }
 
     /// `a * b / R mod m` (CIOS).
+    #[allow(clippy::needless_range_loop)]
     fn mul(&self, a: &[u64], b: &[u64]) -> Big {
         let n = self.m.len();
         let mut t = vec![0u64; n + 2];

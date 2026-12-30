@@ -522,7 +522,7 @@ pub const LOG_FLUSH_FLAG: u64 = 1 << 0;
 pub const LOG_FUA_FLAG: u64 = 1 << 1;
 pub const LOG_MARK_FLAG: u64 = 1 << 3;
 /// `WRITE_LOG_MAGIC` and `WRITE_LOG_VERSION` of the log's superblock.
-pub const WRITE_LOG_MAGIC: u64 = 0x6a73_6677_7368_72;
+pub const WRITE_LOG_MAGIC: u64 = 0x006a_7366_7773_6872;
 pub const WRITE_LOG_VERSION: u64 = 1;
 /// `sizeof(struct log_write_entry)`.
 const ENTRY_SIZE: usize = 32;
@@ -680,15 +680,16 @@ impl Target for LogWrites {
         // A write that is not whole units of the log is logged in the
         // units it touches, read back from the disk.
         let unit = self.dev_sectors_per_unit();
-        let (first, data) = if (sector % unit == 0) && buf.len() % self.sector_size == 0 {
-            (sector, buf.to_vec())
-        } else {
-            let first = sector / unit * unit;
-            let end = (sector + (buf.len() / SECTOR) as u64).div_ceil(unit) * unit;
-            let mut whole = vec![0u8; ((end - first) as usize) * SECTOR];
-            self.dev.block.read_block(first as usize, &mut whole)?;
-            (first, whole)
-        };
+        let (first, data) =
+            if sector.is_multiple_of(unit) && buf.len().is_multiple_of(self.sector_size) {
+                (sector, buf.to_vec())
+            } else {
+                let first = sector / unit * unit;
+                let end = (sector + (buf.len() / SECTOR) as u64).div_ceil(unit) * unit;
+                let mut whole = vec![0u8; ((end - first) as usize) * SECTOR];
+                self.dev.block.read_block(first as usize, &mut whole)?;
+                (first, whole)
+            };
         st.unflushed_bytes += data.len();
         st.unflushed.push(Pending {
             sector: first,

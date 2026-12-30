@@ -646,7 +646,7 @@ impl Fanotify {
         let (access, queued, marks) = {
             let mut inner = self.inner.lock();
             inner.shutdown = true;
-            let access: Vec<_> = inner.access.drain(..).collect();
+            let access: Vec<_> = core::mem::take(&mut inner.access);
             let queued: Vec<_> = inner.queue.drain(..).collect();
             let marks: Vec<_> = core::mem::take(&mut inner.marks).into_iter().collect();
             (access, queued, marks)

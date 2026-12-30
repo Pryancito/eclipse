@@ -93,7 +93,7 @@ impl Syscall<'_> {
 async fn zone_reset_all(file: &File, dev: &BlockDev, sqe: &Sqe) -> LxResult<()> {
     if sqe.ioprio() != 0
         || (sqe.off() >> 32) != 0
-        || sqe.len() != 0
+        || !sqe.is_empty()
         || sqe.op_flags() != 0
         || sqe.file_index() != 0
         || sqe.addr() != 0

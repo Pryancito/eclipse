@@ -49,6 +49,7 @@ fn store_marks(text: &str) -> Result<()> {
 }
 
 fn file(i: usize) -> Arc<dyn INode> {
+    #[allow(clippy::type_complexity)]
     let (generate, store): (fn() -> String, fn(&str) -> Result<()>) = if i == 0 {
         (gen_groups, store_groups)
     } else {

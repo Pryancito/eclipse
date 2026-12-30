@@ -648,7 +648,7 @@ impl Vcpu {
             MSR_TSC_RATIO => Some(TSC_RATIO_ONE),
             MSR_TSC_ADJUST => Some(self.tsc_adjust),
             m if self.pmu.as_ref().is_some_and(|p| p.has_msr(m)) => {
-                return self.pmu.as_ref().and_then(|p| p.rdmsr(m));
+                self.pmu.as_ref().and_then(|p| p.rdmsr(m))
             }
             _ => self.msrs.get(&msr).copied(),
         })
@@ -3206,15 +3206,18 @@ mod svm {
     }
 
     impl Svm {
+        #[allow(clippy::mut_from_ref)]
         fn page01(&self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(self.base01() as *mut u8, 4096) }
         }
 
         /// The VMCB in use (L2's while it runs).
+        #[allow(clippy::mut_from_ref)]
         fn page_now(&self) -> &mut [u8] {
             unsafe { core::slice::from_raw_parts_mut(self.base() as *mut u8, 4096) }
         }
 
+        #[allow(clippy::mut_from_ref)]
         pub(super) fn page02(&self) -> Option<&mut [u8]> {
             self.nested.as_ref().map(|n| unsafe {
                 core::slice::from_raw_parts_mut(phys_to_virt(n.vmcb02.paddr()) as *mut u8, 4096)
@@ -3273,7 +3276,7 @@ mod svm {
         }
 
         pub(super) fn l1_holds_intr(&self) -> bool {
-            self.l2 && self.nested.as_ref().map_or(false, |n| n.l1.intr())
+            self.l2 && self.nested.as_ref().is_some_and(|n| n.l1.intr())
         }
 
         pub(super) fn l1_nmi_exit(&self) -> bool {
@@ -3322,9 +3325,7 @@ mod svm {
                     ))
                 || (l1.misc[0] & (1 << 27) != 0
                     && !crate::common::hwvirt::svm_map_ok(rd64(v12, IOPM_BASE), 0x2001, maxphyaddr))
-                || pdptes.map_or(false, |p| {
-                    !crate::common::hwvirt::pae_pdptes_ok(&p, maxphyaddr)
-                })
+                || pdptes.is_some_and(|p| !crate::common::hwvirt::pae_pdptes_ok(&p, maxphyaddr))
             {
                 return false;
             }

@@ -150,7 +150,7 @@ pub(super) fn block_cmd(file: Option<&Arc<dyn FileLike>>, sqe: &Sqe) -> Option<S
     let pad1 = (sqe.off() >> 32) as u32;
     if sqe.ioprio() != 0
         || pad1 != 0
-        || sqe.len() != 0
+        || !sqe.is_empty()
         || sqe.op_flags() != 0
         || sqe.file_index() != 0
     {

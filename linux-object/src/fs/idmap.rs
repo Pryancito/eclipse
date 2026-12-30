@@ -163,10 +163,13 @@ pub fn with_idmapped_word(line: String, idmapped: bool) -> String {
     }
 }
 
+/// A filesystem and the user namespace it was mounted from.
+type FsOwner = (Weak<dyn FileSystem>, Arc<UserNamespace>);
+
 lazy_static::lazy_static! {
     /// The user namespace each filesystem mounted from inside one belongs to
     /// (`sb->s_user_ns`); one that is not here belongs to the machine's.
-    static ref OWNERS: Mutex<Vec<(Weak<dyn FileSystem>, Arc<UserNamespace>)>> =
+    static ref OWNERS: Mutex<Vec<FsOwner>> =
         Mutex::new(Vec::new());
 }
 

@@ -79,12 +79,15 @@ const MS_RELATIME: usize = 0x20_0000;
 const MS_STRICTATIME: usize = 1 << 24;
 const MS_NOSYMFOLLOW: usize = 0x100;
 
+/// A descriptor and the detached copy it holds.
+type CloneHeld = (Weak<dyn FileLike>, Arc<Built>);
+
 lazy_static::lazy_static! {
     /// The `O_PATH` descriptors `open_tree(OPEN_TREE_CLONE)` handed out,
     /// with the copy each holds, until `move_mount` attaches it: the copy
     /// goes away with the last of them, as Linux dissolves an anonymous
     /// namespace nobody holds.
-    static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Arc<Built>)>> = Mutex::new(Vec::new());
+    static ref CLONES: Mutex<Vec<CloneHeld>> = Mutex::new(Vec::new());
 }
 
 /// Which `open_tree(OPEN_TREE_CLONE)` tree `fd` is the root of, as an
@@ -96,7 +99,7 @@ pub(crate) fn clone_of(proc: &LinuxProcess, fd: FileDesc) -> Option<usize> {
     clones
         .iter()
         .any(|(w, _)| same_file(&f, w))
-        .then(|| Arc::as_ptr(&f) as *const u8 as usize)
+        .then_some(Arc::as_ptr(&f) as *const u8 as usize)
 }
 
 /// `EXDEV` when the two ends of a `linkat`/`renameat` walk from different

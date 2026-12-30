@@ -204,7 +204,7 @@ impl Table {
     where
         F: FnMut(&Slot, u64, core::ops::Range<usize>) -> DeviceResult,
     {
-        if len % SECTOR != 0 {
+        if !len.is_multiple_of(SECTOR) {
             return Err(DeviceError::InvalidParam);
         }
         let mut done = 0usize;
@@ -1081,7 +1081,7 @@ pub fn parse_specs(
         if next < min && !(i == 0 && next >= DM_IOCTL_MIN) {
             return Err(LxError::EINVAL);
         }
-        if next % 8 != 0 {
+        if !next.is_multiple_of(8) {
             return Err(LxError::EINVAL);
         }
         let spec = at.checked_add(next).ok_or(LxError::EINVAL)?;

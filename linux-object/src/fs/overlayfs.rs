@@ -116,7 +116,7 @@ pub enum LayerError {
 }
 
 fn is_dir(inode: &Arc<dyn INode>) -> bool {
-    inode.metadata().map_or(false, |m| m.type_ == FileType::Dir)
+    inode.metadata().is_ok_and(|m| m.type_ == FileType::Dir)
 }
 
 /// The overlay below `inode`, if it is in one.

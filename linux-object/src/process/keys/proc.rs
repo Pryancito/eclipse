@@ -60,13 +60,11 @@ pub fn proc_keys() -> String {
         let f = |bit: u32, c: char| if flags & bit != 0 { c } else { '-' };
         let _ = writeln!(
             out,
-            "{:08x} {}{}{}{}{}{}{} {:5} {:>4} {:08x} {:5} {:5} {:<9.9} {}",
+            "{:08x} {}{}-{}-{}{} {:5} {:>4} {:08x} {:5} {:5} {:<9.9} {}",
             key.serial(),
             if flags & F_NEGATIVE == 0 { 'I' } else { '-' },
             f(F_REVOKED, 'R'),
-            '-',
             f(F_IN_QUOTA, 'Q'),
-            '-',
             f(F_NEGATIVE, 'N'),
             f(F_INVALIDATED, 'i'),
             Arc::strong_count(&key) - 1,

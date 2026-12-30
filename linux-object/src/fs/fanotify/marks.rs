@@ -555,17 +555,13 @@ impl Fanotify {
         let res = {
             let mut st = mark.state.lock();
             // `fanotify_may_update_existing_mark`
-            if flags & FAN_MARK_EVICTABLE != 0 && st.flags & NO_IREF == 0 {
-                Err(LxError::EEXIST)
-            } else if flags & FAN_MARK_IGNORED_MASK != 0 && st.flags & HAS_IGNORE_FLAGS != 0 {
-                Err(LxError::EEXIST)
-            } else if flags & FAN_MARK_IGNORE != 0
-                && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0
-                && st.flags & SURV_MODIFY != 0
-            {
-                Err(LxError::EEXIST)
-            } else if (mask | st.mask) & FANOTIFY_PRE_CONTENT_EVENTS != 0
-                && (mask | st.mask) & FAN_ONDIR != 0
+            if (flags & FAN_MARK_EVICTABLE != 0 && st.flags & NO_IREF == 0)
+                || (flags & FAN_MARK_IGNORED_MASK != 0 && st.flags & HAS_IGNORE_FLAGS != 0)
+                || (flags & FAN_MARK_IGNORE != 0
+                    && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0
+                    && st.flags & SURV_MODIFY != 0)
+                || ((mask | st.mask) & FANOTIFY_PRE_CONTENT_EVENTS != 0
+                    && (mask | st.mask) & FAN_ONDIR != 0)
             {
                 Err(LxError::EEXIST)
             } else {

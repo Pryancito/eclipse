@@ -120,6 +120,7 @@ impl Ring {
     /// The record at `pos` (`(seq, offset)`), laid out for a reader in
     /// `out`: its length, or `None` when `pos` is past the newest record.
     /// `Err(pos)` when it was overwritten: `pos` is then the oldest record.
+    #[allow(clippy::type_complexity)]
     fn read(
         &self,
         pos: (u64, usize),
@@ -174,7 +175,7 @@ fn format_record(prio: u8, seq: u64, usec: u64, text: &[u8], out: &mut [u8]) -> 
     };
     let _ = write!(w, "{},{},{},-;", prio, seq, usec);
     for &c in text {
-        let _ = if c < b' ' || c >= 127 || c == b'\\' {
+        let _ = if !(b' '..127).contains(&c) || c == b'\\' {
             write!(w, "\\x{:02x}", c)
         } else {
             w.write_char(c as char)

@@ -882,6 +882,7 @@ impl BtrfsMountINode {
     /// The extents of `[start, end)`, and the stretch that is written but
     /// still only in memory (`[from, to)`, delayed allocation), unless
     /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
+    #[allow(clippy::type_complexity)]
     pub(super) fn mapped_extents(
         &self,
         start: u64,
