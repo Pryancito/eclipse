@@ -100,6 +100,23 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_syn_retries", Some(n)) => cfg.syn_retries = n,
             ("ipv4/tcp_synack_retries", Some(n)) => cfg.synack_retries = n,
             ("ipv4/tcp_retries2", Some(n)) => cfg.retries2 = n,
+            ("ipv4/tcp_early_retrans", Some(n)) => cfg.tlp = n == 3 || n == 4,
+            ("ipv4/tcp_dsack", Some(n)) => cfg.dsack = n != 0,
+            ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
+            ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
+            ("tcp_cubic/bic_scale", Some(n)) => cfg.cubic.bic_scale = n.max(1),
+            ("tcp_cubic/fast_convergence", Some(n)) => cfg.cubic.fast_convergence = n != 0,
+            ("tcp_cubic/hystart", Some(n)) => cfg.cubic.hystart = n != 0,
+            ("tcp_cubic/hystart_ack_delta_us", Some(n)) => cfg.cubic.hystart_ack_delta_us = n,
+            ("tcp_cubic/hystart_detect", Some(n)) => cfg.cubic.hystart_detect = n,
+            ("tcp_cubic/hystart_low_window", Some(n)) => cfg.cubic.hystart_low_window = n,
+            ("tcp_cubic/tcp_friendliness", Some(n)) => cfg.cubic.tcp_friendliness = n != 0,
+            ("ipv4/tcp_reordering", Some(n)) => cfg.reordering = n.max(1),
+            ("ipv4/tcp_congestion_control", _) => {
+                if let Some(algo) = tcp::cc::Algo::from_name(value) {
+                    cfg.cc = algo;
+                }
+            }
             ("core/rmem_max", Some(n)) => rmem_max = n,
             ("ipv4/tcp_rmem", _) => {
                 if let [a, b, c] = ints(value)[..] {
