@@ -76,6 +76,7 @@ mod thread_creds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
 pub mod acct;
+pub mod core_state;
 mod grows_down;
 pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
