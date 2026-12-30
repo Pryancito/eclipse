@@ -607,6 +607,26 @@ impl FileSystem for BtrfsMountFs {
     }
 }
 
+impl BtrfsMountINode {
+    /// The extents mapping `[start, end)` of this file (`FS_IOC_FIEMAP`).
+    pub(super) fn mapped_extents(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<btrfs::fs::MappedExtent>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.up()?;
+        self.fs.flush_inode(&mut fs, self.ino)?;
+        fs.file_extents(self.ino, start, end).map_err(map_err)
+    }
+}
+
+/// The btrfs inode behind `inode`, if it is one.
+pub(super) fn btrfs_inode_of(inode: &Arc<dyn INode>) -> Option<&BtrfsMountINode> {
+    inode.as_any_ref().downcast_ref::<BtrfsMountINode>()
+}
+
 impl Drop for BtrfsMountINode {
     fn drop(&mut self) {
         let mut live = self.fs.live.lock();
@@ -628,7 +648,7 @@ impl Drop for BtrfsMountINode {
     }
 }
 
-struct BtrfsMountINode {
+pub(super) struct BtrfsMountINode {
     fs: Arc<BtrfsMountFs>,
     ino: u64,
     /// The inode's kind, resolved once on first use. A btrfs object never

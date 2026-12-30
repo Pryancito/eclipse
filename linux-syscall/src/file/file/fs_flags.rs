@@ -34,6 +34,9 @@ pub(super) fn fs_flags_ioctl(
         (0x40, FS_NOATIME_FL),
         (0x80, FS_NODUMP_FL),
     ];
+    if let Some(r) = linux_object::fs::btrfs_fiemap_ioctl(file, cmd, arg) {
+        return Some(r);
+    }
     // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
     if cmd == 0x8004_587d {
         return Some(shutdown(proc, file, arg));

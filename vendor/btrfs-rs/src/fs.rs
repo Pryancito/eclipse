@@ -14,6 +14,16 @@ use crate::{Error, Result};
 mod xattr;
 pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
 
+/// One mapping of a file as [`Btrfs::file_extents`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedExtent {
+    pub logical: u64,
+    pub length: u64,
+    pub physical: u64,
+    pub inline: bool,
+    pub compressed: bool,
+}
+
 /// Reserved physical area at the start of the device (contains the primary
 /// superblock at 64 KiB).
 const DEV_RESERVED: u64 = 0x10_0000; // 1 MiB
@@ -1756,6 +1766,67 @@ impl Btrfs {
         inode.ctime = now;
         self.write_inode(ino, &inode)?;
         self.commit(false)
+    }
+
+    /// The extents of `ino` that map `[start, end)`, for `FS_IOC_FIEMAP`,
+    /// neighbours that follow each other on the volume merged. The address
+    /// is the volume's logical one, as Linux btrfs reports it; an inline
+    /// extent has none (0). Holes are not reported.
+    pub fn file_extents(&mut self, ino: u64, start: u64, end: u64) -> Result<Vec<MappedExtent>> {
+        let size = self.read_inode(ino)?.size;
+        let mut out = Vec::new();
+        for (file_off, ext, _) in self.extents_in_range(ino, start, end)? {
+            let (len, physical, inline, compressed) = match ext {
+                FileExtent::Inline {
+                    ram_bytes,
+                    compression,
+                    ..
+                } => (ram_bytes, 0, true, compression != COMPRESS_NONE),
+                FileExtent::Regular {
+                    disk_bytenr,
+                    offset,
+                    num_bytes,
+                    compression,
+                    ..
+                } if disk_bytenr != 0 => (
+                    num_bytes,
+                    disk_bytenr + offset,
+                    false,
+                    compression != COMPRESS_NONE,
+                ),
+                _ => continue,
+            };
+            if file_off + len <= start || file_off >= end {
+                continue;
+            }
+            // Speculative room past the end is not the file's.
+            if file_off >= size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64 {
+                continue;
+            }
+            match out.last_mut() {
+                Some(MappedExtent {
+                    logical,
+                    length,
+                    physical: p,
+                    inline: false,
+                    compressed: false,
+                }) if !inline
+                    && !compressed
+                    && *logical + *length == file_off
+                    && *p + *length == physical =>
+                {
+                    *length += len
+                }
+                _ => out.push(MappedExtent {
+                    logical: file_off,
+                    length: len,
+                    physical,
+                    inline,
+                    compressed,
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`:

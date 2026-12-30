@@ -363,3 +363,24 @@ fn an_exchange_trades_two_names() {
     }
     check(&img.0);
 }
+
+#[test]
+fn file_extents_map_the_data_and_skip_the_holes() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("fiemap", 256 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(a, 0, &[1u8; 8192]).unwrap();
+    fs.write(a, 65536, &[1u8; 4096]).unwrap();
+    let m = fs.file_extents(a, 0, u64::MAX).unwrap();
+    assert_eq!(m.len(), 2, "{:?}", m);
+    assert_eq!((m[0].logical, m[0].length), (0, 8192));
+    assert_eq!((m[1].logical, m[1].length), (65536, 4096));
+    assert!(m.iter().all(|e| e.physical != 0 && !e.inline));
+    // Past the asked range: nothing.
+    assert!(fs.file_extents(a, 16384, 65536).unwrap().is_empty());
+}
