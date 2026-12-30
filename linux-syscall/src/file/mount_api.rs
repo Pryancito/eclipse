@@ -83,6 +83,38 @@ lazy_static::lazy_static! {
     static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Pending)>> = Mutex::new(Vec::new());
 }
 
+/// Which `open_tree(OPEN_TREE_CLONE)` tree `fd` is the root of, as an
+/// identity: a path walked from it is on that detached mount, not on the
+/// one it was cloned from.
+pub(crate) fn clone_of(proc: &LinuxProcess, fd: FileDesc) -> Option<usize> {
+    let f = proc.get_file_like(fd).ok()?;
+    let clones = CLONES.lock();
+    clones
+        .iter()
+        .any(|(w, _)| same_file(&f, w))
+        .then(|| Arc::as_ptr(&f) as *const u8 as usize)
+}
+
+/// `EXDEV` when the two ends of a `linkat`/`renameat` walk from different
+/// mounts by way of a cloned tree's descriptor.
+pub(crate) fn across_clones(
+    proc: &LinuxProcess,
+    (fd1, path1): (FileDesc, &str),
+    (fd2, path2): (FileDesc, &str),
+) -> LxResult<()> {
+    let of = |fd, path: &str| {
+        if path.starts_with('/') {
+            None
+        } else {
+            clone_of(proc, fd)
+        }
+    };
+    if of(fd1, path1) != of(fd2, path2) {
+        return Err(LxError::EXDEV);
+    }
+    Ok(())
+}
+
 fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
     core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
 }
@@ -358,7 +390,16 @@ impl Syscall<'_> {
             if !empty {
                 return Err(LxError::ENOENT);
             }
-            proc.get_file_like(dfd)?
+            let f = proc.get_file_like(dfd)?;
+            // A clone is a mount of its own: its descriptor is a new one,
+            // not the one it was made from (`linkat` across the two is
+            // `EXDEV`, generic/633).
+            match f.downcast_ref::<File>() {
+                Some(file) if detached => {
+                    File::new(file.inode(), OpenFlags::PATH, file.path().clone())
+                }
+                _ => f,
+            }
         } else {
             let mut oflags = OpenFlags::PATH;
             if !follow {
