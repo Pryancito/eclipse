@@ -3856,6 +3856,19 @@ impl Syscall<'_> {
                         | IORING_SETUP_CQE_MIXED);
                 let (sq, cq) = ring_sizes(p.sq_entries, &p)?;
                 let layout = Layout::new(sq, cq, ring.flags);
+                // The process is to map the new rings next to the old ones
+                // before it lets them go, SQ ring, CQ ring and SQEs each on
+                // its own (the answer carries no `IORING_FEAT_SINGLE_MMAP`):
+                // where `RLIMIT_AS` leaves no room for that, the resize
+                // fails and the old rings stay.
+                let page =
+                    |n: usize| (n + kernel_hal::PAGE_SIZE - 1) & !(kernel_hal::PAGE_SIZE - 1);
+                let sq_ring = layout.sq_array.unwrap_or(0) + sq as usize * 4;
+                let cq_ring = linux_object::fs::io_uring::CQES + cq as usize * layout.cqe_size;
+                let grow = page(sq_ring) + page(cq_ring) + page(layout.sqes_len);
+                if !self.may_expand_vm(&self.zircon_process().vmar(), grow, None) {
+                    return Err(LxError::ENOMEM);
+                }
                 if ring.flags & IORING_SETUP_SQPOLL != 0 {
                     // Linux parks the SQPOLL thread, which has taken what
                     // the process queued: let it submit that first.
@@ -5379,6 +5392,94 @@ fn worker_should_stop(thread: &CurrentThread, ring: &Ring) -> bool {
     tids.iter().all(|t| *t == me || io.contains(t))
 }
 
+/// Whether thread `koid` is one of the kernel's io threads (an io_uring
+/// worker or SQPOLL thread).
+pub(crate) fn is_io_thread(koid: KoID) -> bool {
+    IO_THREADS.lock().contains(&koid)
+}
+
+/// Whether an io thread has a stop to make: a `SIGSTOP` queued to it (its
+/// mask blocks everything, so no ordinary wait gives way to it) or a stop
+/// its tracer asked for.
+fn io_stop_pending(thread: &Arc<Thread>) -> bool {
+    linux_object::process::ptrace::interrupt_owed(thread)
+        || thread
+            .try_lock_linux()
+            .is_some_and(|lt| lt.signals.contains(linux_object::signal::Signal::SIGSTOP))
+}
+
+/// An io thread's interruptible wait: like `interruptible_on`, and it also
+/// gives way to a stop the thread owes ([`io_stop_pending`]). `Err` means
+/// the caller is to look at its signals with [`io_signals`].
+async fn io_wait<F: Future>(thread: &CurrentThread, future: F) -> Result<F::Output, ()> {
+    let inner = thread.inner();
+    futures::pin_mut!(future);
+    let interrupted = async {
+        let mut park = linux_object::process::SignalPark::new(&inner);
+        loop {
+            park.prepare();
+            if linux_object::process::check_signals_of(&inner).is_err() || io_stop_pending(&inner) {
+                return;
+            }
+            park.park(None).await;
+        }
+    };
+    futures::pin_mut!(interrupted);
+    match select(future, interrupted).await {
+        Either::Left((out, _)) => Ok(out),
+        Either::Right(_) => Err(()),
+    }
+}
+
+/// An io thread's wait was cut short: make the stop it owes (Linux's io
+/// threads take `SIGSTOP` in `get_signal`, and so stop for their tracer).
+/// `true` when the thread is to end.
+async fn io_signals(thread: &CurrentThread) -> bool {
+    use linux_object::process::ptrace::{self, StopKind};
+    use zircon_object::task::ThreadState;
+    let inner = thread.inner();
+    if matches!(inner.state(), ThreadState::Dying | ThreadState::Dead)
+        || inner.proc().has_exited()
+        || inner
+            .try_lock_linux()
+            .is_none_or(|lt| lt.signals.contains(linux_object::signal::Signal::SIGKILL))
+    {
+        return true;
+    }
+    let stop = {
+        let mut lt = inner.lock_linux();
+        let s = lt.signals.contains(linux_object::signal::Signal::SIGSTOP);
+        lt.signals.remove(linux_object::signal::Signal::SIGSTOP);
+        s
+    };
+    let Some(t) = ptrace::tracee_of(&inner) else {
+        // Not traced: a stop is the process's job stop, which its other
+        // threads make; an interrupt with no tracer is nothing to wait on.
+        return false;
+    };
+    let kind = if stop {
+        let info = linux_object::signal::SigInfo::from_user(
+            linux_object::signal::Signal::SIGSTOP,
+            0,
+            0,
+            linux_object::signal::SignalCode::USER,
+        );
+        t.state().siginfo = Some(info);
+        Some(StopKind::Signal(
+            linux_object::signal::Signal::SIGSTOP as u8,
+        ))
+    } else {
+        ptrace::owed_interrupt(&t)
+    };
+    if let Some(kind) = kind {
+        let _ = ptrace::stop(&inner, &t, kind).await;
+    } else {
+        // An interrupt that is no longer owed: do not spin on it.
+        t.state().interrupt = false;
+    }
+    false
+}
+
 async fn worker_loop(thread: &CurrentThread, s: Start) {
     let ring = s.ring;
     let w = s.worker;
@@ -5434,16 +5535,12 @@ async fn worker_loop(thread: &CurrentThread, s: Start) {
         // An empty FuturesUnordered is ready at once (None): waiting on it
         // would spin, and each turn arms another timer.
         let r = if running.is_empty() {
-            linux_object::process::interruptible_on(&thread.inner(), wake)
-                .await
-                .map(|_| ())
+            io_wait(thread, wake).await.map(|_| ())
         } else {
             let next = running.next();
-            linux_object::process::interruptible_on(&thread.inner(), select(next, wake))
-                .await
-                .map(|_| ())
+            io_wait(thread, select(next, wake)).await.map(|_| ())
         };
-        if r.is_err() {
+        if r.is_err() && io_signals(thread).await {
             stopping = true;
             break;
         }
@@ -5541,12 +5638,8 @@ async fn sqpoll_loop(thread: &CurrentThread, s: Start) {
             // Spin briefly, as the SQPOLL thread polls: a short sleep.
             let sleep = kernel_hal::thread::sleep_until(now + Duration::from_micros(200));
             futures::pin_mut!(sleep);
-            let r = linux_object::process::interruptible_on(
-                &thread.inner(),
-                select(ring.sq_moved.changed(seen), sleep),
-            )
-            .await;
-            if r.is_err() {
+            let r = io_wait(thread, select(ring.sq_moved.changed(seen), sleep)).await;
+            if r.is_err() && io_signals(thread).await {
                 break;
             }
             continue;
@@ -5558,13 +5651,9 @@ async fn sqpoll_loop(thread: &CurrentThread, s: Start) {
         }
         let tick = kernel_hal::thread::sleep_until(now + Duration::from_millis(1000));
         futures::pin_mut!(tick);
-        let r = linux_object::process::interruptible_on(
-            &thread.inner(),
-            select(ring.sq_moved.changed(seen), tick),
-        )
-        .await;
+        let r = io_wait(thread, select(ring.sq_moved.changed(seen), tick)).await;
         ring.sq_flags(0, IORING_SQ_NEED_WAKEUP);
-        if r.is_err() {
+        if r.is_err() && io_signals(thread).await {
             break;
         }
         last_work = kernel_hal::timer::timer_now();
