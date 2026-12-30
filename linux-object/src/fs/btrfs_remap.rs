@@ -1,6 +1,7 @@
 //! `FICLONE`, `FICLONERANGE`, `FIDEDUPERANGE` and `copy_file_range(2)`
 //! reflinks on the kernel's own btrfs mount (`btrfs_mount`): the files share
-//! extents (see `btrfs::fs::reflink`) instead of copying bytes.
+//! extents (see `btrfs::fs::reflink`) instead of copying bytes. Also
+//! `BTRFS_IOC_DEFRAG(_RANGE)`, which moves the same extents around.
 //!
 //! The checks are the VFS's (`ioctl_file_clone`, `vfs_clone_file_range`,
 //! `vfs_dedupe_file_range`, `generic_remap_file_range_prep`) in their order,
@@ -30,6 +31,12 @@ const FS_APPEND_FL: u32 = 0x20;
 const MAX_DEDUPE: u64 = 1 << 30;
 const PAGE_SIZE: usize = 4096;
 const CAP_SYS_ADMIN: u32 = 21;
+/// `BTRFS_IOC_DEFRAG` (a `btrfs_ioctl_vol_args`, unused) and
+/// `BTRFS_IOC_DEFRAG_RANGE` (`struct btrfs_ioctl_defrag_range_args`).
+const BTRFS_IOC_DEFRAG: u32 = 0x5000_9402;
+const BTRFS_IOC_DEFRAG_RANGE: u32 = 0x4030_9410;
+/// `BTRFS_DEFRAG_RANGE_COMPRESS` / `_START_IO` (`_NOCOMPRESS` in 6.x).
+const DEFRAG_FLAGS: u64 = 0x1 | 0x2 | 0x4;
 
 fn get16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
@@ -91,10 +98,15 @@ pub fn btrfs_remap_ioctl(
     arg: usize,
     ctx: &dyn FsIoctlContext,
 ) -> Option<LxResult<usize>> {
+    if matches!(cmd, BTRFS_IOC_DEFRAG | BTRFS_IOC_DEFRAG_RANGE) {
+        return Side::of(file).map(|f| defrag(ctx, file, &f, cmd, arg));
+    }
     if !matches!(cmd, FICLONE | FICLONERANGE | FIDEDUPERANGE) {
         return None;
     }
-    let dst = Side::of(file)?;
+    let Some(dst) = Side::of(file) else {
+        return special_node(ctx, file, cmd, arg);
+    };
     Some(match cmd {
         FICLONE => clone(ctx, file, &dst, arg as i32, 0, 0, 0),
         FICLONERANGE => UserInPtr::<u8>::from(arg)
@@ -115,6 +127,44 @@ pub fn btrfs_remap_ioctl(
     })
 }
 
+/// Whether `file` is a device node, FIFO or socket: one that lives on the
+/// filesystem of its directory (a btrfs one here) while its inode is the
+/// device's, so to the VFS it is "same superblock, not a regular file".
+fn is_special(file: &File) -> bool {
+    file.inode().metadata().is_ok_and(|m| {
+        matches!(
+            m.type_,
+            FileType::CharDevice | FileType::BlockDevice | FileType::NamedPipe | FileType::Socket
+        )
+    })
+}
+
+/// A remap ioctl on a device node, FIFO or socket: `EINVAL` as
+/// `generic_file_rw_checks` / `vfs_dedupe_file_range` give it, when the
+/// other file is on a btrfs mount (or for a dedupe, which checks its
+/// source's kind first); `None` otherwise.
+fn special_node(
+    ctx: &dyn FsIoctlContext,
+    file: &File,
+    cmd: u32,
+    arg: usize,
+) -> Option<LxResult<usize>> {
+    if !is_special(file) {
+        return None;
+    }
+    if cmd == FIDEDUPERANGE {
+        return Some(Err(LxError::EINVAL));
+    }
+    let src_fd = if cmd == FICLONE {
+        arg as i32
+    } else {
+        let b = UserInPtr::<u8>::from(arg).read_array(8).ok()?;
+        get64(&b, 0) as i64 as i32
+    };
+    let src = ctx.file(src_fd).ok()?;
+    Side::of(&src).map(|_| Err(LxError::EINVAL))
+}
+
 /// `ioctl_file_clone`: `[src_off, src_off + len)` of descriptor `src_fd`
 /// (to its end when `len` is 0) into `file` at `dst_off`.
 fn clone(
@@ -127,7 +177,16 @@ fn clone(
     dst_off: u64,
 ) -> LxResult<usize> {
     let src_file = ctx.file(src_fd)?;
-    let src = Side::of(&src_file).ok_or(LxError::EXDEV)?;
+    let Some(src) = Side::of(&src_file) else {
+        if is_special(&src_file) {
+            return Err(if super::path_is_read_only(file.path()) {
+                LxError::EROFS
+            } else {
+                LxError::EINVAL
+            });
+        }
+        return Err(LxError::EXDEV);
+    };
     if !Arc::ptr_eq(&src.fs, &dst.fs) {
         return Err(LxError::EXDEV);
     }
@@ -139,7 +198,15 @@ fn clone(
     if !src_file.flags().readable() || !file.flags().writable() || file.flags().is_append() {
         return Err(LxError::EBADF);
     }
-    if (src_off as i64) < 0 || (dst_off as i64) < 0 || (len as i64) < 0 {
+    // `remap_verify_area`: no negative offset or length, no end past
+    // `loff_t`'s range.
+    let fits = |off: u64| (off as i64).checked_add(len as i64).is_some_and(|e| e >= 0);
+    if (src_off as i64) < 0
+        || (dst_off as i64) < 0
+        || (len as i64) < 0
+        || !fits(src_off)
+        || !fits(dst_off)
+    {
         return Err(LxError::EINVAL);
     }
     dst.may_change()?;
@@ -237,6 +304,11 @@ fn dedupe_one(
     if !may {
         return Err(LxError::EPERM);
     }
+    // A device node or FIFO in the same directory tree: no
+    // `remap_file_range` for it.
+    if is_special(&dst_file) {
+        return Err(LxError::EINVAL);
+    }
     let dst = Side::of(&dst_file).ok_or(LxError::EXDEV)?;
     if !Arc::ptr_eq(&src.fs, &dst.fs) {
         return Err(LxError::EXDEV);
@@ -297,6 +369,55 @@ pub fn btrfs_copy_reflink(
             .ok()??;
     reload(&d.inode, dst_off, done);
     Some(Ok(done))
+}
+
+/// `btrfs_ioctl_defrag`: a directory (its tree) has nothing to do; a
+/// file needs write permission, or `CAP_SYS_ADMIN`. Compression is not
+/// done (the extents are rewritten plain).
+fn defrag(
+    ctx: &dyn FsIoctlContext,
+    file: &File,
+    side: &Side,
+    cmd: u32,
+    arg: usize,
+) -> LxResult<usize> {
+    if super::path_is_read_only(file.path()) {
+        return Err(LxError::EROFS);
+    }
+    let meta = side.inode.metadata()?;
+    match meta.type_ {
+        FileType::Dir => {
+            return if ctx.capable(CAP_SYS_ADMIN) {
+                Ok(0)
+            } else {
+                Err(LxError::EPERM)
+            }
+        }
+        FileType::File => {}
+        _ => return Err(LxError::EINVAL),
+    }
+    let euid = ctx.euid();
+    let may_write = file.flags().writable()
+        || ctx.capable(CAP_SYS_ADMIN)
+        || (meta.uid as u32 == euid && meta.mode & 0o200 != 0)
+        || meta.mode & 0o002 != 0;
+    if !may_write {
+        return Err(LxError::EPERM);
+    }
+    let (start, len, thresh) = if cmd == BTRFS_IOC_DEFRAG_RANGE {
+        let b = UserInPtr::<u8>::from(arg).read_array(48)?;
+        if get64(&b, 16) & !DEFRAG_FLAGS != 0 {
+            return Err(LxError::EOPNOTSUPP);
+        }
+        (get64(&b, 0), get64(&b, 8), get32(&b, 24) as u64)
+    } else {
+        (0, u64::MAX, 0)
+    };
+    // Linux's default threshold when none is given (`SZ_32M`).
+    let thresh = if thresh == 0 { 32 << 20 } else { thresh };
+    cache_flush(&side.inode, start as usize, len_or_all(len));
+    side.fs.defrag(side.ino, start, len, thresh)?;
+    Ok(0)
 }
 
 fn len_or_all(len: u64) -> usize {

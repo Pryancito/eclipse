@@ -415,15 +415,25 @@ fn a_growing_file_preallocates_geometrically_and_stops_at_a_megabyte() {
         .unwrap();
     let byte = [0x7eu8];
 
-    // One byte takes one sector. The speculative run past the requested range
-    // grows with the file, so on a file that has nothing yet there is nothing
-    // to speculate: a floor under it instead would make every small file on
-    // the image claim a megabyte of blocks, and nbytes is what du prints.
+    // One byte stays inline, in the tree, as on Linux: its one byte is all
+    // it accounts for.
     assert_eq!(fs.write(ino, 0, &byte).unwrap(), 1);
     assert_eq!(
         fs.stat(ino).unwrap().nbytes,
+        1,
+        "a one-byte file is not inline"
+    );
+
+    // A sector's worth takes one sector. The speculative run past the
+    // requested range grows with the file, so on a file that has nothing
+    // yet there is nothing to speculate: a floor under it instead would
+    // make every small file on the image claim a megabyte of blocks, and
+    // nbytes is what du prints.
+    assert_eq!(fs.write(ino, SECTOR - 1, &byte).unwrap(), 1);
+    assert_eq!(
+        fs.stat(ino).unwrap().nbytes,
         SECTOR,
-        "a one-byte file does not account for exactly one sector"
+        "a one-sector file does not account for exactly one sector"
     );
 
     // Appending at the end of the coverage doubles it, which is the point:

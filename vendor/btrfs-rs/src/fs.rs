@@ -11,6 +11,8 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod defrag;
+mod inline;
 mod prealloc;
 mod reflink;
 pub use reflink::hash_extent_data_ref;
@@ -116,6 +118,9 @@ pub struct Btrfs {
     /// said otherwise.
     commit_interval: u32,
     clock: Option<fn() -> (u64, u32)>,
+    /// The caller's "give up now" (a fatal signal), asked by long
+    /// operations between steps: see [`Btrfs::set_interrupt`].
+    interrupt: Option<fn() -> bool>,
     /// Read-side cache of recently read files: inode plus the extent list
     /// looked up so far, in LRU order (most recently used last). Sequential
     /// reads otherwise re-walk the fs tree (inode + extent lookups) on every
@@ -247,6 +252,7 @@ impl Btrfs {
             read_cache: Vec::new(),
             decompressed: None,
             clock: None,
+            interrupt: None,
         };
         fs.alloc.nodesize = fs.vol.nodesize as u64;
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
@@ -278,6 +284,17 @@ impl Btrfs {
 
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
         self.clock = Some(clock);
+    }
+
+    /// What a long clone asks between extents: `true` stops it with
+    /// [`Error::Interrupted`], what it did so far kept (as Linux's
+    /// `fatal_signal_pending` check in `btrfs_clone`).
+    pub fn set_interrupt(&mut self, f: fn() -> bool) {
+        self.interrupt = Some(f);
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupt.is_some_and(|f| f())
     }
 
     fn now(&self) -> (u64, u32) {
@@ -2459,6 +2476,9 @@ impl Btrfs {
         if inode.flags & INODE_NODATASUM == 0 {
             self.set_nodatasum(ino, &mut inode)?;
             self.write_inode(ino, &inode)?;
+        }
+        if let Some(n) = self.write_inline(ino, &mut inode, offset, data)? {
+            return Ok(n);
         }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,

@@ -66,6 +66,8 @@ pub enum Error {
     /// `mnt_want_write` answers. It used to be `Unsupported`, which the
     /// kernel turns into `ENOSYS` ("Function not implemented").
     ReadOnly,
+    /// Stopped part way by the caller's interrupt check (`EINTR`).
+    Interrupted,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
