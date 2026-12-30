@@ -88,6 +88,10 @@ const COMMON: &[(&str, &str)] = &[
     ("CONFIG_BLK_DEV_LOOP", "/dev/loop-control, /dev/loopN"),
     ("CONFIG_KVM", "/dev/kvm"),
     (
+        "CONFIG_TRACING",
+        "tracefs and kprobe events (fs/tracefs.rs, kprobe/)",
+    ),
+    (
         "CONFIG_IO_URING",
         "io_uring_setup, io_uring_enter (linux-syscall file/io_uring.rs)",
     ),

@@ -164,6 +164,18 @@ fn trim(proc: &LinuxProcess, file: &File, arg: usize) -> Option<LxResult<usize>>
     if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
         return Some(Err(LxError::EPERM));
     }
+    // btrfs without its log replayed (`norecovery`, `nologreplay`) refuses:
+    // what it would trim may be what the log still names (generic/537).
+    let opts = linux_object::fs::mount_options_at(file.path()).unwrap_or_default();
+    let no_replay = opts.split(',').any(|o| {
+        matches!(
+            o,
+            "norecovery" | "nologreplay" | "rescue=nologreplay" | "rescue=all"
+        )
+    });
+    if no_replay {
+        return Some(Err(LxError::EROFS));
+    }
     let trimmed = match linux_object::fs::btrfs_trim(file, start, len, minlen)? {
         Ok(n) => n,
         Err(e) => return Some(Err(e)),

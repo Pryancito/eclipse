@@ -870,25 +870,20 @@ pub(crate) fn key_users() -> Vec<(u32, usize, i32, i32, usize, usize)> {
         .collect()
 }
 
-/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0)
-/// and the collector's delay. Linux's defaults until that directory is
-/// writable.
+/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0),
+/// `(keys, bytes)`.
 pub fn quota_limits(uid: u32) -> (usize, usize) {
-    if uid == 0 {
-        (1_000_000, 25_000_000)
-    } else {
-        (200, 20_000)
-    }
+    crate::sysctl::keys_quota(uid)
 }
 
-/// `key_gc_delay`, seconds.
+/// `key_gc_delay`, seconds (`kernel.keys.gc_delay`).
 pub fn gc_delay() -> u64 {
-    300
+    crate::sysctl::keys_gc_delay_secs()
 }
 
 /// `persistent_keyring_expiry`, seconds.
 pub fn persistent_keyring_expiry() -> u64 {
-    3 * 24 * 3600
+    crate::sysctl::keys_persistent_keyring_expiry_secs()
 }
 
 // --- making keys -----------------------------------------------------------

@@ -620,3 +620,20 @@ fn a_small_certificate_with_a_trailing_nul_is_an_asymmetric_key() {
     assert_eq!(asymmetric::pkey_query(&k).unwrap().key_size, 512);
     assert_eq!(k.update(&der, &c), Err(LxError::EOPNOTSUPP));
 }
+
+/// The ceilings are `/proc/sys/kernel/keys`' (keyctl02 raises
+/// root_maxkeys there).
+#[test]
+fn the_quota_is_read_from_proc_sys_kernel_keys() {
+    for (i, f) in crate::sysctl::KEYS_FILES.iter().enumerate() {
+        let v = crate::sysctl::keys_value(i);
+        match *f {
+            "root_maxkeys" => assert_eq!(quota_limits(0).0, v),
+            "root_maxbytes" => assert_eq!(quota_limits(0).1, v),
+            "maxkeys" => assert_eq!(quota_limits(1000).0, v),
+            "maxbytes" => assert_eq!(quota_limits(1000).1, v),
+            "gc_delay" => assert_eq!(gc_delay(), v as u64),
+            _ => assert_eq!(persistent_keyring_expiry(), v as u64),
+        }
+    }
+}

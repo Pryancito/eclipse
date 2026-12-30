@@ -40,6 +40,7 @@ pub mod hugetlb;
 pub mod ipc;
 pub mod kconfig;
 pub mod kmem;
+pub mod kprobe;
 mod kmem_zircon;
 pub mod landlock;
 pub mod loadavg;

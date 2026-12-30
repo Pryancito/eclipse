@@ -58,6 +58,7 @@ use smoltcp::socket::{SocketHandle, TcpSocket, TcpSocketBuffer, TcpState};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
+use super::own::Icmp;
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_BIG6, TOO_LONG, UNREACHABLE};
 use super::{Arrived, Refused, Stack, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
 
@@ -189,6 +190,8 @@ pub(super) struct Streams {
 pub(super) struct FastOpen {
     pub(super) option: Option<(Vec<u8>, bool)>,
     pub(super) data: Vec<u8>,
+    /// The send that opens the connection waits for it.
+    pub(super) waits: bool,
 }
 
 impl Streams {
@@ -411,12 +414,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let head = m
             .get(HEADER_LEN..HEADER_LEN + 4)
             .ok_or(Refused::Malformed)?;
-        let (with, exp, len) = (head[0] != 0, head[1] != 0, head[2] as usize);
+        let (with, exp, len, waits) = (head[0] != 0, head[1] != 0, head[2] as usize, head[3] != 0);
         let at = HEADER_LEN + 4;
         let cookie = m.get(at..at + len).ok_or(Refused::Malformed)?;
         let fo = FastOpen {
             option: with.then(|| (cookie.to_vec(), exp)),
             data: m[at + len..].to_vec(),
+            waits,
         };
         self.streams.fastopen = Some((sock, fo));
         Ok(false)
@@ -568,6 +572,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// nothing more is sent it. A connection that is made goes on, and
     /// sends again what was lost.
     pub(super) fn connect_undelivered(&mut self, said: &Undelivered) {
+        if self.own.is_some() {
+            let to = IpEndpoint::new(IpAddress::Ipv4(said.to), said.port);
+            let says = Icmp::of(said);
+            return self.own_icmp(said.local, to, said.seq, says);
+        }
         // Too long for the way is not no way, and a code that means
         // nothing ends nothing (`tcp_v4_err`).
         if said.kind == UNREACHABLE && (said.code == TOO_LONG || said.code > LAST_CODE) {
@@ -582,6 +591,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// it ends the connect, unless it was that it is too big for the
     /// way (`tcp_v6_err`).
     pub(super) fn connect_undelivered6(&mut self, said: &Undelivered6) {
+        if self.own.is_some() {
+            let to = IpEndpoint::new(IpAddress::Ipv6(said.to), said.port);
+            let says = Icmp::of6(said);
+            return self.own_icmp(said.local, to, said.seq, says);
+        }
         if said.kind == TOO_BIG6 {
             return;
         }
@@ -1394,8 +1408,11 @@ mod tests {
         let mut wire = Wire::new();
         let (sent, _) = wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
         assert_eq!(sent.len(), 1);
-        let says = |wire: &mut Wire, kind: u8, code: u8, local: u16, port: u16| {
-            let said = undelivered_frame(kind, code, IpProtocol::Tcp, local, THEIR_IP, port);
+        // What it quotes is the SYN, from its number on.
+        let iss_of = |syn: &Segment| syn.seq.to_be_bytes();
+        let mut iss = iss_of(&sent[0]);
+        let says = |wire: &mut Wire, kind: u8, code: u8, local: u16, port: u16, at: [u8; 4]| {
+            let said = undelivered_frame_at(kind, code, IpProtocol::Tcp, local, THEIR_IP, port, at);
             wire.window.deliver(wire.stack.device(), 0, &said);
             wire.turn()
         };
@@ -1408,12 +1425,12 @@ mod tests {
             (4, 50000, 81),
             (16, 50000, 81),
         ] {
-            assert_eq!(says(&mut wire, 3, code, local, port), (vec![], vec![]));
+            assert_eq!(says(&mut wire, 3, code, local, port, iss), (vec![], vec![]));
         }
         // No way to the host: it ends, with the type and the code heard,
         // and nothing more is sent.
         assert_eq!(
-            says(&mut wire, 3, 1, 50000, 81),
+            says(&mut wire, 3, 1, 50000, 81, iss),
             (vec![], vec![told(5, EV_FAILED, WHY_UNREACHABLE, &[3, 1])])
         );
         // Said once, and the socket is forgotten.
@@ -1423,15 +1440,16 @@ mod tests {
         assert_eq!(wire.stack.idle_for(Instant::from_millis(wire.ms)), None);
 
         // The time a segment may travel ran out on the way: the same.
-        wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
+        let (sent, _) = wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
+        iss = iss_of(&sent[0]);
         assert_eq!(
-            says(&mut wire, 11, 0, 50000, 81).1,
+            says(&mut wire, 11, 0, 50000, 81, iss).1,
             [told(5, EV_FAILED, WHY_UNREACHABLE, &[11, 0])]
         );
 
         // A connection that is made is told nothing, and goes on.
         let mut peer = connected(&mut wire, 6, 1000);
-        assert_eq!(says(&mut wire, 3, 1, 50000, 80), (vec![], vec![]));
+        assert_eq!(says(&mut wire, 3, 1, 50000, 80, iss), (vec![], vec![]));
         let (_, events) = wire.hears(&peer.segment(TcpControl::Psh, b"still here"));
         assert_eq!(events, [told(6, EV_BYTES, 0, b"still here")]);
     }
@@ -1514,8 +1532,10 @@ mod tests {
     fn a_reset_is_told_and_the_connection_forgotten() {
         let mut wire = Wire::new();
         let mut peer = connected(&mut wire, 5, 1000);
-        let (sent, events) = wire.hears(&peer.segment(TcpControl::Rst, &[]));
+        let (sent, mut events) = wire.hears(&peer.segment(TcpControl::Rst, &[]));
         assert_eq!(sent, []);
+        // Our own TCP says its last `tcp_info` first.
+        events.retain(|e| e.1 != crate::socks::EV_INFO);
         assert_eq!(events, [told(5, EV_FAILED, WHY_RESET, &[])]);
         assert_eq!(wire.turn(), (vec![], vec![]));
         assert_eq!(wire.stack.request(&write(5, b"x")), Err(Refused::NoSocket));
@@ -1768,6 +1788,43 @@ mod tests {
     fn own_a_listener_for_both_takes_what_arrives_as_ipv4() {
         super::super::own::testing::OWN.with(|own| own.set(true));
         a_listener_for_both_takes_what_arrives_as_ipv4();
+    }
+
+    #[test]
+    fn own_a_zerocopy_send_is_told_of_once_the_peer_has_it_all() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        let mut wire = Wire::new();
+        let mut peer = connected(&mut wire, 5, 1000);
+        let zerocopy = |id: u32| {
+            let mut body = Vec::new();
+            for word in [6, crate::socks::SOCKOPT_ZEROCOPY, id] {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+            message(crate::socks::OP_SOCKOPT, 5, &body)
+        };
+        let (sent, _) = wire.asked(&write(5, &[1; 300]));
+        assert_eq!(wire.stack.request(&zerocopy(0)), Ok(true));
+        let (held, _) = wire.asked(&write(5, &[2; 200]));
+        assert_eq!(wire.stack.request(&zerocopy(1)), Ok(true));
+        let zc = |events: &[Told]| -> Vec<u32> {
+            let zc = crate::socks::EV_ZEROCOPY;
+            events.iter().filter(|e| e.1 == zc).map(|e| e.2).collect()
+        };
+        // Half of the first is not the first.
+        let mut half = sent[0].clone();
+        half.data.truncate(150);
+        peer.heard(&half);
+        let (more, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), []);
+        // All of it is; and then the second, sent after it (Nagle).
+        peer.ack = sent[0].end();
+        let (more2, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), [0]);
+        let second: Vec<_> = held.into_iter().chain(more).chain(more2).collect();
+        assert_eq!(second.iter().map(|s| s.data.len()).sum::<usize>(), 200);
+        peer.ack = second.last().unwrap().end();
+        let (_, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), [1]);
     }
 
     #[test]

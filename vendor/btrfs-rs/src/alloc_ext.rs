@@ -209,6 +209,9 @@ pub struct FreeSpace {
     pub bytes_used_delta: i64,
     /// Net change to dev_item `bytes_used` (chunk allocation) not yet flushed.
     pub dev_used_delta: i64,
+    /// Block groups being emptied by a balance (`crate::fs::balance`):
+    /// nothing new is allocated in them and their room is not counted free.
+    pub read_only: alloc::collections::BTreeSet<u64>,
 }
 
 impl FreeSpace {
@@ -279,7 +282,7 @@ impl FreeSpace {
         }
         let mut best: Option<(u64, u64)> = None;
         for bg in self.bgs.values() {
-            if bg.flags & BLOCK_GROUP_DATA == 0 {
+            if bg.flags & BLOCK_GROUP_DATA == 0 || self.read_only.contains(&bg.start) {
                 continue;
             }
             if let Some((s, l)) = self.free.largest_in(bg.start, bg.start + bg.len) {
@@ -348,11 +351,11 @@ impl FreeSpace {
         self.account(bytenr, len, -1)
     }
 
-    fn alloc_range(&mut self, flags: u64, len: u64, align: u64) -> Option<u64> {
+    pub(crate) fn alloc_range(&mut self, flags: u64, len: u64, align: u64) -> Option<u64> {
         let bgs: Vec<(u64, u64)> = self
             .bgs
             .values()
-            .filter(|bg| bg.flags & flags != 0)
+            .filter(|bg| bg.flags & flags != 0 && !self.read_only.contains(&bg.start))
             .map(|bg| (bg.start, bg.len))
             .collect();
         for (start, bg_len) in bgs {
@@ -363,7 +366,7 @@ impl FreeSpace {
         None
     }
 
-    fn account(&mut self, bytenr: u64, len: u64, sign: i64) -> Result<()> {
+    pub(crate) fn account(&mut self, bytenr: u64, len: u64, sign: i64) -> Result<()> {
         let bg = self.bg_for(bytenr)?;
         if sign > 0 {
             bg.used += len;
@@ -398,7 +401,7 @@ impl FreeSpace {
     pub fn free_in_groups(&self, flags: u64) -> u64 {
         self.bgs
             .values()
-            .filter(|bg| bg.flags & flags != 0)
+            .filter(|bg| bg.flags & flags != 0 && !self.read_only.contains(&bg.start))
             .map(|bg| bg.len.saturating_sub(bg.used))
             .sum()
     }

@@ -84,7 +84,7 @@ fn resolve_mnode(target: &str) -> LxResult<Arc<MNode>> {
 }
 
 /// [`resolve_mnode`] in the tree of the namespace `ns`.
-fn resolve_in(ns: &MountNamespace, target: &str) -> LxResult<Arc<MNode>> {
+pub(super) fn resolve_in(ns: &MountNamespace, target: &str) -> LxResult<Arc<MNode>> {
     resolve_from(&ns.root().ok_or(LxError::EINVAL)?, target)
 }
 
@@ -208,16 +208,40 @@ fn same_fs(a: &Arc<dyn FileSystem>, b: &Arc<dyn FileSystem>) -> bool {
 }
 
 /// A mount of each of `fss` went: a disk whose last mount it was is closed.
+///
+/// A filesystem no mount shows any more is shut down: whatever still holds
+/// it (a cache, a process the unmount did not wait for) writes nothing to
+/// the disk from then on, so a `mkfs` of the disk after the unmount is not
+/// overwritten by the filesystem that was on it (generic/486, 643 after a
+/// test killed mid-run).
 fn forget_unmounted(fss: &[Arc<dyn FileSystem>]) {
+    let mut gone = Vec::new();
     let mut opened = OPENED_DISKS.lock();
     for o in opened.iter_mut() {
         if let Some(fs) = o.fs.upgrade() {
             if fss.iter().any(|f| same_fs(f, &fs)) {
                 o.mounts = o.mounts.saturating_sub(1);
+                if o.mounts == 0 {
+                    gone.push(fs);
+                }
             }
         }
     }
     opened.retain(|o| o.mounts > 0 && o.fs.strong_count() > 0);
+    drop(opened);
+    for fs in gone {
+        let _ = fs.shutdown(0);
+    }
+}
+
+/// `fs` is mounted once more, by a bind or in a copied namespace: its disk
+/// stays open until that mount goes too.
+pub(crate) fn note_mounted_again(fs: &Arc<dyn FileSystem>) {
+    for o in OPENED_DISKS.lock().iter_mut() {
+        if o.fs.upgrade().is_some_and(|f| same_fs(fs, &f)) {
+            o.mounts += 1;
+        }
+    }
 }
 
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
@@ -564,11 +588,16 @@ fn mount_fs_in(
     let new_sysfs = fstype == "sysfs" && target_norm != "/sys";
     // A hugetlbfs is always one of its own (its files are huge pages).
     let new_huge = fstype.eq_ignore_ascii_case("hugetlbfs");
+    // tracefs is always at `/sys/kernel/tracing`; anywhere else (outside
+    // the kernel's own trees) a mount shows it there too.
+    let new_tracefs =
+        fstype.eq_ignore_ascii_case("tracefs") && super::virtual_fs_top(&target_norm).is_none();
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
         || new_proc
         || new_sysfs
-        || new_huge)
+        || new_huge
+        || new_tracefs)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         propagate(mount_pseudo_in(
@@ -667,6 +696,16 @@ fn mount_fs_in(
         }
     }
     let read_only = flags_read_only(flags, data);
+    // btrfs's own options are read before the volume is touched: a value
+    // that means nothing is `EINVAL` (btrfs/220).
+    let btrfs_opts = match fstype {
+        "btrfs" => {
+            let mut o = super::btrfs_opts::BtrfsOpts::default();
+            let rest = o.apply(data, read_only)?;
+            Some((o, rest))
+        }
+        _ => None,
+    };
     // A read-write mount of a write-protected disk is EACCES (the open of
     // the disk for writing fails), and mount(8) answers it by mounting
     // read-only: "device write-protected, mounting read-only".
@@ -693,9 +732,14 @@ fn mount_fs_in(
     } else {
         fs
     };
+    let opts = match &btrfs_opts {
+        Some((o, rest)) => {
+            build_options_string(flags, &super::btrfs_opts::line_words(&fs, o, rest))
+        }
+        None => build_options_string(flags, data),
+    };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
-    let opts = build_options_string(flags, data);
     super::record_mount(
         &mut ns.table().lock(),
         super::new_mount_entry(source, &target_norm, fstype, &opts, Some(state)),
@@ -1094,7 +1138,9 @@ fn bind_between(
         source_node.backing_inode(),
         state.clone(),
     );
+    let backing = source_node.backing_fs();
     mount_node.mount(fs).map_err(LxError::from)?;
+    note_mounted_again(&backing);
     let entry = MountEntry {
         root: fs_root,
         ..super::new_mount_entry(&origin, target, &fstype, &opts, Some(state.clone()))
@@ -1716,6 +1762,9 @@ fn mount_pseudo_in(
             owner,
         )),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
+        // The one tracefs (`trace_get_tree` gives every mount the same
+        // superblock).
+        "tracefs" => Some(super::tracefs::for_mount()),
         _ => None,
     };
     let opts = build_options_string(flags, data);
@@ -1946,6 +1995,21 @@ mod tests {
     use crate::error::LxError;
     use alloc::string::String;
     use zcore_drivers::wire::{IpAddress, Ipv4Address};
+
+    #[test]
+    fn a_disk_stays_open_until_its_last_mount_and_bind_go() {
+        use alloc::sync::Arc;
+        use rcore_fs::vfs::FileSystem;
+        let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
+        super::note_opened(String::from("test-disk-9"), "btrfs", false, &fs);
+        super::note_mounted_again(&fs);
+        super::forget_unmounted(&[fs.clone()]);
+        assert!(super::opened_on("test-disk-9", "btrfs", false).is_some());
+        // opened_on counted a mount too: two to go.
+        super::forget_unmounted(&[fs.clone()]);
+        super::forget_unmounted(&[fs.clone()]);
+        assert!(super::opened_on("test-disk-9", "btrfs", false).is_none());
+    }
 
     #[test]
     fn a_path_spelled_with_extra_slashes_is_one_path() {

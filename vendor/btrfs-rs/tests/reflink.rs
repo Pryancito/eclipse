@@ -662,3 +662,34 @@ fn an_interrupted_clone_keeps_what_it_did_and_the_volume_checks() {
         assert_eq!(whole(fs, b), wa);
     });
 }
+
+#[test]
+fn a_store_to_a_shared_range_on_a_full_volume_has_no_room() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("canstore", 128 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(a, 0, &vec![1u8; 1 << 20]).unwrap();
+    fs.clone_range(a, 0, b, 0, 0).unwrap();
+    let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+    assert!(fs.can_store(a, 0, 4096).unwrap());
+    // Fill the volume.
+    let mut sz = 64u64 << 20;
+    let mut at = 0;
+    while sz >= 4096 {
+        match fs.fallocate(c, at, sz, false) {
+            Ok(()) => at += sz,
+            Err(_) => sz /= 2,
+        }
+    }
+    assert!(!fs.can_store(a, 0, 4096).unwrap(), "shared, volume full");
+    // Unshared data is written in place: room enough.
+    fs.unlink(root, "b").unwrap();
+    assert!(fs.can_store(a, 0, 4096).unwrap());
+    // Preallocated room is the file's own too.
+    assert!(fs.can_store(c, 4096, 4096).unwrap());
+}

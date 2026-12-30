@@ -166,7 +166,7 @@ impl Book {
         matches!(self.ca, Ca::Cwr | Ca::Recovery)
     }
 
-    fn mark_lost(&mut self, i: usize) {
+    pub(super) fn mark_lost(&mut self, i: usize) {
         let s = &mut self.skbs[i];
         if s.sacked {
             return;
@@ -934,6 +934,43 @@ impl Conn {
         let bytes = bytes.min(GSO_MAX);
         let tso = ((bytes / self.send_mss() as u64) as u32).max(self.cfg.min_tso_segs.max(1));
         quota.min(tso) as usize
+    }
+
+    /// `tcp_slow_start_after_idle_check` with `tcp_cwnd_restart`, for
+    /// new data about to go with nothing in flight: a window that was
+    /// idle for longer than an RTO is not trusted any more.
+    pub(super) fn idle_restart_check(&mut self, now: Instant) {
+        if !self.cfg.slow_start_after_idle || self.book.packets_out() > 0 {
+            return;
+        }
+        if !matches!(self.state, State::Established | State::CloseWait) {
+            return;
+        }
+        let unsent_end = self.data_start() + self.tx.len() as u32;
+        if !self.snd_nxt.before(unsent_end) {
+            return;
+        }
+        let mut delta = now - self.lsndtime;
+        if delta <= self.rto {
+            return;
+        }
+        // `tcp_current_ssthresh`.
+        if !matches!(self.book.ca, Ca::Cwr | Ca::Recovery) {
+            self.ssthresh = self.ssthresh.max((self.cwnd >> 1) + (self.cwnd >> 2));
+        }
+        let restart = self.cfg.init_cwnd.max(1).min(self.cwnd);
+        let mut cwnd = self.cwnd;
+        loop {
+            if delta <= self.rto {
+                break;
+            }
+            delta = delta - self.rto;
+            if delta == Duration::ZERO || cwnd <= restart {
+                break;
+            }
+            cwnd >>= 1;
+        }
+        self.cwnd = cwnd.max(restart);
     }
 
     /// `tcp_cwnd_validate`, after a send: whether the window held it back.

@@ -35,6 +35,28 @@ impl Btrfs {
         inode.flags = (inode.flags & !CHATTR_FLAGS) | (flags & CHATTR_FLAGS);
         inode.ctime = self.now();
         self.write_inode(ino, &inode)?;
+        // `chattr +c` is the `btrfs.compression` property too, set to the
+        // mount's compression (zlib if none); `-c` or `+m` takes it away
+        // (`btrfs_fileattr_set`: btrfs/059).
+        if matches!(
+            inode.kind(),
+            crate::FileKind::Regular | crate::FileKind::Dir
+        ) {
+            let prop = super::props::PROP_COMPRESSION;
+            if inode.flags & INODE_COMPRESS != 0 && inode.flags & INODE_NOCOMPRESS == 0 {
+                let name: &[u8] = match self.compression().map(|c| c.kind) {
+                    Some(crate::structs::COMPRESS_LZO) => b"lzo",
+                    Some(crate::structs::COMPRESS_ZSTD) => b"zstd",
+                    _ => b"zlib",
+                };
+                self.set_xattr(ino, prop, name, 0)?;
+            } else {
+                match self.remove_xattr(ino, prop) {
+                    Ok(()) | Err(crate::Error::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         self.commit(false)
     }
 }

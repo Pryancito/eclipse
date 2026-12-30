@@ -14,6 +14,15 @@ pub trait Device: Send + Sync {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize>;
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize>;
     fn sync(&self) -> Result<()>;
+    /// How many bytes the device holds, when that is fixed and known (a
+    /// slice of memory). `None`, the default, for one that may grow (a host
+    /// file) or does not say: a filesystem then trusts its own super block.
+    fn capacity(&self) -> Option<usize> {
+        None
+    }
+    /// Drop whatever is kept of `[offset, offset + len)` above the device
+    /// (a read cache), so the next read of it goes to the device.
+    fn forget(&self, _offset: usize, _len: usize) {}
 }
 
 /// Device which can only R/W in blocks
