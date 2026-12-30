@@ -21,6 +21,7 @@ fn a_thread_in_full_swing() -> LinuxThread {
     saved.insert(Signal::SIGWINCH);
     LinuxThread {
         clear_child_tid: 0x7fff_0000.into(),
+        exiting: false,
         signals,
         signal_mask,
         saved_sigmask: Some(saved),

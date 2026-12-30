@@ -2086,7 +2086,11 @@ fn handle_signal(
             // single physmap read per word is safe.
             let rd = |va: usize| -> Option<u64> {
                 pt.query(va & !0xfff).ok().map(|(pa, _, _)| {
-                    let kv = 0xffff_8000_0000_0000usize + (pa & !0xfff) + (va & 0xfff);
+                    // The physmap of this architecture: x86_64's base was
+                    // written here, and on riscv64 (aarch64 too) every crash
+                    // dump read an address no table maps -- the kernel's own
+                    // page fault, on a program that merely died.
+                    let kv = kernel_hal::mem::phys_to_virt(pa & !0xfff) + (va & 0xfff);
                     unsafe { core::ptr::read_volatile(kv as *const u64) }
                 })
             };
@@ -2936,6 +2940,12 @@ async fn handle_user_trap(
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);
         ctx.advance_pc(reason);
+        // `syscall(-1)` is the number a tracer skips a call with, and it
+        // comes back with what the answer register holds: `-ENOSYS` for one
+        // the program made itself (`el0_svc_common` puts it there).
+        if num == ptrace_stops::SKIPPED {
+            ctx.set_field(UserContextField::ReturnValue, -38isize as usize);
+        }
         let ip = ctx.get_field(UserContextField::InstrPointer);
         thread.put_context(ctx);
         // Syscall User Dispatch first: a call it sends back is shown to
@@ -2947,11 +2957,13 @@ async fn handle_user_trap(
         }
         // The syscall-entry stop of a traced thread, where its tracer may
         // change the call or skip it. It comes before seccomp, which then
-        // judges the call the tracer left.
+        // judges the call the tracer left. Linux's own calls only: not a
+        // FreeBSD or a 32-bit process's.
         #[cfg(target_arch = "x86_64")]
-        let (num, args) = if linux_object::process::ptrace::any_traced()
-            && thread.proc().linux().abi() == Abi::Linux
-        {
+        let linux_abi = thread.proc().linux().abi() == Abi::Linux;
+        #[cfg(not(target_arch = "x86_64"))]
+        let linux_abi = true;
+        let (num, args) = if linux_object::process::ptrace::any_traced() && linux_abi {
             match ptrace_stops::syscall_entry(thread, num, args).await {
                 Some(call) => call,
                 None => return Ok(None),
@@ -2962,28 +2974,34 @@ async fn handle_user_trap(
         // Before anything else looks at the number -- the personality, the
         // gateway, the redirect, hunter -- because every one of them is a way
         // to have something done.
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let (mut num, mut args) = (num, args);
         if thread
             .linux_ext()
             .is_some_and(LinuxThreadExt::seccomp_is_on)
         {
-            #[cfg(target_arch = "x86_64")]
             match ptrace_stops::seccomp(thread, num, args, ip).await? {
                 Some(call) => (num, args) = call,
-                None => return Ok(Interrupted::seccomp_cut(thread, num, &args)),
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            if seccomp_refuses(thread, num, &args, ip).await? {
-                return Ok(Interrupted::seccomp_cut(thread, num, &args));
+                None => {
+                    let cut = Interrupted::seccomp_cut(thread, num, &args);
+                    // Not made, and over all the same: a tracer that saw the
+                    // entry sees the exit, with the answer seccomp gave
+                    // (`syscall_trace_enter` -1, then `syscall_exit_work`).
+                    // One cut short to be made again has no exit yet.
+                    if cut.is_none() && linux_object::process::ptrace::any_traced() {
+                        let ret = thread
+                            .with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))?;
+                        ptrace_stops::syscall_exit(thread, num, ret, None).await;
+                    }
+                    return Ok(cut);
+                }
             }
         }
         // Skipped by its tracer (`orig_rax` -1): the answer is what the
-        // tracer left in `rax`, and the exit stop comes as for any call.
-        #[cfg(target_arch = "x86_64")]
+        // tracer left in `rax` (`x0`, `a0`), and the exit stop comes as for
+        // any call.
         if num == ptrace_stops::SKIPPED {
-            let rax = thread.with_context(|ctx| ctx.general().rax)?;
-            ptrace_stops::syscall_exit(thread, num, rax, None).await;
+            let ret = thread.with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))?;
+            ptrace_stops::syscall_exit(thread, num, ret, None).await;
             return Ok(None);
         }
         let mut syscall = linux_syscall::Syscall {

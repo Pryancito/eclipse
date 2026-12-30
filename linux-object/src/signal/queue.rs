@@ -389,6 +389,19 @@ impl SigQueue {
         handed
     }
 
+    /// The information of the entries a reader would take, signal by
+    /// signal, each signal's in the order they were sent: those sent to the
+    /// whole process (`Some(true)`), those sent to this thread alone
+    /// (`Some(false)`) or all (`None`). `PTRACE_PEEKSIGINFO`.
+    pub fn infos(&self, shared: Option<bool>) -> alloc::vec::Vec<SigInfo> {
+        self.by_signal
+            .values()
+            .flat_map(VecDeque::iter)
+            .filter(|e| shared.is_none_or(|s| e.shared == s))
+            .map(|e| e.info)
+            .collect()
+    }
+
     /// How many entries `signal` has.
     pub fn entries_of(&self, signal: Signal) -> usize {
         self.by_signal.get(&(signal as u8)).map_or(0, VecDeque::len)

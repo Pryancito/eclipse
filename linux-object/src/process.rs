@@ -1813,6 +1813,13 @@ impl LinuxProcess {
         self.exec_claimed.store(false, Ordering::Release);
     }
 
+    /// A thread is in `execve`, waiting for the others to be gone: a
+    /// `PTRACE_ATTACH` then is `EAGAIN`, since the tracer may be the one
+    /// it waits for (a traced thread's death it has to collect).
+    pub fn exec_in_progress(&self) -> bool {
+        self.exec_claimed.load(Ordering::Acquire)
+    }
+
     /// Whether `pid` is a child of this process that has exited and has not
     /// been collected by `wait*` yet -- a zombie. Its `Process` has already
     /// left the job (`ROOT_JOB.find_process` misses it), but `kill(2)` must
@@ -1853,6 +1860,12 @@ impl LinuxProcess {
         }
         drop(inner);
         drop((live, zombie));
+    }
+
+    /// The information of the signals sent to the process that every thread
+    /// has blocked (`signal->shared_pending`): `PTRACE_PEEKSIGINFO`.
+    pub fn shared_pending_infos(&self) -> Vec<crate::signal::SigInfo> {
+        self.inner.lock().shared_queue.infos(None)
     }
 
     /// How many children this process is still carrying the "file no zombie

@@ -6,7 +6,10 @@ use super::*;
 /// it is not to be made, in which case what happens instead has happened.
 /// The context is already past the instruction, and on the thread.
 ///
-/// Out of line: no thread without a mode comes here.
+/// Out of line: no thread without a mode comes here. The syscall path asks
+/// through [`super::ptrace_stops::seccomp`]; this is the vsyscall page's way
+/// in (x86_64's), and the tests'.
+#[cfg(any(target_arch = "x86_64", test))]
 #[cold]
 #[inline(never)]
 pub(super) async fn seccomp_refuses(
