@@ -22,6 +22,10 @@ pub struct OvlOptions {
     pub data: Vec<String>,
     /// `metacopy=on`.
     pub metacopy: bool,
+    /// The effective capabilities `override_creds` recorded, when the mount
+    /// API hands them over as `override_creds=<hex>` (the credentials of
+    /// the `fsconfig` caller); without, the mounter's own.
+    pub creds_caps: Option<u64>,
 }
 
 /// The options split at the commas that are not escaped (`\,`).
@@ -111,6 +115,9 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             ("workdir", Some(v)) if !v.is_empty() => o.work = Some(unescape(v)),
             ("userxattr", None) => o.userxattr = true,
             ("metacopy", Some("on")) => o.metacopy = true,
+            ("override_creds", Some(v)) => {
+                o.creds_caps = Some(u64::from_str_radix(v, 16).ok()?);
+            }
             // Accepted, and what this overlay does anyway or does not
             // need: there is no index and no NFS export; with metacopy on,
             // a copy-up still copies the data along with the metadata.

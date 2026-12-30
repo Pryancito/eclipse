@@ -138,6 +138,10 @@ fn mount_overlay(
     // `xattr_permission` for the mounter, who writes the overlay's
     // `user.overlay.*` marks: a sticky directory of somebody else takes
     // them only with CAP_FOWNER over its owner.
+    fs.set_may_mknod(match opts.creds_caps {
+        Some(caps) => caps & (1 << crate::process::CAP_MKNOD) != 0,
+        None => proc.capable(crate::process::CAP_MKNOD),
+    });
     let fowner = proc.capable(crate::process::CAP_FOWNER);
     let (fsuid, user_ns) = (creds.fsuid, creds.user_ns.clone());
     fs.set_mark_guard(alloc::boxed::Box::new(

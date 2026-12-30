@@ -86,6 +86,9 @@ pub struct OvlFs {
     /// credentials): with `userxattr` the overlay writes its own attributes
     /// as the mounter, so a sticky directory of somebody else refuses them.
     may_mark: spin::Once<MarkGuard>,
+    /// Whether the credentials the overlay acts with (`override_creds`)
+    /// hold CAP_MKNOD: device nodes are made in the upper layer with them.
+    may_mknod: core::sync::atomic::AtomicBool,
     root: Arc<OvlNode>,
     /// The number of each object, by what it is in its layer
     /// (`node_identity`): a file copied up keeps the number it had.
@@ -223,6 +226,7 @@ impl OvlFs {
                 prefix,
                 owner,
                 may_mark: spin::Once::new(),
+                may_mknod: core::sync::atomic::AtomicBool::new(true),
                 root,
                 ids: Mutex::new(BTreeMap::new()),
                 origins: Mutex::new(BTreeMap::new()),
@@ -300,6 +304,15 @@ impl OvlFs {
 
     /// Mark `dir` (of the upper layer) opaque. A layer without attributes
     /// cannot be told, as on Linux with no xattr support.
+    /// Whether the overlay's credentials may make device nodes.
+    pub fn set_may_mknod(&self, may: bool) {
+        self.may_mknod.store(may, Ordering::Relaxed);
+    }
+
+    pub(crate) fn may_mknod(&self) -> bool {
+        self.may_mknod.load(Ordering::Relaxed)
+    }
+
     /// Set what [`OvlFs::may_mark`] asks; once, at mount.
     pub fn set_mark_guard(&self, guard: MarkGuard) {
         self.may_mark.call_once(|| guard);
