@@ -575,7 +575,8 @@ impl Syscall<'_> {
             || file_like
                 .downcast_ref::<linux_object::fs::EventFd>()
                 .is_some()
-            || is_served(file_like))
+            || is_served(file_like)
+            || linux_object::fs::pty::master_inode(&**file_like).is_some())
             && !file_like.flags().non_block()
     }
 
@@ -2469,7 +2470,11 @@ impl Syscall<'_> {
         }
         // The controlling-terminal ioctls ask about the CALLER, which the
         // terminal's own `io_control` cannot: see `ctty.rs`.
-        if let Some(done) = super::ctty::ioctl(self.zircon_process(), &file_like, cmd, arg1) {
+        let ttou_blocked = cmd == linux_object::fs::ioctl::TIOCSPGRP
+            && self.thread.lock_linux().signal_mask().contains(linux_object::signal::Signal::SIGTTOU);
+        if let Some(done) =
+            super::ctty::ioctl(self.zircon_process(), &file_like, cmd, arg1, ttou_blocked)
+        {
             return done;
         }
         // `TIOCGPTPEER` on a pty master: open its slave end and return a NEW

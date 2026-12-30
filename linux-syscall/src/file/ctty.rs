@@ -37,6 +37,7 @@ pub(super) fn ioctl(
     file_like: &Arc<dyn FileLike>,
     cmd: usize,
     arg: usize,
+    ttou_blocked: bool,
 ) -> Answer {
     if !matches!(
         cmd,
@@ -57,6 +58,7 @@ pub(super) fn ioctl(
         tty: &tty,
         master,
         readable: file_like.flags().readable(),
+        ttou_blocked,
         arg,
     };
     if ctty::strict() {
@@ -83,6 +85,9 @@ struct Call<'a> {
     master: bool,
     /// The fd was opened for reading, which `tiocsctty` asks.
     readable: bool,
+    /// The calling thread blocks `SIGTTOU`, which lets a background
+    /// group change the terminal ([`ctty::tty_check_change`]).
+    ttou_blocked: bool,
     arg: usize,
 }
 
@@ -102,7 +107,8 @@ impl Call<'_> {
             TIOCSPGRP => self.on_the_vt(
                 cmd,
                 read_pgid(self.arg)
-                    .and_then(|pgid| ctty::tiocspgrp_verdict(self.proc, self.tty, pgid)),
+                    .and_then(|pgid| ctty::tiocspgrp_verdict(self.proc, self.tty, pgid))
+                    .and_then(|()| ctty::tty_check_change(self.proc, self.tty, self.ttou_blocked)),
             ),
             _ => None,
         }

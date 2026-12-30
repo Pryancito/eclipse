@@ -594,6 +594,9 @@ impl Syscall<'_> {
                         if poll.events.contains(PE::RDHUP) && file_like.read_hangup() {
                             poll.revents |= PE::RDHUP;
                         }
+                        if poll.events.contains(PE::PRI) && file_like.urgent() {
+                            poll.revents |= PE::PRI;
+                        }
                         // Linux poll(2): return value is the number of fds with
                         // nonzero revents, not the number of event bits set.
                         if !poll.revents.is_empty() {

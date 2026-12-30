@@ -172,8 +172,8 @@ bitflags::bitflags! {
     pub struct PollEvents: u16 {
         /// There is data to read.
         const IN = 0x0001;
-        /// There is urgent data to read. Nothing here has out-of-band data,
-        /// so it is accepted and never reported.
+        /// There is urgent data to read: only a packet-mode pty master's
+        /// status ([`FileLike::urgent`](super::FileLike::urgent)).
         const PRI = 0x0002;
         /// Writing is now possible.
         const OUT = 0x0004;
@@ -1973,6 +1973,13 @@ impl FileLike for File {
         self.inner.read().flags
     }
 
+    fn urgent(&self) -> bool {
+        let inode = self.inner.read().inode.clone();
+        inode
+            .downcast_ref::<super::pty::PtyMaster>()
+            .is_some_and(|m| m.packet_status_pending())
+    }
+
     /// A regular file or a directory has no `poll` operation on any disk
     /// filesystem, so `epoll_ctl` on one is `EPERM`. procfs and sysfs are
     /// the exception Linux itself makes: `sysfs_notify` and `mounts_poll`
@@ -2170,8 +2177,9 @@ impl FileLike for File {
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> LxResult<usize> {
         // `pread` on a pipe is `ESPIPE`, same as `lseek` (Linux `pipe_read`
-        // has no `FMODE_PREAD` path that succeeds).
-        if self.is_pipe_or_fifo() {
+        // has no `FMODE_PREAD` path that succeeds). Nor has a terminal
+        // (`tty_open` is `nonseekable_open`).
+        if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
         let (flags, inode, kept, not_seq) = {
@@ -2243,8 +2251,8 @@ impl FileLike for File {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> LxResult<usize> {
-        // `pwrite` on a pipe is `ESPIPE`, same as `lseek`/`pread`.
-        if self.is_pipe_or_fifo() {
+        // `pwrite` on a pipe or a terminal is `ESPIPE`, same as `lseek`/`pread`.
+        if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
         let mut inner = self.inner.write();

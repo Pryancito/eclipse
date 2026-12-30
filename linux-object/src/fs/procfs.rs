@@ -3145,6 +3145,10 @@ pub fn open_check(inode: &dyn INode) -> crate::error::LxResult {
 fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
     use zircon_object::vm::{MMUFlags, PAGE_SIZE};
     let mut s = String::new();
+    // A zombie has no `mm`, as in `maps`.
+    if let Status::Exited(_) = proc.status() {
+        return Ok(s);
+    }
     let mm = layout::Mm::of(proc);
     let mut last = None;
     let vmar = proc.vmar();
