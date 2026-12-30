@@ -199,6 +199,10 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread has a Syscall User Dispatch
+    /// ([`LinuxThread::sud`]), published the same way and for the same
+    /// reason.
+    sud: AtomicBool,
     /// Whether the thread has an `rseq` registration, published the same
     /// way: every return to user mode asks.
     rseq_on: AtomicBool,
@@ -440,9 +444,11 @@ impl LinuxThreadExt {
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
+        let sud = AtomicBool::new(linux.sud.is_some());
         Self {
             deliverable,
             seccomp,
+            sud,
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
@@ -583,6 +589,13 @@ impl LinuxThreadExt {
         self.seccomp.load(Ordering::Acquire)
     }
 
+    /// Whether the thread has a Syscall User Dispatch, and so whether its
+    /// system calls ask [`LinuxThread::sud`]. Takes no lock.
+    #[inline]
+    pub fn sud_is_on(&self) -> bool {
+        self.sud.load(Ordering::Acquire)
+    }
+
     /// What seccomp says of the system call `data` describes.
     ///
     /// The filters run with no lock held: the chain is shared and never
@@ -629,6 +642,9 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .rseq_on
             .store(self.guard.rseq.is_some(), Ordering::Release);
+        self.ext
+            .sud
+            .store(self.guard.sud.is_some(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -1423,6 +1439,10 @@ pub struct LinuxThread {
     /// [`Self::set_seccomp`]'s callers, which hold the process's
     /// `seccomp_sync`, write it.
     seccomp: Seccomp,
+    /// Its Syscall User Dispatch ([`crate::sud`]): per thread, and gone in
+    /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
+    /// in `dup_task_struct` and `begin_new_exec` leave it.
+    sud: Option<crate::sud::Sud>,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1722,6 +1742,7 @@ impl LinuxThread {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            sud: None,
         }
     }
 
@@ -1800,6 +1821,9 @@ impl LinuxThread {
             // any child processes will be constrained to the same system
             // call filters as the parent", and a thread the same.
             seccomp: self.seccomp.clone(),
+            // `dup_task_struct`: a new task, thread or process, starts
+            // without its creator's dispatch.
+            sud: None,
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -1892,8 +1916,12 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            sud,
         } = self;
         *restart_sleep = None;
+        // `begin_new_exec`: the range and the selector were addresses in
+        // the image being replaced.
+        *sud = None;
         // `rseq_execve`: the structure was in the image being replaced.
         *rseq = None;
 
@@ -1935,6 +1963,16 @@ impl LinuxThread {
         // - `timerslack_ns`: prctl(2) puts PR_SET_TIMERSLACK among the
         //   settings that survive both fork and exec, and `begin_new_exec()`
         //   never touches it.
+    }
+
+    /// Its Syscall User Dispatch, if it has one.
+    pub fn sud(&self) -> Option<crate::sud::Sud> {
+        self.sud
+    }
+
+    /// Give it a Syscall User Dispatch, or (`None`) take it away.
+    pub fn set_sud(&mut self, to: Option<crate::sud::Sud>) {
+        self.sud = to;
     }
 
     /// Its seccomp mode.
@@ -2206,6 +2244,7 @@ mod signal_delivery_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            sud: None,
         }
     }
 
@@ -2919,6 +2958,7 @@ mod clone_inheritance_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
+            sud: None,
         }
     }
 
@@ -2935,6 +2975,33 @@ mod clone_inheritance_tests {
             assert!(LinuxThreadExt::new(new).seccomp_is_on());
         }
         assert!(!LinuxThreadExt::new(LinuxThread::initial()).seccomp_is_on());
+    }
+
+    /// `dup_task_struct` and `begin_new_exec` both clear the dispatch: a
+    /// child, a thread and an exec'd image start without it, and the flag
+    /// every system call reads follows the state.
+    #[test]
+    fn syscall_user_dispatch_is_not_inherited_nor_kept_across_exec() {
+        let sud = crate::sud::Sud {
+            offset: 0,
+            len: 0,
+            selector: 0x1000,
+        };
+        let mut creator = the_creating_thread();
+        creator.set_sud(Some(sud));
+        assert!(creator.forked_child().sud().is_none());
+        assert!(creator.new_thread().sud().is_none());
+        assert!(!LinuxThreadExt::new(creator.forked_child()).sud_is_on());
+        let ext = LinuxThreadExt::new(LinuxThread::initial());
+        fn lock(ext: &LinuxThreadExt) -> LinuxThreadGuard<'_> {
+            let guard = ext.inner.lock();
+            LinuxThreadGuard { guard, ext }
+        }
+        assert!(!ext.sud_is_on());
+        lock(&ext).set_sud(Some(sud));
+        assert!(ext.sud_is_on());
+        lock(&ext).reset_for_exec();
+        assert!(!ext.sud_is_on());
     }
 
     #[test]

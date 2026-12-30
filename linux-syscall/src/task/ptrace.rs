@@ -300,6 +300,8 @@ impl Syscall<'_> {
                 thread.lock_linux().set_signal_mask(mask);
                 Ok(0)
             }
+            super::sud::PTRACE_GET_CONFIG => super::sud::ptrace_get_config(thread, addr, data),
+            super::sud::PTRACE_SET_CONFIG => super::sud::ptrace_set_config(thread, addr, data),
             _ => self.ptrace_regs(thread, t, request, addr, data),
         }
     }

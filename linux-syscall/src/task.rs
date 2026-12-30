@@ -58,6 +58,9 @@ mod set_tid;
 mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
+/// `PR_SET_SYSCALL_USER_DISPATCH` and its `ptrace` requests.
+mod sud;
+use sud::PR_SET_SYSCALL_USER_DISPATCH;
 /// `unshare(2)` without namespaces.
 mod setns;
 mod thread_start;
@@ -3260,6 +3263,7 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
+            PR_SET_SYSCALL_USER_DISPATCH => self.prctl_sud(a2, a3, a4, a5),
             PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
             | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
             PR_SET_MM => {

@@ -193,11 +193,21 @@ impl PidFd {
         if self.exit_hooked.swap(true, Ordering::AcqRel) {
             return;
         }
+        let bus = Arc::downgrade(&self.eventbus);
+        // A Linux process is waited for from its handover, not its status.
+        if self.thread.is_none() {
+            use crate::process::ProcessExt;
+            if let Some(lp) = self.process.try_linux() {
+                if !lp.watch_exit_handover(bus) {
+                    self.eventbus.lock().set(Event::READABLE);
+                }
+                return;
+            }
+        }
         let (obj, signal): (Arc<dyn KernelObject>, Signal) = match &self.thread {
             Some(thread) => (thread.clone(), Signal::THREAD_TERMINATED),
             None => (self.process.clone(), Signal::PROCESS_TERMINATED),
         };
-        let bus = Arc::downgrade(&self.eventbus);
         obj.add_signal_callback(alloc::boxed::Box::new(move |now| {
             if !now.contains(signal) {
                 // Nobody left to tell: let the object drop the callback.
@@ -210,11 +220,21 @@ impl PidFd {
         }));
     }
 
-    /// Whether what it follows has exited: its thread, or its whole process.
+    /// Whether what it follows has exited: its thread, or its whole
+    /// process -- a zombie a `wait*` may collect (`pidfd_poll`'s
+    /// `exit_state`), not merely a status that says `Exited`, which comes
+    /// before its teardown has handed it over (`exit_handover`).
     pub(crate) fn exited(&self) -> bool {
+        use crate::process::ProcessExt;
         match &self.thread {
             Some(thread) => thread.state() == ThreadState::Dead,
-            None => matches!(self.process.status(), Status::Exited(_)),
+            None => {
+                matches!(self.process.status(), Status::Exited(_))
+                    && self
+                        .process
+                        .try_linux()
+                        .is_none_or(|lp| lp.exit_handed_over())
+            }
         }
     }
 
@@ -374,6 +394,11 @@ impl FileLike for PidFd {
             None => {
                 let process: Arc<dyn KernelObject> = self.process.clone();
                 process.wait_signal(Signal::PROCESS_TERMINATED).await;
+                // Terminated, and its teardown about to hand it over.
+                if !self.exited() {
+                    self.hook_exit();
+                    crate::sync::wait_for_event(self.eventbus.clone(), Event::READABLE).await?;
+                }
             }
         }
         self.eventbus.lock().set(Event::READABLE);

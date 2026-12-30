@@ -41,6 +41,7 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_SET_THP_DISABLE", 41),
     ("PR_GET_THP_DISABLE", 42),
     ("PR_CAP_AMBIENT", 47),
+    ("PR_SET_SYSCALL_USER_DISPATCH", 59),
 ];
 
 /// Every option code `<linux/prctl.h>` has ever handed out, with the name
@@ -163,6 +164,7 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_SET_THP_DISABLE", PR_SET_THP_DISABLE),
         ("PR_GET_THP_DISABLE", PR_GET_THP_DISABLE),
         ("PR_CAP_AMBIENT", PR_CAP_AMBIENT),
+        ("PR_SET_SYSCALL_USER_DISPATCH", PR_SET_SYSCALL_USER_DISPATCH),
     ]
 }
 
