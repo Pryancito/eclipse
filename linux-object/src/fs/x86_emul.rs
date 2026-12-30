@@ -182,6 +182,9 @@ pub struct Effects {
     pub single_step: bool,
     /// INVLPG of this guest-linear address.
     pub invlpg: Option<u64>,
+    /// A control or debug register it read or wrote (for a nested
+    /// hypervisor's intercepts): DR?, number, write, how.
+    pub ctl: Option<(bool, u8, bool, kernel_hal::hwvirt::CtlKind)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2395,12 +2398,14 @@ impl E<'_> {
                         if self.c.cr4 & CR4_UMIP != 0 && self.c.cpl() > 0 {
                             return gp0();
                         }
+                        self.eff.ctl = Some((false, 0, false, kernel_hal::hwvirt::CtlKind::Smsw));
                         let v = self.c.cr0;
                         self.put(rm, osz, v & mask(osz))?;
                         return Ok(());
                     }
                     if reg & 7 == 6 {
                         let v = self.get(rm, 2)?;
+                        self.eff.ctl = Some((false, 0, true, kernel_hal::hwvirt::CtlKind::Lmsw));
                         return self.lmsw(v);
                     }
                     return Err(Stop::Unhandled);
@@ -2445,10 +2450,12 @@ impl E<'_> {
                             return gp0();
                         }
                         let v = self.c.cr0 & 0xffff;
+                        self.eff.ctl = Some((false, 0, false, kernel_hal::hwvirt::CtlKind::Smsw));
                         self.put(rm, 2, v)?;
                     }
                     6 => {
                         let v = self.get(rm, 2)?;
+                        self.eff.ctl = Some((false, 0, true, kernel_hal::hwvirt::CtlKind::Lmsw));
                         self.lmsw(v)?;
                     }
                     7 => {
@@ -2461,6 +2468,7 @@ impl E<'_> {
             }
             0x06 => {
                 self.sys_check()?;
+                self.eff.ctl = Some((false, 0, true, kernel_hal::hwvirt::CtlKind::Clts));
                 self.c.cr0 &= !CR0_TS;
                 self.eff.sregs = true;
             }
@@ -2505,6 +2513,7 @@ impl E<'_> {
                 self.sys_check()?;
                 let size = if self.long { 8 } else { 4 };
                 let n = reg;
+                self.eff.ctl = Some((op & 1 != 0, n, op & 2 != 0, kernel_hal::hwvirt::CtlKind::Mov));
                 match op {
                     0x20 => {
                         let v = match n {

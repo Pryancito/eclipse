@@ -776,6 +776,51 @@ pub fn npt_walk(
     Ok(w)
 }
 
+/// How an emulated control or debug register access reads to L1's
+/// intercepts (kvm-unit-tests "sel cr0 ... emulate").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtlKind {
+    Mov,
+    Lmsw,
+    Clts,
+    Smsw,
+}
+
+/// The #VMEXIT code an access of L2's to CRn / DRn (`dr`) makes when L1
+/// intercepts it, as hardware checks: the CR / DR read and write bits
+/// first, then the selective CR0 write (MOV changing bits other than TS
+/// and MP; LMSW always, APM 15.9.1). `old_cr0` / `new_cr0`: CR0 around a
+/// MOV to CR0.
+pub fn svm_ctl_exit(
+    l1: &SvmIntercepts,
+    dr: bool,
+    n: u8,
+    write: bool,
+    kind: CtlKind,
+    old_cr0: u64,
+    new_cr0: u64,
+) -> Option<u64> {
+    let n = n as u32 & 15;
+    let bits = if dr { l1.dr } else { l1.cr };
+    let bit = if write { 16 + n } else { n };
+    if bits & (1 << bit) != 0 {
+        let base = if dr { 0x20 } else { 0 };
+        return Some(base + bit as u64);
+    }
+    const SEL_CR0: u32 = 1 << 5;
+    if !dr && write && n == 0 && l1.misc[0] & SEL_CR0 != 0 {
+        let sel = match kind {
+            CtlKind::Lmsw => true,
+            CtlKind::Mov => (old_cr0 ^ new_cr0) & !0xa != 0,
+            CtlKind::Clts | CtlKind::Smsw => false,
+        };
+        if sel {
+            return Some(0x65);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -817,6 +862,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn svm_ctl_exits() {
+        let mut l1 = SvmIntercepts { cr: 0, dr: 0, exc: 0, misc: [1 << 5, 0, 0] };
+        // Selective: CD by MOV, MP only by LMSW.
+        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011), Some(0x65));
+        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x13), None);
+        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Lmsw, 0x11, 0x13), Some(0x65));
+        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Clts, 0x19, 0x11), None);
+        // The CR0 write intercept comes first; reads, CR3, DR7.
+        l1.cr = (1 << 16) | (1 << 3);
+        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011), Some(0x10));
+        assert_eq!(svm_ctl_exit(&l1, false, 3, false, CtlKind::Mov, 0, 0), Some(3));
+        assert_eq!(svm_ctl_exit(&l1, false, 4, true, CtlKind::Mov, 0, 0), None);
+        l1.dr = 1 << 23;
+        assert_eq!(svm_ctl_exit(&l1, true, 7, true, CtlKind::Mov, 0, 0), Some(0x37));
+    }
 
     fn npt_mem() -> alloc::collections::BTreeMap<u64, u64> {
         // ncr3 0x1000: PML4[0] -> 0x2000, PDPT[0] -> 0x3000, PD[0] -> 0x4000,

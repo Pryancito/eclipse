@@ -2415,6 +2415,16 @@ impl VcpuFd {
             };
             match out {
                 Outcome::Done(c, eff) => {
+                    // L2's access to a register L1 intercepts: L1's exit,
+                    // the instruction not done.
+                    if let Some((dr, n, write, kind)) = eff.ctl {
+                        if let Some(code) = st.hw.nested_ctl_exit(dr, n, write, kind, cpu.cr0, c.cr0) {
+                            st.emul_log.clear();
+                            st.hw.nested_exit_with(code, 0, 0);
+                            self.nested_vmexit(st, guest);
+                            return Ok(Step::Again);
+                        }
+                    }
                     insn::apply(&mut st.hw, &cpu, &c, &eff);
                     st.emul_log.clear();
                     if eff.hlt {

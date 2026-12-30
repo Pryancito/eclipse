@@ -900,6 +900,35 @@ impl Vcpu {
         }
     }
 
+    /// An emulated access of L2's to a control or debug register that L1
+    /// intercepts: the #VMEXIT code (the caller then makes the exit with
+    /// [`Self::nested_exit_with`]).
+    pub fn nested_ctl_exit(
+        &self,
+        dr: bool,
+        n: u8,
+        write: bool,
+        kind: crate::common::hwvirt::CtlKind,
+        old_cr0: u64,
+        new_cr0: u64,
+    ) -> Option<u64> {
+        match &self.hw {
+            Hw::Svm(s) if s.in_l2() => {
+                let l1 = &s.nested.as_ref()?.l1;
+                crate::common::hwvirt::svm_ctl_exit(l1, dr, n, write, kind, old_cr0, new_cr0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Make L2's exit one with `code` and its two words, for the caller's
+    /// #VMEXIT.
+    pub fn nested_exit_with(&mut self, code: u64, info1: u64, info2: u64) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.nested_set_exit(code, info1, info2);
+        }
+    }
+
     /// Reflect an #NPF of L2's to L1 (error code `info1`, L2's `gpa`):
     /// the caller then does the #VMEXIT.
     pub fn nested_npf_exit(&mut self, info1: u64, gpa: u64) {
