@@ -270,6 +270,8 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
+/// Network namespaces.
+pub mod netns;
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
 
@@ -286,6 +288,8 @@ pub use netlink::*;
 pub mod unix;
 pub use unix::*;
 
+/// `NETLINK_AUDIT`: the audit socket and its records.
+pub mod audit;
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
 
@@ -421,6 +425,10 @@ pub const IFF_CHANGE_ALL: u32 = 0xFFFF_FFFF;
 /// `running` false, `dev->flags` alone, as sysfs prints it.
 pub fn iface_flags(iface: &dyn zcore_drivers::scheme::NetScheme, running: bool) -> u32 {
     if iface.is_loopback() {
+        // The `lo` of a network namespace of its own starts down.
+        if !crate::net::netns::current().lo_up() {
+            return IFF_LOOPBACK;
+        }
         let lo = IFF_UP | IFF_LOOPBACK;
         return if running {
             lo | IFF_RUNNING | IFF_LOWER_UP
@@ -2035,6 +2043,22 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// connection be fresh: a socket whose connection is somewhere else
     /// asks for it, and waits a little for the answer.
     async fn tcp_refresh(&self) {}
+    /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
+    /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
+    /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how
+    /// many of `data` the SYN carries, a blocking one once the connection
+    /// is made (the caller sends the rest as any send), or with the error;
+    /// `None` for a send that is no such thing, which the caller makes as
+    /// any. `nonblock` is `MSG_DONTWAIT` or `O_NONBLOCK`.
+    async fn fastopen_send(
+        &self,
+        _data: &[u8],
+        _to: Option<Endpoint>,
+        _fastopen: bool,
+        _nonblock: bool,
+    ) -> Option<SysResult> {
+        None
+    }
     /// `getsockopt(IP_HDRINCL)`: whether the caller supplies the IPv4 header.
     /// Default false; raw AF_INET overrides.
     fn ip_hdrincl(&self) -> bool {

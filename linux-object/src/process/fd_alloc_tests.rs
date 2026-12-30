@@ -283,6 +283,8 @@ fn a_forked_child_sees_its_parent_hole() {
             nsproxy: kernel_hal::sync::RwLock::new(parent.nsproxy()),
             core: Default::default(),
             exec_claimed: core::sync::atomic::AtomicBool::new(false),
+            exe_leaf: Mutex::new(String::new()),
+            vfork_waits: Mutex::new(Vec::new()),
             own_user_ns: core::sync::atomic::AtomicBool::new(false),
             pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
             pid_ns_for_children: kernel_hal::sync::RwLock::new(None),
@@ -307,6 +309,7 @@ fn a_forked_child_sees_its_parent_hole() {
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(forked),
         }
     };

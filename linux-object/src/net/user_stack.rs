@@ -351,6 +351,7 @@ pub use icmp::ServedIcmpSocket;
 pub use raw::ServedRawSocket;
 pub use raw6::{packet6_message, raw6_message, OP_PACKET6, OP_RAW6};
 pub use tcp::ServedTcpSocket;
+pub use tcp::{fastopen_key_bytes, fastopen_key_text, forget_fastopen_cookies};
 
 /// The operations of a message.
 pub const OP_BIND: u32 = 1;
@@ -397,6 +398,34 @@ pub const OP_SOCKOPT: u32 = 44;
 /// Ask the stack for a connection's `struct tcp_info`: it answers with
 /// an `INFO` record, of the bytes.
 pub const OP_INFO: u32 = 45;
+/// What the next `CONNECT` of a socket opens with, by TCP Fast Open:
+/// `16 u8 with an option  17 u8 the old one  18 u8 the cookie's length
+/// 19 u8 0`, the cookie, then the bytes its SYN carries
+/// ([`fastopen_message`]).
+pub const OP_FASTOPEN: u32 = 46;
+
+/// `FASTOPEN`: the next connect of `sock` says `option` (a cookie, empty
+/// to ask for one, `true` for the old option; none for data without a
+/// cookie) and carries `data` in its SYN.
+pub fn fastopen_message(sock: u64, option: Option<(&[u8], bool)>, data: &[u8]) -> Vec<u8> {
+    let (cookie, exp) = option.unwrap_or((&[], false));
+    let mut m = header(OP_FASTOPEN, sock, 4 + cookie.len() + data.len());
+    m.extend_from_slice(&[option.is_some() as u8, exp as u8, cookie.len() as u8, 0]);
+    m.extend_from_slice(cookie);
+    m.extend_from_slice(data);
+    m
+}
+
+/// `SOCKOPT` of an option that is bytes (`TCP_FASTOPEN_KEY`): the value
+/// is their length, and they follow.
+pub fn sockopt_bytes_message(sock: u64, level: u32, opt: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut m = header(OP_SOCKOPT, sock, 12 + bytes.len());
+    m.extend_from_slice(&level.to_le_bytes());
+    m.extend_from_slice(&opt.to_le_bytes());
+    m.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+    m.extend_from_slice(bytes);
+    m
+}
 
 /// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
 pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
@@ -423,6 +452,10 @@ pub const EV_UNDELIVERED: u16 = 7;
 pub const EV_ACCEPTED6: u16 = 8;
 pub const EV_UNDELIVERED6: u16 = 9;
 pub const EV_INFO: u16 = 10;
+/// What the SYN-ACK of a Fast Open said, before the `CONNECTED`:
+/// `number` the MSS, `0 u8 bit 0 the old option, bit 1 the SYN with data
+/// was lost  1 u8 try_exp`, then the cookie.
+pub const EV_FASTOPEN: u16 = 11;
 
 /// Why a connection `FAILED`.
 pub const WHY_REFUSED: u32 = 1;
@@ -1105,6 +1138,9 @@ struct Inner {
     /// The address was asked for (`SOCK_BINDADDR_LOCK`): a disconnect
     /// keeps the one a connect picked as well.
     addr_asked: bool,
+    /// This machine was said to it as `::1`, bound to or connected to:
+    /// shown so ([`shown_lo6`]).
+    lo6: bool,
     /// The broadcast address it was bound to: it hears what is sent
     /// there, says it (`inet_rcv_saddr`) and is in the way of nobody bound
     /// to another one, while it sends as one bound to none.
@@ -1178,6 +1214,7 @@ impl Shared {
                 write_closed: false,
                 port_asked: false,
                 addr_asked: false,
+                lo6: false,
                 named: None,
                 source: None,
                 patience: Patience::default(),
@@ -1841,6 +1878,10 @@ pub struct StackLink {
     up: AtomicBool,
     /// How many stacks there have been.
     turns: AtomicU64,
+    /// The last fence asked for, and the last the stack answered
+    /// ([`fence`](Self::fence)).
+    fences: AtomicU64,
+    fenced: AtomicU64,
     /// The longest datagram the stack carries: what fits one frame of its
     /// card, for a stack that does not fragment.
     max_datagram: AtomicUsize,
@@ -1973,6 +2014,33 @@ pub fn cards_arrived() {
     let _ = machine().tell(header(OP_CARDS, 0, 0), true);
 }
 
+/// Wait (50 ms at most) until the stack that serves this machine has done
+/// every message told it before: a `PING` that carries a number comes
+/// back after them.
+pub async fn fence() {
+    machine().fence().await
+}
+
+impl StackLink {
+    async fn fence(&self) {
+        if !self.up.load(Ordering::Acquire) {
+            return;
+        }
+        let fence = self.fences.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.tell(header(OP_PING, fence, 0), true).is_err() {
+            return;
+        }
+        for _ in 0..500 {
+            if self.fenced.load(Ordering::Acquire) >= fence {
+                return;
+            }
+            let at = kernel_hal::timer::timer_now() + core::time::Duration::from_micros(100);
+            kernel_hal::thread::sleep_until(at).await;
+        }
+        warn!("user stack: fence {fence} not answered in 50 ms");
+    }
+}
+
 /// Tell the stack the knobs its TCP reads ([`OP_KNOBS`]).
 pub fn knobs(text: alloc::string::String) {
     let mut m = header(OP_KNOBS, 0, text.len());
@@ -2052,6 +2120,22 @@ fn shown(takes: Takes, endpoint: IpEndpoint) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv6(addr), endpoint.port)
 }
 
+/// Whether `addr` is `::1`, which is 127.0.0.1 here.
+fn is_lo6(addr: IpAddress) -> bool {
+    matches!(addr, IpAddress::Ipv6(six) if six.is_loopback())
+}
+
+/// [`shown`], of a socket this machine was said to as `::1` when `lo6`:
+/// 127.0.0.1 is `::1` to it again.
+fn shown_lo6(takes: Takes, endpoint: IpEndpoint, lo6: bool) -> IpEndpoint {
+    match endpoint.addr {
+        IpAddress::Ipv4(addr) if lo6 && takes != Takes::Four && addr.is_loopback() => {
+            IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOOPBACK), endpoint.port)
+        }
+        _ => shown(takes, endpoint),
+    }
+}
+
 impl StackLink {
     /// Sockets that no stack serves yet.
     pub fn new() -> Arc<StackLink> {
@@ -2059,6 +2143,8 @@ impl StackLink {
             served: Mutex::new(None),
             up: AtomicBool::new(false),
             turns: AtomicU64::new(0),
+            fences: AtomicU64::new(0),
+            fenced: AtomicU64::new(0),
             max_datagram: AtomicUsize::new(0),
             address: AtomicU32::new(0),
             table: Mutex::new(Table::default()),
@@ -2346,7 +2432,10 @@ impl StackLink {
     fn take(&self, m: &[u8]) {
         match parse_header(m) {
             // What the watch hears is any message: this one says no more.
-            Some((OP_PING, _)) => {}
+            Some((OP_PING, 0)) => {}
+            Some((OP_PING, fence)) => {
+                self.fenced.fetch_max(fence, Ordering::AcqRel);
+            }
             Some((OP_DATA, _)) => self.take_datagrams(&m[HEADER_LEN..]),
             Some((OP_DATA6, _)) => self.take_datagrams6(&m[HEADER_LEN..]),
             Some((OP_EVENTS, _)) => self.take_events(&m[HEADER_LEN..]),
@@ -3236,6 +3325,7 @@ impl Socket for ServedUdpSocket {
             return Err(LxError::EAFNOSUPPORT);
         };
         let six = said_as_six(peer.addr);
+        let lo6 = is_lo6(peer.addr);
         // `ip6_datagram_connect`: a socket that is for IPv6 only has no
         // way to an address of IPv4.
         peer.addr = self.way(peer.addr, LxError::ENETUNREACH)?;
@@ -3270,6 +3360,7 @@ impl Socket for ServedUdpSocket {
         let mut inner = self.shared.inner.lock();
         inner.remote = Some(peer);
         inner.remote_six = six;
+        inner.lo6 |= lo6;
         // `ip4_datagram_connect`: the address it speaks from is picked
         // once, and kept until a disconnect.
         if let (IpAddress::Ipv4(to), None, None, None) =
@@ -3295,6 +3386,7 @@ impl Socket for ServedUdpSocket {
             inner.remote_six = false;
             if !inner.addr_asked {
                 inner.source = None;
+                inner.lo6 = false;
             }
             let port = inner.port.filter(|_| !inner.port_asked);
             if port.is_some() {
@@ -3314,6 +3406,7 @@ impl Socket for ServedUdpSocket {
         };
         // `inet6_bind`: an address of IPv4 is none for a socket that is
         // for IPv6 only.
+        let lo6 = is_lo6(local.addr);
         local.addr = self.way(local.addr, LxError::EINVAL)?;
         // An address has to be one the machine has (`inet_bind`,
         // `inet6_bind`). At one of a card's the socket hears what arrives
@@ -3367,6 +3460,7 @@ impl Socket for ServedUdpSocket {
                 inner.port = Some(port);
                 inner.port_asked = local.port != 0;
                 inner.addr_asked = !local.addr.is_unspecified();
+                inner.lo6 = lo6;
             }
             Err(e) => {
                 inner.here = None;
@@ -3419,14 +3513,18 @@ impl Socket for ServedUdpSocket {
             from.unwrap_or(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)),
             inner.port.unwrap_or(0),
         );
-        Some(Endpoint::Ip(shown(self.shared.takes(), local)))
+        let lo6 = inner.lo6;
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), local, lo6)))
     }
 
     /// A peer at port 0 is none to say (`inet_getname`), though what the
     /// socket hears is still only its.
     fn remote_endpoint(&self) -> Option<Endpoint> {
-        let remote = self.shared.inner.lock().remote.filter(|r| r.port != 0)?;
-        Some(Endpoint::Ip(shown(self.shared.takes(), remote)))
+        let (remote, lo6) = {
+            let inner = self.shared.inner.lock();
+            (inner.remote.filter(|r| r.port != 0)?, inner.lo6)
+        };
+        Some(Endpoint::Ip(shown_lo6(self.shared.takes(), remote, lo6)))
     }
 
     fn is_inet(&self) -> bool {

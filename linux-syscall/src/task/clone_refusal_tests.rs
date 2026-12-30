@@ -7,28 +7,15 @@
 
 use super::*;
 
-/// The network namespace flag (the one this kernel has not got) is
-/// refused, each with the bit Linux
-/// gives it.
+/// Every namespace flag is granted, each with the bit Linux gives it:
+/// the network one too, now that a network namespace is one of its own
+/// (`linux_object::net::netns`).
 ///
 /// The bit numbers are the contract: `bwrap` asks for `CLONE_NEWPID` by
 /// value, and what it does with the answer is decided by which answer it
-/// gets. A flag missing from the mask is not a refusal that goes astray
-/// but a `clone` that **succeeds** and then lies: the child runs in the
-/// parent's namespace while the caller believes it was isolated.
+/// gets.
 #[test]
-fn every_namespace_flag_is_refused_with_its_linux_value() {
-    let named: [(usize, &str); 1] = [(1 << 30, "CLONE_NEWNET")];
-    for (bits, name) in named.iter() {
-        let f = CloneFlags::from_bits_truncate(*bits);
-        assert_eq!(f.bits(), *bits, "{} is not the bit this kernel names", name);
-        assert_eq!(
-            clone_namespaces_refused(f),
-            f,
-            "{} has to be refused, not quietly granted",
-            name
-        );
-    }
+fn every_namespace_flag_is_granted_with_its_linux_value() {
     for (bit, flag) in [
         (1 << 17, CloneFlags::NEWNS),
         (1 << 28, CloneFlags::NEWUSER),
@@ -36,26 +23,22 @@ fn every_namespace_flag_is_refused_with_its_linux_value() {
         (1 << 26, CloneFlags::NEWUTS),
         (1 << 27, CloneFlags::NEWIPC),
         (1 << 25, CloneFlags::NEWCGROUP),
+        (1 << 30, CloneFlags::NEWNET),
     ] {
         let ns = CloneFlags::from_bits_truncate(bit);
         assert_eq!(ns, flag);
         assert!(
             clone_namespaces_refused(ns).is_empty(),
-            "{:?} is granted",
+            "{:?} is refused",
             flag
         );
     }
 }
 
-/// The mask is that bit and nothing else.
-///
-/// Written out as one number because that is the shape a drift shows up
-/// in: a flag dropped from the list leaves five assertions above still
-/// passing.
+/// No namespace flag is left in the refused mask.
 #[test]
-fn the_namespace_mask_is_only_the_network_bit() {
-    assert_eq!(UNSUPPORTED_CLONE_NS.bits(), 0x4000_0000, "NEWNET");
-    assert_eq!(UNSUPPORTED_CLONE_NS.bits().count_ones(), 1);
+fn the_namespace_mask_is_empty() {
+    assert!(UNSUPPORTED_CLONE_NS.is_empty());
 }
 
 /// A `clone` that asks for no namespace is left alone.
@@ -83,14 +66,11 @@ fn the_ordinary_clones_ask_for_no_namespace() {
     assert!(!clone_shares_without_thread(vfork));
 }
 
-/// Only the flags actually asked for come back refused.
-///
-/// The refusal is logged by value, so a mask that answered with more than
-/// the caller asked for would name flags nobody passed.
+/// Nothing asked for comes back refused.
 #[test]
-fn the_refusal_names_what_was_asked_for_and_no_more() {
+fn the_refusal_names_nothing_that_was_asked_for() {
     let asked = CloneFlags::NEWUTS | CloneFlags::NEWNET | CloneFlags::VM | CloneFlags::VFORK;
-    assert_eq!(clone_namespaces_refused(asked), CloneFlags::NEWNET);
+    assert!(clone_namespaces_refused(asked).is_empty());
 }
 
 /// Sharing the `SEM_UNDO` list is only implemented together with
@@ -136,14 +116,11 @@ fn the_rest_is_shared_without_clone_thread() {
     assert!(!clone_shares_without_thread(CloneFlags::THREAD));
 }
 
-/// `CLONE_THREAD` does not excuse a namespace.
-///
-/// The two decisions are separate, and the namespace one comes first: a
-/// thread asking for a new network namespace is still refused.
+/// The namespace decision and the sharing one are separate.
 #[test]
-fn a_thread_still_cannot_ask_for_a_namespace() {
+fn a_thread_asking_for_a_namespace_is_not_a_share_refusal() {
     let f = CloneFlags::THREAD | CloneFlags::VM | CloneFlags::NEWNET;
-    assert_eq!(clone_namespaces_refused(f), CloneFlags::NEWNET);
+    assert!(clone_namespaces_refused(f).is_empty());
     assert!(!clone_shares_without_thread(f));
 }
 

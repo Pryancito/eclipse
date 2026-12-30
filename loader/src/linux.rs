@@ -1625,6 +1625,12 @@ async fn run_user(thread: CurrentThread) {
         if linux_object::process::ptrace::any_traced() {
             ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
         }
+        // A frozen cgroup (`cgroup.freeze`): parked before any signal is taken.
+        if linux_object::cgroup::freezer::must_park(thread.proc()) {
+            thread.put_context(ctx);
+            linux_object::cgroup::freezer::park(&thread).await;
+            continue;
+        }
 
         // check the signal and handle
         //
@@ -3292,7 +3298,7 @@ async fn handle_user_trap(
             let mut fault_result = vmar.handle_page_fault(vaddr, flags);
             // Below a `MAP_GROWSDOWN` mapping: grow it and take the fault again.
             if fault_result == Err(ZxError::NOT_FOUND)
-                && linux_object::process::grow_down_to(&thread.proc(), vaddr)
+                && linux_object::process::grow_down_to(thread.proc(), vaddr)
             {
                 fault_result = vmar.handle_page_fault(vaddr, flags);
             }

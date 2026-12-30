@@ -116,6 +116,15 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// `fallocate(2)` mode 0 past the end: the length becomes `len` if it is
+    /// shorter, judged and set in one step against a write growing the file
+    /// meanwhile (a separate `metadata` then `resize` cut such a write off
+    /// again: xfstests generic/586). `None` where the filesystem has no
+    /// such step; the caller then compares and resizes itself.
+    fn grow(&self, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
     /// When the inode was made, for a filesystem that records it
     /// (`STATX_BTIME`); `None` for one that does not.
     fn birth_time(&self) -> Option<Timespec> {
@@ -248,6 +257,23 @@ pub trait INode: Any + Sync + Send {
     /// system.
     fn fs(&self) -> Arc<dyn FileSystem> {
         no_fs()
+    }
+
+    /// What names this node whatever way it was reached: the filesystem it
+    /// really is in and its number there. A bind mount, a mount wrapper and
+    /// a flags wrapper answer what they wrap, so the same directory seen
+    /// through two mounts is one node (Landlock ties its rules to inodes, not
+    /// to the path they were reached by). A node of no filesystem is named by
+    /// the object itself. `None` when the node cannot say its number.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let ino = self.metadata().ok()?.inode;
+        let fs = self.fs();
+        let at = if is_no_fs(&fs) {
+            self.as_any_ref() as *const dyn Any as *const () as usize
+        } else {
+            Arc::as_ptr(&fs) as *const () as usize
+        };
+        Some((at, ino))
     }
 
     /// This is used to implement dynamics cast.
@@ -530,6 +556,14 @@ impl Walked {
             }
         }
         let found = dir.find("..");
+        // A directory that is no longer under the root of the mount it was
+        // reached through (renamed out from under a bind) has no `..` to
+        // climb: `follow_dotdot` answers `ENOENT`, and the names it was
+        // reached by lead somewhere else now. (`EntryNotFound` is what a
+        // file system's top says when it does not know what is above it.)
+        if let Err(FsError::DirRemoved) = found {
+            return found;
+        }
         let (Some(root), Some((_, parent))) = (&self.root, self.names.split_last()) else {
             return found;
         };
@@ -984,6 +1018,9 @@ pub enum FsError {
     /// `NotSupported` (ENOSYS) and `OpNotSupported` (EOPNOTSUPP): a client
     /// that compares against the errno Linux gives is told the same thing.
     ProtocolNotAvailable,
+    /// E_SRCH (3): the process the request names is not there -- a pid
+    /// written to a cgroup's `cgroup.procs` that no live process has.
+    NoSuchProcess,
 }
 
 impl fmt::Display for FsError {

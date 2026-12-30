@@ -199,6 +199,13 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread is in a Landlock domain, published the same way:
+    /// every open, connect and signal of every thread asks.
+    landlock: AtomicBool,
+    /// A copy of the thread's Landlock subject, published with the flag:
+    /// the checks read it under this leaf lock, never the thread's own,
+    /// which the caller of a check may hold.
+    landlock_subject: Mutex<crate::landlock::Subject>,
     /// Whether the thread has an `rseq` registration, published the same
     /// way: every return to user mode asks.
     rseq_on: AtomicBool,
@@ -305,6 +312,9 @@ pub struct TaskReservation {
     pub(crate) proc: Option<ProcSlot>,
     /// The new task's place in its real user's count (`RLIMIT_NPROC`).
     pub(crate) user: Option<crate::process::UserUnit>,
+    /// `clone3`'s `set_tid`, checked: the numbers a new process asks for,
+    /// its own namespace's first.
+    pub set_tid: alloc::vec::Vec<u32>,
 }
 
 impl TaskReservation {
@@ -350,6 +360,7 @@ pub(crate) fn reserve_task_slots(kind: NewTask) -> LxResult<TaskReservation> {
             task: Some(TaskSlot::take()),
             proc: (kind == NewTask::Process).then(ProcSlot::take),
             user: None,
+            set_tid: alloc::vec::Vec::new(),
         });
     }
     reserve_task_slots_below(kind, crate::process::max_threads(memory))
@@ -389,6 +400,7 @@ pub fn reserve_task_slots_below(kind: NewTask, max: u64) -> LxResult<TaskReserva
         task: Some(TaskSlot(())),
         proc,
         user: None,
+        set_tid: alloc::vec::Vec::new(),
     })
 }
 
@@ -434,10 +446,14 @@ impl LinuxThreadExt {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
+        let landlock = AtomicBool::new(linux.landlock.is_on());
+        let landlock_subject = Mutex::new(linux.landlock.clone());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
         Self {
             deliverable,
             seccomp,
+            landlock,
+            landlock_subject,
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
@@ -578,6 +594,22 @@ impl LinuxThreadExt {
         self.seccomp.load(Ordering::Acquire)
     }
 
+    /// Whether the thread is in a Landlock domain. Takes no lock.
+    #[inline]
+    pub fn landlock_is_on(&self) -> bool {
+        self.landlock.load(Ordering::Acquire)
+    }
+
+    /// The thread's Landlock subject as last published, `None` when it is
+    /// in no domain. Takes only the leaf lock of the copy.
+    pub fn landlock_subject(&self) -> Option<crate::landlock::Subject> {
+        if !self.landlock_is_on() {
+            return None;
+        }
+        let sub = self.landlock_subject.lock().clone();
+        sub.is_on().then_some(sub)
+    }
+
     /// What seccomp says of the system call `data` describes.
     ///
     /// The filters run with no lock held: the chain is shared and never
@@ -621,6 +653,11 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .seccomp
             .store(self.guard.seccomp.is_on(), Ordering::Release);
+        let on = self.guard.landlock.is_on();
+        if on || self.ext.landlock.load(Ordering::Relaxed) {
+            *self.ext.landlock_subject.lock() = self.guard.landlock.clone();
+        }
+        self.ext.landlock.store(on, Ordering::Release);
         self.ext
             .rseq_on
             .store(self.guard.rseq.is_some(), Ordering::Release);
@@ -1041,6 +1078,11 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
+        // `exit_creds`: the thread lets go of its Landlock domain as it
+        // dies, so the last one out frees the domain (and logs that) now,
+        // not whenever the thread object itself goes.
+        self.lock_linux()
+            .set_landlock(crate::landlock::Subject::default());
         // A group whose threads leave one by one with `exit(2)` ends with
         // the code of the LAST thread out. Linux has done so since 6.0:
         // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and
@@ -1418,6 +1460,9 @@ pub struct LinuxThread {
     /// [`Self::set_seccomp`]'s callers, which hold the process's
     /// `seccomp_sync`, write it.
     seccomp: Seccomp,
+    /// Its Landlock domain ([`crate::landlock`]). Like `seccomp` it only
+    /// tightens, and only `landlock_restrict_self(2)` writes it.
+    landlock: crate::landlock::Subject,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1717,6 +1762,7 @@ impl LinuxThread {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
         }
     }
 
@@ -1795,6 +1841,9 @@ impl LinuxThread {
             // any child processes will be constrained to the same system
             // call filters as the parent", and a thread the same.
             seccomp: self.seccomp.clone(),
+            // `landlock_cred_prepare`: a child and a thread are in the
+            // domain of whoever made them.
+            landlock: self.landlock.clone(),
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -1887,7 +1936,11 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            // The domain survives `execve`; only which program put each
+            // layer on changes (`hook_bprm_creds_for_exec`).
+            landlock,
         } = self;
+        landlock.exec();
         *restart_sleep = None;
         // `rseq_execve`: the structure was in the image being replaced.
         *rseq = None;
@@ -1944,6 +1997,17 @@ impl LinuxThread {
     /// [`LinuxProcess::seccomp_sync`]: crate::process::LinuxProcess::seccomp_sync
     pub fn set_seccomp(&mut self, to: Seccomp) {
         self.seccomp = to;
+    }
+
+    /// Its Landlock subject.
+    pub fn landlock(&self) -> &crate::landlock::Subject {
+        &self.landlock
+    }
+
+    /// Put it in another Landlock domain. The caller built `to` on top of
+    /// the one it had (or asked only for a logging change).
+    pub fn set_landlock(&mut self, to: crate::landlock::Subject) {
+        self.landlock = to;
     }
 
     /// Make `signal` pending, with what the sender knows about it, counted
@@ -2201,6 +2265,7 @@ mod signal_delivery_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
         }
     }
 
@@ -2914,6 +2979,7 @@ mod clone_inheritance_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
+            landlock: Default::default(),
         }
     }
 

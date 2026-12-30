@@ -84,6 +84,8 @@ pub(super) fn a_process() -> LinuxProcess {
         nsproxy: kernel_hal::sync::RwLock::new(super::NsProxy::initial()),
         core: Default::default(),
         exec_claimed: core::sync::atomic::AtomicBool::new(false),
+        exe_leaf: Mutex::new(String::new()),
+        vfork_waits: Mutex::new(Vec::new()),
         own_user_ns: core::sync::atomic::AtomicBool::new(false),
         pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
         pid_ns_for_children: kernel_hal::sync::RwLock::new(None),
@@ -105,6 +107,7 @@ pub(super) fn a_process() -> LinuxProcess {
         seccomp_sync: Mutex::new(()),
         kmem: crate::kmem::KmemAccount::with_limit(0),
         child_events: Default::default(),
+        cgroup: Default::default(),
         inner: Mutex::new(LinuxProcessInner::default()),
     }
 }

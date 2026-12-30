@@ -231,7 +231,14 @@ impl PidFd {
     pub(crate) fn exited(&self) -> bool {
         match &self.thread {
             Some(thread) => thread.state() == ThreadState::Dead,
-            None => matches!(self.process.status(), Status::Exited(_)),
+            None => {
+                use crate::process::ProcessExt;
+                matches!(self.process.status(), Status::Exited(_))
+                    && self
+                        .process
+                        .try_linux()
+                        .is_none_or(|l| l.exit_handed_over())
+            }
         }
     }
 

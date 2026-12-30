@@ -90,12 +90,12 @@ impl INode for ProcPidPagemapINode {
         }
         let vmar = target.vmar();
         let first = offset / PM_ENTRY_BYTES;
-        for (i, chunk) in buf.chunks_exact_mut(PM_ENTRY_BYTES).enumerate() {
+        for (i, chunk) in buf.as_chunks_mut::<PM_ENTRY_BYTES>().0.iter_mut().enumerate() {
             let word = first
                 .checked_add(i)
                 .and_then(|page| page.checked_mul(PAGE_SIZE))
                 .map_or(0, |addr| entry(&vmar, addr, show_pfn));
-            chunk.copy_from_slice(&word.to_le_bytes());
+            *chunk = word.to_le_bytes();
         }
         Ok(buf.len())
     }

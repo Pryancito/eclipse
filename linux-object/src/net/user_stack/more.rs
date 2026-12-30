@@ -721,7 +721,7 @@ mod tests {
         let to = Endpoint::Ip(at(other, 8080));
         assert_eq!(
             async_std::task::block_on(Socket::connect(&client, to)),
-            Ok(0)
+            Err(LxError::EINPROGRESS)
         );
         assert!(async_std::task::block_on(Socket::accept(&one)).is_err());
         let (_, from) = async_std::task::block_on(Socket::accept(&two)).unwrap();

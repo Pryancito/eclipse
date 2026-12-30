@@ -1941,7 +1941,7 @@ impl INode for PtySlave {
         devpts::set_slave_metadata(&self.pty, metadata)
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(devpts::DevPtsFs)
+        crate::fs::pty::devpts::devpts_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

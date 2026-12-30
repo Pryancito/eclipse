@@ -63,6 +63,8 @@ pub const CAP_IPC_LOCK: u32 = 14;
 pub const CAP_IPC_OWNER: u32 = 15;
 /// `CAP_SYS_CHROOT`: use `chroot(2)`.
 pub const CAP_SYS_CHROOT: u32 = 18;
+/// `CAP_SYS_RAWIO`: raw I/O, and a mapping below `vm.mmap_min_addr`.
+pub const CAP_SYS_RAWIO: u32 = 17;
 /// `CAP_SYS_PTRACE`: trace, inspect or reach into the innards of a process
 /// that is not yours -- `pidfd_getfd(2)` included.
 pub const CAP_SYS_PTRACE: u32 = 19;
@@ -295,15 +297,30 @@ pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
 pub const SECURE_ALL_BITS: u32 = 0x555;
 /// `SECURE_ALL_LOCKS`: each bit's lock, the bit above it.
 pub const SECURE_ALL_LOCKS: u32 = SECURE_ALL_BITS << 1;
+/// `SECURE_ALL_UNPRIVILEGED`: `SECBIT_EXEC_RESTRICT_FILE` and
+/// `SECBIT_EXEC_DENY_INTERACTIVE`, which a program sets on itself.
+pub const SECURE_ALL_UNPRIVILEGED: u32 = (1 << 8) | (1 << 10);
 
 /// `cap_task_prctl(PR_SET_SECUREBITS)`: `EPERM` when a locked bit would
 /// move, a lock would be released, an unknown bit is asked for, or the
 /// caller lacks `CAP_SETPCAP`.
-pub fn securebits_verdict(old: u32, new: u64, may_setpcap: bool) -> LxResult {
+///
+/// `CAP_SETPCAP` is asked (`may_setpcap`, called at most once) only when the
+/// change needs it: the `SECURE_ALL_UNPRIVILEGED` bits and their locks are
+/// the caller's own business, but no change at all is refused without it,
+/// for legacy reasons. So a change of those bits alone neither needs nor
+/// asks for the capability, and leaves no denial for anyone to log.
+pub fn securebits_verdict(old: u32, new: u64, may_setpcap: impl FnOnce() -> bool) -> LxResult {
     let locked_moved = ((old & SECURE_ALL_LOCKS) >> 1) as u64 & (old as u64 ^ new) != 0;
     let lock_released = (old & SECURE_ALL_LOCKS) as u64 & !new != 0;
     let unknown = new & !((SECURE_ALL_LOCKS | SECURE_ALL_BITS) as u64) != 0;
-    if locked_moved || lock_released || unknown || !may_setpcap {
+    if locked_moved || lock_released || unknown {
+        return Err(crate::error::LxError::EPERM);
+    }
+    let unpriv_and_locks = (SECURE_ALL_UNPRIVILEGED | SECURE_ALL_UNPRIVILEGED << 1) as u64;
+    let changed = old as u64 ^ new;
+    let privileged = changed == 0 || changed & !unpriv_and_locks != 0;
+    if privileged && !may_setpcap() {
         return Err(crate::error::LxError::EPERM);
     }
     Ok(())
@@ -335,19 +352,25 @@ impl Credentials {
     /// `cap` over the machine, which is `cap` in their effective set in the
     /// initial user namespace. A process in another one never does.
     pub fn capable(&self, cap: u32) -> bool {
-        self.user_ns.is_initial() && self.caps.has(cap)
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed(cap)
+    }
+
+    /// [`Self::capable`] with `CAP_OPT_NOAUDIT`: a probe that leaves no
+    /// record of a refusal.
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed_noaudit(cap)
     }
 
     /// `ns_capable(ns, cap)`: whether they hold `cap` over what the user
     /// namespace `ns` owns ([`UserNamespace::grants`]).
     pub fn ns_capable(&self, ns: &Arc<UserNamespace>, cap: u32) -> bool {
-        ns.grants(&self.user_ns, self.euid, self.caps.has(cap))
+        ns.grants(&self.user_ns, self.euid, self.caps.has(cap)) && crate::landlock::cap_allowed(cap)
     }
 
     /// `cap` in their own user namespace: what moving between the ids it
     /// maps (`setuid`, `setgroups`) and dropping capabilities ask for.
     pub fn own_capable(&self, cap: u32) -> bool {
-        self.caps.has(cap)
+        self.caps.has(cap) && crate::landlock::cap_allowed(cap)
     }
 
     /// The sets a permission check on an inode may override with

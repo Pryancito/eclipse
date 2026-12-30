@@ -38,7 +38,7 @@ macro_rules! dir_common {
             self
         }
         fn fs(&self) -> Arc<dyn FileSystem> {
-            Arc::new(ProcFS)
+            crate::fs::procfs::proc_fs()
         }
     };
 }
@@ -116,6 +116,9 @@ impl INode for NetKnob {
             sysctl::Refused::NoSuch => FsError::EntryNotFound,
             sysctl::Refused::ReadOnly => FsError::NotPermitted,
         })?;
+        if sysctl::KNOBS[self.0].name == "tcp_fastopen_cookies" {
+            crate::net::user_stack::forget_fastopen_cookies();
+        }
         if sysctl::for_stack(self.0) {
             crate::net::user_stack::knobs(sysctl::stack_text());
         }
@@ -144,7 +147,7 @@ impl INode for NetKnob {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

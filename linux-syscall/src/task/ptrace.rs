@@ -137,6 +137,9 @@ impl Syscall<'_> {
         if !ptrace::yama::may_traceme(parent_cap) {
             return Err(LxError::EPERM);
         }
+        if !linux_object::landlock::may_be_traced_by(&parent) {
+            return Err(LxError::EPERM);
+        }
         let thread = self.thread.inner();
         let t = ptrace::attach(&thread, parent.id(), false, 0)?;
         t.state().cap_at_attach = parent_cap;
@@ -170,13 +173,14 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             false,
             target_linux.dumpable(),
-        ) {
+        ) || !linux_object::landlock::may_ptrace_process(&target)
+        {
             return Err(LxError::EPERM);
         }
         let creds = self.linux_process().credentials();
         if !ptrace::yama::may_attach(
             self.zircon_process(),
-            &target,
+            target,
             creds.capable(linux_object::process::CAP_SYS_PTRACE),
         ) {
             return Err(LxError::EPERM);
@@ -190,7 +194,7 @@ impl Syscall<'_> {
         // A job-stopped process re-enters its stop as a group-stop the
         // tracer sees, with no `SIGSTOP` of its own.
         if target_linux.is_job_stopped() {
-            linux_object::process::ptrace::wake_job_stopped(&target);
+            linux_object::process::ptrace::wake_job_stopped(target);
         } else if !seize {
             let info = linux_object::signal::SigInfo::from_user(
                 LinuxSignal::SIGSTOP,
@@ -286,7 +290,7 @@ impl Syscall<'_> {
                     return Err(LxError::EINVAL);
                 }
                 let mask = thread.lock_linux().signal_mask();
-                UserOutPtr::<u64>::from(data).write(mask.val() as u64)?;
+                UserOutPtr::<u64>::from(data).write(mask.val())?;
                 Ok(0)
             }
             req::SETSIGMASK => {

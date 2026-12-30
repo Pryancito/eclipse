@@ -556,3 +556,32 @@ impl Syscall<'_> {
         Ok(Some(0))
     }
 }
+
+/// `SYNC_IOC_MERGE` is `_IOWR('>', 3, struct sync_merge_data)`: type `'>'`
+/// (0x3e), nr 3, 48 bytes. Matched on type and nr, like the DRM syncobj fd
+/// ioctls: the struct is UABI-frozen, and a size-pinned constant is how this
+/// tree has lost ioctls before.
+pub(crate) fn is_sync_ioc_merge(cmd: u32) -> bool {
+    (cmd >> 8) & 0xff == 0x3e && cmd & 0xff == 3
+}
+
+/// `struct sync_merge_data` (`<linux/sync_file.h>`), what `SYNC_IOC_MERGE`
+/// reads and writes back: `char name[32]; __s32 fd2; __s32 fence;
+/// __u32 flags; __u32 pad;`.
+///
+/// It lives here, and not inside `Syscall::sys_sync_file_merge` where it was
+/// declared, because the order of these fields is the ABI and a struct local
+/// to a function body cannot be named by a test. The layout is pinned in
+/// `drm_ioctl_layout_tests`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SyncMergeData {
+    /// The name Linux gives the merged fence, cut at 31 bytes and
+    /// NUL-terminated by `sync_file_merge_op` before it is used and written
+    /// back, as `data.name[sizeof(data.name) - 1] = '\0'` does.
+    pub name: [u8; 32],
+    pub fd2: i32,
+    pub fence: i32,
+    pub flags: u32,
+    pub pad: u32,
+}
