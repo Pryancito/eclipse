@@ -447,6 +447,11 @@ impl INode for SysRootINode {
     }
 }
 
+/// `/sys/kernel`, for tracefs's `..`.
+pub(crate) fn kernel_dir() -> Result<Arc<dyn INode>> {
+    Ok(Arc::new(SysKernelDirINode))
+}
+
 /// `/sys/fs/btrfs` (`/sys/fs` itself is [`fs_dir::SysFsDir`]): what btrfs
 /// says of itself. Only `features/verity` (`BTRFS_FEAT_ATTR_COMPAT_RO(verity, VERITY)`), whose
 /// presence is how a program learns that this kernel's btrfs has fs-verity.
@@ -516,7 +521,8 @@ impl INode for SysFsDirINode {
     }
 }
 
-/// `/sys/kernel`: what the kernel says of itself. Only `notes`, the ELF
+/// `/sys/kernel`: what the kernel says of itself. `tracing` (tracefs),
+/// `mm`, and `notes`, the ELF
 /// notes of the running image (none here: an empty file, as a kernel built
 /// without any would have), which tools and tests open to find a sysfs file
 /// that every kernel has.
@@ -554,11 +560,14 @@ impl INode for SysKernelDirINode {
                 Pseudo::new_bytes(Vec::new(), FileType::File).numbered(ino::KERNEL_NOTES),
             )),
             "mm" => Ok(hugepages::mm()),
+            // Where Linux mounts tracefs at boot (and debugfs's `tracing`
+            // used to): here it always is.
+            "tracing" => Ok(crate::fs::tracefs::root()),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["mm", "notes"])
+        nth_entry(id, &["mm", "notes", "tracing"])
     }
 }
 

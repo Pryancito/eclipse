@@ -143,6 +143,7 @@ mod syncobj_eventfd;
 mod syncobj_file;
 mod sysfs;
 mod timerfd;
+pub mod tracefs;
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub mod vgic_v2;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]

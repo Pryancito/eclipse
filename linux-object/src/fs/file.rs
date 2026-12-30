@@ -460,7 +460,9 @@ fn made_when_read(inode: &Arc<dyn INode>) -> bool {
             !rcore_fs::vfs::is_no_fs(&fs)
                 && matches!(
                     fs.info().ftype,
-                    rcore_fs::vfs::PROC_SUPER_MAGIC | rcore_fs::vfs::SYSFS_MAGIC
+                    rcore_fs::vfs::PROC_SUPER_MAGIC
+                        | rcore_fs::vfs::SYSFS_MAGIC
+                        | super::tracefs::TRACEFS_MAGIC
                 )
         }
         _ => false,
