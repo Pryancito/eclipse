@@ -2532,6 +2532,10 @@ impl Syscall<'_> {
             // ("inappropriate ioctl for device"). Returning `ENOSYS` makes some
             // programs treat it as fatal or retry in a loop, so normalise it.
             Err(LxError::ENOSYS) => Err(LxError::ENOTTY),
+            // A btrfs ioctl (type 0x94) that no btrfs answered: what Linux
+            // says on any other filesystem. btrfs-progs tells "not btrfs"
+            // by it (`get_fsid` of a mount's `..`, btrfs/048).
+            Err(LxError::EINVAL) if (request >> 8) & 0xff == 0x94 => Err(LxError::ENOTTY),
             other => other,
         };
         // Surface a genuinely unhandled/failed ioctl on the console (and serial),

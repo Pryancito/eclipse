@@ -136,6 +136,10 @@ struct Ino {
     atime: (u64, u32),
     mtime: (u64, u32),
     ctime: (u64, u32),
+    /// Birth time: with the generation, what tells an inode from a later
+    /// one with the same number (this volume never moves its generation
+    /// on, so a number used again after a delete keeps the old one).
+    otime: (u64, u32),
     /// (parent directory, name), sorted.
     refs: Vec<(u64, Vec<u8>)>,
 }
@@ -201,6 +205,9 @@ impl Names {
     }
 }
 
+/// Marks, in `Names`, an inode of the parent that goes away.
+const DEAD: u64 = 1 << 63;
+
 fn orphan_name(ino: u64, gen: u64) -> Vec<u8> {
     alloc::format!("o{}-{}-0", ino, gen).into_bytes()
 }
@@ -243,6 +250,7 @@ impl Btrfs {
                     i.atime = (get_u64(d, 112), get_u32(d, 120));
                     i.ctime = (get_u64(d, 124), get_u32(d, 132));
                     i.mtime = (get_u64(d, 136), get_u32(d, 144));
+                    i.otime = (get_u64(d, 148), get_u32(d, 156));
                 }
                 INODE_REF_KEY if k.objectid != FIRST_FREE_OBJECTID => {
                     let i = out.entry(k.objectid).or_default();
@@ -306,14 +314,13 @@ impl Btrfs {
     /// The name subvolume `id` has in its parent directory.
     fn send_subvol_name(&mut self, id: u64) -> Result<Vec<u8>> {
         let mut name = None;
-        self.tree()
-            .iter_from(ROOT_TREE, Key::new(id, ROOT_BACKREF_KEY, 0), |k, d| {
-                if k.objectid == id && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
-                    let n = get_u16(d, 16) as usize;
-                    name = d.get(18..18 + n).map(|s| s.to_vec());
-                }
-                Ok(false)
-            })?;
+        self.tree().iter_from(ROOT_TREE, Key::new(id, ROOT_BACKREF_KEY, 0), |k, d| {
+            if k.objectid == id && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
+                let n = get_u16(d, 16) as usize;
+                name = d.get(18..18 + n).map(|s| s.to_vec());
+            }
+            Ok(false)
+        })?;
         Ok(name.unwrap_or_default())
     }
 
@@ -341,26 +348,24 @@ impl Btrfs {
         }
         let info = self.subvol_info(root)?;
         let name = self.send_subvol_name(root)?;
+        // A subvolume that was itself received is known by where it came
+        // from, as the sender's parent is (Linux's `send_subvol_begin`):
+        // a chain of sends then finds its parents all the way down.
+        let known = |u: [u8; 16], r: [u8; 16]| if r.iter().any(|&b| b != 0) { r } else { u };
+        let uuid = known(info.uuid, info.received_uuid);
         let begin = match parent {
             None => Cmd::new(C_SUBVOL)
                 .path(A_PATH, &name)
-                .attr(A_UUID, &info.uuid)
+                .attr(A_UUID, &uuid)
                 .u64(A_CTRANSID, info.ctransid),
             Some(p) => {
                 let pi = self.subvol_info(p)?;
-                // A parent that was itself received is known by where it
-                // came from.
-                let (uuid, ctransid) = if pi.received_uuid.iter().any(|&b| b != 0) {
-                    (pi.received_uuid, pi.stransid)
-                } else {
-                    (pi.uuid, pi.ctransid)
-                };
                 Cmd::new(C_SNAPSHOT)
                     .path(A_PATH, &name)
-                    .attr(A_UUID, &info.uuid)
+                    .attr(A_UUID, &uuid)
                     .u64(A_CTRANSID, info.ctransid)
-                    .attr(A_CLONE_UUID, &uuid)
-                    .u64(A_CLONE_CTRANSID, ctransid)
+                    .attr(A_CLONE_UUID, &known(pi.uuid, pi.received_uuid))
+                    .u64(A_CLONE_CTRANSID, pi.ctransid)
             }
         };
         ops.push_back(Op::Cmd(begin.finish()));
@@ -398,15 +403,16 @@ impl Btrfs {
             }
         };
         let push = |ops: &mut VecDeque<Op>, c: Cmd| ops.push_back(Op::Cmd(c.finish()));
-        // The same inode in both: same number and same generation.
+        // The same inode in both: same number, generation, birth time and
+        // kind.
         let same = |ino: u64| match (old.get(&ino), now.get(&ino)) {
-            (Some(a), Some(b)) => a.generation == b.generation,
+            (Some(a), Some(b)) => {
+                a.generation == b.generation
+                    && (ino == FIRST_FREE_OBJECTID
+                        || (a.otime == b.otime && a.mode & S_IFMT == b.mode & S_IFMT))
+            }
             _ => false,
         };
-        let mut names = Names::default();
-        for (&ino, i) in &old {
-            names.refs.insert(ino, i.refs.clone());
-        }
         // Symlinks whose target changed are made again.
         let mut remade: BTreeSet<u64> = BTreeSet::new();
         if let Some(p) = parent {
@@ -421,11 +427,20 @@ impl Btrfs {
             }
         }
         let kept = |ino: u64| same(ino) && !remade.contains(&ino);
+        // Where `names` keeps an inode of the parent: its own number, or,
+        // for one that goes away while its number may be used again, the
+        // number with the top bit set.
+        let key = |ino: u64| if kept(ino) { ino } else { ino | DEAD };
+        let mut names = Names::default();
+        for (&ino, i) in &old {
+            let refs = i.refs.iter().map(|(p, n)| (key(*p), n.clone())).collect();
+            names.refs.insert(key(ino), refs);
+        }
 
         // 1. Free the names that go away.
         let mut orphans: Vec<(u64, bool, u64)> = Vec::new(); // (ino, dir, generation)
-        // A name stays only if the directory it is in stays too (an inode
-        // number used again for a new directory is another directory).
+                                                             // A name stays only if the directory it is in stays too (an inode
+                                                             // number used again for a new directory is another directory).
         let staying = |ino: u64| -> Vec<(u64, Vec<u8>)> {
             if !kept(ino) {
                 return Vec::new();
@@ -446,19 +461,20 @@ impl Btrfs {
                 .refs
                 .iter()
                 .filter(|r| !new_refs.contains(r))
-                .cloned()
+                .map(|(p, n)| (key(*p), n.clone()))
                 .collect();
+            let k = key(ino);
             if gone.is_empty() {
                 continue;
             }
             let survives = kept(ino);
             if oi.is_dir() || (survives && gone.len() == oi.refs.len()) {
                 // Keep the inode (or its contents) under an orphan name.
-                let from = names.path(ino);
+                let from = names.path(k);
                 let to_name = orphan_name(ino, oi.generation);
                 let to = names.path_of(FIRST_FREE_OBJECTID, &to_name);
                 push(ops, Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &to));
-                let r = names.refs.entry(ino).or_default();
+                let r = names.refs.entry(k).or_default();
                 r.retain(|x| !gone.contains(x));
                 // The orphan name goes first: it is the one paths use.
                 r.insert(0, (FIRST_FREE_OBJECTID, to_name));
@@ -466,13 +482,13 @@ impl Btrfs {
                     let p = names.path_of(g.0, &g.1);
                     push(ops, Cmd::new(C_UNLINK).path(A_PATH, &p));
                 }
-                orphans.push((ino, oi.is_dir(), oi.generation));
+                orphans.push((k, oi.is_dir(), oi.generation));
             } else {
                 for g in &gone {
                     let p = names.path_of(g.0, &g.1);
                     push(ops, Cmd::new(C_UNLINK).path(A_PATH, &p));
                 }
-                let r = names.refs.entry(ino).or_default();
+                let r = names.refs.entry(k).or_default();
                 r.retain(|x| !gone.contains(x));
             }
         }
@@ -552,17 +568,32 @@ impl Btrfs {
                             && orphans.iter().any(|o| o.0 == ino);
                         let from = names.path(ino);
                         if orphaned {
-                            push(ops, Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &path));
+                            push(
+                                ops,
+                                Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &path),
+                            );
                             orphans.retain(|o| o.0 != ino);
                             names.refs.insert(ino, alloc::vec![r]);
                         } else {
-                            push(ops, Cmd::new(C_LINK).path(A_PATH, &path).path(A_PATH_LINK, &from));
+                            push(
+                                ops,
+                                Cmd::new(C_LINK).path(A_PATH, &path).path(A_PATH_LINK, &from),
+                            );
                             names.refs.entry(ino).or_default().push(r);
                         }
                     }
                     if parent.is_some() && kept(ino) && !changed.contains(&ino) {
                         changed.insert(ino);
-                        self.send_changes(root, parent.unwrap(), ino, &old[&ino], i, &names, flags, ops)?;
+                        self.send_changes(
+                            root,
+                            parent.unwrap(),
+                            ino,
+                            &old[&ino],
+                            i,
+                            &names,
+                            flags,
+                            ops,
+                        )?;
                     }
                 }
                 if seen.insert(ino) {
@@ -575,7 +606,9 @@ impl Btrfs {
         }
         // The top directory's own extended attributes.
         if let Some(p) = parent {
-            if let (Some(a), Some(b)) = (old.get(&FIRST_FREE_OBJECTID), now.get(&FIRST_FREE_OBJECTID)) {
+            if let (Some(a), Some(b)) =
+                (old.get(&FIRST_FREE_OBJECTID), now.get(&FIRST_FREE_OBJECTID))
+            {
                 let (a, b) = (a.clone(), b.clone());
                 self.send_changes(root, p, FIRST_FREE_OBJECTID, &a, &b, &names, flags, ops)?;
             }
@@ -599,7 +632,7 @@ impl Btrfs {
             }
             let p = names.path(ino);
             push(ops, Cmd::new(C_UNLINK).path(A_PATH, &p));
-            let o = (FIRST_FREE_OBJECTID, orphan_name(ino, gen));
+            let o = (FIRST_FREE_OBJECTID, orphan_name(ino & !DEAD, gen));
             if let Some(r) = names.refs.get_mut(&ino) {
                 r.retain(|x| *x != o);
             }
@@ -629,9 +662,7 @@ impl Btrfs {
             if !link && o.is_none_or(|o| o.mode != i.mode || o.uid != i.uid || o.gid != i.gid) {
                 push(
                     ops,
-                    Cmd::new(C_CHMOD)
-                        .path(A_PATH, &path)
-                        .u64(A_MODE, (i.mode & 0o7777) as u64),
+                    Cmd::new(C_CHMOD).path(A_PATH, &path).u64(A_MODE, (i.mode & 0o7777) as u64),
                 );
             }
             let touched = o.is_none_or(|o| {
@@ -697,10 +728,7 @@ impl Btrfs {
         for n in xa.keys() {
             if !xb.contains_key(n) {
                 ops.push_back(Op::Cmd(
-                    Cmd::new(C_REMOVE_XATTR)
-                        .path(A_PATH, &path)
-                        .attr(A_XATTR_NAME, n)
-                        .finish(),
+                    Cmd::new(C_REMOVE_XATTR).path(A_PATH, &path).attr(A_XATTR_NAME, n).finish(),
                 ));
             }
         }
@@ -744,12 +772,7 @@ impl Btrfs {
             }
         }
         for (off, end) in ranges {
-            ops.push_back(Op::Data {
-                path: path.to_vec(),
-                handle,
-                off,
-                end,
-            });
+            ops.push_back(Op::Data { path: path.to_vec(), handle, off, end });
         }
         Ok(())
     }
@@ -765,12 +788,7 @@ impl Btrfs {
             };
             match op {
                 Op::Cmd(c) => out.extend_from_slice(&c),
-                Op::Data {
-                    path,
-                    handle,
-                    off,
-                    end,
-                } => {
+                Op::Data { path, handle, off, end } => {
                     let n = ((end - off) as usize).min(SEND_READ_SIZE);
                     let got = self.read(handle, off, &mut buf[..n])?;
                     if got > 0 && buf[..got].iter().any(|&b| b != 0) {
@@ -782,12 +800,7 @@ impl Btrfs {
                     }
                     let next = off + got.max(1) as u64;
                     if got > 0 && next < end {
-                        s.ops.push_front(Op::Data {
-                            path,
-                            handle,
-                            off: next,
-                            end,
-                        });
+                        s.ops.push_front(Op::Data { path, handle, off: next, end });
                     }
                 }
             }

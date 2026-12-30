@@ -67,11 +67,7 @@ fn send(fs: &mut Btrfs, root: u64, parent: Option<u64>) -> Vec<u8> {
 fn dump(stream: &[u8], name: &str) -> String {
     let f = tmp(name);
     fs::write(&f.0, stream).unwrap();
-    let out = Command::new("btrfs")
-        .args(["receive", "--dump", "-f"])
-        .arg(&f.0)
-        .output()
-        .unwrap();
+    let out = Command::new("btrfs").args(["receive", "--dump", "-f"]).arg(&f.0).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
         out.status.success(),
@@ -126,11 +122,10 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
                 let ok = Command::new("mkfifo").arg(path(15)).status().unwrap();
                 assert!(ok.success());
             }
-            8 => std::os::unix::fs::symlink(
-                String::from_utf8(attrs[&17].clone()).unwrap(),
-                path(15),
-            )
-            .unwrap(),
+            8 => {
+                std::os::unix::fs::symlink(String::from_utf8(attrs[&17].clone()).unwrap(), path(15))
+                    .unwrap()
+            }
             9 => fs::rename(path(15), path(16)).unwrap(),
             10 => fs::hard_link(path(17), path(15)).unwrap(),
             11 => fs::remove_file(path(15)).unwrap(),
@@ -234,11 +229,7 @@ fn same_shape(fs: &mut Btrfs, subvol: u64, dir: &Path) {
             m.1 = 0o777;
         }
     }
-    assert_eq!(
-        a.keys().collect::<Vec<_>>(),
-        b.keys().collect::<Vec<_>>(),
-        "names differ"
-    );
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "names differ");
     for (k, v) in &a {
         let w = &b[k];
         assert_eq!((v.0, v.1, v.3), (w.0, w.1, w.3), "{k}");
@@ -309,6 +300,55 @@ fn whole_and_incremental_streams_rebuild_the_snapshots() {
     assert!(d2.contains("snapshot"), "{d2}");
 
     let out = tmp("recv");
+    fs::create_dir_all(&out.0).unwrap();
+    let got1 = receive(&full, &out.0);
+    same_shape(&mut fs, s1, &got1);
+    let got2 = receive(&inc, &out.0);
+    same_shape(&mut fs, s2, &got2);
+}
+
+/// btrfs/134: after a remount, the numbers of deleted directories are used
+/// again by a new file and a new directory, while a directory that lived
+/// under one of them moves under the other.
+#[test]
+fn inode_numbers_used_again_are_other_inodes() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("reuse");
+    let (sv, s1) = {
+        let mut fs = mount(&img.0);
+        let top = fs.root_ino();
+        let sv = fs.subvol_create(top, "sv").unwrap();
+        let r = fs.subvol_root_ino(sv);
+        let d257 = fs.create(r, "dir257", FileKind::Dir, 0o755, 0).unwrap();
+        let d258 = fs.create(r, "dir258", FileKind::Dir, 0o755, 0).unwrap();
+        fs.create(r, "dir259", FileKind::Dir, 0o755, 0).unwrap();
+        fs.rename(r, "dir257", d258, "dir257").unwrap();
+        let s1 = fs.subvol_snapshot(sv, top, "s1", true).unwrap();
+        fs.rename(d258, "dir257", r, "dir257").unwrap();
+        fs.unlink(r, "dir258").unwrap();
+        fs.unlink(r, "dir259").unwrap();
+        let _ = d257;
+        fs.sync().unwrap();
+        (sv, s1)
+    };
+    let mut fs = mount(&img.0);
+    let top = fs.root_ino();
+    let r = fs.subvol_root_ino(sv);
+    let f = file(&mut fs, r, "file258", b"");
+    let n = fs.create(r, "new_dir259", FileKind::Dir, 0o755, 0).unwrap();
+    assert_eq!((f & 0xffff, n & 0xffff), (258, 259), "numbers not used again");
+    fs.rename(r, "dir257", n, "dir257").unwrap();
+    let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
+    fs.sync().unwrap();
+
+    let full = send(&mut fs, s1, None);
+    let inc = send(&mut fs, s2, Some(s1));
+    if std::env::var("SEND_SHOW").is_ok() {
+        eprintln!("{}", dump(&inc, "inc"));
+    }
+    let out = tmp("recv-reuse");
     fs::create_dir_all(&out.0).unwrap();
     let got1 = receive(&full, &out.0);
     same_shape(&mut fs, s1, &got1);
