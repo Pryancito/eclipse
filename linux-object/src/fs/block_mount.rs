@@ -44,6 +44,20 @@ impl MountBackend {
     }
 }
 
+/// Whether `inode` is a block device whose disk is read-only.
+pub fn is_read_only_disk(inode: &Arc<dyn INode>) -> bool {
+    inode
+        .as_any_ref()
+        .downcast_ref::<BlockDev>()
+        .is_some_and(|d| d.is_read_only())
+}
+
+/// The name of the disk behind `inode`, a block device node.
+pub fn disk_name_of(inode: &Arc<dyn INode>) -> Option<alloc::string::String> {
+    let dev = inode.as_any_ref().downcast_ref::<BlockDev>()?;
+    Some(alloc::string::String::from(dev.disk_name()))
+}
+
 /// Byte-oriented device over a block driver.
 ///
 /// Deliberately CACHE-FREE: in production this device exists only underneath
