@@ -758,6 +758,7 @@ impl Syscall<'_> {
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
             Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::ACCT => self.sys_acct(a0.into()),
             Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {

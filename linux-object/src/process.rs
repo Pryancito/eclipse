@@ -79,6 +79,7 @@ pub use mm_share::AspaceLock;
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
 mod grows_down;
+pub mod acct;
 pub mod keys;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.

@@ -86,6 +86,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+pub(crate) use procfs::proc_comm;
 mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;

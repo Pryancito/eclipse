@@ -455,7 +455,7 @@ fn proc_pid_threads(proc: &Process) -> String {
     out
 }
 
-fn proc_comm(proc: &Process) -> String {
+pub(crate) fn proc_comm(proc: &Process) -> String {
     // A name set through `prctl(PR_SET_NAME)` on the leader thread wins — that
     // is what Linux reports in `/proc/<pid>/comm` — and threads that never set
     // one fall back to the executable's basename below.
@@ -3626,7 +3626,7 @@ fn uptime_text(uptime_ns: u64, idle_ns: u64) -> String {
 fn proc_stat_content() -> String {
     let running = crate::loadavg::runnable_count();
     let btime = boot_time_secs(
-        kernel_hal::timer::timer_now_realtime(),
+        kernel_hal::timer::wall_clock_now(),
         kernel_hal::timer::timer_now(),
     );
     let intr = kernel_hal::kstats::snapshot().irq_total;
@@ -5550,12 +5550,12 @@ mod stat_file_tests {
         );
         // And the file carries it: what the two clocks say around the read.
         let before = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         let btime = line_value(&proc_stat_content(), "btime");
         let after = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         assert!(
