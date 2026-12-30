@@ -136,6 +136,8 @@ pub(crate) fn parse_fstype(fstype: &str) -> LxResult<&'static str> {
         Ok("btrfs")
     } else if fstype.eq_ignore_ascii_case("eclipsefs") {
         Ok("eclipsefs")
+    } else if fstype.eq_ignore_ascii_case("ext4") {
+        Ok("ext4")
     } else if fstype.eq_ignore_ascii_case("vfat")
         || fstype.eq_ignore_ascii_case("fat")
         || fstype.eq_ignore_ascii_case("fat32")
@@ -292,6 +294,8 @@ pub(crate) fn open_filesystem(
         "btrfs" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
         "btrfs" => open_btrfs(&backend, read_only).map_err(LxError::from),
         "eclipsefs" => open_eclipsefs(&backend, read_only, data).map_err(LxError::from),
+        "ext4" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
+        "ext4" => super::ext4_mount::open_ext4(&backend, read_only).map_err(LxError::from),
         _ => Err(LxError::ENODEV),
     }
 }
@@ -2000,7 +2004,7 @@ mod tests {
         // other unknown one. EINVAL is for a NULL type, and that is the
         // syscall's to tell (`do_new_mount`: `if (!fstype) return -EINVAL;`).
         assert_eq!(parse_fstype(""), Err(LxError::ENODEV));
-        assert_eq!(parse_fstype("ext4"), Err(LxError::ENODEV));
+        assert_eq!(parse_fstype("ext4"), Ok("ext4"));
         assert_eq!(parse_fstype("xfs"), Err(LxError::ENODEV));
     }
 

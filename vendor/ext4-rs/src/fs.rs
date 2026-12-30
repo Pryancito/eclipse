@@ -200,6 +200,11 @@ impl Ext4 {
             );
             return Err(Error::ReadOnly);
         }
+        if !read_only && incompat & INCOMPAT_EXTENTS == 0 {
+            // Files mapped by indirect blocks are read, not written yet.
+            log::warn!("ext4: a volume without extents is mounted read-only");
+            return Err(Error::ReadOnly);
+        }
         if ro_compat & RO_COMPAT_READONLY != 0 {
             read_only = true;
         }

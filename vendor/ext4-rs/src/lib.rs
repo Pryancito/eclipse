@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod acl;
 pub mod crc;
 pub mod device;
 mod dir;
