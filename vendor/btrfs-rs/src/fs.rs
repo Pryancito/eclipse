@@ -1754,10 +1754,17 @@ impl Btrfs {
             if file_off + len <= start || file_off >= end {
                 continue;
             }
-            // Speculative room past the end is not the file's.
-            if file_off >= size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64 {
+            // Speculative room past the end is not the file's (room
+            // preallocated past it is, as on Linux).
+            let eof = size.div_ceil(self.vol.sectorsize as u64) * self.vol.sectorsize as u64;
+            if !unwritten && file_off >= eof {
                 continue;
             }
+            let len = if unwritten || inline {
+                len
+            } else {
+                len.min(eof - file_off)
+            };
             match out.last_mut() {
                 Some(MappedExtent {
                     logical,
@@ -2480,6 +2487,15 @@ impl Btrfs {
         if let Some(n) = self.write_inline(ino, &mut inode, offset, data)? {
             return Ok(n);
         }
+        // Skipped past the end: what lay between is a hole, not room.
+        let sector = self.vol.sectorsize as u64;
+        let (eof, skip_to) = (
+            inode.size.div_ceil(sector) * sector,
+            offset / sector * sector,
+        );
+        if skip_to > eof {
+            self.trim_room(ino, &mut inode, eof, skip_to)?;
+        }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,
             Err(e) => {
@@ -2581,6 +2597,9 @@ impl Btrfs {
             inode = self.read_inode(ino)?;
         }
         if new_size > inode.size {
+            let sector = self.vol.sectorsize as u64;
+            let eof = inode.size.div_ceil(sector) * sector;
+            self.trim_room(ino, &mut inode, eof, new_size.div_ceil(sector) * sector)?;
             // NO_HOLES filesystems read missing ranges as zeros; for older
             // layouts insert an explicit hole extent.
             if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES == 0 {

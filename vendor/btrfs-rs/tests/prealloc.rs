@@ -302,3 +302,55 @@ fn defrag_joins_a_fragmented_run_and_leaves_holes_alone() {
         assert_eq!(whole(fs, c), want);
     });
 }
+
+#[test]
+fn a_write_that_skips_blocks_leaves_holes_not_speculative_room() {
+    each_layout("skip", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let map = b"DDDHDHDHHDHDDHHDDHDHHHDH";
+        for (i, c) in map.iter().enumerate() {
+            if *c == b'D' {
+                fs.write(a, i as u64 * 4096, &pattern(i as u8, 4096))
+                    .unwrap();
+            }
+        }
+        let last = map.iter().rposition(|c| *c == b'D').unwrap() + 1;
+        let mut want = vec![0u8; last * 4096];
+        for (i, c) in map.iter().enumerate() {
+            if *c == b'D' {
+                want[i * 4096..(i + 1) * 4096].copy_from_slice(&pattern(i as u8, 4096));
+            }
+        }
+        let got = whole(fs, a);
+        let bad = got.iter().zip(&want).position(|(x, y)| x != y);
+        assert!(
+            got.len() == want.len() && bad.is_none(),
+            "len {} first bad byte {:?}",
+            got.len(),
+            bad
+        );
+        let mut mapped = vec![false; map.len()];
+        for e in fs.file_extents(a, 0, u64::MAX).unwrap() {
+            for b in e.logical / 4096..(e.logical + e.length).div_ceil(4096) {
+                mapped[b as usize] = true;
+            }
+        }
+        let holes_kept = mapped
+            .iter()
+            .zip(map.iter())
+            .all(|(m, c)| *m == (*c == b'D'));
+        // Without no-holes a write past the data still maps the gap.
+        let no_holes = fs.seek_data_hole(a, false, 0).unwrap() == Some(3 * 4096);
+        assert_eq!(holes_kept, no_holes, "{mapped:?}");
+        // A grow by truncate leaves a hole too.
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(b, 0, &pattern(1, 8192)).unwrap();
+        fs.write(b, 8192, &pattern(2, 8192)).unwrap();
+        fs.truncate(b, 1 << 20).unwrap();
+        if no_holes {
+            assert_eq!(fs.seek_data_hole(b, false, 0).unwrap(), Some(16384));
+        }
+        assert!(whole(fs, b)[16384..].iter().all(|&x| x == 0));
+    });
+}
