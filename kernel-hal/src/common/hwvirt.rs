@@ -660,6 +660,122 @@ pub fn svm_vmrun_state_ok(
     true
 }
 
+/// What L1's nested page table (AMD NPT, 4 levels) makes of one access of
+/// L2's at a guest-physical address: the walk for a shadow table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NptWalk {
+    /// L1's guest-physical page (4 KiB) the address falls in.
+    pub page: u64,
+    /// Every level lets L2 write.
+    pub write: bool,
+    /// No level forbids executing.
+    pub exec: bool,
+    /// The leaf's dirty bit is set (after the walk).
+    pub dirty: bool,
+    /// The entries read, top first: guest-physical address and value
+    /// (with the accessed bit, and dirty for a write, set as the walk
+    /// sets them).
+    pub entries: [(u64, u64); 4],
+    pub levels: usize,
+}
+
+/// How L1 reads an NPT walk: the access and L1's paging state ("host"
+/// for L2).
+#[derive(Debug, Clone, Copy)]
+pub struct NptAccess {
+    pub write: bool,
+    pub fetch: bool,
+    /// L1's EFER.NXE: the NX bit is reserved without it.
+    pub nxe: bool,
+    /// L1's CR4.SMEP: a fetch is reported as one with it, as with NXE.
+    pub smep: bool,
+    /// 1 GiB pages (CPUID PDPE1GB).
+    pub gbpages: bool,
+    pub maxphyaddr: u32,
+}
+
+/// Walk L1's NPT at `ncr3` for `gpa`, reading entries with `read`
+/// (`None`: not memory, taken as not present). `Err` is the #NPF error
+/// code's low bits for L1 (P, W, U, RSVD, ID; bits 32-33 are the
+/// hardware's).
+pub fn npt_walk(
+    ncr3: u64,
+    gpa: u64,
+    a: NptAccess,
+    mut read: impl FnMut(u64) -> Option<u64>,
+) -> Result<NptWalk, u64> {
+    const P: u64 = 1;
+    const RW: u64 = 2;
+    const US: u64 = 4;
+    const A: u64 = 1 << 5;
+    const D: u64 = 1 << 6;
+    const PS: u64 = 1 << 7;
+    const NX: u64 = 1 << 63;
+    let addr_mask = ((1u64 << 52) - 1) & !0xfff;
+    let high = ((1u64 << 52) - 1) & !((1u64 << a.maxphyaddr.min(52)) - 1);
+    let nx_rsvd = if a.nxe { 0 } else { NX };
+    let fetch_bit = if a.fetch && (a.nxe || a.smep) { 0x10 } else { 0 };
+    let base_err = US | if a.write { RW } else { 0 } | fetch_bit;
+    let mut w = NptWalk {
+        page: 0,
+        write: true,
+        exec: true,
+        dirty: false,
+        entries: [(0, 0); 4],
+        levels: 0,
+    };
+    let mut table = ncr3 & addr_mask;
+    let mut user = true;
+    for level in (1..=4u32).rev() {
+        let shift = 12 + 9 * (level - 1);
+        let at = table + ((gpa >> shift) & 0x1ff) * 8;
+        let e = read(at).unwrap_or(0);
+        w.entries[w.levels] = (at, e);
+        w.levels += 1;
+        if e & P == 0 {
+            return Err(base_err);
+        }
+        let leaf = level == 1 || (level <= 3 && e & PS != 0);
+        let rsvd = high
+            | nx_rsvd
+            | match (level, leaf) {
+                (4, _) => PS | (1 << 8),
+                (3, true) if !a.gbpages => PS,
+                (3, true) => 0x3fff_e000,
+                (3, false) => 1 << 8,
+                (2, true) => 0x1f_e000,
+                _ => 0,
+            };
+        if e & rsvd != 0 {
+            return Err(base_err | P | 8);
+        }
+        w.write &= e & RW != 0;
+        user &= e & US != 0;
+        if a.nxe && e & NX != 0 {
+            w.exec = false;
+        }
+        if leaf {
+            let size_mask = (1u64 << shift) - 1;
+            w.page = ((e & addr_mask & !size_mask) | (gpa & size_mask)) & !0xfff;
+            w.dirty = e & D != 0;
+            break;
+        }
+        table = e & addr_mask;
+    }
+    if !user || (a.write && !w.write) || (a.fetch && !w.exec) {
+        return Err(base_err | P);
+    }
+    // The walk sets the accessed bits, and dirty on a write.
+    for i in 0..w.levels {
+        w.entries[i].1 |= A;
+    }
+    if a.write {
+        w.entries[w.levels - 1].1 |= D;
+        w.dirty = true;
+    }
+    Ok(w)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -689,6 +805,7 @@ mod tests {
     #[test]
     fn svm_event_inj() {
         use super::svm_event_inj_ok as ok;
+
         assert!(ok(0));
         assert!(ok(0x8000_0300), "#DE");
         assert!(!ok(0x8000_0302), "exception with vector 2");
@@ -700,6 +817,86 @@ mod tests {
     }
 
     use super::*;
+
+    fn npt_mem() -> alloc::collections::BTreeMap<u64, u64> {
+        // ncr3 0x1000: PML4[0] -> 0x2000, PDPT[0] -> 0x3000, PD[0] -> 0x4000,
+        // PT[5] -> page 0x9000; PD[1] is a 2 MiB page at 0x40_0000.
+        let mut m = alloc::collections::BTreeMap::new();
+        m.insert(0x1000, 0x2007);
+        m.insert(0x2000, 0x3007);
+        m.insert(0x3000, 0x4007);
+        m.insert(0x3008, 0x40_0087);
+        m.insert(0x4000 + 5 * 8, 0x9007);
+        m
+    }
+
+    fn npt_acc() -> NptAccess {
+        NptAccess {
+            write: false,
+            fetch: false,
+            nxe: true,
+            smep: false,
+            gbpages: true,
+            maxphyaddr: 40,
+        }
+    }
+
+    #[test]
+    fn npt_walk_maps_4k_and_2m() {
+        let m = npt_mem();
+        let w = npt_walk(0x1000, 0x5123, npt_acc(), |a| m.get(&a).copied()).unwrap();
+        assert_eq!(w.page, 0x9000);
+        assert!(w.write && w.exec && !w.dirty);
+        assert_eq!(w.levels, 4);
+        assert_eq!(w.entries[3], (0x4028, 0x9027));
+        let w = npt_walk(0x1000, 0x23_4567, npt_acc(), |a| m.get(&a).copied()).unwrap();
+        assert_eq!(w.page, 0x43_4000);
+        assert_eq!(w.levels, 3);
+        let wr = NptAccess { write: true, ..npt_acc() };
+        let w = npt_walk(0x1000, 0x5000, wr, |a| m.get(&a).copied()).unwrap();
+        assert!(w.dirty);
+        assert_eq!(w.entries[3].1, 0x9067);
+    }
+
+    #[test]
+    fn npt_walk_faults_as_kvm_unit_tests_expect() {
+        let mut m = npt_mem();
+        // Not present: U only (npt_np 0x100000004).
+        assert_eq!(npt_walk(0x1000, 0x6000, npt_acc(), |a| m.get(&a).copied()), Err(4));
+        // User bit clear: P|U (npt_us 0x100000005).
+        m.insert(0x4028, 0x9003);
+        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(5));
+        // Read-only, written: P|W|U (npt_rw 0x100000007).
+        m.insert(0x4028, 0x9005);
+        let wr = NptAccess { write: true, ..npt_acc() };
+        assert_eq!(npt_walk(0x1000, 0x5000, wr, |a| m.get(&a).copied()), Err(7));
+        // NX, fetched: P|U|ID (npt_nx 0x100000015).
+        m.insert(0x4028, 0x9007 | 1 << 63);
+        let fx = NptAccess { fetch: true, ..npt_acc() };
+        assert_eq!(npt_walk(0x1000, 0x5000, fx, |a| m.get(&a).copied()), Err(0x15));
+        // NX without EFER.NXE is reserved; no ID without NXE or SMEP.
+        let fx0 = NptAccess { nxe: false, ..fx };
+        assert_eq!(npt_walk(0x1000, 0x5000, fx0, |a| m.get(&a).copied()), Err(0xd));
+        let fx1 = NptAccess { smep: true, ..fx0 };
+        assert_eq!(npt_walk(0x1000, 0x5000, fx1, |a| m.get(&a).copied()), Err(0x1d));
+        // Bits above MAXPHYADDR, PML4E bit 8, 2 MiB bits 20:13, 1 GiB
+        // without PDPE1GB.
+        m.insert(0x4028, 0x9007 | 1 << 45);
+        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        m.insert(0x1000, 0x2107);
+        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        m.insert(0x1000, 0x2007);
+        m.insert(0x3008, 0x40_2087);
+        assert_eq!(npt_walk(0x1000, 0x20_0000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        m.insert(0x2000, 0x87);
+        let nogb = NptAccess { gbpages: false, ..npt_acc() };
+        assert_eq!(npt_walk(0x1000, 0x5000, nogb, |a| m.get(&a).copied()), Err(0xd));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()).map(|w| w.page),
+            Ok(0x5000)
+        );
+    }
+
 
     #[test]
     fn svm_maps_and_intercepts_decide_what_l1_takes() {
@@ -1103,4 +1300,5 @@ pub struct TestGuest {
     /// Another page the guest needs, and its first bytes (x86: the guest's
     /// own page directory).
     pub aux: Option<(usize, &'static [u8])>,
+
 }

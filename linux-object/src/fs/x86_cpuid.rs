@@ -112,9 +112,9 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
         }
         (0x8000_0001, _) => regs[2] &= LEAF8000_0001_ECX_KEEP,
         // SVM for a nested guest: revision 1, 8 ASIDs, NRIP_SAVE (3) when
-        // the host has it. No nested paging yet (L2 runs on L1's tables
-        // under the host's), no LBR, VMCB clean bits, AVIC...
-        (0x8000_000a, _) => *regs = [1, 8, 0, regs[3] & (1 << 3)],
+        // the host has it, and nested paging (L2 on a shadow of L1's
+        // table). No LBR, VMCB clean bits, AVIC...
+        (0x8000_000a, _) => *regs = [1, 8, 0, regs[3] & (1 << 3 | 1)],
         // AMD's PMU v2 (`PerfMonV2`): no virtual PMU either.
         (0x8000_0022, _) => *regs = [0; 4],
         _ => {}
@@ -200,7 +200,7 @@ mod tests {
         assert_ne!(r[2] & 4, 0, "SVM, nested");
         let mut r = [!0; 4];
         assert!(mask_supported(0x8000_000a, 0, &mut r));
-        assert_eq!(r, [1, 8, 0, 8], "no NPT yet");
+        assert_eq!(r, [1, 8, 0, 9], "NPT and NRIPS");
         let mut r = [!0; 4];
         assert!(mask_supported(0xa, 0, &mut r));
         assert_eq!(r, [0; 4]);

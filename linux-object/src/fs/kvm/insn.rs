@@ -33,6 +33,48 @@ impl Bus for GuestBus<'_> {
     }
 }
 
+/// L2's guest-physical memory when it runs on L1's nested page table:
+/// each address through L1's table first (`l1` maps a page of L2's to
+/// L1's), then L1's memory. An address L1's table does not map is not RAM.
+pub(super) struct NestedBus<'a> {
+    pub guest: &'a Guest,
+    pub l1: &'a dyn Fn(u64) -> Option<u64>,
+}
+
+impl NestedBus<'_> {
+    fn each(&self, gpa: u64, len: usize, mut f: impl FnMut(u64, core::ops::Range<usize>) -> bool) -> bool {
+        let mut done = 0;
+        while done < len {
+            let at = gpa + done as u64;
+            let n = (PAGE_SIZE - (at as usize & (PAGE_SIZE - 1))).min(len - done);
+            let Some(p) = (self.l1)(at) else {
+                return false;
+            };
+            if !f(p, done..done + n) {
+                return false;
+            }
+            done += n;
+        }
+        true
+    }
+}
+
+impl Bus for NestedBus<'_> {
+    fn ram_read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
+        let g = self.guest;
+        self.each(gpa, buf.len(), |p, r| GuestBus(g).ram_read(p, &mut buf[r]))
+    }
+
+    fn ram_write(&mut self, gpa: u64, buf: &[u8]) -> bool {
+        let g = self.guest;
+        self.each(gpa, buf.len(), |p, r| GuestBus(g).ram_write(p, &buf[r]))
+    }
+
+    fn ram_writable(&mut self, gpa: u64) -> bool {
+        (self.l1)(gpa).is_some_and(|p| GuestBus(self.guest).ram_writable(p))
+    }
+}
+
 fn seg_in(s: &Segment) -> Seg {
     Seg {
         base: s.base,

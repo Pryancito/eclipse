@@ -536,6 +536,7 @@ impl VmFd {
                 vmcb_buf: Vec::new(),
                 vmcb12: Vec::new(),
                 retry_rip: None,
+                npt02: None,
             })),
             run,
             run_sigmask: Mutex::new(None),
@@ -1169,6 +1170,93 @@ struct VcpuState {
     vmcb12: Vec<u8>,
     /// The instruction the emulator did not know, left to the CPU once.
     retry_rip: Option<u64>,
+    /// The shadow of L1's nested page table that L2 runs on.
+    npt02: Option<Npt02>,
+}
+
+/// The shadow of L1's nested page table (AMD-V NPT) that L2 runs on: L2's
+/// guest-physical pages straight to host frames, filled on L2's #NPFs by
+/// walking L1's table. It is kept from one VMRUN to the next while L1's
+/// table root, its paging bits, every entry it was built from, and our own
+/// table for L1 stay as they were; otherwise it starts again empty.
+struct Npt02 {
+    table: kernel_hal::stage2::GuestPageTable,
+    ncr3: u64,
+    nxe: bool,
+    smep: bool,
+    gbpages: bool,
+    maxphy: u32,
+    /// Our table for L1's generation the shadow follows.
+    gen: u64,
+    /// L1's entries read: guest-physical address -> (host virtual address,
+    /// value).
+    deps: BTreeMap<u64, (usize, u64)>,
+}
+
+impl Npt02 {
+    fn new(ncr3: u64, nxe: bool, smep: bool, gbpages: bool, maxphy: u32, gen: u64) -> Option<Self> {
+        let format = kernel_hal::virt::stage2_format()?;
+        Some(Self {
+            table: kernel_hal::stage2::GuestPageTable::new(format)?,
+            ncr3,
+            nxe,
+            smep,
+            gbpages,
+            maxphy,
+            gen,
+            deps: BTreeMap::new(),
+        })
+    }
+
+    /// Still a shadow of L1's table as it is now.
+    fn valid(&self, ncr3: u64, nxe: bool, smep: bool, gen: u64) -> bool {
+        self.ncr3 == ncr3
+            && self.nxe == nxe
+            && self.smep == smep
+            && self.gen == gen
+            // SAFETY: each address is in the kernel's map of all physical
+            // memory: of a frame of L1's that our table still maps (its
+            // generation is unchanged), at worst one just freed.
+            && self
+                .deps
+                .values()
+                .all(|&(hva, v)| unsafe { (hva as *const u64).read_volatile() } == v)
+    }
+
+    /// L1's guest-physical address for L2's `gpa`, by L1's table.
+    fn l1_addr(&self, guest: &Guest, gpa: u64) -> Option<u64> {
+        use kernel_hal::hwvirt::{npt_walk, NptAccess};
+        let acc = NptAccess {
+            write: false,
+            fetch: false,
+            nxe: self.nxe,
+            smep: self.smep,
+            gbpages: self.gbpages,
+            maxphyaddr: self.maxphy,
+        };
+        let mem = guest.vmar();
+        let w = npt_walk(self.ncr3, gpa, acc, |a| {
+            let mut b = [0u8; 8];
+            mem.read_memory(a as usize, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        })
+        .ok()?;
+        Some(w.page | (gpa & 0xfff))
+    }
+
+    /// Start again empty.
+    fn clear(&mut self, gen: u64) -> bool {
+        let Some(format) = kernel_hal::virt::stage2_format() else {
+            return false;
+        };
+        let Some(t) = kernel_hal::stage2::GuestPageTable::new(format) else {
+            return false;
+        };
+        self.table = t;
+        self.deps.clear();
+        self.gen = gen;
+        true
+    }
 }
 
 /// Let go of a reference a timer callback took, in interrupt context.
@@ -1578,6 +1666,17 @@ impl VcpuFd {
                 let tpr = self.apic.lock().read(lapic::reg::TPR, 0);
                 st.hw.set_cr8((tpr >> 4) as u64);
             }
+            // Our table for L1 changed under the shadow L2 runs on: its
+            // frames may be gone.
+            if let Some(n) = st.npt02.as_mut() {
+                let gen = guest.tlb().generation();
+                if n.gen != gen && st.hw.in_l2() {
+                    use kernel_hal::vm::GenericPageTable;
+                    if n.clear(gen) {
+                        st.hw.nested_set_ncr3(n.table.table_phys());
+                    }
+                }
+            }
             if core::mem::take(&mut st.nested_exit) {
                 self.nested_vmexit(st, &guest);
                 continue;
@@ -1804,8 +1903,33 @@ impl VcpuFd {
             u64::from_le_bytes(b)
         };
         let (cr0, cr3, cr4, efer) = (rd(0x558), rd(0x550), rd(0x548), rd(0x4d0));
-        let pdptes =
-            (cr0 & (1 << 31) != 0 && cr4 & (1 << 5) != 0 && efer & (1 << 10) == 0).then(|| {
+        // Nested paging, when the guest's CPUID offers it (else NP_ENABLE
+        // is ignored, as KVM does): L2 runs on a shadow of L1's table.
+        let (has_npt, gbpages, maxphy) = st.hw.guest_npt_caps();
+        let mut npt_ok = true;
+        let npt_root = if has_npt && rd(0x90) & 1 != 0 {
+            use kernel_hal::vm::GenericPageTable;
+            let ncr3 = rd(0xb0);
+            let (l1_efer, l1_cr4) = st.hw.svm_efer_cr4();
+            let (nxe, smep) = (l1_efer & (1 << 11) != 0, l1_cr4 & (1 << 20) != 0);
+            let gen = guest.tlb().generation();
+            if ncr3 >> maxphy != 0 {
+                npt_ok = false;
+            } else if !st.npt02.as_ref().is_some_and(|n| n.valid(ncr3, nxe, smep, gen)) {
+                st.npt02 = Npt02::new(ncr3, nxe, smep, gbpages, maxphy, gen);
+            }
+            match &st.npt02 {
+                Some(n) => Some(n.table.table_phys()),
+                None => {
+                    npt_ok = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let pdptes = (npt_root.is_none()
+            && cr0 & (1 << 31) != 0 && cr4 & (1 << 5) != 0 && efer & (1 << 10) == 0).then(|| {
                 let mut b = [0u8; 32];
                 let _ = mem.read_memory((cr3 & 0xffff_ffe0) as usize, &mut b);
                 let mut p = [0u64; 4];
@@ -1816,7 +1940,7 @@ impl VcpuFd {
                 }
                 p
             });
-        if st.hw.nested_vmrun(&v12, gpa, pdptes) {
+        if npt_ok && st.hw.nested_vmrun(&v12, gpa, pdptes, npt_root) {
             st.vmcb_buf = core::mem::replace(&mut st.vmcb12, v12);
             return;
         }
@@ -1826,6 +1950,99 @@ impl VcpuFd {
         let _ = mem.write_memory(gpa as usize + 0x70, &v12[0x70..0x90]);
         st.hw.skip_insn(3);
         st.vmcb_buf = v12;
+    }
+
+    /// L2 faulted on the shadow of L1's nested page table: walk L1's
+    /// table, then map the page into the shadow, or give L1 the #NPF.
+    fn nested_npf(&self, st: &mut VcpuState, guest: &Guest, gpa: u64, info1: u64) -> LxResult<Step> {
+        use kernel_hal::hwvirt::{npt_walk, NptAccess};
+        use kernel_hal::vm::{GenericPageTable, Page, PageSize};
+        let Some(n) = st.npt02.as_mut() else {
+            return Ok(Step::Again);
+        };
+        let mem = guest.vmar();
+        let write = info1 & 2 != 0;
+        let acc = NptAccess {
+            write,
+            fetch: info1 & 0x10 != 0,
+            nxe: n.nxe,
+            smep: n.smep,
+            gbpages: n.gbpages,
+            maxphyaddr: n.maxphy,
+        };
+        let read = |a: u64| {
+            let mut b = [0u8; 8];
+            mem.read_memory(a as usize, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let w = match npt_walk(n.ncr3, gpa, acc, read) {
+            Ok(w) => w,
+            Err(code) => {
+                st.hw.nested_npf_exit(code | (info1 & (3 << 32)), gpa);
+                self.nested_vmexit(st, guest);
+                return Ok(Step::Again);
+            }
+        };
+        // Accessed (and dirty) bits into L1's entries, and each entry
+        // remembered as the shadow's ground.
+        for &(a, v) in &w.entries[..w.levels] {
+            if read(a) != Some(v) {
+                let _ = mem.write_memory(a as usize, &v.to_le_bytes());
+            }
+            if let Ok((pa, _, _)) = mem.query_vaddr(a as usize & !0xfff) {
+                let hva = kernel_hal::mem::phys_to_virt(pa) + (a as usize & 0xfff);
+                n.deps.insert(a, (hva, v));
+            }
+        }
+        // L1's page in our table for L1 (committed now if need be).
+        let need = if write {
+            MMUFlags::READ | MMUFlags::WRITE
+        } else {
+            MMUFlags::READ
+        };
+        let page = w.page as usize;
+        let l0 = match mem.query_vaddr(page) {
+            Ok((pa, f, _)) if f.contains(need) => Some((pa, f)),
+            _ => match guest.handle_fault(page, need) {
+                Ok(()) => mem.query_vaddr(page).ok().map(|(pa, f, _)| (pa, f)),
+                Err(_) => None,
+            },
+        };
+        let Some((pa, f0)) = l0 else {
+            // MMIO of L1's (its APIC, say) through L1's table, or a write
+            // to a read-only slot: emulate L2's instruction.
+            st.emul_log.clear();
+            return self.emulate_insn(st, guest, 0);
+        };
+        // A frame of L1's moved meanwhile (our fault above): the shadow
+        // starts again.
+        let gen = guest.tlb().generation();
+        if n.gen != gen {
+            if !n.clear(gen) {
+                return Ok(Step::Again);
+            }
+            st.hw.nested_set_ncr3(n.table.table_phys());
+        }
+        let mut flags = MMUFlags::READ | MMUFlags::USER;
+        // Writable once dirty: the first write faults, and sets it.
+        if w.write && w.dirty && f0.contains(MMUFlags::WRITE) {
+            flags |= MMUFlags::WRITE;
+        }
+        if w.exec && f0.contains(MMUFlags::EXECUTE) {
+            flags |= MMUFlags::EXECUTE;
+        }
+        let l2 = gpa as usize & !0xfff;
+        let done = if n.table.query(l2).is_ok() {
+            n.table.update(l2, Some(pa), Some(flags)).is_ok()
+        } else {
+            n.table
+                .map(Page::new_aligned(l2, PageSize::Size4K), pa, flags)
+                .is_ok()
+        };
+        if !done {
+            warn!("[kvm] no memory for L2's shadow page table");
+        }
+        Ok(Step::Again)
     }
 
     /// VMLOAD / VMSAVE of the VMCB at RAX.
@@ -2146,12 +2363,56 @@ impl VcpuFd {
         let mut rounds = 0u32;
         loop {
             let cpu = insn::cpu_from(&st.hw);
-            let out = emulate(
-                &cpu,
-                &mut insn::GuestBus(guest),
-                &st.emul_log,
-                skip as usize,
-            );
+            // L2 on L1's nested page table: its addresses go through it.
+            let npt = st.npt02.as_ref().filter(|_| st.hw.nested_npt());
+            let l1 = |gpa: u64| npt.and_then(|n| n.l1_addr(guest, gpa));
+            let out = if npt.is_some() {
+                emulate(
+                    &cpu,
+                    &mut insn::NestedBus { guest, l1: &l1 },
+                    &st.emul_log,
+                    skip as usize,
+                )
+            } else {
+                emulate(
+                    &cpu,
+                    &mut insn::GuestBus(guest),
+                    &st.emul_log,
+                    skip as usize,
+                )
+            };
+            // An MMIO access of L2's is one of L1's address; the log keeps
+            // L2's, as the emulator sees it.
+            let out = match out {
+                Outcome::Mmio(rec) if npt.is_some() => match l1(rec.gpa) {
+                    Some(p) => {
+                        let mut r1 = rec;
+                        r1.gpa = p;
+                        match self.kernel_mmio(&mut r1)? {
+                            Some(exit_now) => {
+                                let mut r = rec;
+                                r.data = r1.data;
+                                st.emul_log.push(r);
+                                if exit_now {
+                                    st.pending = Pending::Emul { skip, read: None };
+                                    return Ok(Step::Exit);
+                                }
+                                continue;
+                            }
+                            None => {
+                                warn!("[kvm] L2's MMIO at L1's {:#x} for user space: not done", p);
+                                st.emul_log.clear();
+                                return self.emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
+                            }
+                        }
+                    }
+                    None => {
+                        st.emul_log.clear();
+                        return self.emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
+                    }
+                },
+                o => o,
+            };
             match out {
                 Outcome::Done(c, eff) => {
                     insn::apply(&mut st.hw, &cpu, &c, &eff);
@@ -2490,6 +2751,7 @@ impl VcpuFd {
                 self.nested_vmexit(st, guest);
                 Step::Again
             }
+            Exit::NestedNpf { gpa, info1 } => return self.nested_npf(st, guest, gpa, info1),
             Exit::GifSet => Step::Again,
             Exit::NestedMap {
                 map,

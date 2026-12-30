@@ -235,6 +235,14 @@ pub enum Exit {
     /// L2 exited for something L1 intercepts: the caller does the #VMEXIT
     /// ([`Vcpu::nested_vmexit`]).
     NestedExit,
+    /// L2 faulted on the shadow of L1's nested page table (`info1` the
+    /// hardware's #NPF error code, `gpa` L2's address): the caller walks
+    /// L1's table, then fills the shadow ([`Vcpu::nested_set_ncr3`] for a
+    /// new one) or reflects the #NPF ([`Vcpu::nested_npf_exit`]).
+    NestedNpf {
+        gpa: u64,
+        info1: u64,
+    },
     /// L2's port (`io`) or MSR access exited, and L1 intercepts some: the
     /// caller reads L1's map at guest-physical `map` and does the #VMEXIT
     /// when it says so, or else [`Vcpu::nested_pass`].
@@ -727,6 +735,15 @@ impl Vcpu {
 
     /// AMD-V: the guest's CPL and whether it runs 64-bit code (EFER.LMA
     /// and CS.L), read straight from the VMCB.
+    pub fn svm_efer_cr4(&self) -> (u64, u64) {
+        match &self.hw {
+            Hw::Svm(s) => (s.r64(svm::EFER), s.r64(svm::CR4)),
+            _ => (0, 0),
+        }
+    }
+
+    /// AMD-V: the guest's EFER and CR4, read straight from the VMCB.
+    #[doc(hidden)]
     pub fn svm_cpl_long(&self) -> Option<(u8, bool)> {
         match &self.hw {
             Hw::Svm(s) => {
@@ -762,7 +779,13 @@ impl Vcpu {
     /// says; `pdptes`: the four at L2's CR3 when it starts in PAE paging. `false`: a state hardware refuses
     /// (the caller writes VMEXIT_INVALID into it); RIP is then still at the
     /// VMRUN.
-    pub fn nested_vmrun(&mut self, v12: &[u8], gpa: u64, pdptes: Option<[u64; 4]>) -> bool {
+    pub fn nested_vmrun(
+        &mut self,
+        v12: &[u8],
+        gpa: u64,
+        pdptes: Option<[u64; 4]>,
+        npt_root: Option<PhysAddr>,
+    ) -> bool {
         use crate::common::hwvirt::cr4_write_ok;
         let (f, maxphy, absent) = match self.nested_caps {
             Some(c) => c,
@@ -776,7 +799,7 @@ impl Vcpu {
         let cr4_ok = cr4_write_ok(cr4, cr4, f, false, 0);
         let next = self.get_regs().rip + 3;
         match &mut self.hw {
-            Hw::Svm(s) => s.nested_enter(v12, gpa, next, cr4_ok, maxphy, absent, pdptes),
+            Hw::Svm(s) => s.nested_enter(v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root),
             Hw::Vmx(_) => false,
         }
     }
@@ -846,6 +869,44 @@ impl Vcpu {
     /// Before an entry into L2: an interrupt (or NMI) for L1 that L1
     /// intercepts ends L2 instead; make its exit (the caller then does
     /// [`Self::nested_vmexit`]). Whether it did.
+    /// What L1's NPT walks need of the guest's CPUID: nested paging
+    /// offered (0x8000_000A EDX bit 0), 1 GiB pages, MAXPHYADDR.
+    pub fn guest_npt_caps(&self) -> (bool, bool, u32) {
+        let (_, _, e1_ecx, e1_edx) = self.cpuid_answer(0x8000_0001, 0);
+        let npt = e1_ecx & (1 << 2) != 0 && self.cpuid_answer(0x8000_000a, 0).3 & 1 != 0;
+        let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
+            0 => 36,
+            n => n,
+        };
+        (npt, e1_edx & (1 << 26) != 0, maxphy)
+    }
+
+    /// L2 runs now, on L1's nested page table (through a shadow).
+    pub fn nested_npt(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.in_l2() && s.nested.as_ref().is_some_and(|n| n.npt),
+            _ => false,
+        }
+    }
+
+    /// L2 runs on L1's nested page table through the shadow at `root`
+    /// (a new one: the old is gone).
+    pub fn nested_set_ncr3(&mut self, root: PhysAddr) {
+        if let Hw::Svm(s) = &mut self.hw {
+            if let Some(d) = s.page02() {
+                d[svm::N_CR3..svm::N_CR3 + 8].copy_from_slice(&(root as u64).to_le_bytes());
+            }
+        }
+    }
+
+    /// Reflect an #NPF of L2's to L1 (error code `info1`, L2's `gpa`):
+    /// the caller then does the #VMEXIT.
+    pub fn nested_npf_exit(&mut self, info1: u64, gpa: u64) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.nested_set_exit(0x400, info1, gpa);
+        }
+    }
+
     pub fn nested_event_exit(&mut self, intr: bool, nmi: bool) -> bool {
         let Hw::Svm(s) = &mut self.hw else {
             return false;
@@ -1790,7 +1851,7 @@ mod svm {
     const EXITINFO2: usize = 0x080;
     const NP_ENABLE: usize = 0x090;
     const EVENTINJ: usize = 0x0a8;
-    const N_CR3: usize = 0x0b0;
+    pub(super) const N_CR3: usize = 0x0b0;
     const NRIP: usize = 0x0c8;
     // Save area.
     const ES: usize = 0x400;
@@ -1805,7 +1866,7 @@ mod svm {
     const TR: usize = 0x490;
     pub(super) const CPL: usize = 0x4cb;
     pub(super) const EFER: usize = 0x4d0;
-    const CR4: usize = 0x548;
+    pub(super) const CR4: usize = 0x548;
     const CR3: usize = 0x550;
     const CR0: usize = 0x558;
     pub(super) const DR7: usize = 0x560;
@@ -1900,7 +1961,7 @@ mod svm {
         /// addresses through the nested page tables.
         vls: bool,
         /// Nested SVM: the VMCB L2 runs on, and what L1 asked for.
-        nested: Option<Nested>,
+        pub(super) nested: Option<Nested>,
         /// L2 runs: `nested`'s VMCB is the current one.
         l2: bool,
         /// The interrupt window asked for in L2's VMCB is the host's.
@@ -1928,6 +1989,8 @@ mod svm {
         absent: [u32; 2],
         /// L1 gave L2 a virtual interrupt (V_IRQ): VMCB02's V_IRQ is L1's.
         l1_virq: bool,
+        /// L2 runs on L1's nested page table (through a shadow).
+        pub(super) npt: bool,
     }
 
     extern "C" {
@@ -2602,6 +2665,9 @@ mod svm {
                         value,
                     })
                 }
+                EXIT_NPF if self.l2 && self.nested.as_ref().is_some_and(|n| n.npt) => {
+                    Raw::Done(Exit::NestedNpf { gpa: info2, info1 })
+                }
                 EXIT_NPF => {
                     let access = if info1 & 2 != 0 {
                         MMUFlags::READ | MMUFlags::WRITE
@@ -2668,7 +2734,7 @@ mod svm {
             unsafe { core::slice::from_raw_parts_mut(self.base() as *mut u8, 4096) }
         }
 
-        fn page02(&self) -> Option<&mut [u8]> {
+        pub(super) fn page02(&self) -> Option<&mut [u8]> {
             self.nested.as_ref().map(|n| unsafe {
                 core::slice::from_raw_parts_mut(phys_to_virt(n.vmcb02.paddr()) as *mut u8, 4096)
             })
@@ -2758,12 +2824,12 @@ mod svm {
             maxphyaddr: u32,
             absent: [u32; 2],
             pdptes: Option<[u64; 4]>,
+            npt: Option<PhysAddr>,
         ) -> bool {
             use crate::common::hwvirt::{svm_vmrun_state_ok, SvmIntercepts};
             let mut l1 = SvmIntercepts::from_vmcb(v12);
             if !l1.vmrun()
                 || rd32(v12, GUEST_ASID) == 0
-                || rd64(v12, NP_ENABLE) & 1 != 0
                 || !crate::common::hwvirt::svm_event_inj_ok(rd64(v12, EVENTINJ))
                 || (l1.misc[0] & (1 << 28) != 0
                     && !crate::common::hwvirt::svm_map_ok(
@@ -2814,6 +2880,7 @@ mod svm {
                 vintr_masking: rd32(v12, V_INTR) & (1 << 24) != 0,
                 absent,
                 l1_virq: rd32(v12, V_INTR) & (1 << 8) != 0,
+                npt: npt.is_some(),
             });
             let s = self.page01();
             let d = self.page02().unwrap();
@@ -2856,7 +2923,7 @@ mod svm {
             put64(d, INT_STATE, rd64(v12, INT_STATE) & 1);
             put64(d, EVENTINJ, rd64(v12, EVENTINJ));
             put64(d, NP_ENABLE, 1);
-            put64(d, N_CR3, rd64(s, N_CR3));
+            put64(d, N_CR3, npt.map_or(rd64(s, N_CR3), |r| r as u64));
             // Save area: L2's from L1's VMCB, what VMLOAD loaded from L1's.
             for o in SEGS12 {
                 d[o..o + 16].copy_from_slice(&v12[o..o + 16]);
@@ -2869,7 +2936,7 @@ mod svm {
             }
             d[CPL] = v12[CPL];
             put64(d, EFER, rd64(v12, EFER) | EFER_SVME);
-            put64(d, G_PAT, rd64(s, G_PAT));
+            put64(d, G_PAT, if npt.is_some() { rd64(v12, G_PAT) } else { rd64(s, G_PAT) });
             put64(d, 0x670, rd64(s, 0x670));
             // L1 goes on after its VMRUN when L2 exits.
             put64(s, RIP, next_rip);
