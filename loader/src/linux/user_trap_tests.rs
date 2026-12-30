@@ -119,6 +119,18 @@ fn take_pending(ct: &CurrentThread, signal: Signal) -> SigInfo {
 /// Nothing here is allowed to park: a trap handler that answers `Pending`
 /// with no waker is a thread that never goes back to user mode, so the
 /// budget running out is the failure and not a reason to wait.
+/// The run loop's next pass, as `run_user` makes it: a fault signal whose
+/// default dumps core is left pending, unblocked and at `SIG_DFL`
+/// (`force_sig_info_to_task`), and the pass that takes it dies of it
+/// through `do_coredump`. `RLIMIT_CORE` is 0 here, so nothing is written
+/// and the death is the plain one.
+fn next_pass_dies(ct: &CurrentThread) {
+    let taken = ct.inner().lock_linux().handle_signal();
+    let (signal, _, info) = taken.expect("the fault left its signal for the run loop");
+    assert!(coredump::takes(ct, signal), "{:?} dumps core by default", signal);
+    answered(coredump::dump(ct, Box::new(UserContext::new()), signal, info));
+}
+
 fn answered<T>(fut: impl Future<Output = T>) -> T {
     let mut fut = Box::pin(fut);
     let mut cx = PollContext::from_waker(Waker::noop());
@@ -242,6 +254,7 @@ fn an_undeliverable_fault_exits_the_process_as_killed_by_that_signal() {
             Signal::SIGSEGV,
             SigInfo::fault(Signal::SIGSEGV, SignalCode::SEGV_MAPERR, 0),
         );
+        next_pass_dies(&ct);
         assert_eq!(
             ct.proc().exit_code(),
             Some(linux_object::process::exit_code_killed_by(
@@ -300,6 +313,7 @@ fn a_second_fault_before_the_handler_ran_kills_instead_of_looping() {
             "a copy already pending is a handler that has not run yet"
         );
         force_fault_signal(&ct, Signal::SIGSEGV, info);
+        next_pass_dies(&ct);
         assert_eq!(
             ct.proc().exit_code(),
             Some(linux_object::process::exit_code_killed_by(
@@ -362,6 +376,7 @@ fn a_divide_error_nobody_handles_kills_the_process_as_sigfpe() {
             "a fault is handled, not an error of the kernel"
         );
         assert!(out.unwrap().is_none(), "no syscall to make again");
+        next_pass_dies(&ct);
         assert_eq!(
             ct.proc().exit_code(),
             Some(linux_object::process::exit_code_killed_by(
