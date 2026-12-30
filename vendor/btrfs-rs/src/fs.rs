@@ -1379,6 +1379,17 @@ impl Btrfs {
             return Err(Error::Exists);
         }
         self.add_entry(dir, name, ino, inode.kind().dir_type())?;
+        // An open file with no name (an `O_TMPFILE`, or one unlinked while
+        // open) that gets one again is no longer an orphan.
+        if inode.nlink == 0 && self.orphans.remove(&ino) {
+            match self
+                .tree()
+                .delete(FS_TREE, Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM_KEY, ino))
+            {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
         inode.nlink += 1;
         inode.ctime = self.now();
         self.write_inode(ino, &inode)?;

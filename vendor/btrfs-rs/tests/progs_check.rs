@@ -180,6 +180,41 @@ fn an_open_file_outlives_its_last_name() {
 }
 
 #[test]
+fn a_nameless_open_file_can_be_named_again() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("tmpfile", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        // `O_TMPFILE`: made, opened, unlinked, written, then `linkat`.
+        let t = fs
+            .create(root, ".tmp", FileKind::Regular, 0o600, 0)
+            .unwrap();
+        fs.set_open(t, true).unwrap();
+        fs.unlink(root, ".tmp").unwrap();
+        fs.write(t, 0, &vec![7u8; 20_000]).unwrap();
+        fs.sync().unwrap();
+        check(&img.0);
+        fs.link(root, "named", t).unwrap();
+        assert!(!fs.is_orphan(t));
+        assert_eq!(fs.stat(t).unwrap().nlink, 1);
+        fs.set_open(t, false).unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let t = fs.lookup(root, "named").unwrap();
+    assert_eq!(fs.stat(t).unwrap().size, 20_000);
+    fs.sync().unwrap();
+    drop(fs);
+    check(&img.0);
+}
+
+#[test]
 fn a_cut_inside_a_sector_does_not_bring_back_old_bytes() {
     if !have_progs() {
         eprintln!("btrfs-progs not available; skipping");
@@ -316,7 +351,8 @@ fn extended_attributes_are_kept_as_linux_keeps_them() {
             fs.set_xattr(a, b"user.nope", b"x", btrfs::fs::XATTR_REPLACE),
             Err(btrfs::Error::NotFound)
         );
-        fs.set_xattr(a, b"user.one", b"uno", btrfs::fs::XATTR_REPLACE).unwrap();
+        fs.set_xattr(a, b"user.one", b"uno", btrfs::fs::XATTR_REPLACE)
+            .unwrap();
         assert!(fs.set_xattr(a, b"user.big", &vec![0u8; 20000], 0).is_err());
         fs.sync().unwrap();
     }
@@ -397,14 +433,17 @@ fn the_largest_xattr_fits_beside_others() {
         let root = fs.root_ino();
         let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
         for i in 0..30 {
-            fs.set_xattr(a, format!("user.s{}", i).as_bytes(), b"v", 0).unwrap();
+            fs.set_xattr(a, format!("user.s{}", i).as_bytes(), b"v", 0)
+                .unwrap();
         }
         // BTRFS_MAX_XATTR_SIZE: a leaf of its own, between the others.
         let name = b"user.long_attr";
         let n = fs.nodesize() - 156 - name.len();
         fs.set_xattr(a, name, &vec![7u8; n], 0).unwrap();
         assert_eq!(fs.get_xattr(a, name).unwrap().map(|v| v.len()), Some(n));
-        assert!(fs.set_xattr(a, b"user.longer_attr", &vec![7u8; n], 0).is_err());
+        assert!(fs
+            .set_xattr(a, b"user.longer_attr", &vec![7u8; n], 0)
+            .is_err());
         fs.sync().unwrap();
     }
     check(&img.0);
