@@ -1641,7 +1641,7 @@ impl File {
             return true;
         }
         if let Some(d) = self.landlock_denied.lock().clone() {
-            d.log(access, &self.path(), ioctl);
+            d.log(access, self.path(), ioctl);
         }
         false
     }

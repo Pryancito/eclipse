@@ -7,8 +7,8 @@
 //! 1. que **esta desde el arranque**, sin pulsar nada;
 //! 2. que `Ctrl+Mayus+I` le pasa el foco y **lo que se teclea no llega a la pty**;
 //! 3. que Enter le lleva la frase al modelo y lo que contesta se pinta;
-//! 4. que aceptar **deja la orden escrita en la pty** (y nada mas: la ejecuta el Enter de quien
-//!    esta delante);
+//! 4. que lo que **solo mira se ejecuta solo**, sin que nadie pulse nada: a la pty llega la orden
+//!    **con su retorno de carro**, que es lo unico que distingue enseñarla de ejecutarla;
 //! 5. y que cuando un programa se queda la pantalla entera **el cajetin se va y le devuelve su
 //!    fila**.
 //!
@@ -40,8 +40,12 @@ mod teclas {
 /// La mascara de XKB: Shift es el bit 0 y Control el 2.
 const CONTROL_Y_MAYUSCULAS: u32 = (1 << 0) | (1 << 2);
 
-/// La orden que contesta el modelo de mentira.
+/// La orden que contesta el modelo de mentira. **Es del primer nivel**: solo
+/// mira, asi que `permiso::de_la_orden` deja que se ejecute sola.
 const ORDEN: &str = "ls -la /tmp";
+
+/// Y lo que por eso tiene que llegar a la pty: la orden **y el retorno**.
+const EJECUTADA: &str = "ls -la /tmp\r";
 
 fn cuantos(foto: &(usize, usize, Vec<u8>), color: (u8, u8, u8)) -> usize {
     foto.2.chunks_exact(3).filter(|p| p[0] == color.0 && p[1] == color.1 && p[2] == color.2).count()
@@ -87,7 +91,7 @@ fn el_cajetin_fijo_le_pide_una_orden_al_modelo_y_la_deja_escrita_en_la_pty() {
     let guion = format!(
         "stty raw -echo 2>/dev/null; dd bs=1 count={} of={} 2>/dev/null; printf '\\033[?1049h'; \
          sleep 300",
-        ORDEN.len(),
+        EJECUTADA.len(),
         testigo.display()
     );
 
@@ -147,13 +151,14 @@ fn el_cajetin_fijo_le_pide_una_orden_al_modelo_y_la_deja_escrita_en_la_pty() {
         sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > fila + fila / 2)
     });
 
-    // 4. Aceptar **escribe la orden en la pty**, que es lo que lee el `dd`. Y si lo tecleado antes
-    //    («ls») se hubiera colado a la pty, el fichero empezaria por ahi y esto no se cumpliria
-    //    nunca.
-    teclado.teclear(teclas::ENTRAR);
-    esperar(&mut hijo, "la orden llega a la pty", || {
-        std::fs::read_to_string(&testigo).unwrap_or_default() == ORDEN
+    // 4. Y como esa orden **solo mira**, se ejecuta sola: a la pty llega con su retorno de carro y
+    //    sin que nadie pulse nada, que es lo que lee el `dd`. Si lo tecleado antes («ls») se
+    //    hubiera colado a la pty, el fichero empezaria por ahi y esto no se cumpliria nunca.
+    esperar(&mut hijo, "lo que solo mira se ejecuta solo y llega a la pty", || {
+        std::fs::read_to_string(&testigo).unwrap_or_default() == EJECUTADA
     });
+    // Y el Enter de ahora solo cierra el cajetin: ya no tiene nada que aceptar.
+    teclado.teclear(teclas::ENTRAR);
 
     // 5. Y con el programa de dentro quedandose la pantalla entera, el cajetin se va: sin esto,
     //    `vim` dibujaria su ultima linea debajo de un cajetin.

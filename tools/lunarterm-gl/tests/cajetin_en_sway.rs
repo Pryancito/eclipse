@@ -4,12 +4,14 @@
 //! aparte que es: que `Ctrl+Shift+P` **no llega a la pty** sino que abre el
 //! cajetin, que mientras se ve las teclas **son suyas y no del programa de
 //! dentro**, que la pregunta se va a otro hilo y lo que contesta el modelo
-//! aparece pintado, y que al aceptar la propuesta **la orden queda escrita en
-//! la pty**.
+//! aparece pintado, y que al aceptar la propuesta **la orden se ejecuta en la
+//! pty**.
 //!
-//! Lo que no se mide aqui, porque se mide mejor en un test de unidad de
-//! `src/cajetin.rs`, es que la orden va **sin salto de linea**: eso se ve
-//! mirando los bytes, no una foto.
+//! La orden de aqui es **del segundo nivel**, de las que cambian algo: no se
+//! ejecuta sola, **espera el Enter**, y es ese Enter el que la manda con su
+//! retorno de carro. Los otros dos niveles se miden en los tests de unidad de
+//! `src/cajetin.rs`, donde se ven los bytes: el primero (que se ejecuta solo)
+//! tambien de punta a punta, en `barra_en_sway.rs`.
 //!
 //! El modelo es el ollama de mentira de `tests/sway/ollama.rs`: lo que se mide
 //! es el camino, no lo que acierta gemma4. Eso se mide a mano con el modelo de
@@ -43,7 +45,10 @@ const CONTROL_Y_MAYUSCULAS: u32 = (1 << 0) | (1 << 2);
 
 /// La orden que contesta el modelo de mentira. Once bytes, que es lo que lee el
 /// `dd` del programa de dentro.
-const ORDEN: &str = "ls -la /tmp";
+const ORDEN: &str = "touch /tmp/x";
+
+/// Y lo que por eso tiene que llegar a la pty, **cuando se pulse el Enter**.
+const EJECUTADA: &str = "touch /tmp/x\r";
 
 fn cuantos(foto: &(usize, usize, Vec<u8>), color: (u8, u8, u8)) -> usize {
     foto.2.chunks_exact(3).filter(|p| p[0] == color.0 && p[1] == color.1 && p[2] == color.2).count()
@@ -72,7 +77,7 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
     }
 
     let donde = ollama_de_mentira(troceada(&format!(
-        r#"{{"orden":"{ORDEN}","que_hace":"lista lo que hay en /tmp","riesgo":"ninguno"}}"#
+        r#"{{"orden":"{ORDEN}","que_hace":"crea un fichero vacio en /tmp","riesgo":"ninguno"}}"#
     )));
     let mut teclado = TecladoVirtual::nuevo_en("es", sway.directorio(), sway.pantalla())
         .expect("sway sirve el teclado virtual");
@@ -91,7 +96,7 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
     // readline y deja la orden escrita en el indicador.)
     let guion = format!(
         "stty raw -echo 2>/dev/null; dd bs=1 count={} of={} 2>/dev/null; sleep 300",
-        ORDEN.len(),
+        EJECUTADA.len(),
         testigo.display()
     );
 
@@ -150,10 +155,17 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
         sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > pidiendo + fija / 2)
     });
 
-    // 4. Y aceptarla **escribe la orden en la pty**, que es lo que lee el `dd`.
+    // 4. Esta orden cambia algo, asi que **no se ejecuta sola**: nada ha llegado todavia a la pty.
+    assert!(
+        std::fs::read_to_string(&testigo).unwrap_or_default().is_empty(),
+        "lo que cambia algo espera el Enter: a la pty no ha llegado nada"
+    );
+
+    //    Y es el Enter el que **la ejecuta**, con su retorno de carro, que es lo
+    //    que lee el `dd`.
     teclado.teclear(teclas::ENTRAR);
-    esperar(&mut hijo, "la orden llega a la pty", || {
-        std::fs::read_to_string(&testigo).unwrap_or_default() == ORDEN
+    esperar(&mut hijo, "el Enter la ejecuta y llega a la pty", || {
+        std::fs::read_to_string(&testigo).unwrap_or_default() == EJECUTADA
     });
 
     // Y el cajetin se cierra al aceptar: la siguiente tecla es del terminal.

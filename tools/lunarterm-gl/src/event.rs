@@ -1604,7 +1604,10 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
                 );
                 self.cajetin.escuchar(canal);
             },
-            Hacer::Teclear(bytes) => self.notifier.notify(bytes),
+            // **Lo unico que diferencia enseñar de ejecutar es el retorno de
+            // carro que llevan estos bytes**, y de que nivel es la orden lo ha
+            // decidido ya `permiso::de_la_orden`, nunca el modelo.
+            Hacer::Ejecutar(bytes) => self.notifier.notify(bytes),
         }
         *self.dirty = true;
     }

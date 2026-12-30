@@ -210,6 +210,14 @@ pub struct LinuxThreadExt {
     /// ([`LinuxThread::sud`]), published the same way and for the same
     /// reason.
     sud: AtomicBool,
+    /// A signal cut short the wait of this thread's last call for a
+    /// seccomp supervisor's answer: 0 no, 1 made again after an
+    /// `SA_RESTART` handler, 2 after any handler. Left by the seccomp gate
+    /// for the run loop, which takes it at once.
+    seccomp_cut: core::sync::atomic::AtomicU8,
+    /// The thread waits and only a kill ends the wait (`TASK_KILLABLE`):
+    /// `/proc` shows it `D`.
+    killable_wait: AtomicBool,
     /// Whether the thread has an `rseq` registration, published the same
     /// way: every return to user mode asks.
     rseq_on: AtomicBool,
@@ -460,6 +468,8 @@ impl LinuxThreadExt {
             landlock,
             landlock_subject,
             sud,
+            seccomp_cut: core::sync::atomic::AtomicU8::new(0),
+            killable_wait: AtomicBool::new(false),
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
@@ -630,6 +640,56 @@ impl LinuxThreadExt {
     pub fn seccomp_verdict(&self, data: &seccomp::Data) -> seccomp::Verdict {
         let mode = self.inner.lock().seccomp.clone();
         mode.verdict(data)
+    }
+
+    /// The supervisor to ask about the call `data` describes, which
+    /// [`Self::seccomp_verdict`] answered `UserNotif`: `None` is `ENOSYS`.
+    pub fn seccomp_listener(&self, data: &seccomp::Data) -> Option<Arc<seccomp::notify::Notifier>> {
+        let mode = self.inner.lock().seccomp.clone();
+        mode.listener_for(data)
+    }
+
+    /// The wait for a seccomp supervisor was cut short by a signal; `always`:
+    /// the call is made again after any handler, else after one with
+    /// `SA_RESTART`.
+    pub fn set_seccomp_cut(&self, always: bool) {
+        self.seccomp_cut.store(1 + always as u8, Ordering::Relaxed);
+    }
+
+    /// Whether the thread waits killably ([`Self::set_killable_wait`]).
+    pub fn in_killable_wait(&self) -> bool {
+        self.killable_wait.load(Ordering::Relaxed)
+    }
+
+    /// The thread starts (`true`) or ends a wait only a kill ends.
+    pub fn set_killable_wait(&self, on: bool) {
+        self.killable_wait.store(on, Ordering::Relaxed);
+    }
+
+    /// What [`Self::set_seccomp_cut`] left, taken.
+    pub fn take_seccomp_cut(&self) -> Option<bool> {
+        match self.seccomp_cut.swap(0, Ordering::Relaxed) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
+
+    /// The thread is dead: it lets go of its filters, as Linux's
+    /// `seccomp_filter_release` in `do_exit`, so that a supervisor whose
+    /// filter nobody has any more hears `POLLHUP` now and not when the
+    /// zombie is reaped. Out of the lock: the last filter may go with it.
+    pub fn release_seccomp(&self) {
+        let old = {
+            let mut t = LinuxThreadGuard {
+                guard: self.inner.lock(),
+                ext: self,
+            };
+            match t.seccomp {
+                Seccomp::Filter(_) => core::mem::take(&mut t.seccomp),
+                _ => return,
+            }
+        };
+        drop(old);
     }
 }
 

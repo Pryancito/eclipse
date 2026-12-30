@@ -34,6 +34,7 @@ fn status_state_text(letter: char) -> &'static str {
     match letter {
         'R' => "R (running)",
         'T' => "T (stopped)",
+        'D' => "D (disk sleep)",
         'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     }
@@ -61,7 +62,7 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         None => proc_comm(proc),
     });
     let state = status_state_text(match thread {
-        Some(t) => task_state_char(proc, t.state()),
+        Some(t) => task_state_char(proc, t),
         None => proc_state_char(proc),
     });
     // A zombie has given up its `fs_struct`, its descriptor table and its

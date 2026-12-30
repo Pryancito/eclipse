@@ -79,6 +79,7 @@ mod message_bar;
 mod migrate;
 #[cfg(windows)]
 mod panic;
+mod permiso;
 #[cfg(unix)]
 mod polling;
 mod pty_marcado;

@@ -1840,6 +1840,11 @@ async fn run_user(thread: CurrentThread) {
     // and all (`coredump_wait`).
     coredump::park(&thread).await;
     thread.release_robust_locks();
+    // And its seccomp filters: a supervisor whose filter nobody has any more
+    // hears `POLLHUP` now, not when the zombie is reaped.
+    if let Some(ext) = thread.linux_ext() {
+        ext.release_seccomp();
+    }
     // Its tracer, if it has one, hears of the death: first the exit stop it
     // asked for, then the death itself.
     if linux_object::process::ptrace::any_traced() {
@@ -2977,15 +2982,17 @@ async fn handle_user_trap(
             match ptrace_stops::seccomp(thread, num, args, ip).await? {
                 Some(call) => (num, args) = call,
                 None => {
+                    let cut = Interrupted::seccomp_cut(thread, num, &args);
                     // Not made, and over all the same: a tracer that saw the
                     // entry sees the exit, with the answer seccomp gave
                     // (`syscall_trace_enter` -1, then `syscall_exit_work`).
-                    if linux_object::process::ptrace::any_traced() {
+                    // One cut short to be made again has no exit yet.
+                    if cut.is_none() && linux_object::process::ptrace::any_traced() {
                         let ret = thread
                             .with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))?;
                         ptrace_stops::syscall_exit(thread, num, ret, None).await;
                     }
-                    return Ok(None);
+                    return Ok(cut);
                 }
             }
         }
@@ -3597,6 +3604,25 @@ impl Interrupted {
                 ByHandler::WithSaRestart
             } else {
                 ByHandler::Never
+            },
+            stopped: false,
+        })
+    }
+
+    /// The call `num` the thread made with `args` was not made because a
+    /// signal cut short its wait for a seccomp supervisor
+    /// (`seccomp_do_user_notification`): made again like a `-ERESTARTSYS`,
+    /// or like a `-ERESTARTNOINTR` when the filter asked for it and the
+    /// supervisor had not read it. Whatever the call is.
+    fn seccomp_cut(thread: &CurrentThread, num: usize, args: &[usize; 6]) -> Option<Self> {
+        let always = thread.linux_ext()?.take_seccomp_cut()?;
+        Some(Self {
+            num,
+            arg0: args[0],
+            by_handler: if always {
+                ByHandler::Always
+            } else {
+                ByHandler::WithSaRestart
             },
             stopped: false,
         })

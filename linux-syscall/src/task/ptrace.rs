@@ -197,7 +197,7 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             false,
             target_linux.dumpable(),
-        ) || !linux_object::landlock::may_ptrace_process(&target)
+        ) || !linux_object::landlock::may_ptrace_process(target)
         {
             return Err(LxError::EPERM);
         }

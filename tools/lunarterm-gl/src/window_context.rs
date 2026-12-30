@@ -450,7 +450,12 @@ impl WindowContext {
         // **Lo de Eclipse**: recoger lo que haya mandado el hilo del modelo.
         // Va aqui, justo antes de pintar, y **sin bloquear**: lo que haya
         // llegado se ve en este mismo fotograma, y lo que no, en el siguiente.
-        self.cajetin.atender();
+        if let crate::cajetin::Hacer::Ejecutar(bytes) = self.cajetin.atender() {
+            // Lo que solo mira se ejecuta solo, que es lo que eligio Moebius:
+            // aqui ya viene decidido por `permiso::de_la_orden`.
+            alacritty_terminal::event::Notify::notify(&self.notifier, bytes);
+            self.dirty = true;
+        }
 
         // **Lo de Eclipse**: si un programa se ha quedado la pantalla entera
         // (`vim`, `htop`), el cajetin fijo se va y le devuelve su fila; al
