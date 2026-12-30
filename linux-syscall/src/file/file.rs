@@ -1512,13 +1512,9 @@ impl Syscall<'_> {
                     Some(off) => off,
                     None => dst.seek(SeekFrom::Current(0))?,
                 };
-                if let Some(res) = linux_object::fs::eclipsefs_copy_reflink(
-                    src,
-                    src_pos,
-                    dst,
-                    dst_pos,
-                    count as u64,
-                ) {
+                let reflinked =
+                    linux_object::fs::copy_reflink(src, src_pos, dst, dst_pos, count as u64);
+                if let Some(res) = reflinked {
                     let n = res?;
                     match read_offset {
                         Some(_) => in_offset.write(src_pos + n)?,
@@ -2213,12 +2209,14 @@ impl Syscall<'_> {
                 }
             }
         }
-        // The filesystem ioctls of an EclipseFS mount (chattr, reflink,
-        // snapshots, quotas, scrub, devices): some carry another descriptor
-        // or a device path, which only the process can resolve.
+        // The filesystem ioctls of an EclipseFS mount (chattr, reflink, snapshots,
+        // quotas, scrub, devices) and reflink/dedupe on a btrfs one: some carry
+        // another descriptor or a device path, which only the process resolves.
         if let Some(file) = file_like.downcast_ref::<File>() {
-            let ctx = FsIoctlCtx { proc };
-            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
+            let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
+            if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
+                .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
+            {
                 return res;
             }
             if let Some(res) = linux_object::fs::btrfs_ioctl(file, request as u32, arg1, &ctx) {

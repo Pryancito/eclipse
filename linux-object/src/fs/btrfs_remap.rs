@@ -1,0 +1,331 @@
+//! `FICLONE`, `FICLONERANGE`, `FIDEDUPERANGE` and `copy_file_range(2)`
+//! reflinks on the kernel's own btrfs mount (`btrfs_mount`): the files share
+//! extents (see `btrfs::fs::reflink`) instead of copying bytes.
+//!
+//! The checks are the VFS's (`ioctl_file_clone`, `vfs_clone_file_range`,
+//! `vfs_dedupe_file_range`, `generic_remap_file_range_prep`) in their order,
+//! which is what tells the errnos apart; the range rules are the
+//! filesystem's (`Btrfs::clone_range`). The page cache above both files is
+//! written down before and the destination's read again after.
+
+use alloc::sync::Arc;
+use core::convert::TryInto;
+
+use kernel_hal::user::{UserInPtr, UserOutPtr};
+use rcore_fs::vfs::{FileType, INode};
+
+use super::btrfs_mount::{btrfs_of, BtrfsMountFs};
+use super::eclipsefs_ioctl::FsIoctlContext;
+use super::file::{cache_flush, cache_reload};
+use super::{File, FileLike, FICLONE, FICLONERANGE, FIDEDUPERANGE};
+use crate::error::{LxError, LxResult};
+
+/// `FILE_DEDUPE_RANGE_SAME` / `FILE_DEDUPE_RANGE_DIFFERS`.
+const DEDUPE_SAME: i32 = 0;
+const DEDUPE_DIFFERS: i32 = 1;
+/// `FS_IMMUTABLE_FL` / `FS_APPEND_FL`: such a file takes no remap (`EPERM`).
+const FS_IMMUTABLE_FL: u32 = 0x10;
+const FS_APPEND_FL: u32 = 0x20;
+/// `vfs_dedupe_file_range`'s cap on one request.
+const MAX_DEDUPE: u64 = 1 << 30;
+const PAGE_SIZE: usize = 4096;
+const CAP_SYS_ADMIN: u32 = 21;
+
+fn get16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
+}
+fn get32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+fn get64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// One file of a remap: the btrfs mount and inode behind it.
+struct Side {
+    inode: Arc<dyn INode>,
+    fs: Arc<BtrfsMountFs>,
+    ino: u64,
+}
+
+impl Side {
+    fn of(file: &File) -> Option<Self> {
+        let inode = file.inode();
+        let (fs, ino) = btrfs_of(&inode)?;
+        Some(Self { inode, fs, ino })
+    }
+
+    /// `EISDIR` if either file is a directory, `EINVAL` if either is not
+    /// a regular file.
+    fn regular_with(&self, other: &Side) -> LxResult<()> {
+        let (a, b) = (self.inode.metadata()?.type_, other.inode.metadata()?.type_);
+        if a == FileType::Dir || b == FileType::Dir {
+            return Err(LxError::EISDIR);
+        }
+        if a != FileType::File || b != FileType::File {
+            return Err(LxError::EINVAL);
+        }
+        Ok(())
+    }
+
+    /// `EPERM` for an immutable or append-only file.
+    fn may_change(&self) -> LxResult<()> {
+        match self.inode.fs_flags() {
+            Some(f) if f & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 => Err(LxError::EPERM),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The ioctls of this module on `file`: `None` when `file` is not on the
+/// kernel's btrfs mount or `cmd` is another ioctl.
+pub fn btrfs_remap_ioctl(
+    file: &File,
+    cmd: u32,
+    arg: usize,
+    ctx: &dyn FsIoctlContext,
+) -> Option<LxResult<usize>> {
+    if !matches!(cmd, FICLONE | FICLONERANGE | FIDEDUPERANGE) {
+        return None;
+    }
+    let dst = Side::of(file)?;
+    Some(match cmd {
+        FICLONE => clone(ctx, file, &dst, arg as i32, 0, 0, 0),
+        FICLONERANGE => UserInPtr::<u8>::from(arg)
+            .read_array(32)
+            .map_err(LxError::from)
+            .and_then(|b| {
+                clone(
+                    ctx,
+                    file,
+                    &dst,
+                    get64(&b, 0) as i64 as i32,
+                    get64(&b, 8),
+                    get64(&b, 16),
+                    get64(&b, 24),
+                )
+            }),
+        _ => dedupe(ctx, &dst, arg),
+    })
+}
+
+/// `ioctl_file_clone`: `[src_off, src_off + len)` of descriptor `src_fd`
+/// (to its end when `len` is 0) into `file` at `dst_off`.
+fn clone(
+    ctx: &dyn FsIoctlContext,
+    file: &File,
+    dst: &Side,
+    src_fd: i32,
+    src_off: u64,
+    len: u64,
+    dst_off: u64,
+) -> LxResult<usize> {
+    let src_file = ctx.file(src_fd)?;
+    let src = Side::of(&src_file).ok_or(LxError::EXDEV)?;
+    if !Arc::ptr_eq(&src.fs, &dst.fs) {
+        return Err(LxError::EXDEV);
+    }
+    if super::path_is_read_only(file.path()) {
+        return Err(LxError::EROFS);
+    }
+    // `generic_file_rw_checks`: kinds, then open modes.
+    src.regular_with(dst)?;
+    if !src_file.flags().readable() || !file.flags().writable() || file.flags().is_append() {
+        return Err(LxError::EBADF);
+    }
+    if (src_off as i64) < 0 || (dst_off as i64) < 0 || (len as i64) < 0 {
+        return Err(LxError::EINVAL);
+    }
+    dst.may_change()?;
+    cache_flush(&src.inode, src_off as usize, len_or_all(len));
+    cache_flush(&dst.inode, dst_off as usize, len_or_all(len));
+    let n = dst
+        .fs
+        .remap(src.ino, src_off, dst.ino, dst_off, len, false)?
+        .unwrap_or(0);
+    reload(&dst.inode, dst_off, n);
+    Ok(0)
+}
+
+/// `ioctl_file_dedupe_range`: `struct file_dedupe_range` at `arg`, the
+/// source being `file`; each destination's status and bytes go back.
+fn dedupe(ctx: &dyn FsIoctlContext, src: &Side, arg: usize) -> LxResult<usize> {
+    let head = UserInPtr::<u8>::from(arg).read_array(24)?;
+    let count = get16(&head, 16) as usize;
+    if 24 + 32 * count > PAGE_SIZE {
+        return Err(LxError::ENOMEM);
+    }
+    let mut buf = UserInPtr::<u8>::from(arg).read_array(24 + 32 * count)?;
+    let src_off = get64(&buf, 0);
+    let len = get64(&buf, 8);
+    if get16(&buf, 18) != 0 || get32(&buf, 20) != 0 {
+        return Err(LxError::EINVAL);
+    }
+    if (src_off as i64) < 0 || (len as i64) < 0 {
+        return Err(LxError::EINVAL);
+    }
+    let meta = src.inode.metadata()?;
+    if meta.type_ == FileType::Dir {
+        return Err(LxError::EISDIR);
+    }
+    if meta.type_ != FileType::File {
+        return Err(LxError::EINVAL);
+    }
+    if src_off
+        .checked_add(len)
+        .is_none_or(|e| e > meta.size as u64)
+    {
+        return Err(LxError::EINVAL);
+    }
+    let len = len.min(MAX_DEDUPE);
+    cache_flush(&src.inode, src_off as usize, len as usize);
+    for i in 0..count {
+        let at = 24 + 32 * i;
+        put64(&mut buf, at + 16, 0);
+        put32(&mut buf, at + 24, DEDUPE_SAME as u32);
+    }
+    for i in 0..count {
+        let at = 24 + 32 * i;
+        let (status, done) = if get32(&buf, at + 28) != 0 {
+            (-(LxError::EINVAL as i32), 0)
+        } else {
+            let dst_fd = get64(&buf, at) as i64 as i32;
+            match dedupe_one(ctx, src, src_off, dst_fd, get64(&buf, at + 8), len) {
+                Ok(Some(n)) => (DEDUPE_SAME, n),
+                Ok(None) => (DEDUPE_DIFFERS, 0),
+                Err(e) => (-(e as i32), 0),
+            }
+        };
+        put64(&mut buf, at + 16, done);
+        put32(&mut buf, at + 24, status as u32);
+    }
+    UserOutPtr::<u8>::from(arg).write_array(&buf)?;
+    Ok(0)
+}
+
+/// `vfs_dedupe_file_range_one` for destination descriptor `dst_fd`.
+fn dedupe_one(
+    ctx: &dyn FsIoctlContext,
+    src: &Side,
+    src_off: u64,
+    dst_fd: i32,
+    dst_off: u64,
+    len: u64,
+) -> LxResult<Option<u64>> {
+    let dst_file = ctx.file(dst_fd)?;
+    if super::path_is_read_only(dst_file.path()) {
+        return Err(LxError::EROFS);
+    }
+    if (dst_off as i64) < 0 || dst_off.checked_add(len).is_none() {
+        return Err(LxError::EINVAL);
+    }
+    // `may_dedupe_file`: open for writing, the caller's own file, one it
+    // may write, or CAP_SYS_ADMIN.
+    let dst_inode = dst_file.inode();
+    let meta = dst_inode.metadata()?;
+    let euid = ctx.euid();
+    let may = dst_file.flags().writable()
+        || ctx.capable(CAP_SYS_ADMIN)
+        || meta.uid as u32 == euid
+        || meta.mode & 0o002 != 0;
+    if !may {
+        return Err(LxError::EPERM);
+    }
+    let dst = Side::of(&dst_file).ok_or(LxError::EXDEV)?;
+    if !Arc::ptr_eq(&src.fs, &dst.fs) {
+        return Err(LxError::EXDEV);
+    }
+    if meta.type_ == FileType::Dir {
+        return Err(LxError::EISDIR);
+    }
+    if len == 0 {
+        return Ok(Some(0));
+    }
+    dst.may_change()?;
+    cache_flush(&dst.inode, dst_off as usize, len as usize);
+    let n = dst
+        .fs
+        .remap(src.ino, src_off, dst.ino, dst_off, len, true)?;
+    if let Some(n) = n {
+        reload(&dst.inode, dst_off, n);
+    }
+    Ok(n)
+}
+
+/// `copy_file_range(2)` as a reflink, when both files are on one kernel
+/// btrfs mount and the offsets are sector aligned (what Linux's btrfs
+/// does first): at most `len` bytes, whole sectors or up to the end of
+/// `src`. `None` when a reflink does not apply, and then the caller copies
+/// the bytes.
+pub fn btrfs_copy_reflink(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> Option<LxResult<u64>> {
+    let s = Side::of(src)?;
+    let d = Side::of(dst)?;
+    if !Arc::ptr_eq(&s.fs, &d.fs) || len == 0 || dst.flags().is_append() {
+        return None;
+    }
+    if d.may_change().is_err() || super::path_is_read_only(dst.path()) {
+        return None;
+    }
+    let bs = s.fs.sector_size();
+    let size = s.inode.metadata().ok()?.size as u64;
+    if src_off >= size || src_off % bs != 0 || dst_off % bs != 0 {
+        return None;
+    }
+    let mut n = len.min(size - src_off);
+    if src_off + n != size {
+        n -= n % bs;
+    }
+    if n == 0 || (s.ino == d.ino && src_off < dst_off + n && dst_off < src_off + n) {
+        return None;
+    }
+    cache_flush(&s.inode, src_off as usize, n as usize);
+    cache_flush(&d.inode, dst_off as usize, n as usize);
+    let done =
+        d.fs.remap(s.ino, src_off, d.ino, dst_off, n, false)
+            .ok()??;
+    reload(&d.inode, dst_off, done);
+    Some(Ok(done))
+}
+
+fn len_or_all(len: u64) -> usize {
+    if len == 0 {
+        usize::MAX
+    } else {
+        len as usize
+    }
+}
+
+/// Read the destination's cached pages of `[off, off + n)` again (to the
+/// end of the sector, which the clone also replaced).
+fn reload(inode: &Arc<dyn INode>, off: u64, n: u64) {
+    cache_reload(
+        inode,
+        off as usize,
+        (n as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE,
+    );
+}
+
+/// `copy_file_range(2)` as a reflink on whichever filesystem holds both
+/// files (EclipseFS, a served one, the kernel's btrfs); `None` to copy.
+pub fn copy_reflink(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> Option<LxResult<u64>> {
+    super::eclipsefs_copy_reflink(src, src_off, dst, dst_off, len)
+        .or_else(|| btrfs_copy_reflink(src, src_off, dst, dst_off, len))
+}

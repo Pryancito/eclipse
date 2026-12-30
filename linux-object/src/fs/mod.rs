@@ -2,9 +2,11 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_control;
 mod btrfs_fiemap;
 mod btrfs_ioctl;
 mod btrfs_mount;
+mod btrfs_remap;
 pub use btrfs_fiemap::btrfs_fiemap_ioctl;
 pub mod cgroupfs;
 pub mod ctty;
@@ -272,6 +274,7 @@ use pseudo::Pseudo;
 use sysfs::SysFS;
 
 pub use btrfs_ioctl::btrfs_ioctl;
+pub use btrfs_remap::{btrfs_copy_reflink, btrfs_remap_ioctl, copy_reflink};
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
@@ -1743,7 +1746,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
-    btrfs_ioctl::init_control_node(&devfs_root);
+    btrfs_control::init_node(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:
