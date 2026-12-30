@@ -164,6 +164,10 @@ pub(crate) fn registry_snapshot() -> alloc::vec::Vec<(String, usize, bool)> {
 pub struct UnixSocketState {
     base: KObjectBase,
     inner: Arc<Mutex<UnixInner>>,
+    /// The Landlock domain of whoever made the socket (the `f_cred` of its
+    /// file, which `sock_is_scoped` reads): an abstract name in another
+    /// domain is out of reach of a client that scopes abstract sockets.
+    landlock: Option<Arc<crate::landlock::Domain>>,
 }
 
 /// One SCM_RIGHTS batch in flight: the stream offset it rides at, the fds,
@@ -576,6 +580,7 @@ impl Default for UnixSocketState {
     fn default() -> Self {
         Self {
             base: KObjectBase::new(),
+            landlock: crate::landlock::current().and_then(|s| s.domain),
             inner: Arc::new(Mutex::new(UnixInner {
                 flags: OpenFlags::RDWR,
                 perm: 0o777,
@@ -1159,7 +1164,39 @@ impl UnixSocketState {
         if !server.inner.lock().is_listening {
             return Err(LxError::ECONNREFUSED);
         }
+        server.landlock_reachable(path)?;
         Ok(server)
+    }
+
+    /// The Landlock domain of whoever made the socket.
+    pub fn landlock_domain(&self) -> Option<&Arc<crate::landlock::Domain>> {
+        self.landlock.as_ref()
+    }
+
+    /// `hook_unix_stream_connect` / `hook_unix_may_send`: an abstract name
+    /// whose socket was made outside the caller's scoped domain is `EPERM`.
+    fn landlock_reachable(&self, path: &str) -> LxResult<()> {
+        if !path.starts_with('\0') {
+            return Ok(());
+        }
+        let Some(sub) = crate::landlock::current() else {
+            return Ok(());
+        };
+        let scope = crate::landlock::scope::ABSTRACT_UNIX_SOCKET;
+        if crate::landlock::is_scoped(
+            sub.domain.as_ref().unwrap(),
+            self.landlock.as_deref(),
+            scope,
+        ) {
+            crate::landlock::log::denied_scope(
+                &sub,
+                crate::landlock::log::Request::AbstractUnix {
+                    name: path.as_bytes(),
+                },
+            );
+            return Err(LxError::EPERM);
+        }
+        Ok(())
     }
 
     /// The datagram socket a `connect()` or a `sendto()` by address from
@@ -1190,6 +1227,16 @@ impl UnixSocketState {
             if ti.peer.is_some() && !ti.peer_is(me) {
                 return Err(LxError::EPERM);
             }
+        }
+        // A send to the peer it is connected to is not asked again.
+        let connected_to_it = me
+            .lock()
+            .peer
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|p| Arc::ptr_eq(&p, &target.inner));
+        if !connected_to_it {
+            target.landlock_reachable(path)?;
         }
         Ok(target)
     }

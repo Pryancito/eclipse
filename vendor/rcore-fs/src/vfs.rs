@@ -259,6 +259,23 @@ pub trait INode: Any + Sync + Send {
         no_fs()
     }
 
+    /// What names this node whatever way it was reached: the filesystem it
+    /// really is in and its number there. A bind mount, a mount wrapper and
+    /// a flags wrapper answer what they wrap, so the same directory seen
+    /// through two mounts is one node (Landlock ties its rules to inodes, not
+    /// to the path they were reached by). A node of no filesystem is named by
+    /// the object itself. `None` when the node cannot say its number.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let ino = self.metadata().ok()?.inode;
+        let fs = self.fs();
+        let at = if is_no_fs(&fs) {
+            self.as_any_ref() as *const dyn Any as *const () as usize
+        } else {
+            Arc::as_ptr(&fs) as *const () as usize
+        };
+        Some((at, ino))
+    }
+
     /// This is used to implement dynamics cast.
     /// Simply return self in the implement of the function.
     fn as_any_ref(&self) -> &dyn Any;
@@ -539,6 +556,14 @@ impl Walked {
             }
         }
         let found = dir.find("..");
+        // A directory that is no longer under the root of the mount it was
+        // reached through (renamed out from under a bind) has no `..` to
+        // climb: `follow_dotdot` answers `ENOENT`, and the names it was
+        // reached by lead somewhere else now. (`EntryNotFound` is what a
+        // file system's top says when it does not know what is above it.)
+        if let Err(FsError::DirRemoved) = found {
+            return found;
+        }
         let (Some(root), Some((_, parent))) = (&self.root, self.names.split_last()) else {
             return found;
         };

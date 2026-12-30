@@ -143,7 +143,7 @@ impl Syscall<'_> {
             _ => XattrRequest::List,
         };
         let euid = proc.euid();
-        let admin = proc.capable(CAP_SYS_ADMIN);
+        let admin = xattr_admin(proc, &request);
         match linux_object::fs::eclipsefs_xattr(&inode, &path, request, euid, admin) {
             None => self.stored_xattr(&inode, &path, request, buf, size),
             Some(reply) => match reply? {
@@ -154,6 +154,20 @@ impl Syscall<'_> {
             },
         }
     }
+}
+
+/// Whether the caller has `CAP_SYS_ADMIN` for `request`, asked only when
+/// the request needs it: a `trusted.*` attribute, or a change to a
+/// `security.*` one. A list asks quietly (`simple_xattr_list` uses
+/// `ns_capable_noaudit`): it only chooses which names to show.
+fn xattr_admin(proc: &linux_object::process::LinuxProcess, request: &XattrRequest) -> bool {
+    let name = match request {
+        XattrRequest::List => return proc.capable_noaudit(CAP_SYS_ADMIN),
+        XattrRequest::Get(n) | XattrRequest::Remove(n) | XattrRequest::Set { name: n, .. } => n,
+    };
+    let write = !matches!(request, XattrRequest::Get(_));
+    (name.starts_with("trusted.") || (write && name.starts_with("security.")))
+        && proc.capable(CAP_SYS_ADMIN)
 }
 
 /// The namespaces a filesystem that keeps its own attributes (a tmpfs)
@@ -241,7 +255,7 @@ impl Syscall<'_> {
             return xattr_answer(op);
         };
         let proc = self.linux_process();
-        let admin = proc.capable(CAP_SYS_ADMIN);
+        let admin = xattr_admin(proc, &request);
         let name = match request {
             XattrRequest::Get(n) | XattrRequest::Set { name: n, .. } | XattrRequest::Remove(n) => n,
             XattrRequest::List => {

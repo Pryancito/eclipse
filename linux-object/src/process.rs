@@ -539,9 +539,11 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
             ),
@@ -986,6 +988,16 @@ fn ruid_of_child(child: &Arc<Process>) -> u32 {
         .unwrap_or(0)
 }
 
+/// A thread's `vfork` sleep, on file while it lasts: [`LinuxProcess::vfork_wait`].
+pub struct VforkWait(Arc<Process>, KoID);
+
+impl Drop for VforkWait {
+    fn drop(&mut self) {
+        let tid = self.1;
+        self.0.linux().vfork_waits.lock().retain(|(t, _, _)| *t != tid);
+    }
+}
+
 /// [`wait_child_interest`], with the real uid of the child it found as the
 /// third member: what `waitid` puts in `si_uid`.
 ///
@@ -1270,6 +1282,16 @@ pub struct LinuxProcess {
     /// swap, so of two threads that `execve` at once exactly one kills;
     /// see [`Self::claim_exec`].
     exec_claimed: AtomicBool,
+    /// The executable's path again, behind a lock of its own that nothing
+    /// is taken under: what an audit record names while the caller may
+    /// hold the process's own lock (a capability check inside
+    /// [`Self::lock_creds`]).
+    exe_leaf: Mutex<String>,
+    /// The threads of this process asleep in `vfork` (`wait_for_vfork_done`),
+    /// each with what wakes it: the child it waits for, and the signals that
+    /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
+    /// task work it queues on such a sibling only runs once it is back.
+    vfork_waits: Mutex<Vec<(KoID, Arc<dyn KernelObject>, Signal)>>,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1885,6 +1907,8 @@ impl LinuxProcess {
             nsproxy: RwLock::new(NsProxy::initial()),
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(String::new()),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Weak::default()),
@@ -3135,6 +3159,11 @@ impl LinuxProcess {
         self.lock_creds().credentials.capable(cap)
     }
 
+    /// [`Self::capable`], logging no refusal (`ns_capable_noaudit`).
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.lock_creds().credentials.capable_noaudit(cap)
+    }
+
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.
     pub fn capabilities(&self) -> Capabilities {
         self.lock_creds().credentials.caps
@@ -4041,6 +4070,37 @@ impl LinuxProcess {
             return;
         }
         inner.execute_path = String::from(path);
+        drop(inner);
+        *self.exe_leaf.lock() = String::from(path);
+    }
+
+    /// The executable's path, taking no lock but a leaf one: for the audit
+    /// records, which can be written under the process's own lock.
+    pub fn exe_path_leaf(&self) -> String {
+        self.exe_leaf.lock().clone()
+    }
+
+    /// Note that thread `tid` sleeps in `vfork` until `child` raises one of
+    /// `signals`, for as long as the guard lives (a wait cut short by a kill
+    /// drops it too).
+    pub fn vfork_wait(
+        proc: &Arc<Process>,
+        tid: KoID,
+        child: Arc<dyn KernelObject>,
+        signals: Signal,
+    ) -> VforkWait {
+        proc.linux().vfork_waits.lock().push((tid, child, signals));
+        VforkWait(proc.clone(), tid)
+    }
+
+    /// What the threads other than `tid` asleep in `vfork` wait for.
+    pub fn vfork_waits_of_others(&self, tid: KoID) -> Vec<(Arc<dyn KernelObject>, Signal)> {
+        self.vfork_waits
+            .lock()
+            .iter()
+            .filter(|(t, _, _)| *t != tid)
+            .map(|(_, o, s)| (o.clone(), *s))
+            .collect()
     }
 
     /// The process's system-call personality (Linux or FreeBSD).

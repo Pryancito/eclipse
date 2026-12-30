@@ -15,7 +15,7 @@ use core::any::Any;
 
 use rcore_fs::vfs::{FileSystem, FileType, FsError, INode, Metadata, PollStatus, Result};
 
-use super::{current_process, link_metadata, owner, pid_inode, ProcFS, PID_NS_DIR_SLOT};
+use super::{current_process, link_metadata, owner, pid_inode, PID_NS_DIR_SLOT};
 use crate::error::LxError;
 use crate::process::{IdKind, ProcessExt, UserNamespace, CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 
@@ -139,7 +139,7 @@ impl INode for IdMapFile {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn as_any_ref(&self) -> &dyn Any {

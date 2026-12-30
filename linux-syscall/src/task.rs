@@ -58,6 +58,7 @@ mod set_tid;
 /// The keep-caps, securebits and ambient `prctl` options.
 mod prctl_caps;
 /// `seccomp(2)`.
+mod landlock;
 mod seccomp;
 /// `unshare(2)` without namespaces.
 mod setns;
@@ -875,11 +876,15 @@ impl Syscall<'_> {
         // The child goes on by itself, in an address space it keeps mapped
         // for as long as it runs there, and the pid comes back as in Linux;
         // the run loop carries the death out.
-        let _ = killable_on(
-            &self.thread.inner(),
-            new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
-        )
-        .await;
+        let ends = Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED;
+        let on_file = LinuxProcess::vfork_wait(
+            self.zircon_process(),
+            self.thread.id(),
+            new_proc_obj.clone(),
+            ends,
+        );
+        let _ = killable_on(&self.thread.inner(), new_proc_obj.wait_signal(ends)).await;
+        drop(on_file);
         if traced {
             let vpid = self.linux_process().pid_vnr(new_proc.id());
             linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID)
@@ -1120,6 +1125,10 @@ impl Syscall<'_> {
             // `copy_creds`: a user namespace of its own first, which any
             // process may make; the child holds every capability in it.
             let proc = self.linux_process();
+            // `hook_namespace_init`, for each namespace the child gets.
+            let ns_bits = (clone_flags - CloneFlags::NEWTIME - CloneFlags::CSIGNAL).bits() as u64
+                | if clone_flags.contains(CloneFlags::NEWTIME) { 0x80 } else { 0 };
+            linux_object::landlock::check_ns_flags(ns_bits)?;
             let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
                 Some(proc.new_user_ns()?)
             } else {
@@ -1172,14 +1181,22 @@ impl Syscall<'_> {
                 let now: &Thread = self.thread;
                 let now =
                     linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
-                Some(now.copied(
+                let copy = now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
                         clone_flags.contains(CloneFlags::NEWCGROUP),
+                        clone_flags.contains(CloneFlags::NEWNET),
                     ),
                     &in_ns,
-                ))
+                );
+                // `copy_time_ns`: the child's own, as it is forked into
+                // the one for children (`timens_on_fork`).
+                Some(if clone_flags.contains(CloneFlags::NEWTIME) {
+                    copy.with_new_time_for_children()
+                } else {
+                    copy
+                })
             } else {
                 // A thread that unshared its own namespaces forks into
                 // them.
@@ -1270,11 +1287,18 @@ impl Syscall<'_> {
                 // new thread ends (or its `execve` ends every other thread),
                 // killably, as `wait_for_vfork_done()` does for a process.
                 let obj: Arc<dyn KernelObject> = new_thread.clone();
+                let on_file = LinuxProcess::vfork_wait(
+                    self.zircon_process(),
+                    self.thread.id(),
+                    obj.clone(),
+                    Signal::THREAD_TERMINATED,
+                );
                 let _ = killable_on(
                     &self.thread.inner(),
                     obj.wait_signal(Signal::THREAD_TERMINATED),
                 )
                 .await;
+                drop(on_file);
                 Ok(tid)
             }
             Ok(tid) => Ok(tid),
@@ -1795,6 +1819,16 @@ impl Syscall<'_> {
         if linux_object::fs::path_is_noexec(&target.mount_at) {
             return Err(LxError::EACCES);
         }
+        // `do_open_execat` opens the program for reading and to execute:
+        // Landlock's `hook_file_open` sees `READ_FILE | EXECUTE`.
+        linux_object::landlock::fs::open_check(
+            &proc.root_inode(),
+            &target.mount_at,
+            inode,
+            None,
+            linux_object::landlock::access_fs::EXECUTE | linux_object::landlock::access_fs::READ_FILE,
+            false,
+        )?;
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
         let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
@@ -1831,6 +1865,12 @@ impl Syscall<'_> {
         // ordinary userspace command.
         exec_args::check_exec_args(self.linux_process(), path_str, &args, &envs)
             .inspect_err(|_| warn!("execve: argv+envp too large for {:?} -> E2BIG", path_str))?;
+        // `bprm_execve`: `if (bprm->is_check) goto out_unmark;`, once the
+        // file is open and the arguments copied, before any loader looks at
+        // what the file is.
+        if flags & execveat::AT_EXECVE_CHECK != 0 {
+            return Ok(0);
+        }
         info!(
             "execve: path: {:?}, args: {:?}, envs: {:?}",
             path_str, args, envs
@@ -2902,7 +2942,9 @@ impl Syscall<'_> {
             &target.credentials(),
             task.proc().id() == self.zircon_process().id(),
             target.dumpable(),
-        ) {
+        ) || (task.proc().id() != self.zircon_process().id()
+            && !linux_object::landlock::may_ptrace_process(task.proc()))
+        {
             return Err(LxError::EPERM);
         }
         Ok(task)
@@ -3416,6 +3458,10 @@ bitflags! {
         /// `clone3` only: the child's caught signals start at their default
         /// (ignored ones stay ignored), as after an `execve`.
         const CLEAR_SIGHAND =   1 << 32;
+        /// `clone3` only: `CLONE_NEWTIME`, whose own bit (0x80) is in the
+        /// signal byte of a legacy word. Moved up here so that the word
+        /// `clone_with` takes can carry it beside an exit signal.
+        const NEWTIME =         1 << 40;
     }
 }
 
@@ -3648,77 +3694,8 @@ pub(crate) fn publish_child_tid(thread: &Arc<Thread>, ctid: ChildTidRequest) {
     }
 }
 
-/// Pulled out of [`Syscall::sys_clone3`] because it is the whole of what
-/// `clone3` does differently, and because until this batch **none of it ran**:
-/// the dispatch table carried `Sys::CLONE3 => Err(LxError::ENOSYS)` above the
-/// arm that called the implementation, with `#[allow(unreachable_patterns)]`
-/// on the live arm to keep the build quiet under `deny(warnings)`. The stub
-/// answered every `clone3`, and the implementation below it was decoration.
-///
-/// Which mattered, because it carried a way for any process to take the kernel
-/// down: the child's stack pointer is `stack + stack_size`, both read straight
-/// out of userspace, and a plain `+` on a debug build panics on overflow.
-/// `clone3` with `stack = u64::MAX` and `stack_size = 1` was a kernel panic
-/// waiting for the day someone deleted the stub.
-pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
-    let [flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = words;
-    // The exit signal lives in its own field; flags carrying low-byte bits
-    // is invalid here, as is an out-of-range signal number.
-    if flags & 0xff != 0 || exit_signal > 64 {
-        return Err(LxError::EINVAL);
-    }
-    // Linux's `clone3_stack_valid`: both zero, or neither.
-    if (stack == 0) != (stack_size == 0) {
-        return Err(LxError::EINVAL);
-    }
-    // ... and `access_ok(stack, stack_size)`: the whole range must lie in
-    // the user half. A pair that only avoids overflowing `u64` (a stack
-    // ending at 2^64 - 1) is still EINVAL on Linux, and taking it would hand
-    // the child a stack pointer that faults on its first push.
-    let newsp = if stack != 0 {
-        let top = USER_ASPACE_BASE + USER_ASPACE_SIZE;
-        match stack.checked_add(stack_size) {
-            Some(end) if end <= top => end,
-            _ => return Err(LxError::EINVAL),
-        }
-    } else {
-        0
-    };
-    // Unknown flag bits (CLONE_INTO_CGROUP = 1<<33, …)
-    // must be EINVAL so callers like glibc/`posix_spawn` fall back and do
-    // the work in userspace. `from_bits_truncate` used to drop them and
-    // answer success — a silent lie that left signal handlers uncleared.
-    // Checked on the `u64` before the `usize` cast so a high bit cannot
-    // vanish on a narrow pointer width.
-    if flags & !(CloneFlags::all().bits() as u64) != 0 {
-        return Err(LxError::EINVAL);
-    }
-    let clone_flags = CloneFlags::from_bits_truncate(flags as usize);
-    // `clone3_args_valid()` (kernel/fork.c):
-    //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
-    //         kargs->exit_signal)
-    //             return false;
-    // A thread never signals anyone when it exits, and a CLONE_PARENT child
-    // inherits its parent's exit signal, so naming one is a caller error
-    // that clone3 reports -- unlike legacy clone, which drops it silently.
-    if clone_flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) && exit_signal != 0 {
-        return Err(LxError::EINVAL);
-    }
-    // Legacy clone reports the pidfd through the parent_tid slot; clone3
-    // gives it a field of its own, so both can be asked for -- only not at
-    // one word, where one would land on the other (`kernel_clone`).
-    if clone_flags.contains(CloneFlags::PIDFD | CloneFlags::PARENT_SETTID) && pidfd == parent_tid {
-        return Err(LxError::EINVAL);
-    }
-    Ok(Clone3Args {
-        flags: flags as usize | exit_signal as usize,
-        newsp: newsp as usize,
-        parent_tid: parent_tid as usize,
-        pidfd: pidfd as usize,
-        tls: tls as usize,
-        child_tid: child_tid as usize,
-    })
-}
+mod clone3;
+pub(crate) use clone3::clone3_to_clone;
 
 #[cfg(test)]
 mod abi_tests;
@@ -3875,11 +3852,17 @@ mod sched_attr_layout_tests;
 /// and run its image loaders directly. It also matches the `ENOSYS` this
 /// kernel answers from `unshare` -- the two entry points to the same feature
 /// must not disagree.
-const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::NEWNET;
+///
+/// Empty since network namespaces exist (`linux_object::net::netns`).
+const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::empty();
 
 /// The namespaces kept in a process's [`linux_object::process::NsProxy`].
 pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::NEWUTS.bits() | CloneFlags::NEWIPC.bits() | CloneFlags::NEWCGROUP.bits(),
+    CloneFlags::NEWUTS.bits()
+        | CloneFlags::NEWIPC.bits()
+        | CloneFlags::NEWCGROUP.bits()
+        | CloneFlags::NEWNET.bits()
+        | CloneFlags::NEWTIME.bits(),
 );
 
 /// The sharing flags that are only implemented together with `CLONE_THREAD`.

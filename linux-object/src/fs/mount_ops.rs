@@ -197,6 +197,12 @@ pub(crate) fn is_virtual_fstype(fstype: &str) -> bool {
         .any(|t| fstype.eq_ignore_ascii_case(t))
 }
 
+/// Whether `fstype` is a filesystem type this kernel can mount
+/// (`get_fs_type`), for `fsopen(2)`.
+pub fn fstype_known(fstype: &str) -> bool {
+    is_virtual_fstype(fstype) || parse_fstype(fstype).is_ok()
+}
+
 /// The types a mount makes a new, empty filesystem of in the initial
 /// namespace too.
 fn is_fresh_tmpfs(fstype: &str) -> bool {

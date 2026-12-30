@@ -47,6 +47,14 @@ impl LinuxProcess {
         self.exit_stage.0.fetch_max(ZOMBIE, Ordering::AcqRel);
     }
 
+    /// Whether this process has become a zombie (or been reaped): its
+    /// teardown handed over, so a `wait*` finds it. `pidfd_poll` says
+    /// readable from here and not before, or a poller woken by it found
+    /// nothing to collect with `WNOHANG`.
+    pub fn exit_handed_over(&self) -> bool {
+        self.exit_stage.0.load(Ordering::Acquire) >= ZOMBIE
+    }
+
     /// Whether this process's exit has been collected (or let go of by a
     /// reaper that ignores `SIGCHLD`): its pid names nothing any more.
     pub fn is_reaped(&self) -> bool {

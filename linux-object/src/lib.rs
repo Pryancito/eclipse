@@ -38,6 +38,7 @@ pub mod fs;
 pub mod ipc;
 pub mod kmem;
 mod kmem_zircon;
+pub mod landlock;
 pub mod loadavg;
 pub mod loader;
 pub mod net;

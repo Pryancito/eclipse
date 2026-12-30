@@ -32,6 +32,7 @@ fn may_access(caller: Option<&Arc<Process>>, target: &Arc<Process>) -> bool {
     let creds = cl.credentials();
     LinuxProcess::may_attach_to(&creds, &tl.credentials(), false, tl.dumpable())
         && ptrace::yama::may_attach(caller, target, creds.capable(CAP_SYS_PTRACE))
+        && crate::landlock::may_ptrace_process(target)
 }
 
 /// Whether `inode` is a `/proc/<pid>/mem`, which has no end to seek from
@@ -121,6 +122,6 @@ impl INode for ProcPidMemINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }

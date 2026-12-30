@@ -46,6 +46,7 @@ fn a_thread_in_full_swing() -> LinuxThread {
         handling_info: SigInfo::default(),
         restart_sleep: None,
         seccomp: Seccomp::Strict,
+        landlock: Default::default(),
     }
 }
 
