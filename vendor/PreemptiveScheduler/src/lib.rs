@@ -62,6 +62,7 @@ mod diag;
 mod eclipse_rules;
 mod executor;
 mod prog_profile;
+mod rt_rank;
 mod runtime;
 mod sync_wake;
 mod task_collection;
@@ -90,6 +91,10 @@ pub use prog_profile::{
     prog_enter, prog_profile_on, prog_rows, prog_slot, prog_turn_end, set_prog_profile, ProgRow,
     NO_PROG, PROG_NAME_LEN,
 };
+pub use rt_rank::{
+    rank_of, ranked_live, rt_throttle_count, rt_tick, set_rank, woken_rank_above, RANK_IDLE,
+    RANK_NORMAL, RT_PERIOD_NS, RT_RUNTIME_NS,
+};
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,
     abandon_executor_for_sp, affinity_changed, attribute_fault_stack_ptrs, begin_voluntary_yield,
@@ -103,7 +108,7 @@ pub use runtime::{
     sched_rescue_kick_stats, sched_steal_stats, sched_tasks_joined, sched_tasks_moved,
     sched_weak_stats, sched_yield, sched_yield_until_kicked, set_halt_poll_fit, set_halt_poll_ns,
     set_handoff, set_idle_callback, set_idle_work_hook, set_now_ns_hook, set_resched_ipi_sender,
-    set_smt_siblings, set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn,
+    set_smt_siblings, set_wake_latency, set_wakeup_preempt, set_weak_halt, spawn, spawn_ranked,
     spawn_with_affinity, stack_high_water, take_need_resched, turn_owed_here, wake_entry_stats,
     wake_latency_enabled, wake_latency_stats, wakeup_preempt_enabled, wakeup_preempt_stats,
     warm_runtimes, weak_halt_stats, FaultStackAttr, StackAttrHit, StackPtrRegion,
