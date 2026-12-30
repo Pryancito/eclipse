@@ -108,7 +108,7 @@ fn a_process(pid: KoID, name: &str) -> Arc<Process> {
 #[repr(C)]
 struct Wide {
     args: [u64; 8],
-    tail: [u8; 8],
+    tail: [u8; 24],
 }
 
 impl Wide {
@@ -116,7 +116,7 @@ impl Wide {
     fn asking(flags: u64) -> Self {
         Wide {
             args: [flags, 0, 0, 0, 0, 0, 0, 0],
-            tail: [0; 8],
+            tail: [0; 24],
         }
     }
 
@@ -214,13 +214,23 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
                 "an empty tail stopped the call, or the tail was read over the struct"
             );
 
+            // Past version 1 (`set_tid`, `set_tid_size`): `cgroup`.
             let mut filled = Wide::asking(A_NAMESPACE);
-            filled.tail[7] = A_TAIL_BYTE;
+            filled.tail[16 + 7] = A_TAIL_BYTE;
             assert_eq!(
-                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 8)
+                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 24)
                     .await,
                 Err(LxError::E2BIG),
                 "a field this kernel has never heard of was dropped silently"
+            );
+
+            // `set_tid` with no `set_tid_size`, which the size leaves out.
+            let mut half = Wide::asking(0);
+            half.tail[7] = A_TAIL_BYTE;
+            assert_eq!(
+                sys.sys_clone3(half.asked(), CLONE_ARGS_SIZE_VER0 + 8).await,
+                Err(LxError::EINVAL),
+                "set_tid without its size"
             );
 
             let mut a_page = alloc::vec![0u64; PAGE_SIZE / 8];

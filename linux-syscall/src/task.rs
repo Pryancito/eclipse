@@ -53,6 +53,7 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+mod set_tid;
 /// The keep-caps, securebits and ambient `prctl` options.
 mod prctl_caps;
 /// `seccomp(2)`.
@@ -570,6 +571,8 @@ struct ParentWords {
     nsproxy: Option<linux_object::process::NsProxy>,
     /// What the child shares with the caller instead of copying.
     share: fork_start::CloneShare,
+    /// `clone3`'s `set_tid`, not yet checked ([`set_tid::check`]).
+    set_tid: Vec<u32>,
 }
 
 impl ParentWords {
@@ -934,7 +937,7 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let pidfd_slot = UserOutPtr::from(parent_tid.as_addr());
-        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid)
+        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid, Vec::new())
             .await
     }
 
@@ -948,6 +951,7 @@ impl Syscall<'_> {
         pidfd_slot: UserOutPtr<i32>,
         newtls: usize,
         child_tid: UserOutPtr<i32>,
+        mut set_tid: Vec<u32>,
     ) -> SysResult {
         let clone_flags = clone_flags_from_word(flags)?;
         info!(
@@ -1191,6 +1195,7 @@ impl Syscall<'_> {
                 pid_ns,
                 nsproxy,
                 share: fork_start::CloneShare::of(clone_flags),
+                set_tid: core::mem::take(&mut set_tid),
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -1202,6 +1207,10 @@ impl Syscall<'_> {
                 self.fork_impl(newsp, tls, ctid, child_of, words)?
             };
             return Ok(self.linux_process().pid_vnr(process.id()));
+        }
+        // A thread's own tid asked for is not supported (yet).
+        if !set_tid.is_empty() {
+            return Err(LxError::EINVAL);
         }
         // Thread creation. Accept any CLONE_THREAD combination instead of the
         // two exact musl flag values: glibc's pthread_create passes 0x3d0f00
@@ -1387,9 +1396,20 @@ impl Syscall<'_> {
         // Anything the caller put past version 0 is a field this kernel has
         // never heard of. Dropping it silently handed back a child that was
         // not the one asked for; `copy_struct_from_user` answers E2BIG.
-        if size > CLONE_ARGS_SIZE_VER0 {
-            let tail = UserInPtr::<u8>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0)
-                .read_array(size - CLONE_ARGS_SIZE_VER0)?;
+        // Version 1 adds `set_tid` and `set_tid_size`.
+        let v1 = size.min(CLONE_ARGS_SIZE_VER1);
+        let set_tid = match v1 > CLONE_ARGS_SIZE_VER0 {
+            true => {
+                let n = (v1 - CLONE_ARGS_SIZE_VER0) / 8;
+                let mut w = UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
+                w.resize(2, 0);
+                set_tid::read_set_tid(w[0], w[1])?
+            }
+            false => Vec::new(),
+        };
+        if size > CLONE_ARGS_SIZE_VER1 {
+            let tail = UserInPtr::<u8>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER1)
+                .read_array(size - CLONE_ARGS_SIZE_VER1)?;
             if !extensible_tail_is_empty(&tail) {
                 return Err(LxError::E2BIG);
             }
@@ -1408,6 +1428,7 @@ impl Syscall<'_> {
             args.pidfd.into(),
             args.tls,
             args.child_tid.into(),
+            set_tid,
         )
         .await
     }
@@ -3424,6 +3445,8 @@ fn legacy_clone_word(flags: usize) -> usize {
 /// low byte happened to name a signal was latched as that signal.
 /// Size of `struct clone_args` version 0 (Linux `CLONE_ARGS_SIZE_VER0`).
 pub(crate) const CLONE_ARGS_SIZE_VER0: usize = 64;
+/// Version 1 adds `set_tid` and `set_tid_size` (`CLONE_ARGS_SIZE_VER1`).
+pub(crate) const CLONE_ARGS_SIZE_VER1: usize = 80;
 
 use crate::extensible_tail_is_empty;
 use kernel_hal::PAGE_SIZE;

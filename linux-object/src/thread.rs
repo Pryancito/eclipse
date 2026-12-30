@@ -305,6 +305,9 @@ pub struct TaskReservation {
     pub(crate) proc: Option<ProcSlot>,
     /// The new task's place in its real user's count (`RLIMIT_NPROC`).
     pub(crate) user: Option<crate::process::UserUnit>,
+    /// `clone3`'s `set_tid`, checked: the numbers a new process asks for,
+    /// its own namespace's first.
+    pub set_tid: alloc::vec::Vec<u32>,
 }
 
 impl TaskReservation {
@@ -350,6 +353,7 @@ pub(crate) fn reserve_task_slots(kind: NewTask) -> LxResult<TaskReservation> {
             task: Some(TaskSlot::take()),
             proc: (kind == NewTask::Process).then(ProcSlot::take),
             user: None,
+            set_tid: alloc::vec::Vec::new(),
         });
     }
     reserve_task_slots_below(kind, crate::process::max_threads(memory))
@@ -389,6 +393,7 @@ pub fn reserve_task_slots_below(kind: NewTask, max: u64) -> LxResult<TaskReserva
         task: Some(TaskSlot(())),
         proc,
         user: None,
+        set_tid: alloc::vec::Vec::new(),
     })
 }
 
