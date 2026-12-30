@@ -2935,6 +2935,10 @@ impl E<'_> {
         if s.s || s.ty != 2 {
             return Err(Stop::Exc(GP, err, None));
         }
+        // A 64-bit base must be canonical (kvm-unit-tests la57).
+        if self.c.long_mode() && !canonical(s.base, self.la57()) {
+            return Err(Stop::Exc(GP, err, None));
+        }
         if !s.p {
             return Err(Stop::Exc(NP, err, None));
         }
@@ -2964,6 +2968,9 @@ impl E<'_> {
         let s = Self::desc_to_seg(sel, d, hi);
         // An available TSS (32/64-bit: 9; 16-bit: 1, not in long mode).
         if s.s || !(s.ty == 9 || (s.ty == 1 && !self.c.long_mode())) {
+            return Err(Stop::Exc(GP, err, None));
+        }
+        if self.c.long_mode() && !canonical(s.base, self.la57()) {
             return Err(Stop::Exc(GP, err, None));
         }
         if !s.p {

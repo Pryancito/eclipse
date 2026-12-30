@@ -480,6 +480,35 @@ pub fn mce_msr_ok(msr: u32, write: Option<u64>, mcg_cap: u64, hwcr: u64, amd: bo
     }
 }
 
+/// A guest's RDMSR (`write` `None`) or WRMSR of a speculation-control
+/// MSR, as KVM allows it from the guest's CPUID (`leaf7_edx` = CPUID
+/// 7.0.EDX, `ext8_ebx` = CPUID 0x80000008.EBX): SPEC_CTRL exists with
+/// SPEC_CTRL or AMD's IBRS / STIBP / SSBD and takes only the bits those
+/// give; PRED_CMD and FLUSH_CMD are write-only, exist with IBPB and
+/// L1D_FLUSH, and take 0 or their one command bit. `None`: not one of
+/// these MSRs.
+pub fn spec_msr_ok(msr: u32, write: Option<u64>, leaf7_edx: u32, ext8_ebx: u32) -> Option<bool> {
+    let spec_ctrl = leaf7_edx & (1 << 26) != 0;
+    Some(match msr {
+        0x48 => {
+            let ibrs = spec_ctrl || ext8_ebx & (1 << 14) != 0;
+            let stibp = leaf7_edx & (1 << 27) != 0 || ext8_ebx & (1 << 15) != 0;
+            let ssbd = leaf7_edx & (1 << 31) != 0 || ext8_ebx & (1 << 24) != 0;
+            if !(spec_ctrl || ibrs || stibp || ssbd) {
+                return Some(false);
+            }
+            let bits = ibrs as u64 | (stibp as u64) << 1 | (ssbd as u64) << 2;
+            write.map_or(true, |v| v & !bits == 0)
+        }
+        0x49 => {
+            let ibpb = spec_ctrl || ext8_ebx & (1 << 12) != 0;
+            ibpb && matches!(write, Some(0 | 1))
+        }
+        0x10b => leaf7_edx & (1 << 28) != 0 && matches!(write, Some(0 | 1)),
+        _ => return None,
+    })
+}
+
 /// CPUID.1.EDX as the guest reads it: APIC (bit 9) is clear while
 /// IA32_APIC_BASE has the APIC disabled (`kvm_update_cpuid_runtime`).
 pub fn cpuid1_edx_for_apic_base(edx: u32, apic_base: u64) -> u32 {
@@ -873,6 +902,29 @@ pub fn scale_tsc(tsc: u64, ratio: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spec_msrs_follow_cpuid() {
+        use super::spec_msr_ok;
+        // No feature: every access is a #GP.
+        assert_eq!(spec_msr_ok(0x48, None, 0, 0), Some(false));
+        assert_eq!(spec_msr_ok(0x48, Some(0), 0, 0), Some(false));
+        assert_eq!(spec_msr_ok(0x49, Some(0), 0, 0), Some(false));
+        assert_eq!(spec_msr_ok(0x10b, Some(1), 0, 0), Some(false));
+        // AMD IBRS + SSBD: SPEC_CTRL bits 0 and 2 only.
+        let amd = (1 << 14) | (1 << 24) | (1 << 12);
+        assert_eq!(spec_msr_ok(0x48, None, 0, amd), Some(true));
+        assert_eq!(spec_msr_ok(0x48, Some(5), 0, amd), Some(true));
+        assert_eq!(spec_msr_ok(0x48, Some(2), 0, amd), Some(false));
+        // PRED_CMD: write-only, 0 or IBPB.
+        assert_eq!(spec_msr_ok(0x49, None, 0, amd), Some(false));
+        assert_eq!(spec_msr_ok(0x49, Some(1), 0, amd), Some(true));
+        assert_eq!(spec_msr_ok(0x49, Some(2), 0, amd), Some(false));
+        // FLUSH_CMD with L1D_FLUSH.
+        assert_eq!(spec_msr_ok(0x10b, Some(1), 1 << 28, 0), Some(true));
+        assert_eq!(spec_msr_ok(0x10b, Some(4), 1 << 28, 0), Some(false));
+        assert_eq!(spec_msr_ok(0x10, None, 0, 0), None);
+    }
+
     #[test]
     fn mce_msrs_as_kvm() {
         use super::mce_msr_ok;

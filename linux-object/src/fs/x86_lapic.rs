@@ -204,7 +204,6 @@ impl Lapic {
             reg::LVT_LINT0,
             reg::LVT_LINT1,
             reg::LVT_ERROR,
-            reg::LVT_CMCI,
         ] {
             self.regs[r(off)] = LVT_MASKED;
         }
@@ -404,7 +403,6 @@ impl Lapic {
                 | reg::LDR
                 | reg::SVR
                 | reg::ESR
-                | reg::LVT_CMCI
                 | reg::ICR
                 | reg::LVT_TIMER..=reg::TMCCT | reg::TDCR
         ) || (reg::ISR..reg::ESR).contains(&off);
@@ -435,7 +433,9 @@ impl Lapic {
                     e => Some(e),
                 }
             }
-            // SELF IPI: a fixed interrupt to this APIC.
+            // SELF IPI: a fixed interrupt to this APIC; bits 63:8 are
+            // reserved (#GP).
+            0x3f0 if val >> 8 != 0 => None,
             0x3f0 => Some(Effect::Ipi(Message {
                 vector: val as u8,
                 mode: mode::FIXED,
@@ -447,13 +447,9 @@ impl Lapic {
             })),
             _ if val >> 32 != 0 => None,
             reg::EOI | reg::ESR if val != 0 => None,
-            reg::TPR
-            | reg::EOI
-            | reg::SVR
-            | reg::ESR
-            | reg::LVT_CMCI
-            | reg::LVT_TIMER..=reg::TMICT
-            | reg::TDCR => Some(self.write(off, val as u32, now)),
+            reg::TPR | reg::EOI | reg::SVR | reg::ESR | reg::LVT_TIMER..=reg::TMICT | reg::TDCR => {
+                Some(self.write(off, val as u32, now))
+            }
             _ => None,
         }
     }
@@ -591,7 +587,6 @@ impl Lapic {
                         reg::LVT_LINT0,
                         reg::LVT_LINT1,
                         reg::LVT_ERROR,
-                        reg::LVT_CMCI,
                     ] {
                         self.regs[r(o)] |= LVT_MASKED;
                     }
@@ -630,9 +625,10 @@ impl Lapic {
                 }
                 return Effect::Timer;
             }
-            reg::LVT_THERMAL | reg::LVT_PERF | reg::LVT_CMCI => {
-                self.regs[r(off)] = (val & 0x107ff) | lvt_mask
-            }
+            reg::LVT_THERMAL | reg::LVT_PERF => self.regs[r(off)] = (val & 0x107ff) | lvt_mask,
+            // No CMCI here (MCG_CAP.CMCI_P is never offered): the version
+            // register counts 6 LVT entries, and KVM drops this one.
+            reg::LVT_CMCI => {}
             reg::LVT_LINT0 | reg::LVT_LINT1 => self.regs[r(off)] = (val & 0x1a7ff) | lvt_mask,
             reg::LVT_ERROR => self.regs[r(off)] = (val & 0x100ff) | lvt_mask,
             reg::TMICT => {
@@ -851,6 +847,19 @@ mod tests {
         // Writing 0 to TMICT stops it.
         l.write(reg::TMICT, 0, 4_000_000);
         assert_eq!(l.timer_deadline(4_000_000), None);
+    }
+
+    #[test]
+    fn x2apic_has_no_cmci_and_a_byte_wide_self_ipi() {
+        let mut l = enabled(0);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE | BASE_X2APIC);
+        assert_eq!(l.x2apic_read(0x82f, 0), None);
+        assert!(l.x2apic_write(0x82f, 0, 0).is_none());
+        for v in [0x100, 0xff00, 0xff00_0000, u64::MAX] {
+            assert!(l.x2apic_write(0x83f, v, 0).is_none(), "{:#x}", v);
+        }
+        assert!(l.x2apic_write(0x83f, 0xff, 0).is_some());
+        assert_eq!(l.read(reg::LVT_CMCI, 0), 0);
     }
 
     #[test]

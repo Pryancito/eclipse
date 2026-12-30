@@ -360,6 +360,8 @@ fn storable_msr(msr: u32) -> bool {
         | 0x3a // FEATURE_CONTROL
         | 0xc000_0103 // TSC_AUX
         | 0x48 // SPEC_CTRL
+        | 0x49 // PRED_CMD (write-only: what reads back is never seen)
+        | 0x10b // FLUSH_CMD (likewise)
         | 0x10a // ARCH_CAPABILITIES
         | 0xc001_0015 // AMD HWCR
         | 0xc001_1029 // AMD DE_CFG
@@ -670,10 +672,16 @@ impl Vcpu {
         }
     }
 
-    /// The guest's RDMSR / WRMSR of a machine-check MSR is allowed (the
-    /// rest always are here): [`hwvirt::mce_msr_ok`](crate::common::hwvirt::mce_msr_ok)
-    /// with this guest's MCG_CAP, HWCR and CPU vendor.
+    /// The guest's RDMSR / WRMSR of a machine-check or speculation-control
+    /// MSR is allowed (the rest always are here): [`hwvirt::mce_msr_ok`](crate::common::hwvirt::mce_msr_ok)
+    /// with this guest's MCG_CAP, HWCR and CPU vendor, and
+    /// [`hwvirt::spec_msr_ok`](crate::common::hwvirt::spec_msr_ok) with its CPUID.
     fn mce_ok(&self, msr: u32, write: Option<u64>) -> bool {
+        if matches!(msr, 0x48 | 0x49 | 0x10b) {
+            let edx = self.cpuid_answer(7, 0).3;
+            let ebx = self.cpuid_answer(0x8000_0008, 0).1;
+            return crate::common::hwvirt::spec_msr_ok(msr, write, edx, ebx).unwrap_or(true);
+        }
         if !matches!(msr, 0x179..=0x17b | 0x400..=0x47f) {
             return true;
         }
