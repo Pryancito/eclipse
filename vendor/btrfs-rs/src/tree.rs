@@ -424,7 +424,7 @@ impl<'a> Tree<'a> {
         items.iter().map(|(_, d)| ITEM_SIZE + d.len()).sum()
     }
 
-    fn leaf_capacity(&self) -> usize {
+    pub(crate) fn leaf_capacity(&self) -> usize {
         self.vol.nodesize - HEADER_SIZE
     }
 

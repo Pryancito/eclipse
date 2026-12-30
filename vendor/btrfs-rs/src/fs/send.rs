@@ -49,6 +49,7 @@ const C_RMDIR: u16 = 12;
 const C_SET_XATTR: u16 = 13;
 const C_REMOVE_XATTR: u16 = 14;
 const C_WRITE: u16 = 15;
+const C_CLONE: u16 = 16;
 const C_TRUNCATE: u16 = 17;
 const C_CHMOD: u16 = 18;
 const C_CHOWN: u16 = 19;
@@ -76,11 +77,13 @@ const A_FILE_OFFSET: u16 = 18;
 const A_DATA: u16 = 19;
 const A_CLONE_UUID: u16 = 20;
 const A_CLONE_CTRANSID: u16 = 21;
+const A_CLONE_PATH: u16 = 22;
+const A_CLONE_OFFSET: u16 = 23;
+const A_CLONE_LEN: u16 = 24;
 
 /// File data per `WRITE` (`BTRFS_SEND_READ_SIZE`).
 const SEND_READ_SIZE: usize = 48 * 1024;
 
-const INODE_EXTREF_KEY: u8 = 13;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
@@ -165,6 +168,31 @@ enum Op {
 /// A send in progress (see [`Btrfs::send_begin`]).
 pub struct SendStream {
     ops: VecDeque<Op>,
+}
+
+/// Where a data extent can be cloned from on the receiving side, as
+/// Linux's `find_extent_clone`: a file of this stream whose data went out
+/// before, or a file of the parent snapshot.
+struct Clones {
+    /// The uuid and ctransid the stream gives this subvolume and its parent.
+    me: ([u8; 16], u64),
+    parent: Option<([u8; 16], u64)>,
+    /// The parent's names as they are there, untouched.
+    parent_names: Names,
+    /// disk_bytenr -> where its bytes are: (in the parent?, inode, file
+    /// offset, offset in the extent, length, file size).
+    at: BTreeMap<u64, Vec<(bool, u64, u64, u64, u64, u64)>>,
+}
+
+/// One regular extent of a file: (file offset, disk_bytenr, offset in the
+/// extent, length), holes and inline ones left out.
+fn regular_extents(items: &[(Key, Vec<u8>)]) -> Vec<(u64, u64, u64, u64)> {
+    items
+        .iter()
+        .filter(|(_, d)| d.len() >= FILE_EXTENT_REG_LEN && d[20] == FILE_EXTENT_REG)
+        .filter(|(_, d)| get_u64(d, 21) != 0)
+        .map(|(k, d)| (k.offset, get_u64(d, 21), get_u64(d, 37), get_u64(d, 45)))
+        .collect()
 }
 
 /// The receiver's view of names while the plan is made.
@@ -369,7 +397,20 @@ impl Btrfs {
             }
         };
         ops.push_back(Op::Cmd(begin.finish()));
-        self.send_plan(root, parent, flags, &mut ops)?;
+        let parent_ids = match parent {
+            Some(p) => {
+                let pi = self.subvol_info(p)?;
+                Some((known(pi.uuid, pi.received_uuid), pi.ctransid))
+            }
+            None => None,
+        };
+        let mut clones = Clones {
+            me: (uuid, info.ctransid),
+            parent: parent_ids,
+            parent_names: Names::default(),
+            at: BTreeMap::new(),
+        };
+        self.send_plan(root, parent, flags, &mut clones, &mut ops)?;
         if flags & SEND_FLAG_OMIT_END_CMD == 0 {
             ops.push_back(Op::Cmd(Cmd::new(C_END).finish()));
         }
@@ -381,6 +422,7 @@ impl Btrfs {
         root: u64,
         parent: Option<u64>,
         flags: u64,
+        clones: &mut Clones,
         ops: &mut VecDeque<Op>,
     ) -> Result<()> {
         let now = self.send_inodes(root)?;
@@ -402,6 +444,21 @@ impl Btrfs {
                 m
             }
         };
+        // The parent's files can be cloned from: it is on the receiver as it
+        // is here.
+        if let Some(p) = parent {
+            for (&ino, i) in &old {
+                clones.parent_names.refs.insert(ino, i.refs.clone());
+                if i.mode & S_IFMT != S_IFREG {
+                    continue;
+                }
+                for (off, bytenr, eoff, len) in
+                    regular_extents(&self.send_items(p, ino, EXTENT_DATA_KEY)?)
+                {
+                    clones.at.entry(bytenr).or_default().push((true, ino, off, eoff, len, i.size));
+                }
+            }
+        }
         let push = |ops: &mut VecDeque<Op>, c: Cmd| ops.push_back(Op::Cmd(c.finish()));
         // The same inode in both: same number, generation, birth time and
         // kind.
@@ -505,6 +562,9 @@ impl Btrfs {
         let mut seen: BTreeSet<u64> = BTreeSet::from([FIRST_FREE_OBJECTID]);
         let mut created: BTreeSet<u64> = BTreeSet::new();
         let mut changed: BTreeSet<u64> = BTreeSet::new();
+        // Inodes the receiver changed under us (data written again): their
+        // times are sent even where the sender's stayed.
+        let mut rewritten: BTreeSet<u64> = BTreeSet::new();
         while let Some(dir) = queue.pop_front() {
             let Some(kids) = children.get(&dir).cloned() else {
                 continue;
@@ -546,7 +606,7 @@ impl Btrfs {
                     names.refs.insert(ino, alloc::vec![r]);
                     created.insert(ino);
                     if kind == S_IFREG && flags & SEND_FLAG_NO_FILE_DATA == 0 {
-                        self.send_data(root, ino, i.size, &path, ops)?;
+                        self.send_data(root, ino, i.size, &path, &names, clones, ops)?;
                         if i.size > 0 {
                             push(ops, Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, i.size));
                         }
@@ -584,16 +644,12 @@ impl Btrfs {
                     }
                     if parent.is_some() && kept(ino) && !changed.contains(&ino) {
                         changed.insert(ino);
-                        self.send_changes(
-                            root,
-                            parent.unwrap(),
-                            ino,
-                            &old[&ino],
-                            i,
-                            &names,
-                            flags,
-                            ops,
-                        )?;
+                        let p = parent.unwrap();
+                        if self
+                            .send_changes(root, p, ino, &old[&ino], i, &names, flags, clones, ops)?
+                        {
+                            rewritten.insert(ino);
+                        }
                     }
                 }
                 if seen.insert(ino) {
@@ -610,7 +666,19 @@ impl Btrfs {
                 (old.get(&FIRST_FREE_OBJECTID), now.get(&FIRST_FREE_OBJECTID))
             {
                 let (a, b) = (a.clone(), b.clone());
-                self.send_changes(root, p, FIRST_FREE_OBJECTID, &a, &b, &names, flags, ops)?;
+                self.send_changes(
+                    root,
+                    p,
+                    FIRST_FREE_OBJECTID,
+                    &a,
+                    &b,
+                    &names,
+                    flags,
+                    clones,
+                    ops,
+                )?;
+                // Orphan names come and go in the top directory.
+                rewritten.insert(FIRST_FREE_OBJECTID);
             }
         } else {
             for (n, v) in self.send_xattrs(root, FIRST_FREE_OBJECTID)? {
@@ -665,9 +733,17 @@ impl Btrfs {
                     Cmd::new(C_CHMOD).path(A_PATH, &path).u64(A_MODE, (i.mode & 0o7777) as u64),
                 );
             }
-            let touched = o.is_none_or(|o| {
-                o.atime != i.atime || o.mtime != i.mtime || o.ctime != i.ctime || o.size != i.size
-            });
+            // A name in or out of a directory, or of the inode itself,
+            // moves the receiver's times too.
+            let moved = o.is_some_and(|o| o.refs != i.refs) || i.is_dir();
+            let touched = rewritten.contains(&ino)
+                || moved
+                || o.is_none_or(|o| {
+                    o.atime != i.atime
+                        || o.mtime != i.mtime
+                        || o.ctime != i.ctime
+                        || o.size != i.size
+                });
             if touched {
                 push(
                     ops,
@@ -694,9 +770,11 @@ impl Btrfs {
         i: &Ino,
         names: &Names,
         flags: u64,
+        clones: &mut Clones,
         ops: &mut VecDeque<Op>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let path = names.path(ino);
+        let before = ops.len();
         if i.mode & S_IFMT == S_IFREG {
             let a = self.send_items(parent, ino, EXTENT_DATA_KEY)?;
             let b = self.send_items(root, ino, EXTENT_DATA_KEY)?;
@@ -704,7 +782,7 @@ impl Btrfs {
                 ops.push_back(Op::Cmd(
                     Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, 0).finish(),
                 ));
-                self.send_data(root, ino, i.size, &path, ops)?;
+                self.send_data(root, ino, i.size, &path, names, clones, ops)?;
             }
             if a != b || o.size != i.size {
                 ops.push_back(Op::Cmd(
@@ -732,33 +810,42 @@ impl Btrfs {
                 ));
             }
         }
-        Ok(())
+        Ok(ops.len() != before)
     }
 
     /// Plan the data of file `ino`: the ranges its extents map (holes and
     /// preallocated space are left out; the final truncate covers them).
+    #[allow(clippy::too_many_arguments)]
     fn send_data(
         &mut self,
         root: u64,
         ino: u64,
         size: u64,
         path: &[u8],
+        names: &Names,
+        clones: &mut Clones,
         ops: &mut VecDeque<Op>,
     ) -> Result<()> {
         let handle = ino_handle(root, ino);
+        let items = self.send_items(root, ino, EXTENT_DATA_KEY)?;
         let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (k, d) in self.send_items(root, ino, EXTENT_DATA_KEY)? {
+        let flush = |ranges: &mut Vec<(u64, u64)>, ops: &mut VecDeque<Op>| {
+            for (off, end) in ranges.drain(..) {
+                ops.push_back(Op::Data { path: path.to_vec(), handle, off, end });
+            }
+        };
+        for (k, d) in &items {
             if d.len() < FILE_EXTENT_HDR_LEN {
                 continue;
             }
             let start = k.offset;
             let end = match d[20] {
-                FILE_EXTENT_INLINE => start + get_u64(&d, 8),
+                FILE_EXTENT_INLINE => start + get_u64(d, 8),
                 FILE_EXTENT_REG if d.len() >= FILE_EXTENT_REG_LEN => {
-                    if get_u64(&d, 21) == 0 {
+                    if get_u64(d, 21) == 0 {
                         continue; // a hole
                     }
-                    start + get_u64(&d, 45)
+                    start + get_u64(d, 45)
                 }
                 _ => continue, // preallocated: reads as zeroes
             };
@@ -766,19 +853,85 @@ impl Btrfs {
             if end <= start {
                 continue;
             }
+            if d[20] == FILE_EXTENT_REG {
+                let (bytenr, eoff) = (get_u64(d, 21), get_u64(d, 37));
+                if let Some(c) =
+                    self.clone_source(clones, names, ino, start, bytenr, eoff, end - start)
+                {
+                    flush(&mut ranges, ops);
+                    ops.push_back(Op::Cmd(
+                        c.path(A_PATH, path)
+                            .u64(A_FILE_OFFSET, start)
+                            .u64(A_CLONE_LEN, end - start)
+                            .finish(),
+                    ));
+                    continue;
+                }
+                clones.at.entry(bytenr).or_default().push((
+                    false,
+                    ino,
+                    start,
+                    eoff,
+                    end - start,
+                    size,
+                ));
+            }
             match ranges.last_mut() {
                 Some(last) if last.1 >= start => last.1 = last.1.max(end),
                 _ => ranges.push((start, end)),
             }
         }
-        for (off, end) in ranges {
-            ops.push_back(Op::Data { path: path.to_vec(), handle, off, end });
-        }
+        flush(&mut ranges, ops);
         Ok(())
     }
 
-    /// The next piece of the stream, about `max` bytes or a little more;
-    /// empty once it is all out.
+    /// A `CLONE` (without the destination) for `len` bytes of extent
+    /// `bytenr` from `eoff`, if a file the receiver already has holds them
+    /// at an offset it can clone from: sector-aligned, or ending at that
+    /// file's end.
+    #[allow(clippy::too_many_arguments)]
+    fn clone_source(
+        &self,
+        clones: &Clones,
+        names: &Names,
+        ino: u64,
+        start: u64,
+        bytenr: u64,
+        eoff: u64,
+        len: u64,
+    ) -> Option<Cmd> {
+        let sector = self.vol.sb.sectorsize() as u64;
+        if start % sector != 0 {
+            return None;
+        }
+        for &(in_parent, src, soff, seoff, slen, ssize) in clones.at.get(&bytenr)? {
+            if eoff < seoff || eoff + len > seoff + slen {
+                continue;
+            }
+            let from = soff + (eoff - seoff);
+            if from % sector != 0 || (len % sector != 0 && from + len != ssize) {
+                continue;
+            }
+            // Not over itself.
+            if !in_parent && src == ino && from + len > start && start + len > from {
+                continue;
+            }
+            let (ids, path) = if in_parent {
+                (clones.parent?, clones.parent_names.path(src))
+            } else {
+                (clones.me, names.path(src))
+            };
+            return Some(
+                Cmd::new(C_CLONE)
+                    .attr(A_CLONE_UUID, &ids.0)
+                    .u64(A_CLONE_CTRANSID, ids.1)
+                    .path(A_CLONE_PATH, &path)
+                    .u64(A_CLONE_OFFSET, from),
+            );
+        }
+        None
+    }
+
     pub fn send_next(&mut self, s: &mut SendStream, max: usize) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut buf = alloc::vec![0u8; SEND_READ_SIZE];

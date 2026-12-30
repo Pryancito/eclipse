@@ -1208,6 +1208,7 @@ impl Btrfs {
             let ref_key = Key::new(ob(ino), INODE_REF_KEY, ob(dir));
             let index_key = Key::new(ob(dir), DIR_INDEX_KEY, index);
             let ref_entry = encode_inode_ref(index, name);
+            let extref = self.vol.sb.incompat_flags() & INCOMPAT_EXTENDED_IREF != 0;
 
             let mut t = self.tree();
             // DIR_ITEM (append on hash collision).
@@ -1234,7 +1235,27 @@ impl Btrfs {
                     return Err(e);
                 }
             };
+            let room = t.leaf_capacity() - ITEM_SIZE;
             let wrote_ref = match &inode_ref_was {
+                // A name that no longer fits the item of its directory goes
+                // in an extended ref of its own, as Linux does on volumes
+                // with `extended-iref` (btrfs/272: thousands of links).
+                Some(existing) if existing.len() + ref_entry.len() > room && extref => {
+                    let key = Key::new(ob(ino), INODE_EXTREF_KEY, extref_hash(ob(dir), name));
+                    let entry = encode_inode_extref(ob(dir), index, name);
+                    match t.get(tr, key) {
+                        Ok(Some(mut v)) if v.len() + entry.len() <= room => {
+                            v.extend_from_slice(&entry);
+                            t.set_item(tr, key, &v)
+                        }
+                        Ok(Some(_)) => Err(Error::Invalid),
+                        Ok(None) => t.insert(tr, key, &entry),
+                        Err(e) => Err(e),
+                    }
+                }
+                Some(existing) if existing.len() + ref_entry.len() > room => {
+                    Err(Error::Invalid)
+                }
                 Some(existing) => {
                     let mut grown = existing.clone();
                     grown.extend_from_slice(&ref_entry);
@@ -1298,6 +1319,26 @@ impl Btrfs {
                         rest.extend_from_slice(&item[..range.start]);
                         rest.extend_from_slice(&item[range.end..]);
                         t.set_item(tr, ref_key, &rest)?;
+                    }
+                }
+            }
+            if index.is_none() {
+                // An extended ref (a name that did not fit the ref item).
+                let key = Key::new(ob(ino), INODE_EXTREF_KEY, extref_hash(ob(dir), name));
+                if let Some(item) = t.get(tr, key)? {
+                    let refs = parse_inode_extrefs(&item);
+                    if let Some((range, _, idx, _)) =
+                        refs.iter().find(|(_, p, _, n)| *p == ob(dir) && n == name)
+                    {
+                        index = Some(*idx);
+                        if refs.len() == 1 {
+                            t.delete(tr, key)?;
+                        } else {
+                            let mut rest = Vec::with_capacity(item.len() - range.len());
+                            rest.extend_from_slice(&item[..range.start]);
+                            rest.extend_from_slice(&item[range.end..]);
+                            t.set_item(tr, key, &rest)?;
+                        }
                     }
                 }
             }

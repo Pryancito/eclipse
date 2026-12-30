@@ -83,6 +83,10 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
     assert_eq!(u32::from_le_bytes(stream[13..17].try_into().unwrap()), 1);
     let mut off = 17;
     let mut root = base.to_path_buf();
+    // The uuid the stream gives the subvolume it makes, and the directory
+    // of its parent, for `CLONE`.
+    let mut me: Vec<u8> = Vec::new();
+    let mut parent_root = base.to_path_buf();
     while off < stream.len() {
         let len = u32::from_le_bytes(stream[off..off + 4].try_into().unwrap()) as usize;
         let cmd = u16::from_le_bytes(stream[off + 4..off + 6].try_into().unwrap());
@@ -105,6 +109,7 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
             1 => {
                 root = base.join(String::from_utf8(attrs[&15].clone()).unwrap());
                 fs::create_dir(&root).unwrap();
+                me = attrs[&1].clone();
             }
             2 => {
                 let name = String::from_utf8(attrs[&15].clone()).unwrap();
@@ -113,6 +118,19 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
                 root = base.join(name);
                 let ok = Command::new("cp").arg("-a").arg(&parent).arg(&root).status().unwrap();
                 assert!(ok.success());
+                me = attrs[&1].clone();
+                parent_root = parent;
+            }
+            16 => {
+                use std::os::unix::fs::FileExt;
+                let from = if attrs[&20] == me { root.clone() } else { parent_root.clone() };
+                let src = from.join(String::from_utf8(attrs[&22].clone()).unwrap());
+                let mut buf = vec![0u8; u64a(24) as usize];
+                let n = fs::File::open(&src).unwrap().read_at(&mut buf, u64a(23)).unwrap();
+                assert_eq!(n, buf.len(), "clone from {src:?} past its end");
+                let f = fs::OpenOptions::new().write(true).open(path(15)).unwrap();
+                f.write_all_at(&buf, u64a(18)).unwrap();
+                CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             3 => {
                 fs::File::create(path(15)).unwrap();
@@ -150,6 +168,8 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
     }
     root
 }
+
+static CLONES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn crc32c(data: &[u8]) -> u32 {
     let mut crc = 0u32;
@@ -349,6 +369,96 @@ fn inode_numbers_used_again_are_other_inodes() {
         eprintln!("{}", dump(&inc, "inc"));
     }
     let out = tmp("recv-reuse");
+    fs::create_dir_all(&out.0).unwrap();
+    let got1 = receive(&full, &out.0);
+    same_shape(&mut fs, s1, &got1);
+    let got2 = receive(&inc, &out.0);
+    same_shape(&mut fs, s2, &got2);
+}
+
+/// btrfs/272: more names than one ref item holds go in extended refs; a
+/// send carries them all, and `btrfs check` takes the volume.
+#[test]
+fn thousands_of_links_use_extended_refs() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("links");
+    let (sv, s1, s2) = {
+        let mut fs = mount(&img.0);
+        let top = fs.root_ino();
+        let sv = fs.subvol_create(top, "sv").unwrap();
+        let r = fs.subvol_root_ino(sv);
+        let foo = file(&mut fs, r, "foo", b"x");
+        let s1 = fs.subvol_snapshot(sv, top, "s1", true).unwrap();
+        for i in 1..=3000 {
+            fs.link(r, &i.to_string(), foo).unwrap();
+        }
+        for i in (1..=3000).step_by(7) {
+            fs.unlink(r, &i.to_string()).unwrap();
+        }
+        assert_eq!(fs.stat(foo).unwrap().nlink as usize, 1 + 3000 - (3000 + 6) / 7);
+        let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
+        fs.sync().unwrap();
+        (sv, s1, s2)
+    };
+    let _ = sv;
+    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut fs = mount(&img.0);
+    let full = send(&mut fs, s1, None);
+    let inc = send(&mut fs, s2, Some(s1));
+    let dir = tmp("recv-links");
+    fs::create_dir_all(&dir.0).unwrap();
+    let got1 = receive(&full, &dir.0);
+    same_shape(&mut fs, s1, &got1);
+    let got2 = receive(&inc, &dir.0);
+    same_shape(&mut fs, s2, &got2);
+}
+
+/// btrfs/200, 283, 319, 322: shared extents go as `CLONE`s, from a file
+/// sent before in the stream or from the parent snapshot.
+#[test]
+fn shared_extents_are_sent_as_clones() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("clones");
+    let mut fs = mount(&img.0);
+    let top = fs.root_ino();
+    let sv = fs.subvol_create(top, "sv").unwrap();
+    let r = fs.subvol_root_ino(sv);
+    let data: Vec<u8> = (0..(1 << 20) + 5).map(|i: u32| (i % 253) as u8).collect();
+    let foo = file(&mut fs, r, "foo", &data);
+    fs.sync().unwrap();
+    let bar = fs.create(r, "bar", FileKind::Regular, 0o644, 0).unwrap();
+    fs.clone_range(foo, 0, bar, 0, 0).unwrap();
+    // Within one file too.
+    let one = file(&mut fs, r, "one", &data[..128 << 10]);
+    fs.sync().unwrap();
+    fs.clone_range(one, 0, one, 128 << 10, 128 << 10).unwrap();
+    let s1 = fs.subvol_snapshot(sv, top, "s1", true).unwrap();
+    // A new file in the next snapshot that shares the parent's extents.
+    let baz = fs.create(r, "baz", FileKind::Regular, 0o644, 0).unwrap();
+    fs.clone_range(foo, 0, baz, 0, 0).unwrap();
+    let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
+    fs.sync().unwrap();
+
+    let full = send(&mut fs, s1, None);
+    let inc = send(&mut fs, s2, Some(s1));
+    let d1 = dump(&full, "clones-full");
+    let d2 = dump(&inc, "clones-inc");
+    if std::env::var("SEND_SHOW").is_ok() {
+        eprintln!("{d1}\n----\n{d2}");
+    }
+    assert!(d1.matches("clone ").count() >= 2, "{d1}");
+    assert!(d2.contains("clone "), "{d2}");
+    let out = tmp("recv-clones");
     fs::create_dir_all(&out.0).unwrap();
     let got1 = receive(&full, &out.0);
     same_shape(&mut fs, s1, &got1);
