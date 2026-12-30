@@ -799,7 +799,8 @@ impl Vcpu {
         let cr4_ok = cr4_write_ok(cr4, cr4, f, false, 0);
         let next = self.get_regs().rip + 3;
         match &mut self.hw {
-            Hw::Svm(s) => s.nested_enter(v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root),
+            // L2's vGIF is ours, with or without the host's.
+            Hw::Svm(s) => s.nested_enter(v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root, true),
             Hw::Vmx(_) => false,
         }
     }
@@ -1906,6 +1907,10 @@ mod svm {
     /// V_INTR (int_ctl) bits of vGIF: V_GIF, V_GIF_ENABLE.
     const VGIF: u32 = 1 << 9;
     const VGIF_ENABLE: u32 = 1 << 25;
+    /// V_INTR bits of vNMI: pending, blocking, enable.
+    const VNMI_PENDING: u32 = 1 << 11;
+    const VNMI_BLOCKING: u32 = 1 << 12;
+    const VNMI_ENABLE: u32 = 1 << 26;
     /// LBR virtualization and (bit 1) virtual VMLOAD/VMSAVE.
     const VIRT_EXT: usize = 0xb8;
 
@@ -1991,6 +1996,13 @@ mod svm {
         l1_virq: bool,
         /// L2 runs on L1's nested page table (through a shadow).
         pub(super) npt: bool,
+        /// L1 turned on vGIF for L2: L2's STGI / CLGI (that L1 does not
+        /// intercept) set and clear V_GIF in VMCB02 (bit 9 of V_INTR,
+        /// handed back at #VMEXIT).
+        vgif: bool,
+        /// L1 turned on vNMI for L2: V_NMI_PENDING / V_NMI_BLOCKING in
+        /// VMCB02 are ours to act on (an NMI in, blocking until L2's IRET).
+        vnmi: bool,
     }
 
     extern "C" {
@@ -2593,6 +2605,17 @@ mod svm {
                     self.inject_exception(13, Some(0));
                     Raw::Again
                 }
+                // L2's IRET ends the blocking of L1's virtual NMI for it.
+                EXIT_IRET if self.l2 && self.nested.as_ref().is_some_and(|n| n.vnmi) => {
+                    let ic = self.r64(V_INTR) & !(VNMI_BLOCKING as u64);
+                    self.w64(V_INTR, ic);
+                    let wants = self.nested.as_ref().is_some_and(|n| n.l1.misc[0] & MISC1_IRET != 0);
+                    if !wants && !self.nmi.wants_iret() {
+                        let misc = unsafe { ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile() };
+                        self.w32(INTERCEPT_MISC1, misc & !MISC1_IRET);
+                    }
+                    Raw::Again
+                }
                 EXIT_IRET => {
                     let f = self.nmi.iret_exit(self.r64(RFLAGS));
                     self.w64(RFLAGS, f);
@@ -2697,6 +2720,18 @@ mod svm {
                     } else {
                         Raw::Again
                     }
+                }
+                // L2's own, with L1's vGIF for it: its V_GIF.
+                EXIT_STGI | EXIT_CLGI if self.l2 && self.nested.as_ref().is_some_and(|n| n.vgif) => {
+                    let ic = self.r64(V_INTR);
+                    let ic = if code == EXIT_STGI {
+                        ic | VGIF as u64
+                    } else {
+                        ic & !(VGIF as u64)
+                    };
+                    self.w64(V_INTR, ic);
+                    self.skip(3);
+                    Raw::Again
                 }
                 EXIT_VMRUN | EXIT_VMLOAD | EXIT_VMSAVE | EXIT_STGI | EXIT_CLGI | EXIT_SKINIT
                 | EXIT_MONITOR | EXIT_MWAIT => Raw::Ud,
@@ -2825,6 +2860,7 @@ mod svm {
             absent: [u32; 2],
             pdptes: Option<[u64; 4]>,
             npt: Option<PhysAddr>,
+            vgif_ok: bool,
         ) -> bool {
             use crate::common::hwvirt::{svm_vmrun_state_ok, SvmIntercepts};
             let mut l1 = SvmIntercepts::from_vmcb(v12);
@@ -2859,6 +2895,11 @@ mod svm {
             ) {
                 return false;
             }
+            // vNMI without intercepting real NMIs is refused (APM 15.21.10).
+            let vnmi = rd32(v12, V_INTR) & VNMI_ENABLE != 0;
+            if vnmi && l1.misc[0] & 2 == 0 {
+                return false;
+            }
             // VMRUN itself stays (L1 must have asked for it).
             let absent = [absent[0] & !1, absent[1]];
             l1.misc[1] &= !absent[0];
@@ -2881,6 +2922,8 @@ mod svm {
                 absent,
                 l1_virq: rd32(v12, V_INTR) & (1 << 8) != 0,
                 npt: npt.is_some(),
+                vgif: vgif_ok && rd32(v12, V_INTR) & VGIF_ENABLE != 0,
+                vnmi,
             });
             let s = self.page01();
             let d = self.page02().unwrap();
@@ -2914,7 +2957,23 @@ mod svm {
             put32(d, GUEST_ASID, 2);
             // V_TPR, V_IRQ, V_INTR_PRIO, V_IGN_TPR, V_INTR_MASKING (always:
             // the host's interrupts must end L2), and V_INTR_VECTOR.
-            let ic = rd32(v12, V_INTR) & (0xff | 1 << 8 | 0xf << 16 | 1 << 20);
+            let mut ic = rd32(v12, V_INTR) & (0xff | 1 << 8 | 0xf << 16 | 1 << 20);
+            if vgif_ok && rd32(v12, V_INTR) & VGIF_ENABLE != 0 {
+                ic |= rd32(v12, V_INTR) & VGIF;
+            }
+            // A virtual NMI L1 left pending goes in now, unless blocked
+            // (or another event goes in): blocked then until L2's IRET.
+            let mut vnmi_in = false;
+            if vnmi {
+                ic |= rd32(v12, V_INTR) & (VNMI_PENDING | VNMI_BLOCKING);
+                if ic & VNMI_PENDING != 0
+                    && ic & VNMI_BLOCKING == 0
+                    && rd64(v12, EVENTINJ) & (1 << 31) == 0
+                {
+                    ic = (ic & !VNMI_PENDING) | VNMI_BLOCKING;
+                    vnmi_in = true;
+                }
+            }
             put64(
                 d,
                 V_INTR,
@@ -2922,6 +2981,13 @@ mod svm {
             );
             put64(d, INT_STATE, rd64(v12, INT_STATE) & 1);
             put64(d, EVENTINJ, rd64(v12, EVENTINJ));
+            if vnmi_in {
+                put64(d, EVENTINJ, 2 | (2 << 8) | (1 << 31));
+            }
+            if vnmi && ic & VNMI_BLOCKING != 0 {
+                let m = rd32(d, INTERCEPT_MISC1);
+                put32(d, INTERCEPT_MISC1, m | MISC1_IRET);
+            }
             put64(d, NP_ENABLE, 1);
             put64(d, N_CR3, npt.map_or(rd64(s, N_CR3), |r| r as u64));
             // Save area: L2's from L1's VMCB, what VMLOAD loaded from L1's.
@@ -2965,6 +3031,13 @@ mod svm {
             v12[V_INTR] = d[V_INTR];
             if !self.own_window {
                 v12[V_INTR + 1] = (v12[V_INTR + 1] & !1) | (d[V_INTR + 1] & 1);
+            }
+            if self.nested.as_ref().is_some_and(|n| n.vgif) {
+                v12[V_INTR + 1] = (v12[V_INTR + 1] & !2) | (d[V_INTR + 1] & 2);
+            }
+            // V_NMI_PENDING and V_NMI_BLOCKING (bits 11, 12).
+            if self.nested.as_ref().is_some_and(|n| n.vnmi) {
+                v12[V_INTR + 1] = (v12[V_INTR + 1] & !0x18) | (d[V_INTR + 1] & 0x18);
             }
             v12[INT_STATE..INT_STATE + 8].copy_from_slice(&d[INT_STATE..INT_STATE + 8]);
             // EXITCODE, EXITINFO1, EXITINFO2, EXITINTINFO.
