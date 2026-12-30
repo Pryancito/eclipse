@@ -29,6 +29,7 @@ mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
+pub mod idmap;
 pub mod inotify;
 pub mod ioctl;
 mod kbd_layout;
@@ -286,9 +287,27 @@ pub use proc_self::{fd_permission, FdObject};
 /// mount tree): `openat2`'s `RESOLVE_NO_XDEV` compares these, since every
 /// filesystem here reports `dev` 0.
 pub fn mount_id_of(inode: &Arc<dyn INode>) -> usize {
-    (&**inode as &dyn core::any::Any)
-        .downcast_ref::<MNode>()
-        .map_or(0, MNode::mount_id)
+    if let Some(m) = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>() {
+        return m.mount_id();
+    }
+    // A copy `open_tree(OPEN_TREE_CLONE)` made is a mount of its own
+    // (`idmap::clone_mount`), a flagged one over the tree it copies.
+    // A mount under the copied tree (`AT_RECURSIVE`) stays a mount of its
+    // own inside the copy.
+    let Some(inner) = flagged_fs::inner_of(inode) else {
+        return 0;
+    };
+    let fs = inode.fs();
+    if flagged_fs::state_of(&fs).is_none() {
+        return 0;
+    }
+    if let Some(root) = flagged_fs::inner_root(&fs) {
+        let id = mount_id_of(&inner);
+        if id != 0 && id != mount_id_of(&root) {
+            return id;
+        }
+    }
+    Arc::as_ptr(&fs) as *const u8 as usize
 }
 
 /// Whether `inode`, whose metadata says `ino`, is the root of the mount the
@@ -299,10 +318,15 @@ pub fn is_mount_root(inode: &Arc<dyn INode>, ino: usize) -> bool {
     if let Some(m) = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>() {
         return m.is_mount_root_numbered(ino);
     }
-    match (inode.node_identity(), inode.fs().root_inode().node_identity()) {
+    let own_root = match (
+        inode.node_identity(),
+        inode.fs().root_inode().node_identity(),
+    ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
-    }
+    };
+    // Inside an `open_tree` copy, the roots of the mounts it copied.
+    own_root || flagged_fs::inner_of(inode).is_some_and(|i| is_mount_root(&i, ino))
 }
 
 /// Whether `inode` is one of procfs's magic links: `/proc/<pid>/fd/N`,

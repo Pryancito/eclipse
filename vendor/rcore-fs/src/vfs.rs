@@ -1028,6 +1028,9 @@ pub enum FsError {
     /// E_SRCH (3): the process the request names is not there -- a pid
     /// written to a cgroup's `cgroup.procs` that no live process has.
     NoSuchProcess,
+    /// E_OVERFLOW (75): an id the mount cannot store -- a file created or
+    /// given an owner through an idmapped mount that has no mapping for it.
+    ValueOverflow,
 }
 
 impl fmt::Display for FsError {

@@ -220,6 +220,11 @@ impl Built {
         }
     }
 
+    /// The mount itself, wherever it is now.
+    pub(crate) fn mount_fs(&self) -> Arc<MountFS> {
+        self.at.clone()
+    }
+
     /// Its root.
     fn root(&self) -> LxResult<Arc<dyn INode>> {
         Ok(self.at.mountpoint_root_inode())
@@ -279,6 +284,15 @@ pub fn note_clone(root: &Arc<dyn INode>) -> (u64, String) {
     known.retain(|_, (root, _)| root.alive());
     known.insert(id, (Root::Node(Arc::downgrade(root)), None));
     (id, detached_root_name(id))
+}
+
+/// The root of the copy `id` is now `root`: a copy given a mount of its own
+/// (an idmapping) after `open_tree` handed it out.
+pub fn replace_clone_root(id: u64, root: &Arc<dyn INode>) {
+    let mut known = KNOWN.lock();
+    if let Some(entry) = known.get_mut(&id) {
+        entry.0 = Root::Node(Arc::downgrade(root));
+    }
 }
 
 /// The id of a detached root path, `/\0mnt:<id>` and anything below.

@@ -130,7 +130,7 @@ impl Syscall<'_> {
         if info.type_ != FileType::Dir {
             return Err(LxError::ENOTDIR);
         }
-        let verdict = proc.check_access(&info, 0o1, true);
+        let verdict = proc.check_access_of(&inode, &info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
         proc.enter_directory_shared(inode, &cwd::physical_dir(proc, path));
         Ok(0)
@@ -152,7 +152,7 @@ impl Syscall<'_> {
         if info.type_ != FileType::Dir {
             return Err(LxError::ENOTDIR);
         }
-        let verdict = proc.check_access(&info, 0o1, true);
+        let verdict = proc.check_access_of(&inode, &info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
 
         proc.set_root_inode_shared(inode, path);
@@ -258,8 +258,12 @@ impl Syscall<'_> {
                 linux_object::landlock::fs::make_access(file_type)
             },
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)
+        proc.check_access_of(&inode, &dir_metadata, 0o3, true)
             .map_err(|e| read_only_first(e, || walked.path()))?;
+        // `may_create`'s `fsuidgid_has_mapping`, before `CAP_MKNOD`.
+        if linux_object::fs::idmap::idmap_of(&inode).is_some_and(|m| !m.maps_caller()) {
+            return Err(LxError::EOVERFLOW);
+        }
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
         // whiteout (overlayfs), which anybody may make.

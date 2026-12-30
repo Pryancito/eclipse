@@ -31,7 +31,15 @@ impl LinuxProcess {
             return Ok(());
         }
         let is_dir = metadata.type_ == FileType::Dir;
-        Self::dac_override(creds, metadata.mode, is_dir, requested, use_effective)
+        let owner = (metadata.uid as u32, metadata.gid as u32);
+        Self::dac_override(
+            creds,
+            owner,
+            metadata.mode,
+            is_dir,
+            requested,
+            use_effective,
+        )
     }
 
     /// Its native AIO contexts.

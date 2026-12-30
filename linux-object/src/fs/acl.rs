@@ -225,6 +225,25 @@ impl Acl {
         self.mode_bits() & asked & 0o777
     }
 
+    /// The ACL as an idmapped mount shows it (`make_vfsuid` of each named
+    /// entry); an id the mount does not map matches nobody.
+    pub fn through(&self, map: &super::idmap::MntIdmap) -> Acl {
+        use crate::process::IdKind;
+        Acl(self
+            .0
+            .iter()
+            .map(|e| {
+                let kind = match e.tag {
+                    USER => Some(IdKind::Uid),
+                    GROUP => Some(IdKind::Gid),
+                    _ => None,
+                };
+                let id = kind.map_or(e.id, |k| map.to_vfs(k, e.id).unwrap_or(u32::MAX));
+                Entry { id, ..*e }
+            })
+            .collect())
+    }
+
     /// `posix_acl_permission`, after the owner (who gets the mode's owner
     /// bits, as without an ACL): whether `want` (`0o7`) is granted to a
     /// caller who is `uid` and in the groups `in_group` says, the file being

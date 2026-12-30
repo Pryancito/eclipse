@@ -143,6 +143,9 @@ pub struct MountState {
     master: AtomicU32,
     /// `MS_UNBINDABLE`: it cannot be bound anywhere.
     unbindable: AtomicBool,
+    /// `mnt_idmap`: the ids of its files as this mount shows them
+    /// (`MOUNT_ATTR_IDMAP`). Set once, on a mount nobody sees yet.
+    idmap: super::idmap::Slot,
 }
 
 /// `MNT_LOCK_READONLY` and friends: the flag was set when the mount was
@@ -180,6 +183,7 @@ impl MountState {
             shared: AtomicU32::new(0),
             master: AtomicU32::new(0),
             unbindable: AtomicBool::new(false),
+            idmap: super::idmap::Slot::default(),
         }
     }
 
@@ -204,7 +208,24 @@ impl MountState {
             shared: AtomicU32::new(self.shared()),
             master: AtomicU32::new(self.master()),
             unbindable: AtomicBool::new(self.is_unbindable()),
+            // `clone_mnt`: a copy shows the ids the same way.
+            idmap: self.idmap.duplicate(),
         }
+    }
+
+    /// Its idmapping, `None` for a mount that shows the ids as they are.
+    pub fn idmap(&self) -> Option<alloc::sync::Arc<super::idmap::MntIdmap>> {
+        self.idmap.get()
+    }
+
+    /// Whether it is idmapped (`is_idmapped_mnt`).
+    pub fn is_idmapped(&self) -> bool {
+        self.idmap.is_set()
+    }
+
+    /// Give it `map` (`mnt_idmap` of `mount_setattr`).
+    pub fn set_idmap(&self, map: alloc::sync::Arc<super::idmap::MntIdmap>) {
+        self.idmap.set(map)
     }
 
     /// Its peer group, 0 when it is not shared.
@@ -342,7 +363,8 @@ impl MountState {
     /// remount built, says what the mount does, which a filesystem that
     /// keeps no access times can decide over the caller.
     pub fn line(&self, options: &str) -> alloc::string::String {
-        with_atime_words(options, self.atime(), self.is_nodiratime())
+        let line = with_atime_words(options, self.atime(), self.is_nodiratime());
+        super::idmap::with_idmapped_word(line, self.is_idmapped())
     }
 
     /// Records that the filesystem under this mount was opened read-only.

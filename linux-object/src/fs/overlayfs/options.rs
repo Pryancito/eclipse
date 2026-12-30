@@ -22,6 +22,10 @@ pub struct OvlOptions {
     pub data: Vec<String>,
     /// `metacopy=on`.
     pub metacopy: bool,
+    /// `index=on`. Hard links are not kept across a copy-up here, so what
+    /// it changes is only what it refuses: lower layers of one filesystem
+    /// idmapped in different ways (`ovl_get_layers`).
+    pub index: bool,
 }
 
 /// The options split at the commas that are not escaped (`\,`).
@@ -111,6 +115,7 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             ("workdir", Some(v)) if !v.is_empty() => o.work = Some(unescape(v)),
             ("userxattr", None) => o.userxattr = true,
             ("metacopy", Some("on")) => o.metacopy = true,
+            ("index", Some("on")) => o.index = true,
             // Accepted, and what this overlay does anyway or does not
             // need: there is no index and no NFS export; with metacopy on,
             // a copy-up still copies the data along with the metadata.

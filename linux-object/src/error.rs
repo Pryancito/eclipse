@@ -472,6 +472,7 @@ impl From<&FsError> for LxError {
             FsError::StaleHandle => LxError::ESTALE,
             FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
             FsError::NoSuchProcess => LxError::ESRCH,
+            FsError::ValueOverflow => LxError::EOVERFLOW,
         }
     }
 }

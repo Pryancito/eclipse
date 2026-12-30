@@ -3369,19 +3369,27 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
-        Self::dac_override(creds, mode, is_dir, requested, use_effective)
+        Self::dac_override(
+            creds,
+            (owner_uid, owner_gid),
+            mode,
+            is_dir,
+            requested,
+            use_effective,
+        )
     }
 
     /// The two capabilities past the bits (the second half of
     /// `generic_permission`), once the bits or the ACL said no.
     fn dac_override(
         creds: &Credentials,
+        owner: (u32, u32),
         mode: u16,
         is_dir: bool,
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
-        let caps = creds.dac_caps(use_effective);
+        let caps = creds.dac_caps_over(use_effective, Some(owner));
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
             (requested & ACCESS_WRITE == 0 && read_search) || caps.has(CAP_DAC_OVERRIDE)
@@ -3404,8 +3412,35 @@ impl LinuxProcess {
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
+        self.check_access_through(metadata, None, requested, use_effective)
+    }
+
+    /// [`Self::check_access`] of a file reached as `inode`: an idmapped
+    /// mount shows the ACL's ids the way it shows the owner's.
+    pub fn check_access_of(
+        &self,
+        inode: &Arc<dyn INode>,
+        metadata: &Metadata,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
+        let map = crate::fs::idmap::idmap_of(inode);
+        self.check_access_through(metadata, map.as_deref(), requested, use_effective)
+    }
+
+    fn check_access_through(
+        &self,
+        metadata: &Metadata,
+        map: Option<&crate::fs::idmap::MntIdmap>,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
         let creds = self.credentials();
         if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
+            let acl = match map {
+                Some(m) => Arc::new(acl.through(m)),
+                None => acl,
+            };
             return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
         }
         Self::access_verdict(
@@ -3427,7 +3462,7 @@ impl LinuxProcess {
         use_effective: bool,
     ) -> LxResult {
         let metadata = inode.metadata()?;
-        self.check_access(&metadata, requested, use_effective)
+        self.check_access_of(inode, &metadata, requested, use_effective)
     }
 
     /// Check parent directory mutation rights.
@@ -3455,7 +3490,11 @@ impl LinuxProcess {
         // compares that one id against both inodes.
         if creds.fsuid == dir_metadata.uid as u32
             || creds.fsuid == target_metadata.uid as u32
-            || creds.capable(CAP_FOWNER)
+            || creds.capable_wrt_inode(
+                CAP_FOWNER,
+                target_metadata.uid as u32,
+                target_metadata.gid as u32,
+            )
         {
             Ok(())
         } else {
@@ -3551,12 +3590,14 @@ impl LinuxProcess {
         mode: u16,
     ) -> LxResult<u16> {
         // `inode_owner_or_capable()`: `vfsuid_eq_kuid(vfsuid, current_fsuid())`.
-        if !Self::owner_or_capable(creds, owner_uid) {
+        if !Self::owner_or_capable_over(creds, owner_uid, owner_gid) {
             return Err(LxError::EPERM);
         }
         let mut out = cur_mode & !MODE_PERM_MASK | (mode & MODE_PERM_MASK);
         // `in_group_or_capable()`: the group, or `CAP_FSETID`.
-        if !Self::acts_as_group(creds, owner_gid, true) && !creds.capable(CAP_FSETID) {
+        if !Self::acts_as_group(creds, owner_gid, true)
+            && !creds.capable_wrt_inode(CAP_FSETID, owner_uid, owner_gid)
+        {
             out &= !MODE_SET_GID;
         }
         Ok(out)
@@ -3601,7 +3642,7 @@ impl LinuxProcess {
         is_dir: bool,
         explicit: bool,
     ) -> LxResult {
-        if Self::owner_or_capable(creds, owner_uid) {
+        if Self::owner_or_capable_over(creds, owner_uid, owner_gid) {
             return Ok(());
         }
         if explicit {
@@ -3657,7 +3698,7 @@ impl LinuxProcess {
         if type_ == FileType::Dir {
             return Err(LxError::EPERM);
         }
-        if Self::owner_or_capable(creds, owner_uid) {
+        if Self::owner_or_capable_over(creds, owner_uid, owner_gid) {
             return Ok(());
         }
         if type_ != FileType::File {
@@ -3685,15 +3726,27 @@ impl LinuxProcess {
     /// FILESYSTEM uid, `vfsuid_eq_kuid(vfsuid, current_fsuid())`) or hold
     /// `CAP_FOWNER`. The question behind chmod, explicit utimes, a hard link
     /// and `O_NOATIME`.
+    #[cfg(test)]
     fn owner_or_capable(creds: &Credentials, owner_uid: u32) -> bool {
-        creds.fsuid == owner_uid || creds.capable(CAP_FOWNER)
+        Self::owner_or_capable_over(creds, owner_uid, 0)
+    }
+
+    /// `CAP_FOWNER` counts by `capable_wrt_inode_uidgid`: in the caller's
+    /// user namespace over a file whose owner and group (`owner_gid`) it
+    /// maps.
+    fn owner_or_capable_over(creds: &Credentials, owner_uid: u32, owner_gid: u32) -> bool {
+        creds.fsuid == owner_uid || creds.capable_wrt_inode(CAP_FOWNER, owner_uid, owner_gid)
     }
 
     /// `may_open`: "O_NOATIME can only be set by the owner or superuser",
     /// `EPERM` for anyone else. Nothing asked this before: any process could
     /// read another user's file without leaving an access time behind.
     pub fn check_owner_or_capable(&self, metadata: &Metadata) -> LxResult {
-        if Self::owner_or_capable(&self.credentials(), metadata.uid as u32) {
+        if Self::owner_or_capable_over(
+            &self.credentials(),
+            metadata.uid as u32,
+            metadata.gid as u32,
+        ) {
             Ok(())
         } else {
             Err(LxError::EPERM)
@@ -4603,7 +4656,10 @@ impl LinuxProcessInner {
         // compute `secureexec` regardless, which is the point of doing them
         // here and not at the return: refusing to raise a process says nothing
         // about how privileged it already was.
-        if may_suid && !self.no_new_privs {
+        // And a third: the owner and the group must be ids the caller's
+        // user namespace has (`vfsuid_has_mapping`, `vfsgid_has_mapping`),
+        // or it would take on an id it cannot even name.
+        if may_suid && !self.no_new_privs && self.credentials.maps_inode(uid, gid) {
             if (mode & MODE_SET_UID) != 0 {
                 self.credentials.euid = uid;
             }

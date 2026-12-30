@@ -807,10 +807,10 @@ impl Syscall<'_> {
                             open_resolved_type(flags, metadata.type_)?;
                             let (read, write) = open_needs(flags);
                             if write || flags.contains(OpenFlags::TRUNCATE) {
-                                proc.check_access(&metadata, 0o2, true)?;
+                                proc.check_access_of(&file_inode, &metadata, 0o2, true)?;
                             }
                             if read {
-                                proc.check_access(&metadata, 0o4, true)?;
+                                proc.check_access_of(&file_inode, &metadata, 0o4, true)?;
                             }
                             (file_inode, false, walked)
                         }
@@ -921,26 +921,27 @@ impl Syscall<'_> {
                 open_resolved_type(flags, metadata.type_)?;
                 let (read, write) = open_needs(flags);
                 if read {
-                    let verdict = proc.check_access(&metadata, 0o4, true);
+                    let verdict = proc.check_access_of(&inode, &metadata, 0o4, true);
                     linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
                 }
                 if write {
                     // `sb_permission` before the mode bits: a file on a
                     // read-only mount is `EROFS` to any writer. Asked only
                     // once the mode has refused.
-                    proc.check_access(&metadata, 0o2, true).map_err(|e| {
-                        let mount_refuses = e == LxError::EACCES
-                            && matches!(
-                                metadata.type_,
-                                FileType::File | FileType::Dir | FileType::SymLink
-                            )
-                            && linux_object::fs::path_is_read_only(&walked.path());
-                        if mount_refuses {
-                            LxError::EROFS
-                        } else {
-                            e
-                        }
-                    })?;
+                    proc.check_access_of(&inode, &metadata, 0o2, true)
+                        .map_err(|e| {
+                            let mount_refuses = e == LxError::EACCES
+                                && matches!(
+                                    metadata.type_,
+                                    FileType::File | FileType::Dir | FileType::SymLink
+                                )
+                                && linux_object::fs::path_is_read_only(&walked.path());
+                            if mount_refuses {
+                                LxError::EROFS
+                            } else {
+                                e
+                            }
+                        })?;
                 }
                 (inode, false, walked)
             };

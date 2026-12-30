@@ -3030,7 +3030,7 @@ impl Syscall<'_> {
         let mut metadata = inode.metadata()?;
         let uid = proc.id_down(IdKind::Uid, uid as u32)?;
         let gid = proc.id_down(IdKind::Gid, gid as u32)?;
-        proc.chown_metadata(&mut metadata, uid, gid)?;
+        proc.chown_of(&inode, &mut metadata, uid, gid)?;
         inode.set_metadata(&metadata)?;
         Ok(0)
     }
@@ -3067,7 +3067,7 @@ impl Syscall<'_> {
         let mut metadata = inode.metadata()?;
         let uid = proc.id_down(IdKind::Uid, uid as u32)?;
         let gid = proc.id_down(IdKind::Gid, gid as u32)?;
-        proc.chown_metadata(&mut metadata, uid, gid)?;
+        proc.chown_of(&inode, &mut metadata, uid, gid)?;
         inode.set_metadata(&metadata)?;
         Ok(0)
     }

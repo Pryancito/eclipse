@@ -239,6 +239,13 @@ pub(crate) fn prepare_fs(
     if !fs.updates_atime() {
         state.set_keeps_no_atime();
     }
+    // `sb->s_user_ns`: a filesystem made from inside a user namespace
+    // belongs to it.
+    if let Some(p) = crate::cgroup::current_process() {
+        if let Some(lp) = p.try_linux() {
+            super::idmap::note_owner(&fs, &lp.credentials().user_ns);
+        }
+    }
     let wrapped = wrap_fs(fs, state.clone());
     (wrapped, state)
 }
