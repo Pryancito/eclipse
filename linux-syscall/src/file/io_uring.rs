@@ -3614,7 +3614,7 @@ mod tests {
     #[test]
     fn the_probe_knows_the_opcodes_carried_out() {
         assert!(supported(op::NOP) && supported(op::READV) && supported(op::SOCKET));
-        assert!(!supported(46) && !supported(47) && !supported(200));
+        assert!(supported(op::SEND_ZC) && !supported(58) && !supported(200));
         assert!(supported(op::LAST));
     }
 }

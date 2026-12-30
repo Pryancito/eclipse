@@ -295,6 +295,7 @@ fn a_forked_child_sees_its_parent_hole() {
             // not job-stopped, so the mirror the exit path reads starts empty,
             // exactly as both real constructors leave it.
             exit_path: Default::default(),
+            io_uring_rings: Default::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
             aio: Default::default(),
