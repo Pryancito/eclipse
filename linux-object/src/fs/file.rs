@@ -1387,7 +1387,8 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     }
 
     fn may_write(&self, offset: usize) -> bool {
-        self.inode.may_write_page(self.file_offset.saturating_add(offset))
+        self.inode
+            .may_write_page(self.file_offset.saturating_add(offset))
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
