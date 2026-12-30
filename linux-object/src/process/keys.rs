@@ -321,7 +321,11 @@ pub fn add_key(
             if !payload.is_empty() {
                 return Err(LxError::EINVAL);
             }
-            new_keyring(creds, description, KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ)
+            new_keyring(
+                creds,
+                description,
+                KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ,
+            )
         }
         _ => return Err(LxError::ENODEV),
     };
@@ -464,7 +468,11 @@ mod tests {
         assert!(key.description().starts_with("Internet Widgits Pty Ltd: "));
         assert!(key.describe().starts_with("asymmetric;0;0;39010000;"));
         assert_eq!(ring.certificates().len(), 1);
-        assert!(ring.proc_line(1).ends_with(".fs-verity: 1"), "{}", ring.proc_line(1));
+        assert!(
+            ring.proc_line(1).ends_with(".fs-verity: 1"),
+            "{}",
+            ring.proc_line(1)
+        );
         // The same certificate again replaces it.
         add_key(&root, "asymmetric", "", der, &ring).unwrap();
         assert_eq!(ring.certificates().len(), 1);

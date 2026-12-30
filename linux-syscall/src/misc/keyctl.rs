@@ -39,7 +39,10 @@ impl Syscall<'_> {
                 } else {
                     Some(UserInPtr::<u8>::from(a2).as_c_str()?)
                 };
-                let key = keys::join_session_keyring(&self.linux_process().credentials(), name.as_deref());
+                let key = keys::join_session_keyring(
+                    &self.linux_process().credentials(),
+                    name.as_deref(),
+                );
                 let serial = key.serial();
                 self.thread.lock_linux().session_keyring = Some(key);
                 Ok(serial as usize)
@@ -114,7 +117,14 @@ impl Syscall<'_> {
     }
 
     /// `add_key(type, description, payload, plen, keyring)`.
-    pub fn sys_add_key(&self, ty: usize, desc: usize, payload: usize, plen: usize, ring: i32) -> SysResult {
+    pub fn sys_add_key(
+        &self,
+        ty: usize,
+        desc: usize,
+        payload: usize,
+        plen: usize,
+        ring: i32,
+    ) -> SysResult {
         let ty = UserInPtr::<u8>::from(ty).as_c_str()?;
         if ty.starts_with('.') {
             return Err(LxError::EPERM);

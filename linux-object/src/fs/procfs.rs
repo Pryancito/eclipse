@@ -1022,7 +1022,7 @@ impl INode for ProcRootINode {
             })),
             "keys" => Ok(Arc::new(ProcSeqINode {
                 inode: 188,
-                generate: verity_sysctl::proc_keys_content,
+                generate: verity_sysctl::proc_keys,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "partitions" => Ok(Arc::new(ProcSeqINode {

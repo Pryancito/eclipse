@@ -233,7 +233,9 @@ impl BtrfsVerity {
     pub fn info(&self) -> LxResult<Option<Arc<VerityFile>>> {
         let mut fs = self.fs.inner.lock();
         let st = fs.stat(self.ino).map_err(map_err)?;
-        self.fs.verity.note_flags(&mut fs, self.ino, st.size, st.flags)?;
+        self.fs
+            .verity
+            .note_flags(&mut fs, self.ino, st.size, st.flags)?;
         if let Some(e) = self.fs.verity.refused(self.ino) {
             return Err(e);
         }
@@ -242,7 +244,13 @@ impl BtrfsVerity {
 
     /// Open files that may write it.
     pub fn writers(&self) -> usize {
-        self.fs.verity.writers.lock().get(&self.ino).copied().unwrap_or(0)
+        self.fs
+            .verity
+            .writers
+            .lock()
+            .get(&self.ino)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The filesystem block, in bits.
@@ -351,5 +359,4 @@ impl BtrfsVerity {
         fs.verity_read(self.ino, VerityItems::MerkleTree, pos, buf)
             .map_err(|e| map_err(e).into())
     }
-
 }

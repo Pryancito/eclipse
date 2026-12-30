@@ -71,7 +71,7 @@ impl INode for ProcSysFsVerityDirINode {
 }
 
 /// `/proc/keys`: the keys the reader may view (`proc_keys_show`).
-pub(super) fn proc_keys_content() -> String {
+pub(super) fn proc_keys() -> String {
     let creds = current_process()
         .map(|p| p.linux().credentials())
         .unwrap_or_default();

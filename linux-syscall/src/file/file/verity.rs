@@ -13,10 +13,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use fsverity::{
-    EnableArg, Info, Params, ReadMetadataArg, TreeBuilder, ENABLE_ARG_SIZE,
-    FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY, FS_IOC_READ_VERITY_METADATA,
-    FS_VERITY_METADATA_TYPE_DESCRIPTOR, FS_VERITY_METADATA_TYPE_MERKLE_TREE,
-    FS_VERITY_METADATA_TYPE_SIGNATURE, READ_METADATA_ARG_SIZE,
+    EnableArg, Info, Params, ReadMetadataArg, TreeBuilder, ENABLE_ARG_SIZE, FS_IOC_ENABLE_VERITY,
+    FS_IOC_MEASURE_VERITY, FS_IOC_READ_VERITY_METADATA, FS_VERITY_METADATA_TYPE_DESCRIPTOR,
+    FS_VERITY_METADATA_TYPE_MERKLE_TREE, FS_VERITY_METADATA_TYPE_SIGNATURE, READ_METADATA_ARG_SIZE,
 };
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
@@ -36,6 +35,23 @@ fn errno(e: fsverity::Error) -> LxError {
         fsverity::Error::Overflow => LxError::EOVERFLOW,
         fsverity::Error::BadDescriptor => LxError::EINVAL,
     }
+}
+
+/// The fs-verity ioctls of a btrfs file, from `sys_ioctl`: an enable hashes
+/// the whole file, so it is awaited there, where it can give the CPU away.
+pub(super) async fn ioctl(
+    sys: &crate::Syscall<'_>,
+    proc: &LinuxProcess,
+    file_like: &Arc<dyn FileLike>,
+    cmd: u32,
+    arg: usize,
+) -> Option<LxResult<usize>> {
+    if !is_btrfs_file_ioctl(cmd) {
+        return None;
+    }
+    let file = file_like.downcast_ref::<File>()?;
+    let thread = sys.thread.inner();
+    btrfs_ioctl(proc, &thread, file, cmd, arg).await
 }
 
 /// Whether `cmd` is one of these: the caller then awaits [`btrfs_ioctl`].
@@ -129,8 +145,12 @@ async fn enable(
     match build(thread, target, &params).await {
         Ok(root) => {
             let desc = fsverity::descriptor(&params, &salt, &root, &sig);
-            let info = match Info::from_descriptor(&desc, size, target.block_bits(), target.page_shift())
-            {
+            let info = match Info::from_descriptor(
+                &desc,
+                size,
+                target.block_bits(),
+                target.page_shift(),
+            ) {
                 Ok(i) => i,
                 Err(e) => {
                     target.rollback();
@@ -227,7 +247,9 @@ fn read_metadata(target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
             out().write_array(&buf)?;
             Ok(buf.len())
         }
-        FS_VERITY_METADATA_TYPE_DESCRIPTOR => from_buffer(&file.info.descriptor_without_signature()),
+        FS_VERITY_METADATA_TYPE_DESCRIPTOR => {
+            from_buffer(&file.info.descriptor_without_signature())
+        }
         FS_VERITY_METADATA_TYPE_SIGNATURE => {
             if file.info.signature().is_empty() {
                 return Err(LxError::ENODATA);
