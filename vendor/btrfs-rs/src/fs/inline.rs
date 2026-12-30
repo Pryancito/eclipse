@@ -43,7 +43,11 @@ impl Btrfs {
         let item = FileExtent::encode_inline(self.generation, &buf);
         {
             let mut t = self.tree();
-            t.insert(super::rt(ino), Key::new(super::ob(ino), EXTENT_DATA_KEY, 0), &item)?;
+            t.insert(
+                super::rt(ino),
+                Key::new(super::ob(ino), EXTENT_DATA_KEY, 0),
+                &item,
+            )?;
         }
         inode.nbytes = new_size;
         inode.size = new_size;

@@ -527,6 +527,22 @@ impl Btrfs {
         false
     }
 
+    /// The metadata a change to inode `ino` takes first, as Linux reserves
+    /// it for a transaction (`btrfs_calc_insert_metadata_size` of one
+    /// item: two copies of a path of the deepest tree): `EDQUOT` when that
+    /// goes past a limit of the subvolume's qgroups. Removals are spared,
+    /// as Linux's run on the global reserve.
+    pub(crate) fn qgroup_reserve_meta(&self, ino: u64) -> Result<()> {
+        if self.quota.is_none() {
+            return Ok(());
+        }
+        let bytes = 2 * 8 * self.vol.nodesize as u64;
+        if self.qgroup_would_exceed(crate::fs::ino_root(ino), bytes) {
+            return Err(Error::QuotaExceeded);
+        }
+        Ok(())
+    }
+
     /// The bytes subvolume `root` may still add before a limit of its
     /// qgroups stops it: `None` with no limit (or quotas off).
     pub fn qgroup_room(&self, root: u64) -> Option<u64> {

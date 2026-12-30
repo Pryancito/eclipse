@@ -343,11 +343,13 @@ fn worth_buffering(len: usize) -> bool {
 
 /// Whether `len` buffered bytes are sure to fit when flushed: free data
 /// space with a margin for what the flush itself allocates.
-fn has_room_for(fs: &Btrfs, len: usize) -> bool {
-    fs.data_room() >= len as u64 + 2 * WRITE_BUF_FLUSH as u64
-        // And within the subvolume's quota: a write past it is EDQUOT from
-        // write(2) itself, as on Linux, not from a later flush.
-        && !fs.qgroup_would_exceed(btrfs::structs::FS_TREE, len as u64)
+fn has_room_for(fs: &Btrfs, ino: u64, len: usize) -> bool {
+    let need = len as u64 + 2 * WRITE_BUF_FLUSH as u64;
+    fs.data_room() >= need
+        // And within the subvolume's quota, with the same margin: a write
+        // past it is EDQUOT from write(2) itself, as on Linux, not from a
+        // later flush.
+        && !fs.qgroup_would_exceed(btrfs::ino_root(ino), need)
 }
 
 /// Serve `buf` from a fixed run of bytes starting at `offset`, the way
@@ -574,6 +576,14 @@ impl BtrfsMountFs {
 
 /// The kernel's btrfs mount and the inode number behind `inode`, if it is
 /// a file of one.
+impl BtrfsMountFs {
+    /// Forget what is cached of directory entries: a subvolume ioctl added
+    /// or removed one, in `dir` or (`SNAP_DESTROY_V2` by id) elsewhere.
+    pub(super) fn forget_dirs(&self) {
+        self.dir_cache.lock().clear();
+    }
+}
+
 pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
     let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
     Some((b.fs.clone(), b.ino))
@@ -652,7 +662,16 @@ impl FileSystem for BtrfsMountFs {
         if self.is_shut_down() {
             return Ok(());
         }
-        self.flush_any(&mut fs)?;
+        match self.flush_any(&mut fs) {
+            // Linux charges a write to its qgroup at write(2), so its
+            // writeback never meets the limit; a buffered tail that does here
+            // is lost as the write Linux refused, and the volume still syncs
+            // (an umount refused with EDQUOT kept it mounted: btrfs/232).
+            Err(FsError::QuotaExceeded) => {
+                warn!("btrfs: buffered write past a qgroup limit dropped at sync")
+            }
+            r => r?,
+        }
         fs.sync().map_err(map_err)
     }
 
@@ -1011,7 +1030,7 @@ impl INode for BtrfsMountINode {
         {
             let mut wb = self.fs.write_buf.lock();
             let hit = matches!(&*wb, Some(pw) if appends_to(pw, self.ino, off));
-            if hit && has_room_for(&fs, wb.as_ref().unwrap().data.len() + buf.len()) {
+            if hit && has_room_for(&fs, self.ino, wb.as_ref().unwrap().data.len() + buf.len()) {
                 let pw = wb.as_mut().unwrap();
                 pw.data.extend_from_slice(buf);
                 pw.at = wall_clock();
@@ -1047,7 +1066,7 @@ impl INode for BtrfsMountINode {
         let cost = (off + buf.len() as u64)
             .saturating_sub(st.size)
             .max(buf.len() as u64);
-        if worth_buffering(buf.len()) && has_room_for(&fs, cost as usize) {
+        if worth_buffering(buf.len()) && has_room_for(&fs, self.ino, cost as usize) {
             *self.fs.write_buf.lock() = Some(PendingWrite {
                 ino: self.ino,
                 start: off,

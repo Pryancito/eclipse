@@ -395,3 +395,35 @@ fn rewrites_and_removals_give_room_back() {
     }
     qgroup_report(&img.0);
 }
+
+/// btrfs/230: over its limit, a subvolume takes no change of metadata
+/// either (`touch` is `EDQUOT`), but a file can still go.
+#[test]
+fn over_the_limit_metadata_changes_are_edquot() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("meta-edquot", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let ino = fs
+            .create(root, "file", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        fs.write(ino, 0, &vec![0xcd; 4 << 20]).unwrap();
+        fs.quota_enable().unwrap();
+        limit(&mut fs, 2 << 20);
+        assert_eq!(
+            fs.set_attr(ino, None, None, None, None, Some((1, 0))),
+            Err(Error::QuotaExceeded)
+        );
+        assert_eq!(
+            fs.create(root, "new", FileKind::Regular, 0o644, 0),
+            Err(Error::QuotaExceeded)
+        );
+        fs.unlink(root, "file").unwrap();
+        fs.create(root, "new", FileKind::Regular, 0o644, 0).unwrap();
+        fs.sync().unwrap();
+    }
+    qgroup_report(&img.0);
+}

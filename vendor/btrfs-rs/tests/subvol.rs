@@ -224,3 +224,26 @@ fn a_snapshot_keeps_what_was_there() {
     }
     qgroup_report(&img.0);
 }
+
+/// btrfs/091: subvolumes made before quotas are turned on, on 64 KiB nodes.
+#[test]
+fn files_go_into_subvolumes_made_before_quotas() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("before-quota", 256 << 20, &["--nodesize", "65536"]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        for n in ["subv1", "subv2", "subv3"] {
+            fs.subvol_create(root, n).unwrap();
+        }
+        fs.quota_enable().unwrap();
+        fs.quota_rescan().unwrap();
+        let s1 = fs.lookup(root, "subv1").unwrap();
+        let f = file(&mut fs, s1, "file1", 256 << 10, 5);
+        assert_eq!(read_all(&mut fs, f).len(), 256 << 10);
+        fs.sync().unwrap();
+    }
+    qgroup_report(&img.0);
+}

@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use crate::fs::Btrfs;
+use crate::fs::{ino_objectid, ino_root, Btrfs};
 use crate::qgroup::{self, QgroupLimit};
 use crate::structs::*;
 use crate::Error;
@@ -36,6 +36,27 @@ pub const BTRFS_IOC_QUOTA_RESCAN: u32 = ioc(W, 44, 64);
 pub const BTRFS_IOC_QUOTA_RESCAN_STATUS: u32 = ioc(R, 45, 64);
 pub const BTRFS_IOC_QUOTA_RESCAN_WAIT: u32 = ioc(0, 46, 0);
 pub const BTRFS_IOC_TREE_SEARCH_V2: u32 = ioc(W | R, 17, 112);
+pub const BTRFS_IOC_SNAP_CREATE: u32 = ioc(W, 1, 4096);
+pub const BTRFS_IOC_SUBVOL_CREATE: u32 = ioc(W, 14, 4096);
+pub const BTRFS_IOC_SNAP_DESTROY: u32 = ioc(W, 15, 4096);
+pub const BTRFS_IOC_SNAP_CREATE_V2: u32 = ioc(W, 23, 4096);
+pub const BTRFS_IOC_SUBVOL_CREATE_V2: u32 = ioc(W, 24, 4096);
+pub const BTRFS_IOC_SUBVOL_GETFLAGS: u32 = ioc(R, 25, 8);
+pub const BTRFS_IOC_SUBVOL_SETFLAGS: u32 = ioc(W, 26, 8);
+pub const BTRFS_IOC_GET_SUBVOL_INFO: u32 = ioc(R, 60, 504);
+pub const BTRFS_IOC_GET_SUBVOL_ROOTREF: u32 = ioc(W | R, 61, 4096);
+pub const BTRFS_IOC_INO_LOOKUP_USER: u32 = ioc(W | R, 62, 4096);
+pub const BTRFS_IOC_SNAP_DESTROY_V2: u32 = ioc(W, 63, 4096);
+
+/// `btrfs_ioctl_vol_args_v2` flags.
+pub const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
+pub const BTRFS_SUBVOL_QGROUP_INHERIT: u64 = 1 << 2;
+pub const BTRFS_SUBVOL_SPEC_BY_ID: u64 = 1 << 4;
+/// Where `btrfs_ioctl_vol_args_v2` keeps the name (or the subvolume id).
+pub const VOL_ARGS_V2_NAME: usize = 56;
+/// `BTRFS_SUBVOL_NAME_MAX` + 1 and `BTRFS_PATH_NAME_MAX` + 1.
+const VOL_ARGS_V2_NAME_LEN: usize = 4040;
+const VOL_ARGS_NAME_LEN: usize = 4088;
 
 pub const QUOTA_CTL_ENABLE: u64 = 1;
 pub const QUOTA_CTL_DISABLE: u64 = 2;
@@ -67,6 +88,7 @@ pub const EROFS: i32 = 30;
 pub const EDQUOT: i32 = 122;
 pub const EXDEV: i32 = 18;
 pub const EINTR: i32 = 4;
+pub const ENAMETOOLONG: i32 = 36;
 pub const ENOTEMPTY: i32 = 39;
 pub const ENOTDIR: i32 = 20;
 pub const EOVERFLOW: i32 = 75;
@@ -83,6 +105,15 @@ pub struct Caller<'a> {
     pub root: u64,
     /// The path of the volume's device, as it was mounted (`DEV_INFO`).
     pub dev_path: &'a [u8],
+    /// The inode (handle) of the file the ioctl came on.
+    pub ino: u64,
+    /// `SNAP_CREATE`: the inode of the argument's descriptor, the root of
+    /// the subvolume to snapshot (`None` when it is on another volume).
+    pub src: Option<u64>,
+    /// `*_CREATE_V2` with `BTRFS_SUBVOL_QGROUP_INHERIT`: the qgroups of the
+    /// `btrfs_qgroup_inherit` the caller passed, which the new subvolume's
+    /// qgroup joins.
+    pub inherit: &'a [u64],
 }
 
 /// Whether `cmd` is one of the ioctls [`ioctl`] answers.
@@ -104,7 +135,44 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_QUOTA_RESCAN
             | BTRFS_IOC_QUOTA_RESCAN_STATUS
             | BTRFS_IOC_QUOTA_RESCAN_WAIT
+            | BTRFS_IOC_SNAP_CREATE
+            | BTRFS_IOC_SUBVOL_CREATE
+            | BTRFS_IOC_SNAP_DESTROY
+            | BTRFS_IOC_SNAP_CREATE_V2
+            | BTRFS_IOC_SUBVOL_CREATE_V2
+            | BTRFS_IOC_SUBVOL_GETFLAGS
+            | BTRFS_IOC_SUBVOL_SETFLAGS
+            | BTRFS_IOC_GET_SUBVOL_INFO
+            | BTRFS_IOC_GET_SUBVOL_ROOTREF
+            | BTRFS_IOC_INO_LOOKUP_USER
+            | BTRFS_IOC_SNAP_DESTROY_V2
     )
+}
+
+/// Whether `cmd` adds or removes a name in the directory it came on (the
+/// mount then forgets what it cached of that directory).
+pub fn changes_dir(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        BTRFS_IOC_SNAP_CREATE
+            | BTRFS_IOC_SUBVOL_CREATE
+            | BTRFS_IOC_SNAP_DESTROY
+            | BTRFS_IOC_SNAP_CREATE_V2
+            | BTRFS_IOC_SUBVOL_CREATE_V2
+            | BTRFS_IOC_SNAP_DESTROY_V2
+    )
+}
+
+/// The name in a `vol_args` (`v2`: a `vol_args_v2`): up to its NUL.
+fn vol_name(arg: &[u8], v2: bool) -> &[u8] {
+    let (at, len) = if v2 {
+        (VOL_ARGS_V2_NAME, VOL_ARGS_V2_NAME_LEN)
+    } else {
+        (8, VOL_ARGS_NAME_LEN)
+    };
+    let field = &arg[at..at + len];
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    &field[..end]
 }
 
 /// The bytes of `cmd`'s argument, from its number. `TREE_SEARCH_V2` carries
@@ -195,6 +263,83 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
             tree_search(fs, arg, who.root, true)
         }
         BTRFS_IOC_INO_LOOKUP => ino_lookup(fs, arg, who),
+        BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
+            let v2 = cmd == BTRFS_IOC_SUBVOL_CREATE_V2;
+            let flags = if v2 { get_u64(arg, 16) } else { 0 };
+            if flags & !(BTRFS_SUBVOL_RDONLY | BTRFS_SUBVOL_QGROUP_INHERIT) != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            let name = vol_name(arg, v2).to_vec();
+            check_new_name(&name)?;
+            let id = fs.subvol_create(who.ino, &name[..]).map_err(e)?;
+            inherit(fs, id, flags, who)?;
+            Ok(0)
+        }
+        BTRFS_IOC_SNAP_CREATE | BTRFS_IOC_SNAP_CREATE_V2 => {
+            let v2 = cmd == BTRFS_IOC_SNAP_CREATE_V2;
+            let flags = if v2 { get_u64(arg, 16) } else { 0 };
+            if flags & !(BTRFS_SUBVOL_RDONLY | BTRFS_SUBVOL_QGROUP_INHERIT) != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            let src = who.src.ok_or(EXDEV)?;
+            if ino_objectid(src) != FIRST_FREE_OBJECTID {
+                return Err(EINVAL);
+            }
+            let name = vol_name(arg, v2).to_vec();
+            check_new_name(&name)?;
+            let ro = flags & BTRFS_SUBVOL_RDONLY != 0;
+            let id = fs
+                .subvol_snapshot(ino_root(src), who.ino, &name[..], ro)
+                .map_err(e)?;
+            inherit(fs, id, flags, who)?;
+            Ok(0)
+        }
+        BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
+            let v2 = cmd == BTRFS_IOC_SNAP_DESTROY_V2;
+            let flags = if v2 { get_u64(arg, 16) } else { 0 };
+            if flags & !BTRFS_SUBVOL_SPEC_BY_ID != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            if flags & BTRFS_SUBVOL_SPEC_BY_ID != 0 {
+                admin()?;
+                let id = get_u64(arg, VOL_ARGS_V2_NAME);
+                let info = fs.subvol_info(id).map_err(e)?;
+                if info.parent_id == 0 {
+                    return Err(EPERM);
+                }
+                let dir = crate::fs::ino_handle(info.parent_id, info.dirid);
+                return fs.subvol_destroy(dir, &info.name[..]).map(|_| 0).map_err(e);
+            }
+            let name = vol_name(arg, v2).to_vec();
+            if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." {
+                return Err(EINVAL);
+            }
+            fs.subvol_destroy(who.ino, &name[..]).map(|_| 0).map_err(e)
+        }
+        BTRFS_IOC_SUBVOL_GETFLAGS => {
+            if ino_objectid(who.ino) != FIRST_FREE_OBJECTID {
+                return Err(EINVAL);
+            }
+            let ro = fs.subvol_read_only(ino_root(who.ino)).map_err(e)?;
+            put_u64(arg, 0, if ro { BTRFS_SUBVOL_RDONLY } else { 0 });
+            Ok(0)
+        }
+        BTRFS_IOC_SUBVOL_SETFLAGS => {
+            admin()?;
+            if ino_objectid(who.ino) != FIRST_FREE_OBJECTID {
+                return Err(EINVAL);
+            }
+            let flags = get_u64(arg, 0);
+            if flags & !BTRFS_SUBVOL_RDONLY != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            fs.subvol_set_read_only(ino_root(who.ino), flags & BTRFS_SUBVOL_RDONLY != 0)
+                .map(|_| 0)
+                .map_err(e)
+        }
+        BTRFS_IOC_GET_SUBVOL_INFO => get_subvol_info(fs, arg, who),
+        BTRFS_IOC_GET_SUBVOL_ROOTREF => get_subvol_rootref(fs, arg, who),
+        BTRFS_IOC_INO_LOOKUP_USER => ino_lookup_user(fs, arg, who),
         BTRFS_IOC_QUOTA_CTL => {
             admin()?;
             match get_u64(arg, 0) {
@@ -480,5 +625,124 @@ fn ino_lookup(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, 
         return Err(EOVERFLOW);
     }
     arg[16..16 + path.len()].copy_from_slice(&path);
+    Ok(0)
+}
+
+/// A new subvolume's name: one path component, as `btrfs_mksubvol` wants.
+fn check_new_name(name: &[u8]) -> Result<(), i32> {
+    if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// `BTRFS_SUBVOL_QGROUP_INHERIT`: the new subvolume's qgroup joins each
+/// qgroup the caller named.
+fn inherit(fs: &mut Btrfs, id: u64, flags: u64, who: Caller<'_>) -> Result<(), i32> {
+    if flags & BTRFS_SUBVOL_QGROUP_INHERIT == 0 || who.inherit.is_empty() {
+        return Ok(());
+    }
+    if !fs.quota_enabled() {
+        return Ok(());
+    }
+    for &parent in who.inherit {
+        fs.qgroup_relation(qgroup::qgroupid(0, id), parent, true)
+            .map_err(errno)?;
+    }
+    Ok(())
+}
+
+fn put_time(arg: &mut [u8], at: usize, t: (u64, u32)) {
+    put_u64(arg, at, t.0);
+    put_u32(arg, at + 8, t.1);
+}
+
+/// `BTRFS_IOC_GET_SUBVOL_INFO`: the subvolume of the file it came on.
+fn get_subvol_info(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
+    let id = ino_root(who.ino);
+    let info = fs.subvol_info(id).map_err(errno)?;
+    arg[..504].fill(0);
+    put_u64(arg, 0, id);
+    let n = info.name.len().min(255);
+    arg[8..8 + n].copy_from_slice(&info.name[..n]);
+    put_u64(arg, 264, info.parent_id);
+    put_u64(arg, 272, info.dirid);
+    put_u64(arg, 280, info.generation);
+    put_u64(arg, 288, info.flags);
+    arg[296..312].copy_from_slice(&info.uuid);
+    arg[312..328].copy_from_slice(&info.parent_uuid);
+    arg[328..344].copy_from_slice(&info.received_uuid);
+    put_u64(arg, 344, info.ctransid);
+    put_u64(arg, 352, info.otransid);
+    put_u64(arg, 360, info.stransid);
+    put_u64(arg, 368, info.rtransid);
+    put_time(arg, 376, info.ctime);
+    put_time(arg, 392, info.otime);
+    put_time(arg, 408, info.stime);
+    put_time(arg, 424, info.rtime);
+    Ok(0)
+}
+
+/// `BTRFS_IOC_GET_SUBVOL_ROOTREF`: the subvolumes hanging in the file's
+/// subvolume, from `min_treeid` on, 255 at a time (`EOVERFLOW` when more
+/// are left; `min_treeid` then says where to go on).
+fn get_subvol_rootref(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
+    const MAX: usize = 255;
+    let root = ino_root(who.ino);
+    let min = get_u64(arg, 0);
+    let mut refs: Vec<(u64, u64)> = Vec::new();
+    let mut more = None;
+    fs.tree()
+        .iter_from(ROOT_TREE, Key::new(root, ROOT_REF_KEY, min), |k, d| {
+            if k.objectid != root || k.item_type != ROOT_REF_KEY {
+                return Ok(false);
+            }
+            if refs.len() == MAX {
+                more = Some(k.offset);
+                return Ok(false);
+            }
+            refs.push((k.offset, if d.len() >= 8 { get_u64(d, 0) } else { 0 }));
+            Ok(true)
+        })
+        .map_err(errno)?;
+    arg[8..4096].fill(0);
+    for (i, (tree, dirid)) in refs.iter().enumerate() {
+        put_u64(arg, 8 + 16 * i, *tree);
+        put_u64(arg, 16 + 16 * i, *dirid);
+    }
+    arg[8 + 16 * MAX] = refs.len() as u8;
+    match more {
+        Some(next) => {
+            put_u64(arg, 0, next);
+            Err(EOVERFLOW)
+        }
+        None => Ok(0),
+    }
+}
+
+/// `BTRFS_IOC_INO_LOOKUP_USER`: the name of subvolume `treeid`, which
+/// hangs in directory `dirid` of the file's subvolume, and that
+/// directory's path from the file's subvolume root.
+fn ino_lookup_user(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
+    const NAME_AT: usize = 16;
+    const PATH_AT: usize = 16 + 256;
+    let dirid = get_u64(arg, 0);
+    let treeid = get_u64(arg, 8);
+    let root = ino_root(who.ino);
+    let info = fs.subvol_info(treeid).map_err(errno)?;
+    if info.parent_id != root || info.dirid != dirid {
+        return Err(ENOENT);
+    }
+    let path = fs
+        .path_in_subvol(crate::fs::ino_handle(root, dirid))
+        .map_err(errno)?;
+    arg[NAME_AT..4096].fill(0);
+    let n = info.name.len().min(255);
+    arg[NAME_AT..NAME_AT + n].copy_from_slice(&info.name[..n]);
+    let p = path.as_bytes();
+    if p.len() >= 4096 - PATH_AT {
+        return Err(ENAMETOOLONG);
+    }
+    arg[PATH_AT..PATH_AT + p.len()].copy_from_slice(p);
     Ok(0)
 }

@@ -974,6 +974,7 @@ impl Btrfs {
         mtime: Option<(u64, u32)>,
     ) -> Result<()> {
         self.begin_write()?;
+        self.qgroup_reserve_meta(ino)?;
         let mut inode = self.read_inode(ino)?;
         if let Some(mode) = mode {
             // Keep the file-type bits.
@@ -1000,6 +1001,11 @@ impl Btrfs {
     /// [`Self::set_attr`] the change time stays.
     pub fn touch_atime(&mut self, ino: u64, t: (u64, u32)) -> Result<()> {
         self.begin_write()?;
+        // Over a qgroup limit the access time stays, as Linux's
+        // `touch_atime` gives up when it cannot start a transaction.
+        if self.qgroup_reserve_meta(ino).is_err() {
+            return Ok(());
+        }
         let mut inode = self.read_inode(ino)?;
         inode.atime = t;
         self.write_inode(ino, &inode)?;
@@ -1281,6 +1287,7 @@ impl Btrfs {
         if parent.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
+        self.qgroup_reserve_meta(dir)?;
         if self.lookup_raw(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -1437,6 +1444,7 @@ impl Btrfs {
         if inode.kind() == FileKind::Dir {
             return Err(Error::IsDir);
         }
+        self.qgroup_reserve_meta(dir)?;
         if self.lookup_raw(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -1651,6 +1659,7 @@ impl Btrfs {
         if old_dir == new_dir && old_name == new_name {
             return Ok(());
         }
+        self.qgroup_reserve_meta(new_dir)?;
         // Replace an existing destination (like rename(2)).
         if let Some(existing) = self.lookup_raw(new_dir, new_name)? {
             if existing == ino {
