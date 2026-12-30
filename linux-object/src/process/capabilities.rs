@@ -377,7 +377,7 @@ impl Credentials {
     /// (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), by the effective ids or
     /// as `access(2)` asks, by the real ones. Empty outside the initial user
     /// namespace: a capability over an inode by its owner
-    /// (`capable_wrt_inode_uidgid`) is not here.
+    /// (`capable_wrt_inode_uidgid`) is [`dac_caps_over`](Self::dac_caps_over).
     pub fn dac_caps(&self, use_effective: bool) -> Capabilities {
         if !self.user_ns.is_initial() {
             return Capabilities {
@@ -390,6 +390,29 @@ impl Credentials {
         } else {
             self.caps.for_access(self.ruid)
         }
+    }
+
+    /// [`dac_caps`](Self::dac_caps) over an inode owned by the kernel ids
+    /// `owner_uid:owner_gid`: in a nested user namespace the capabilities
+    /// count over an inode whose owner and group it maps
+    /// (`capable_wrt_inode_uidgid`, `privileged_wrt_inode_uidgid`), as a
+    /// root of a user namespace opens the files it made in its tmpfs.
+    pub fn dac_caps_over(
+        &self,
+        use_effective: bool,
+        owner_uid: u32,
+        owner_gid: u32,
+    ) -> Capabilities {
+        if self.user_ns.is_initial()
+            || (self.user_ns.up(IdKind::Uid, owner_uid).is_some()
+                && self.user_ns.up(IdKind::Gid, owner_gid).is_some())
+        {
+            if use_effective {
+                return self.caps;
+            }
+            return self.caps.for_access(self.ruid);
+        }
+        self.dac_caps(use_effective)
     }
 
     /// The uid the kernel uid `kid` is to them.

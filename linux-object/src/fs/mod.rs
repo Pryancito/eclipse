@@ -95,6 +95,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+mod propagation;
 pub(crate) use procfs::{proc_comm, thread_comm, thread_comm_unlocked};
 mod pseudo;
 pub mod pty;
@@ -775,7 +776,7 @@ fn new_mount_entry(
         // are written `rw,nosuid,nodev,...` and Linux prints `relatime` on
         // every one of them; one whose filesystem keeps no access times says
         // `noatime` (`MountState::line`).
-        options: state.line(options),
+        options: state.line(&mount_fd::shown(options)),
         state,
         backed: true,
     }
@@ -2932,9 +2933,10 @@ async fn mount_fstab(root: &Arc<MNode>) {
     }
 }
 
+pub use mount_fd::path_now;
 pub use mount_ops::{
-    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
-    with_resolved_addr,
+    attach_detached, clone_tree, fstype_known, mount_fs, mount_setattr, mount_setattr_in,
+    nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,
@@ -3372,6 +3374,13 @@ impl LinuxProcess {
         }
 
         let follow_max_depth = if follow { FOLLOW_MAX_DEPTH } else { 0 };
+        // A path the kernel keeps of a file of a detached mount (an overlay
+        // layer given by its descriptor): no walk from a root reaches it,
+        // so it is found from the mount. No path from a user has a NUL in it.
+        if mount_fd::is_detached_path(path) {
+            walked.set(path);
+            return mount_fd::lookup_detached(path).ok_or(LxError::ENOENT);
+        }
         if path.starts_with('/') {
             // The fast path leads to the kernel's own `/proc`, `/sys` and
             // `/dev`, which are what the initial mount namespace has there.
@@ -3453,8 +3462,7 @@ impl LinuxProcess {
         } else {
             // `path_init`: a `dirfd` open on a socket or an eventfd is
             // `ENOTDIR`, as one open on a regular file is.
-            let file = self.get_file_or(dirfd, LxError::ENOTDIR)?;
-            (file.inode(), file.path().clone())
+            self.dir_of_fd(dirfd)?
         };
         walked.set_owned(from);
         Ok(start.lookup_walked(path, follow_max_depth, Some(walked))?)

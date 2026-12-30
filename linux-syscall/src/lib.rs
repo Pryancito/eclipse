@@ -1027,6 +1027,8 @@ impl Syscall<'_> {
             Sys::FSCONFIG => self.sys_fsconfig(a0.into(), a1, a2.into(), a3.into(), a4),
             Sys::FSMOUNT => self.sys_fsmount(a0.into(), a1, a2),
             Sys::OPEN_TREE => self.sys_open_tree(a0.into(), a1.into(), a2),
+            Sys::OPEN_TREE_ATTR => self.sys_open_tree_attr(a0.into(), a1.into(), a2, a3.into(), a4),
+            Sys::MOUNT_SETATTR => self.sys_mount_setattr(a0.into(), a1.into(), a2, a3.into(), a4),
             Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
             Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
             Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,

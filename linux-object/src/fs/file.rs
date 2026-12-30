@@ -327,6 +327,13 @@ pub struct File {
     landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
     /// The file's write-back errors it has been told of (`f_wb_err`).
     wb_err: core::sync::atomic::AtomicU32,
+    /// The mount table changes this open file has been told about
+    /// (`seq_file::poll_event`), for `/proc/<pid>/mounts` and `mountinfo`:
+    /// a poll after a change says `POLLPRI` once (`mounts_poll`).
+    mount_seen: core::sync::atomic::AtomicU64,
+    /// The mount it was opened for writing through, which it is a writer
+    /// of until it is closed (`mnt_get_write_access` in `do_dentry_open`).
+    writer_of: Option<Arc<super::mount_state::MountState>>,
 }
 
 impl_kobject!(File);
@@ -348,6 +355,9 @@ impl Drop for File {
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
         super::served::closed(&*self.inner.get_mut().inode);
+        if let Some(state) = &self.writer_of {
+            state.add_writer(false);
+        }
     }
 }
 
@@ -1622,6 +1632,16 @@ impl File {
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
         let wb_err = core::sync::atomic::AtomicU32::new(errseq::sample(&inode));
+        let writer_of = if flags.writable() && !flags.is_path() {
+            inode
+                .mount_token()
+                .and_then(|t| t.downcast::<super::mount_state::MountState>().ok())
+        } else {
+            None
+        };
+        if let Some(state) = &writer_of {
+            state.add_writer(true);
+        }
         Arc::new(File {
             base: KObjectBase::new(),
             path,
@@ -1638,6 +1658,8 @@ impl File {
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
             wb_err,
+            mount_seen: core::sync::atomic::AtomicU64::new(super::mount_events()),
+            writer_of,
         })
     }
 
@@ -2105,6 +2127,12 @@ impl FileLike for File {
             || inode
                 .downcast_ref::<super::cgroupfs::CgFile>()
                 .is_some_and(|f| f.pending())
+            || super::procfs::mount_table_seq(&*inode).is_some_and(|now| {
+                // Told once per change, as `mounts_poll` moves `poll_event`.
+                self.mount_seen
+                    .swap(now, core::sync::atomic::Ordering::AcqRel)
+                    != now
+            })
     }
 
     /// A regular file or a directory has no `poll` operation on any disk
@@ -2122,7 +2150,12 @@ impl FileLike for File {
         }
         self.path.starts_with("/proc/")
             || self.path.starts_with("/sys/")
-            || self.inner.read().inode.downcast_ref::<super::cgroupfs::CgFile>().is_some()
+            || self
+                .inner
+                .read()
+                .inode
+                .downcast_ref::<super::cgroupfs::CgFile>()
+                .is_some()
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {
@@ -2142,9 +2175,11 @@ impl FileLike for File {
     /// open, and a memfd, which no directory holds.
     fn link_name(&self) -> String {
         let inode = self.inner.read().inode.clone();
+        // Named from where it is now, for a file of a mount `fsmount` made.
+        let path = super::mount_fd::path_now(&self.path);
         match inode.metadata() {
-            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", self.path),
-            _ => self.path.clone(),
+            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", path),
+            _ => path,
         }
     }
 

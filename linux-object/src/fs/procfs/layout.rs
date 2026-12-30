@@ -153,6 +153,16 @@ impl Sizes {
 #[cfg(test)]
 mod tests;
 
+/// The name a row shows: a file of a detached mount is named from where
+/// the mount is now (`d_path`), any other as it is.
+pub(super) fn shown_name(name: &str) -> alloc::borrow::Cow<'_, str> {
+    if crate::fs::mount_fd::is_detached_path(name) {
+        alloc::borrow::Cow::Owned(crate::fs::path_now(name))
+    } else {
+        alloc::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// The `dev` and `inode` columns of a `maps` row: those of the file it maps
 /// (`MAJOR:MINOR` of `st_dev`, and `st_ino`), and `00:00 0` for anonymous
 /// memory, which has neither. The koid of the backing object used to stand

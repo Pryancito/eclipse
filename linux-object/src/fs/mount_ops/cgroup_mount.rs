@@ -13,8 +13,20 @@ use crate::process::CAP_SYS_ADMIN;
 
 /// The controllers a v1 mount may name.
 const V1_CONTROLLERS: [&str; 14] = [
-    "cpuset", "cpu", "cpuacct", "io", "blkio", "memory", "devices", "freezer", "net_cls",
-    "perf_event", "net_prio", "hugetlb", "pids", "rdma",
+    "cpuset",
+    "cpu",
+    "cpuacct",
+    "io",
+    "blkio",
+    "memory",
+    "devices",
+    "freezer",
+    "net_cls",
+    "perf_event",
+    "net_prio",
+    "hugetlb",
+    "pids",
+    "rdma",
 ];
 
 /// The options of a v1 mount (`cgroup1_parse_param`): its name and its
@@ -59,7 +71,15 @@ pub(super) fn mount(
     if ns.is_initial() && super::super::virtual_fs_top(target).is_some() {
         return None;
     }
-    Some(mount_cgroup(ns, proc, source.unwrap_or("none"), target, v2, flags, data))
+    Some(mount_cgroup(
+        ns,
+        proc,
+        source.unwrap_or("none"),
+        target,
+        v2,
+        flags,
+        data,
+    ))
 }
 
 fn mount_cgroup(
@@ -73,7 +93,10 @@ fn mount_cgroup(
 ) -> LxResult<()> {
     let v1 = if v2 { None } else { Some(parse_v1(data)?) };
     let cg_ns = ns::current_inum();
-    if !proc.credentials().ns_capable(&ns::owner_of(cg_ns), CAP_SYS_ADMIN) {
+    if !proc
+        .credentials()
+        .ns_capable(&ns::owner_of(cg_ns), CAP_SYS_ADMIN)
+    {
         return Err(LxError::EPERM);
     }
     let initial_cg_ns = cg_ns == crate::process::CGROUP_INIT_INUM;
@@ -87,7 +110,11 @@ fn mount_cgroup(
                 let busy = subsys.iter().any(|s| {
                     *s == "all" || cgroup::Controllers::by_name(s).is_some_and(|c| used.contains(c))
                 });
-                return Err(if busy { LxError::EBUSY } else { LxError::ENODEV });
+                return Err(if busy {
+                    LxError::EBUSY
+                } else {
+                    LxError::ENODEV
+                });
             }
             let name = name.ok_or(LxError::EINVAL)?;
             // A new hierarchy only from the initial cgroup namespace.

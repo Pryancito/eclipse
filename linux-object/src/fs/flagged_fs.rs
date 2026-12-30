@@ -206,6 +206,16 @@ impl INode for FlaggedINode {
         self.inner.node_identity()
     }
 
+    /// `nosymfollow`: no symlink of this mount is followed by a walk.
+    fn follow_denied(&self) -> bool {
+        self.state.is_nosymfollow() || self.inner.follow_denied()
+    }
+
+    /// The mount's state: a file opened for writing is one of its writers.
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(self.state.clone())
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(

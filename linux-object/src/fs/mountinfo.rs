@@ -10,7 +10,7 @@
 //! Its number; the number of the mount it is on; the `st_dev` of its root;
 //! the directory of its filesystem it shows, `/` unless it is a bind of a
 //! directory inside a mount; where it is; the options of the mount itself; the
-//! propagation fields, none because nothing here propagates, and the `-`
+//! propagation fields (`shared:N`, `master:N`, `unbindable`), and the `-`
 //! that ends them; the type; the source; and the options of the filesystem.
 //!
 //! libmount (`findmnt`, `mount`, `umount`), systemd and GIO read this file
@@ -165,7 +165,7 @@ fn render(mounts: &[MountEntry], dev_of: impl Fn(&str) -> u64) -> String {
         };
         let _ = writeln!(
             out,
-            "{} {} {}:{} {} {} {} - {} {} {}",
+            "{} {} {}:{} {} {} {}{} - {} {} {}",
             m.id,
             m.parent,
             major,
@@ -173,6 +173,7 @@ fn render(mounts: &[MountEntry], dev_of: impl Fn(&str) -> u64) -> String {
             escape(&root),
             escape(&m.target),
             escape(&mount),
+            m.state.propagation_fields(),
             m.fstype,
             escape(&m.source),
             escape(&filesystem)

@@ -936,6 +936,14 @@ impl INode for MNode {
         self.inode.jump()
     }
 
+    fn follow_denied(&self) -> bool {
+        self.inode.follow_denied()
+    }
+
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.inode.mount_token()
+    }
+
     fn seq_text(&self) -> Option<Result<Vec<u8>>> {
         self.inode.seq_text()
     }

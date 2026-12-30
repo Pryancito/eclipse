@@ -873,3 +873,46 @@ fn securebits_follow_cap_task_prctl() {
     );
     assert_eq!(securebits_verdict(0, 0, || false), Err(LxError::EPERM));
 }
+
+#[test]
+fn a_nested_root_overrides_the_bits_of_an_inode_whose_owner_it_maps() {
+    // `capable_wrt_inode_uidgid`: root of a user namespace that maps uid
+    // and gid 0 opens the mode-0 file it made in its own tmpfs, as the
+    // fixture of kselftest's mount_setattr does with `creat(path, O_RDWR)`.
+    // Over a file of an owner it does not map, and before it maps any,
+    // the capability overrides nothing.
+    let parent = UserNamespace::initial();
+    let ns = UserNamespace::new_child(&parent, 0, 0).expect("a child namespace");
+    let creds = Credentials {
+        user_ns: ns.clone(),
+        ..Credentials::default()
+    };
+    assert_eq!(
+        creds.dac_caps_over(true, 0, 0).effective,
+        0,
+        "nothing mapped yet"
+    );
+    for kind in [IdKind::Uid, IdKind::Gid] {
+        ns.write_map(kind, "0 0 1", &parent, (0, 0), true, true)
+            .expect("root maps itself");
+    }
+    assert_eq!(creds.dac_caps_over(true, 0, 0).effective, CAP_FULL_SET);
+    assert_eq!(
+        creds.dac_caps_over(true, 1000, 0).effective,
+        0,
+        "an owner the namespace does not map"
+    );
+    assert_eq!(
+        creds.dac_caps_over(true, 0, 1000).effective,
+        0,
+        "nor its group"
+    );
+    assert_eq!(
+        LinuxProcess::access_verdict(&creds, 0, 0, 0, false, ACCESS_WRITE, true),
+        Ok(())
+    );
+    assert_eq!(
+        LinuxProcess::access_verdict(&creds, 1000, 1000, 0, false, ACCESS_WRITE, true),
+        Err(LxError::EACCES)
+    );
+}

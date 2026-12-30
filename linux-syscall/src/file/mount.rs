@@ -199,6 +199,17 @@ mod bind_tests;
 mod ns_tests;
 #[cfg(test)]
 mod pidns_tests;
+/// Shared, slave, private and unbindable mounts across namespaces.
+#[cfg(test)]
+mod propagation_tests;
+/// `mount_setattr(2)`.
+#[cfg(test)]
+mod setattr_tests;
+/// A descriptor of `fsmount(2)` used as a directory.
+#[cfg(test)]
+mod fsmount_dir_tests;
+#[cfg(test)]
+mod clone_tree_tests;
 #[cfg(test)]
 mod userns_tests;
 #[cfg(test)]
