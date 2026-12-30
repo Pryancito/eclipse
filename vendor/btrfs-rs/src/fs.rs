@@ -11,6 +11,7 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+pub mod balance;
 mod defrag;
 mod flags;
 mod inline;
@@ -853,7 +854,14 @@ impl Btrfs {
     /// Create a new chunk/block group of `flags`, sized `want` (shrunk to the
     /// largest free device range when needed).
     fn create_chunk(&mut self, flags: u64, want: u64) -> Result<()> {
+        self.new_chunk(flags, want).map(|_| ())
+    }
+
+    /// A new chunk and its block group, `flags` saying its type and profile
+    /// (single, or DUP: two copies on the one device): its logical start.
+    pub(crate) fn new_chunk(&mut self, flags: u64, want: u64) -> Result<u64> {
         const ALIGN: u64 = 0x10_0000;
+        let copies = if flags & BLOCK_GROUP_DUP != 0 { 2 } else { 1 };
         let (_, largest) = self
             .alloc
             .dev_free
@@ -863,11 +871,18 @@ impl Btrfs {
         if size < MIN_CHUNK_SIZE {
             return Err(Error::NoSpace);
         }
-        let phys = self
-            .alloc
-            .dev_free
-            .alloc_in(0, u64::MAX, size, ALIGN)
-            .ok_or(Error::NoSpace)?;
+        let mut phys = Vec::new();
+        for _ in 0..copies {
+            match self.alloc.dev_free.alloc_in(0, u64::MAX, size, ALIGN) {
+                Some(p) => phys.push(p),
+                None => {
+                    for &p in &phys {
+                        self.alloc.dev_free.insert(p, size);
+                    }
+                    return Err(Error::NoSpace);
+                }
+            }
+        }
         let logical = self.alloc.logical_end().max(
             self.vol
                 .chunks()
@@ -886,13 +901,16 @@ impl Btrfs {
             io_width: 65536,
             sector_size: self.vol.sectorsize as u32,
             sub_stripes: 1,
-            stripes: alloc::vec![Stripe {
-                devid: dev_item.devid,
-                offset: phys,
-            }],
+            stripes: phys
+                .iter()
+                .map(|&offset| Stripe {
+                    devid: dev_item.devid,
+                    offset,
+                })
+                .collect(),
         };
         warn!(
-            "btrfs: new chunk flags={:#x} logical={:#x} phys={:#x} size={:#x}",
+            "btrfs: new chunk flags={:#x} logical={:#x} phys={:x?} size={:#x}",
             flags, logical, phys, size
         );
         // Make the new space usable before editing trees, so those edits can
@@ -909,8 +927,13 @@ impl Btrfs {
             },
         );
         self.alloc.free.insert(logical, size);
+        for (s, l) in self.super_stripes() {
+            if s >= logical && s < logical + size {
+                self.alloc.free.remove_overlap(s, l);
+            }
+        }
         self.alloc.fst_touched.insert(logical, size);
-        self.alloc.dev_used_delta += size as i64;
+        self.alloc.dev_used_delta += (size * copies) as i64;
 
         let chunk_key = Key::new(FIRST_CHUNK_TREE_OBJECTID, CHUNK_ITEM_KEY, logical);
         let chunk_data = chunk.encode(&dev_item.uuid);
@@ -922,11 +945,13 @@ impl Btrfs {
         {
             let mut t = self.tree();
             t.insert(CHUNK_TREE, chunk_key, &chunk_data)?;
-            t.insert(
-                DEV_TREE,
-                Key::new(dev_item.devid, DEV_EXTENT_KEY, phys),
-                &dev_ext.encode(&chunk_tree_uuid),
-            )?;
+            for &p in &phys {
+                t.insert(
+                    DEV_TREE,
+                    Key::new(dev_item.devid, DEV_EXTENT_KEY, p),
+                    &dev_ext.encode(&chunk_tree_uuid),
+                )?;
+            }
             t.insert(
                 EXTENT_TREE,
                 Key::new(logical, BLOCK_GROUP_ITEM_KEY, size),
@@ -938,7 +963,7 @@ impl Btrfs {
         }
         self.sb_dirty = true;
         self.apply_pending()?;
-        Ok(())
+        Ok(logical)
     }
 
     fn append_sys_chunk(&mut self, key: &Key, chunk_data: &[u8]) -> Result<()> {

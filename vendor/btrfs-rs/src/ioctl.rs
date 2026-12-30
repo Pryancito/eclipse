@@ -48,6 +48,10 @@ pub const BTRFS_IOC_GET_SUBVOL_ROOTREF: u32 = ioc(W | R, 61, 4096);
 pub const BTRFS_IOC_INO_LOOKUP_USER: u32 = ioc(W | R, 62, 4096);
 pub const BTRFS_IOC_SNAP_DESTROY_V2: u32 = ioc(W, 63, 4096);
 pub const BTRFS_IOC_DEFAULT_SUBVOL: u32 = ioc(W, 19, 8);
+pub const BTRFS_IOC_BALANCE: u32 = ioc(W, 12, 4096);
+pub const BTRFS_IOC_BALANCE_V2: u32 = ioc(W | R, 32, 1024);
+pub const BTRFS_IOC_BALANCE_CTL: u32 = ioc(W, 33, 4);
+pub const BTRFS_IOC_BALANCE_PROGRESS: u32 = ioc(R, 34, 1024);
 
 /// `btrfs_ioctl_vol_args_v2` flags.
 pub const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
@@ -148,6 +152,10 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_INO_LOOKUP_USER
             | BTRFS_IOC_SNAP_DESTROY_V2
             | BTRFS_IOC_DEFAULT_SUBVOL
+            | BTRFS_IOC_BALANCE
+            | BTRFS_IOC_BALANCE_V2
+            | BTRFS_IOC_BALANCE_CTL
+            | BTRFS_IOC_BALANCE_PROGRESS
     )
 }
 
@@ -170,7 +178,37 @@ pub fn changes_volume(cmd: u32) -> bool {
             | BTRFS_IOC_GET_SUBVOL_ROOTREF
             | BTRFS_IOC_QUOTA_RESCAN_STATUS
             | BTRFS_IOC_QUOTA_RESCAN_WAIT
+            | BTRFS_IOC_BALANCE_CTL
+            | BTRFS_IOC_BALANCE_PROGRESS
     )
+}
+
+/// `BALANCE_V2` (`btrfs_ioctl_balance_args`), or the old `BALANCE`, which
+/// moves everything.
+fn balance(fs: &mut Btrfs, cmd: u32, arg: &mut [u8]) -> Result<usize, i32> {
+    use crate::fs::balance::{Balance, BalanceArgs, BALANCE_ARGS_LEN};
+    const DATA: usize = 16;
+    const META: usize = DATA + BALANCE_ARGS_LEN;
+    const SYS: usize = META + BALANCE_ARGS_LEN;
+    const STAT: usize = SYS + BALANCE_ARGS_LEN;
+    let req = if cmd == BTRFS_IOC_BALANCE {
+        Balance::full()
+    } else {
+        Balance {
+            flags: get_u64(arg, 0),
+            data: BalanceArgs::parse(&arg[DATA..META]),
+            meta: BalanceArgs::parse(&arg[META..SYS]),
+            sys: BalanceArgs::parse(&arg[SYS..STAT]),
+        }
+    };
+    let stat = fs.balance(&req).map_err(errno)?;
+    if cmd == BTRFS_IOC_BALANCE_V2 {
+        put_u64(arg, 8, 0);
+        put_u64(arg, STAT, stat.expected);
+        put_u64(arg, STAT + 8, stat.considered);
+        put_u64(arg, STAT + 16, stat.completed);
+    }
+    Ok(0)
 }
 
 /// Whether `cmd` adds or removes a name in the directory it came on (the
@@ -323,6 +361,16 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
                 .map_err(e)?;
             inherit(fs, id, flags, who)?;
             Ok(0)
+        }
+        BTRFS_IOC_BALANCE | BTRFS_IOC_BALANCE_V2 => {
+            admin()?;
+            balance(fs, cmd, arg)
+        }
+        // A balance runs whole within one call: none is ever running or
+        // paused when another call comes.
+        BTRFS_IOC_BALANCE_CTL | BTRFS_IOC_BALANCE_PROGRESS => {
+            admin()?;
+            Err(ENOTCONN)
         }
         BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
             let v2 = cmd == BTRFS_IOC_SNAP_DESTROY_V2;
