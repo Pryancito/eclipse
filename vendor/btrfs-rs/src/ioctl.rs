@@ -28,6 +28,7 @@ pub const BTRFS_IOC_FS_INFO: u32 = ioc(R, 31, 1024);
 pub const BTRFS_IOC_DEV_INFO: u32 = ioc(W | R, 30, 4096);
 pub const BTRFS_IOC_SPACE_INFO: u32 = ioc(W | R, 20, 16);
 pub const BTRFS_IOC_GET_FSLABEL: u32 = ioc(R, 49, 256);
+pub const BTRFS_IOC_SET_FSLABEL: u32 = ioc(W, 50, 256);
 pub const BTRFS_IOC_QUOTA_CTL: u32 = ioc(W | R, 40, 16);
 pub const BTRFS_IOC_QGROUP_ASSIGN: u32 = ioc(W, 41, 24);
 pub const BTRFS_IOC_QGROUP_CREATE: u32 = ioc(W, 42, 16);
@@ -137,6 +138,7 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_DEV_INFO
             | BTRFS_IOC_SPACE_INFO
             | BTRFS_IOC_GET_FSLABEL
+            | BTRFS_IOC_SET_FSLABEL
             | BTRFS_IOC_QUOTA_CTL
             | BTRFS_IOC_QGROUP_ASSIGN
             | BTRFS_IOC_QGROUP_CREATE
@@ -320,6 +322,14 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
             let n = b.len().min(255);
             arg[..256].fill(0);
             arg[..n].copy_from_slice(&b[..n]);
+            Ok(0)
+        }
+        BTRFS_IOC_SET_FSLABEL => {
+            // Linux's `btrfs_ioctl_set_fslabel`: admin only, at most 255
+            // bytes and a NUL, written with the next superblock.
+            admin()?;
+            let n = arg[..256].iter().position(|&b| b == 0).ok_or(EINVAL)?;
+            fs.set_label(&arg[..n]).map_err(errno)?;
             Ok(0)
         }
         BTRFS_IOC_TREE_SEARCH => {

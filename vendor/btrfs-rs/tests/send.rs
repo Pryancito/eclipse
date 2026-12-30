@@ -465,3 +465,35 @@ fn shared_extents_are_sent_as_clones() {
     let got2 = receive(&inc, &out.0);
     same_shape(&mut fs, s2, &got2);
 }
+
+/// btrfs/048: `SET_FSLABEL` names the volume, and progs reads the name off
+/// the disk.
+#[test]
+fn set_fslabel_reaches_the_disk() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("label");
+    {
+        let mut fs = mount(&img.0);
+        let ino = fs.root_ino();
+        let mut arg = vec![0u8; 256];
+        arg[..6].copy_from_slice(b"foobar");
+        let who = btrfs::ioctl::Caller {
+            admin: true,
+            root: 5,
+            dev_path: b"/dev/x",
+            ino,
+            src: None,
+            inherit: &[],
+        };
+        btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_SET_FSLABEL, &mut arg, who).unwrap();
+        let mut back = vec![0u8; 256];
+        btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_GET_FSLABEL, &mut back, who).unwrap();
+        assert_eq!(&back[..7], b"foobar\0");
+        let no = btrfs::ioctl::Caller { admin: false, ..who };
+        assert_eq!(btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_SET_FSLABEL, &mut arg, no), Err(1));
+    }
+    let out = Command::new("btrfs").args(["filesystem", "label"]).arg(&img.0).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "foobar");
+}

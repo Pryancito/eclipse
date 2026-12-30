@@ -321,6 +321,19 @@ impl Btrfs {
         self.clock.map(|f| f()).unwrap_or((0, 0))
     }
 
+    /// Give the volume `label` (at most 255 bytes), on disk at once.
+    pub fn set_label(&mut self, label: &[u8]) -> Result<()> {
+        if label.len() > 255 {
+            return Err(Error::Invalid);
+        }
+        self.prepare_mutation()?;
+        let raw = &mut self.vol.sb.raw[sb::OFF_LABEL..sb::OFF_LABEL + 256];
+        raw.fill(0);
+        raw[..label.len()].copy_from_slice(label);
+        self.sb_dirty = true;
+        self.commit(true)
+    }
+
     pub fn label(&self) -> String {
         self.vol.sb.label()
     }
