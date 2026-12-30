@@ -959,7 +959,7 @@ impl Syscall<'_> {
             if flags & IORING_ENTER_SQ_WAIT != 0 {
                 loop {
                     let seen = ring.sq_moved.gen();
-                    if ring.sq_pending() < ring.layout.sq_entries {
+                    if ring.sq_pending() < ring.layout().sq_entries {
                         break;
                     }
                     linux_object::process::interruptible(ring.sq_moved.changed(seen)).await?;
@@ -970,7 +970,7 @@ impl Syscall<'_> {
             submitted = self.submit(&ring, to_submit).await;
         }
         if let Some((deadline, min_wait, sigmask, sigsz)) = wait {
-            let min = min_complete.min(ring.layout.cq_entries);
+            let min = min_complete.min(ring.layout().cq_entries);
             let mut guard = self.install_temp_sigmask(sigmask.into(), sigsz)?;
             // The wait is an I/O wait while requests are in flight, unless
             // the caller says not (`io_cqring_wait`: `current_pending_io`).
@@ -3605,6 +3605,55 @@ impl Syscall<'_> {
                 *ring.file_alloc.lock() = (off, off + len);
                 Ok(0)
             }
+            33 => {
+                // `IORING_REGISTER_RESIZE_RINGS`: `arg` is a `struct
+                // io_uring_params` with the new sizes (`CQSIZE`, `CLAMP`),
+                // and gets the new offsets back.
+                if nr != 1 || ring.flags & IORING_SETUP_NO_MMAP != 0 {
+                    return Err(LxError::EINVAL);
+                }
+                let mut params = UserInOutPtr::<IoUringParams>::from(arg);
+                let mut p = params.read()?;
+                if p.flags & !(IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP) != 0 {
+                    return Err(LxError::EINVAL);
+                }
+                // Linux's `COPY_FLAGS`: the ring's own layout flags come
+                // back, so the process maps the new rings the same way.
+                p.flags |= ring.flags
+                    & (IORING_SETUP_NO_SQARRAY
+                        | IORING_SETUP_SQE128
+                        | IORING_SETUP_CQE32
+                        | IORING_SETUP_NO_MMAP
+                        | IORING_SETUP_CQE_MIXED);
+                let (sq, cq) = ring_sizes(p.sq_entries, &p)?;
+                let layout = Layout::new(sq, cq, ring.flags);
+                if ring.flags & IORING_SETUP_SQPOLL != 0 {
+                    // Linux parks the SQPOLL thread, which has taken what
+                    // the process queued: let it submit that first.
+                    let until = kernel_hal::timer::timer_now() + Duration::from_millis(500);
+                    while ring.sqpoll.lock().is_some()
+                        && ring.enabled.load(Ordering::Acquire)
+                        && (ring.sq_pending() > 0 || ring.sq_busy.load(Ordering::Acquire))
+                        && kernel_hal::timer::timer_now() < until
+                    {
+                        let seen = ring.sq_moved.gen();
+                        ring.sq_moved.notify();
+                        let nap = kernel_hal::thread::sleep_until(
+                            kernel_hal::timer::timer_now() + Duration::from_micros(100),
+                        );
+                        futures::pin_mut!(nap);
+                        let _ = select(ring.sq_moved.changed(seen), nap).await;
+                    }
+                }
+                ring.resize(layout)?;
+                let (sq_off, cq_off) = layout.offsets();
+                p.sq_entries = sq;
+                p.cq_entries = cq;
+                p.sq_off = sq_off;
+                p.cq_off = cq_off;
+                params.write(p)?;
+                Ok(0)
+            }
             _ => Err(LxError::EINVAL),
         }
     }
@@ -5043,7 +5092,10 @@ async fn sqpoll_loop(thread: &CurrentThread, s: Start) {
         let seen = ring.sq_moved.gen();
         if ring.enabled.load(Ordering::Acquire) && ring.sq_pending() > 0 {
             let n = ring.sq_pending();
+            ring.sq_busy.store(true, Ordering::Release);
             sc.submit(&ring, n).await;
+            ring.sq_busy.store(false, Ordering::Release);
+            ring.sq_moved.notify();
             last_work = kernel_hal::timer::timer_now();
             continue;
         }

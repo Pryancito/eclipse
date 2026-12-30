@@ -840,13 +840,44 @@ impl Drop for RsrcTag {
 /// The tags of a table, by slot.
 pub type Tags = Mutex<Vec<Option<Arc<RsrcTag>>>>;
 
-pub struct Ring {
+/// A ring's shared memory: the rings and the SQEs, and their layout.
+pub struct Regions {
     pub layout: Layout,
+    pub rings: RingMem,
+    pub sqes: RingMem,
+}
+
+impl Regions {
+    fn new(layout: Layout, rings: RingMem, sqes: RingMem) -> Box<Self> {
+        rings
+            .word(SQ_MASK)
+            .store(layout.sq_entries - 1, Ordering::Relaxed);
+        rings
+            .word(CQ_MASK)
+            .store(layout.cq_entries - 1, Ordering::Relaxed);
+        rings
+            .word(SQ_ENTRIES)
+            .store(layout.sq_entries, Ordering::Relaxed);
+        rings
+            .word(CQ_ENTRIES)
+            .store(layout.cq_entries, Ordering::Relaxed);
+        Box::new(Regions {
+            layout,
+            rings,
+            sqes,
+        })
+    }
+}
+
+pub struct Ring {
     /// The setup flags.
     pub flags: u32,
     pub sq_thread_idle_ms: u32,
-    pub rings: RingMem,
-    pub sqes: RingMem,
+    /// The regions in use, one of `all_regs`: `IORING_REGISTER_RESIZE_RINGS`
+    /// moves to new ones, and the old stay (pinned, and mapped by the
+    /// process until it unmaps them) for as long as the ring.
+    regs: core::sync::atomic::AtomicPtr<Regions>,
+    all_regs: Mutex<Vec<Box<Regions>>>,
     /// The kernel's copy of the SQ head: the next entry to take.
     sq_head: Mutex<u32>,
     cq: Mutex<CqState>,
@@ -860,6 +891,9 @@ pub struct Ring {
     /// The SQ side moved: an SQPOLL thread to wake, a submitter waiting for
     /// room (`IORING_ENTER_SQ_WAIT`).
     pub sq_moved: Notify,
+    /// The SQPOLL thread is submitting what it took (`IORING_REGISTER_RESIZE_RINGS`
+    /// waits for it, as Linux parks that thread).
+    pub sq_busy: AtomicBool,
     pub eventfd: Mutex<Option<(Arc<EventFd>, bool)>>,
     pub files: Mutex<Vec<Option<Arc<dyn FileLike>>>>,
     /// `IORING_REGISTER_FILE_ALLOC_RANGE`: where `IORING_FILE_INDEX_ALLOC`
@@ -935,30 +969,20 @@ impl Ring {
                 RingMem::new(layout.sqes_len)?,
             ),
         };
-        rings
-            .word(SQ_MASK)
-            .store(layout.sq_entries - 1, Ordering::Relaxed);
-        rings
-            .word(CQ_MASK)
-            .store(layout.cq_entries - 1, Ordering::Relaxed);
-        rings
-            .word(SQ_ENTRIES)
-            .store(layout.sq_entries, Ordering::Relaxed);
-        rings
-            .word(CQ_ENTRIES)
-            .store(layout.cq_entries, Ordering::Relaxed);
+        let mut first = Regions::new(layout, rings, sqes);
+        let ptr: *mut Regions = &mut *first;
         Ok(Arc::new(Ring {
-            layout,
             flags,
             sq_thread_idle_ms,
-            rings,
-            sqes,
+            regs: core::sync::atomic::AtomicPtr::new(ptr),
+            all_regs: Mutex::new(alloc::vec![first]),
             sq_head: Mutex::new(0),
             cq: Mutex::new(CqState::default()),
             completions: AtomicU64::new(0),
             cq_timeouts: AtomicU64::new(0),
             posted: Notify::default(),
             sq_moved: Notify::default(),
+            sq_busy: AtomicBool::new(false),
             eventfd: Mutex::new(None),
             files: Mutex::new(Vec::new()),
             file_alloc: Mutex::new((0, 0)),
@@ -991,7 +1015,97 @@ impl Ring {
     }
 
     pub fn word(&self, off: usize) -> &AtomicU32 {
-        self.rings.word(off)
+        self.regs().rings.word(off)
+    }
+
+    /// The regions in use.
+    pub fn regs(&self) -> &Regions {
+        // SAFETY: `regs` always points at one of the boxes in `all_regs`,
+        // which are never dropped or moved before the ring is.
+        #[allow(unsafe_code)]
+        unsafe {
+            &*self.regs.load(Ordering::Acquire)
+        }
+    }
+
+    /// The layout in use.
+    pub fn layout(&self) -> Layout {
+        self.regs().layout
+    }
+
+    /// `IORING_REGISTER_RESIZE_RINGS`: new regions with `layout`, the
+    /// entries waiting in the SQ and the CQ copied over, and the ring's
+    /// words; `EOVERFLOW` when they do not fit (`io_register_resize_rings`).
+    pub fn resize(&self, layout: Layout) -> LxResult<()> {
+        let new = Regions::new(
+            layout,
+            RingMem::new(layout.rings_len)?,
+            RingMem::new(layout.sqes_len)?,
+        );
+        let head = self.sq_head.lock();
+        let cq = self.cq.lock();
+        let old = self.regs();
+        let ol = old.layout;
+        let sq_tail = old.rings.word(SQ_TAIL).load(Ordering::Acquire);
+        if sq_tail.wrapping_sub(*head) > layout.sq_entries {
+            return Err(LxError::EOVERFLOW);
+        }
+        let cq_head = old.rings.word(CQ_HEAD).load(Ordering::Acquire);
+        if cq.tail.wrapping_sub(cq_head) > layout.cq_entries {
+            return Err(LxError::EOVERFLOW);
+        }
+        let mut sqe = [0u8; 128];
+        let mut i = *head;
+        while i != sq_tail {
+            let slot = i & (ol.sq_entries - 1);
+            let idx = match ol.sq_array {
+                Some(arr) => old
+                    .rings
+                    .word(arr + slot as usize * 4)
+                    .load(Ordering::Relaxed),
+                None => slot,
+            };
+            let to = i & (layout.sq_entries - 1);
+            if idx < ol.sq_entries {
+                old.sqes
+                    .read(idx as usize * ol.sqe_size, &mut sqe[..ol.sqe_size]);
+                new.sqes
+                    .write(to as usize * layout.sqe_size, &sqe[..ol.sqe_size]);
+            }
+            if let Some(arr) = layout.sq_array {
+                new.rings
+                    .word(arr + to as usize * 4)
+                    .store(to, Ordering::Relaxed);
+            }
+            i = i.wrapping_add(1);
+        }
+        let mut cqe = [0u8; 32];
+        let mut i = cq_head;
+        while i != cq.tail {
+            let from = CQES + (i & (ol.cq_entries - 1)) as usize * ol.cqe_size;
+            let to = CQES + (i & (layout.cq_entries - 1)) as usize * layout.cqe_size;
+            old.rings.read(from, &mut cqe[..ol.cqe_size]);
+            new.rings.write(to, &cqe[..ol.cqe_size]);
+            i = i.wrapping_add(1);
+        }
+        for w in [SQ_DROPPED, SQ_FLAGS, CQ_FLAGS, CQ_OVERFLOW] {
+            new.rings
+                .word(w)
+                .store(old.rings.word(w).load(Ordering::Acquire), Ordering::Release);
+        }
+        new.rings.word(SQ_HEAD).store(*head, Ordering::Release);
+        new.rings.word(SQ_TAIL).store(sq_tail, Ordering::Release);
+        new.rings.word(CQ_HEAD).store(cq_head, Ordering::Release);
+        new.rings.word(CQ_TAIL).store(cq.tail, Ordering::Release);
+        let mut all = self.all_regs.lock();
+        all.try_reserve(1).map_err(|_| LxError::ENOMEM)?;
+        let mut new = new;
+        let ptr: *mut Regions = &mut *new;
+        all.push(new);
+        self.regs.store(ptr, Ordering::Release);
+        drop(cq);
+        drop(head);
+        Ok(())
     }
 
     /// Set or clear bits of the SQ ring's `flags` word.
@@ -1021,30 +1135,28 @@ impl Ring {
     /// it, for [`rewind_sq`](Self::rewind_sq).
     pub fn take_sqes_at(&self, max: u32) -> Vec<(u32, Sqe)> {
         let mut head = self.sq_head.lock();
+        let g = self.regs();
         let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
-        let n = tail
-            .wrapping_sub(*head)
-            .min(max)
-            .min(self.layout.sq_entries);
+        let n = tail.wrapping_sub(*head).min(max).min(g.layout.sq_entries);
         let mut out = Vec::with_capacity(n as usize);
-        let mask = self.layout.sq_entries - 1;
+        let mask = g.layout.sq_entries - 1;
         for _ in 0..n {
             let slot = *head & mask;
-            let idx = match self.layout.sq_array {
-                Some(arr) => self
+            let idx = match g.layout.sq_array {
+                Some(arr) => g
                     .rings
                     .word(arr + slot as usize * 4)
                     .load(Ordering::Relaxed),
                 None => slot,
             };
             *head = head.wrapping_add(1);
-            if idx >= self.layout.sq_entries {
+            if idx >= g.layout.sq_entries {
                 self.word(SQ_DROPPED).fetch_add(1, Ordering::AcqRel);
                 continue;
             }
             let mut sqe = Sqe([0; 128]);
-            let size = self.layout.sqe_size;
-            self.sqes.read(idx as usize * size, &mut sqe.0[..size]);
+            let size = g.layout.sqe_size;
+            g.sqes.read(idx as usize * size, &mut sqe.0[..size]);
             out.push((*head, sqe));
         }
         self.word(SQ_HEAD).store(*head, Ordering::Release);
@@ -1076,7 +1188,8 @@ impl Ring {
 
     fn write_cqe(&self, cq: &mut CqState, cqe: &Cqe) -> bool {
         let head = self.word(CQ_HEAD).load(Ordering::Acquire);
-        let n = self.layout.cq_entries;
+        let g = self.regs();
+        let n = g.layout.cq_entries;
         if self.flags & IORING_SETUP_CQE_MIXED != 0 && cqe.flags & IORING_CQE_F_32 != 0 {
             // Two slots, never split by the ring's end: a last slot is
             // padded with a skipped entry first (`io_get_cqe_overflow`).
@@ -1086,7 +1199,7 @@ impl Ring {
                 let at = CQES + (cq.tail & (n - 1)) as usize * 16;
                 let mut raw = [0u8; 16];
                 raw[12..16].copy_from_slice(&IORING_CQE_F_SKIP.to_le_bytes());
-                self.rings.write(at, &raw);
+                g.rings.write(at, &raw);
                 cq.tail = cq.tail.wrapping_add(1);
                 self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
             }
@@ -1100,7 +1213,7 @@ impl Ring {
             raw[12..16].copy_from_slice(&cqe.flags.to_le_bytes());
             raw[16..24].copy_from_slice(&cqe.big[0].to_le_bytes());
             raw[24..32].copy_from_slice(&cqe.big[1].to_le_bytes());
-            self.rings.write(at, &raw);
+            g.rings.write(at, &raw);
             cq.tail = cq.tail.wrapping_add(2);
             self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
             return true;
@@ -1108,14 +1221,14 @@ impl Ring {
         if cq.tail.wrapping_sub(head) >= n {
             return false;
         }
-        let at = CQES + (cq.tail & (self.layout.cq_entries - 1)) as usize * self.layout.cqe_size;
+        let at = CQES + (cq.tail & (g.layout.cq_entries - 1)) as usize * g.layout.cqe_size;
         let mut raw = [0u8; 32];
         raw[0..8].copy_from_slice(&cqe.user_data.to_le_bytes());
         raw[8..12].copy_from_slice(&cqe.res.to_le_bytes());
         raw[12..16].copy_from_slice(&cqe.flags.to_le_bytes());
         raw[16..24].copy_from_slice(&cqe.big[0].to_le_bytes());
         raw[24..32].copy_from_slice(&cqe.big[1].to_le_bytes());
-        self.rings.write(at, &raw[..self.layout.cqe_size]);
+        g.rings.write(at, &raw[..g.layout.cqe_size]);
         cq.tail = cq.tail.wrapping_add(1);
         self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
         true
@@ -1492,8 +1605,8 @@ impl IoUring {
         };
         let off = offset as u64;
         match off {
-            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => fits(&self.ring.rings),
-            IORING_OFF_SQES => fits(&self.ring.sqes),
+            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => fits(&self.ring.regs().rings),
+            IORING_OFF_SQES => fits(&self.ring.regs().sqes),
             _ if off & IORING_OFF_MMAP_MASK == IORING_OFF_PBUF_RING => {
                 // A buffer ring the kernel made (`IOU_PBUF_RING_MMAP`).
                 let bgid = ((off & !IORING_OFF_MMAP_MASK) >> IORING_OFF_PBUF_SHIFT) as u16;
@@ -1528,10 +1641,10 @@ impl FileLike for IoUring {
         let r = &self.ring;
         alloc::format!(
             "SqMask:\t{:#x}\nSqHead:\t{}\nSqTail:\t{}\nCqMask:\t{:#x}\nCqHead:\t{}\nCqTail:\t{}\n",
-            r.layout.sq_entries - 1,
+            r.layout().sq_entries - 1,
             r.word(SQ_HEAD).load(Ordering::Relaxed),
             r.word(SQ_TAIL).load(Ordering::Relaxed),
-            r.layout.cq_entries - 1,
+            r.layout().cq_entries - 1,
             r.word(CQ_HEAD).load(Ordering::Relaxed),
             r.word(CQ_TAIL).load(Ordering::Relaxed),
         )
@@ -1559,7 +1672,7 @@ impl FileLike for IoUring {
         let r = &self.ring;
         Ok(PollStatus {
             read: r.cq_ready() > 0 || r.has_deferred(),
-            write: r.sq_pending() < r.layout.sq_entries,
+            write: r.sq_pending() < r.layout().sq_entries,
             error: false,
             hangup: false,
         })
