@@ -1119,9 +1119,12 @@ enum Start {
 }
 
 /// What a connection to another program of this machine takes unread at
-/// each end: Linux grows a connection's buffers on `lo` to `tcp_rmem`'s
-/// and `tcp_wmem`'s most, which this is the second of.
-const JOINED_WINDOW: usize = 4 * 1024 * 1024;
+/// each end, the peer's buffer and its own together. A write of 1 MiB
+/// before the peer reads fits whole, and no more does: liburing's
+/// recvsend_bundle-inc fills a connection until `EAGAIN` and reads it
+/// all back into 1 MiB, as a Linux connection on `lo` that nobody
+/// reads, whose buffers do not grow, lets it.
+const JOINED_WINDOW: usize = 1024 * 1024;
 
 impl ServedTcpSocket {
     /// The first half of a connect: what is checked, and the `CONNECT`
