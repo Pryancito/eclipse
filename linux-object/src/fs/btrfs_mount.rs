@@ -287,6 +287,9 @@ struct PendingWrite {
     ino: u64,
     start: u64,
     data: Vec<u8>,
+    /// When the last write went into the buffer: the `mtime`/`ctime` a
+    /// `stat` reports before the flush stamps them (generic/080).
+    at: (u64, u32),
 }
 
 /// Flush the accumulated buffer once it reaches this size.
@@ -501,10 +504,11 @@ impl BtrfsMountFs {
 
     /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
     /// not-yet-flushed writes without forcing a flush).
-    fn buffered_end(&self, ino: u64) -> Option<u64> {
+    /// The end and time of `ino`'s buffered tail, if it has one.
+    fn buffered(&self, ino: u64) -> Option<(u64, (u64, u32))> {
         let wb = self.write_buf.lock();
         match &*wb {
-            Some(pw) if pw.ino == ino => Some(pw.end()),
+            Some(pw) if pw.ino == ino => Some((pw.end(), pw.at)),
             _ => None,
         }
     }
@@ -683,6 +687,7 @@ impl INode for BtrfsMountINode {
             if hit && has_room_for(&fs, wb.as_ref().unwrap().data.len() + buf.len()) {
                 let pw = wb.as_mut().unwrap();
                 pw.data.extend_from_slice(buf);
+                pw.at = wall_clock();
                 if worth_buffering(pw.data.len()) {
                     return Ok(buf.len());
                 }
@@ -715,6 +720,7 @@ impl INode for BtrfsMountINode {
                 ino: self.ino,
                 start: off,
                 data: buf.to_vec(),
+                at: wall_clock(),
             });
             return Ok(buf.len());
         }
@@ -756,11 +762,13 @@ impl INode for BtrfsMountINode {
         let mut st = fs.stat(self.ino).map_err(map_err)?;
         // Reflect not-yet-flushed buffered writes in the reported size without
         // forcing a flush (keeps buffering effective when callers `fstat`).
-        if let Some(end) = self.fs.buffered_end(self.ino) {
+        if let Some((end, at)) = self.fs.buffered(self.ino) {
             if end > st.size {
                 st.size = end;
                 st.nbytes = st.nbytes.max(end);
             }
+            st.mtime = st.mtime.max(at);
+            st.ctime = st.ctime.max(at);
         }
         let mut metadata = stat_to_metadata(&st, fs.sectorsize());
         metadata.dev = self.fs.dev;
@@ -1767,6 +1775,7 @@ mod mount_glue_tests {
             ino,
             start,
             data: vec![0xEE; len],
+            at: (0, 0),
         }
     }
 
