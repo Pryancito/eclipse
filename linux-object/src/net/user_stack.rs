@@ -2960,6 +2960,15 @@ impl StackLink {
     }
 }
 
+/// `SIOCOUTQ` (`TIOCOUTQ`): what a socket sent that has not left, or not
+/// been acknowledged.
+pub(crate) const SIOCOUTQ: usize = 0x5411;
+
+/// Write `SIOCOUTQ`'s answer, an `int`, to `at`.
+pub(crate) fn say_outq(at: usize, bytes: usize) -> LxResult<usize> {
+    kernel_hal::user::UserOutPtr::<i32>::from(at).write(bytes.min(i32::MAX as usize) as i32)?;
+    Ok(0)
+}
 /// A datagram socket whose stack is a process.
 pub struct ServedUdpSocket {
     base: KObjectBase,
@@ -3853,6 +3862,10 @@ impl FileLike for ServedUdpSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        // `udp_ioctl`: what is sent goes at once, `sk_wmem_alloc` is 0.
+        if request == SIOCOUTQ {
+            return say_outq(arg1, 0);
+        }
         super::handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
