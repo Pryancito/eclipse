@@ -443,6 +443,8 @@ impl LinuxThreadExt {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
+        let landlock = AtomicBool::new(linux.landlock.is_on());
+        let landlock_subject = Mutex::new(linux.landlock.clone());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
         let sud = AtomicBool::new(linux.sud.is_some());
         Self {
@@ -639,6 +641,11 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .seccomp
             .store(self.guard.seccomp.is_on(), Ordering::Release);
+        let on = self.guard.landlock.is_on();
+        if on || self.ext.landlock.load(Ordering::Relaxed) {
+            *self.ext.landlock_subject.lock() = self.guard.landlock.clone();
+        }
+        self.ext.landlock.store(on, Ordering::Release);
         self.ext
             .rseq_on
             .store(self.guard.rseq.is_some(), Ordering::Release);
@@ -1062,6 +1069,11 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
+        // `exit_creds`: the thread lets go of its Landlock domain as it
+        // dies, so the last one out frees the domain (and logs that) now,
+        // not whenever the thread object itself goes.
+        self.lock_linux()
+            .set_landlock(crate::landlock::Subject::default());
         // A group whose threads leave one by one with `exit(2)` ends with
         // the code of the LAST thread out. Linux has done so since 6.0:
         // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and
@@ -1918,6 +1930,7 @@ impl LinuxThread {
             seccomp: _,
             sud,
         } = self;
+        landlock.exec();
         *restart_sleep = None;
         // `begin_new_exec`: the range and the selector were addresses in
         // the image being replaced.
@@ -1987,6 +2000,17 @@ impl LinuxThread {
     /// [`LinuxProcess::seccomp_sync`]: crate::process::LinuxProcess::seccomp_sync
     pub fn set_seccomp(&mut self, to: Seccomp) {
         self.seccomp = to;
+    }
+
+    /// Its Landlock subject.
+    pub fn landlock(&self) -> &crate::landlock::Subject {
+        &self.landlock
+    }
+
+    /// Put it in another Landlock domain. The caller built `to` on top of
+    /// the one it had (or asked only for a logging change).
+    pub fn set_landlock(&mut self, to: crate::landlock::Subject) {
+        self.landlock = to;
     }
 
     /// Make `signal` pending, with what the sender knows about it, counted

@@ -97,3 +97,21 @@ fn a_stop_is_neither_of_the_two() {
     );
     assert_eq!(status & 0xff, 0x7f);
 }
+
+/// A process that left a core is still `WIFSIGNALED` with its signal, and
+/// `WCOREDUMP` (0x80) says it dumped.
+#[test]
+fn a_death_with_a_core_sets_wcoredump() {
+    for sig in [
+        LinuxSignal::SIGSEGV,
+        LinuxSignal::SIGABRT,
+        LinuxSignal::SIGQUIT,
+    ] {
+        let status = wait_status_exited(super::exit_code_killed_by_core(sig as u8));
+        assert!(wifsignaled(status), "{:?}", sig);
+        assert_eq!(wtermsig(status), sig as i32);
+        assert_eq!(status & 0x80, 0x80);
+        let plain = wait_status_exited(exit_code_killed_by(sig as u8));
+        assert_eq!(plain & 0x80, 0);
+    }
+}

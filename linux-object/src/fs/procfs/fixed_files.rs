@@ -36,7 +36,7 @@ impl INode for ProcFixedLinkINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

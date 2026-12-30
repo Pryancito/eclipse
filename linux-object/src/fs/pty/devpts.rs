@@ -113,9 +113,7 @@ impl Instance {
         if self.id == 0 {
             return root();
         }
-        Arc::new(DevPts {
-            inst: self.clone(),
-        })
+        Arc::new(DevPts { inst: self.clone() })
     }
 }
 
@@ -223,7 +221,7 @@ impl INode for PtsNode {
         set_slave_metadata(&self.pty, metadata)
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(DevPtsFs)
+        crate::fs::pty::devpts::devpts_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -366,11 +364,20 @@ impl INode for DevPts {
         }
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(DevPtsFs)
+        crate::fs::pty::devpts::devpts_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
+}
+
+lazy_static::lazy_static! {
+    static ref DEVPTS_FS: Arc<DevPtsFs> = Arc::new(DevPtsFs);
+}
+
+/// The one devpts object its nodes answer for `fs()` (see `procfs::proc_fs`).
+pub fn devpts_fs() -> Arc<dyn FileSystem> {
+    DEVPTS_FS.clone()
 }
 
 /// What `statfs` of `/dev/pts`, or of a slave, answers: `simple_statfs`.

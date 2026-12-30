@@ -38,7 +38,7 @@ macro_rules! dir_common {
             self
         }
         fn fs(&self) -> Arc<dyn FileSystem> {
-            Arc::new(ProcFS)
+            crate::fs::procfs::proc_fs()
         }
     };
 }
@@ -147,7 +147,7 @@ impl INode for NetKnob {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

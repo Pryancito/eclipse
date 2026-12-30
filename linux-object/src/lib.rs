@@ -28,6 +28,7 @@ extern crate log;
 pub mod aio;
 pub mod boot_trace;
 pub mod bpf;
+pub mod coredump;
 pub mod error;
 
 // layer 1
@@ -37,6 +38,7 @@ pub mod fs;
 pub mod ipc;
 pub mod kmem;
 mod kmem_zircon;
+pub mod landlock;
 pub mod loadavg;
 pub mod loader;
 pub mod net;

@@ -8,7 +8,7 @@ use core::any::Any;
 use rcore_fs::vfs::{FileSystem, FsError, INode, Metadata, PollStatus, Result};
 
 use super::hunter_proc::may_control_hunter;
-use super::{file_metadata, seq_read_at, ProcFS};
+use super::{file_metadata, seq_read_at};
 
 /// Read, every inet socket with the process holding it and a verdict on each
 /// listener (see `hunter::netmon::render`). Each read takes a fresh snapshot,
@@ -77,7 +77,7 @@ impl INode for ProcHunterNetINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

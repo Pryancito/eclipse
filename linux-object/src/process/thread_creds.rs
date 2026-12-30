@@ -256,7 +256,7 @@ impl LinuxProcess {
         let old = inner.securebits | if inner.keep_caps { SECBIT_KEEP_CAPS } else { 0 };
         // `cap_capable(current_cred(), current_cred()->user_ns, CAP_SETPCAP)`:
         // in its own namespace.
-        securebits_verdict(old, bits, inner.credentials.own_capable(CAP_SETPCAP))?;
+        securebits_verdict(old, bits, || inner.credentials.own_capable(CAP_SETPCAP))?;
         let bits = bits as u32;
         inner.keep_caps = bits & SECBIT_KEEP_CAPS != 0;
         inner.securebits = bits & !SECBIT_KEEP_CAPS;

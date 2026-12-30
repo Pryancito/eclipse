@@ -71,7 +71,7 @@ impl INode for ProcFdInfoDir {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(crate::fs::procfs::ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {

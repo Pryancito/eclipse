@@ -207,7 +207,10 @@ mod tests {
         let me = creds(1000, 1000);
         let anon = join_session_keyring(&me, None);
         assert_eq!(anon.perm(), 0x3f03_0000);
-        assert_eq!(anon.describe(), alloc::format!("keyring;1000;1000;3f030000;_ses"));
+        assert_eq!(
+            anon.describe(),
+            alloc::format!("keyring;1000;1000;3f030000;_ses")
+        );
         let named = join_session_keyring(&me, Some("keys_test_default"));
         assert_eq!(named.perm(), 0x3f13_0000);
         assert!(find_key(named.serial()).is_some());
@@ -219,7 +222,9 @@ mod tests {
         let first = join_session_keyring(&me, Some("keys_test_join"));
         let second = join_session_keyring(&me, Some("keys_test_join"));
         assert_ne!(first.serial(), second.serial(), "not searchable: a new one");
-        second.set_perm(&me, second.perm() | KEY_USR_SEARCH).unwrap();
+        second
+            .set_perm(&me, second.perm() | KEY_USR_SEARCH)
+            .unwrap();
         let third = join_session_keyring(&me, Some("keys_test_join"));
         assert_eq!(third.serial(), second.serial());
     }
@@ -229,13 +234,19 @@ mod tests {
         let owner = creds(1002, 50);
         let key = join_session_keyring(&owner, None);
         key.set_perm(&owner, 0x0000_0808).unwrap(); // group and other search
-        assert!(!key.permits(&owner, false, KeyNeed::Search), "owner uses its own byte");
+        assert!(
+            !key.permits(&owner, false, KeyNeed::Search),
+            "owner uses its own byte"
+        );
         assert!(key.permits(&creds(7, 50), false, KeyNeed::Search));
         key.set_perm(&owner, 0x0000_0108).unwrap(); // group view, other search
         assert!(!key.permits(&creds(7, 50), false, KeyNeed::Search));
         assert!(key.permits(&creds(7, 51), false, KeyNeed::Search));
         key.set_perm(&owner, 0x0800_0000).unwrap();
-        assert!(key.permits(&creds(7, 51), true, KeyNeed::Search), "possessor adds");
+        assert!(
+            key.permits(&creds(7, 51), true, KeyNeed::Search),
+            "possessor adds"
+        );
         assert_eq!(key.set_perm(&creds(7, 51), 0), Err(LxError::EACCES));
         assert_eq!(key.set_perm(&owner, 0x4000_0000), Err(LxError::EINVAL));
     }

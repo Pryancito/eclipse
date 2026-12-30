@@ -554,6 +554,8 @@ pub fn child_si_code_and_status(status: i32) -> (SignalCode, i32) {
         // `WIFSIGNALED` / `WTERMSIG`. The status word keeps NOTHING in its
         // second byte here, which is why reporting `status >> 8` for every
         // child made a killed one look like `exit(0)` -- a success.
+        // `WCOREDUMP`: it left a core.
+        sig if status & 0x80 != 0 => (SignalCode::CLD_DUMPED, sig),
         sig => (SignalCode::CLD_KILLED, sig),
     }
 }
@@ -1136,16 +1138,15 @@ mod child_siginfo_tests {
     /// a child killed by signal 127 is `0xff`, whose low seven bits are
     /// `0x7f` as well: read seven bits wide it comes back as a child that
     /// STOPPED, which is a child the parent then waits for for ever instead
-    /// of reaping. This kernel writes no cores today, so nothing here sets
-    /// the bit -- and the shape is still one of the four this function
-    /// exists to tell apart, so it is read as `sys/wait.h` reads it.
+    /// of reaping. With the bit the child is `CLD_DUMPED`, as
+    /// `do_notify_parent` reports it.
     #[test]
     fn the_core_dump_bit_does_not_turn_a_kill_into_a_stop() {
         const CORE: i32 = 0x80;
         for sig in [Signal::SIGQUIT, Signal::SIGSEGV, Signal::SIGABRT] {
             assert_eq!(
                 child_si_code_and_status(killed_by(sig) | CORE),
-                (SignalCode::CLD_KILLED, sig as i32),
+                (SignalCode::CLD_DUMPED, sig as i32),
                 "{:?} with a core dump",
                 sig
             );
@@ -1155,7 +1156,7 @@ mod child_siginfo_tests {
         // the second.
         assert_eq!(
             child_si_code_and_status(0xff),
-            (SignalCode::CLD_KILLED, 0x7f)
+            (SignalCode::CLD_DUMPED, 0x7f)
         );
         assert_eq!(
             child_si_code_and_status(stopped_by(Signal::SIGSTOP)),
