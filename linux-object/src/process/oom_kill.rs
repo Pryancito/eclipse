@@ -498,6 +498,18 @@ pub fn heap_holders_brief() -> alloc::string::String {
             m.0,
         );
     }
+    // The RM in the kernel: a CUDA, Vulkan or GL context costs it heap that
+    // no process is charged for, so neither figure above shows it.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rm = zcore_drivers::display::nvctl::rm_heap_bytes();
+        if rm >= 1024 * 1024 {
+            s.push_str(&alloc::format!(
+                "  NVIDIA RM in the kernel holds {} MiB of it\n",
+                rm / (1024 * 1024)
+            ));
+        }
+    }
     s
 }
 

@@ -680,3 +680,31 @@ fn kernel_space_maps_through_the_hook() {
         os_unmap_kernel_space(va, 0x1000);
     });
 }
+
+// ---------------------------------------------------------------------
+// What the RM holds of the heap.
+// ---------------------------------------------------------------------
+
+/// A block the RM holds counts in `rm_heap_bytes`, header included, and
+/// stops counting when it goes back: a heap refused "into its reserve"
+/// names the RM by this figure, which nothing else charges. Other tests
+/// allocate beside this one, so only what this block guarantees is checked.
+#[test]
+fn the_rm_heap_figure_counts_what_the_rm_holds_and_lets_go() {
+    const SIZE: u64 = 1 << 20;
+    let mut p: *mut c_void = core::ptr::null_mut();
+    assert_eq!(os_alloc_mem(&mut p, SIZE), NV_OK);
+    assert!(rm_heap_bytes() >= SIZE as usize + HEADER_PAD);
+    os_free_mem(p);
+    // Each round holds 1 MiB at most for a moment: were frees not taken
+    // off, the figure would end past 512 MiB.
+    for _ in 0..512 {
+        assert_eq!(os_alloc_mem(&mut p, SIZE), NV_OK);
+        os_free_mem(p);
+    }
+    assert!(
+        rm_heap_bytes() < 256 << 20,
+        "{} bytes still counted",
+        rm_heap_bytes()
+    );
+}
