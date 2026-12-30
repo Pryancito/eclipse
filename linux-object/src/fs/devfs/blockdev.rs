@@ -19,6 +19,30 @@ const BLKSSZGET: u32 = 0x0000_1268;
 /// (`_IO(0x12,123)`).
 const BLKPBSZGET: u32 = 0x0000_127b;
 
+/// Linux `BLKROSET` -- mark the disk read-only (`_IO(0x12,93)`), an `int`.
+const BLKROSET: u32 = 0x0000_125d;
+
+/// The disks `blockdev --setro` made read-only, by node name: the flag is
+/// the disk's (`set_disk_ro`), not the node's, so it outlives the open that
+/// set it and holds for every node of the disk.
+static READ_ONLY_DISKS: spin::Mutex<alloc::collections::BTreeSet<alloc::string::String>> =
+    spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Whether the caller may change a disk's flags: `CAP_SYS_ADMIN`, as
+/// `blkdev_roset` asks. A kernel thread (no process) may.
+fn may_set_disk_flags() -> bool {
+    use crate::process::ProcessExt as _;
+    let Some(arc) = kernel_hal::thread::get_current_thread() else {
+        return true;
+    };
+    let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() else {
+        return true;
+    };
+    let proc = thread.proc();
+    proc.try_linux()
+        .is_none_or(|lp| lp.capable(crate::process::CAP_SYS_ADMIN))
+}
+
 /// Block device INode.
 pub struct BlockDev {
     index: usize,
@@ -49,6 +73,18 @@ impl BlockDev {
             inode_id: DevFS::new_inode_id(),
             looped: Some(dev),
         }
+    }
+
+    /// The node's name in `/dev`, which names its disk: `loop1`, `sda2`.
+    pub fn disk_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the disk is read-only: a loop device bound with
+    /// `LO_FLAGS_READ_ONLY`, or one `BLKROSET` marked (`bdev_read_only`).
+    pub fn is_read_only(&self) -> bool {
+        self.looped.as_ref().is_some_and(|l| l.read_only())
+            || READ_ONLY_DISKS.lock().contains(&self.name)
     }
 
     /// The loop device behind this node, if it is one.
@@ -250,7 +286,7 @@ impl INode for BlockDev {
         let mut temp_buf = AlignedBuf([0u8; 512]);
         let mut done = 0usize;
         // A read-only disk refuses a write with EPERM (`blkdev_write_iter`).
-        if self.looped.as_ref().is_some_and(|l| l.read_only()) {
+        if self.is_read_only() {
             return Err(FsError::NotPermitted);
         }
         // And one past its end is ENOSPC, not a short write.
@@ -369,9 +405,25 @@ impl INode for BlockDev {
                 if data == 0 {
                     return Err(FsError::InvalidParam);
                 }
-                let ro = self.looped.as_ref().is_some_and(|l| l.read_only()) as i32;
+                let ro = self.is_read_only() as i32;
                 let mut out_ptr = kernel_hal::user::UserOutPtr::<i32>::from(data);
                 out_ptr.write(ro).map_err(|_| FsError::InvalidParam)?;
+                Ok(0)
+            }
+            BLKROSET => {
+                if !may_set_disk_flags() {
+                    return Err(FsError::NoPermission);
+                }
+                if data == 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let ptr = kernel_hal::user::UserInPtr::<i32>::from(data);
+                let ro = ptr.read().map_err(|_| FsError::BadAddress)? != 0;
+                let mut disks = READ_ONLY_DISKS.lock();
+                match ro {
+                    true => disks.insert(self.name.clone()),
+                    false => disks.remove(&self.name),
+                };
                 Ok(0)
             }
             0x0000_125f => {

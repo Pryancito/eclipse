@@ -393,6 +393,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let metadata = inode.metadata()?;
         // `may_linkat` (protected hard links, `EPERM`) runs before
         // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
@@ -586,6 +587,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let old_dir_metadata = old_dir_inode.metadata()?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // The source name first: `do_renameat2` resolves both sides before
@@ -632,7 +634,10 @@ impl Syscall<'_> {
             );
         }
         if flags & RENAME_WHITEOUT != 0
-            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+            && !matches!(
+                old_dir_inode.fs().info().ftype,
+                rcore_fs::vfs::TMPFS_MAGIC | rcore_fs::vfs::BTRFS_SUPER_MAGIC
+            )
         {
             // Only a filesystem that can hold a whiteout takes one.
             return Err(LxError::EINVAL);
