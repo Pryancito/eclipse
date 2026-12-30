@@ -1724,7 +1724,10 @@ impl Conn {
         } else {
             0
         };
-        let mut len = unsent.min(mss as usize).min(self.to_eor());
+        let mut len = unsent.min(mss as usize);
+        if !self.eor_at.is_empty() {
+            len = len.min(self.to_eor());
+        }
         if len > room {
             // `tcp_snd_wnd_test`: a segment goes whole into the window or
             // waits; a probe takes what fits.
@@ -1741,29 +1744,23 @@ impl Conn {
         let in_flight = self.snd_nxt - self.snd_una;
         // `TCP_NAGLE_CORK` (`TCP_CORK`, `MSG_MORE`): a short segment
         // waits for more, unless pushed or the FIN follows it.
-        let pushed = self
-            .push_through
-            .is_some_and(|p| !p.before(self.snd_nxt + len as u32));
-        if !probe
-            && len < mss as usize
-            && len == unsent
-            && (self.cork || self.more)
-            && !pushed
-            && !self.fin_queued
-        {
+        // (Only a short segment asks: a full one goes whatever.)
+        let short = !probe && len < mss as usize && len == unsent && !self.fin_queued;
+        let pushed = short
+            && self
+                .push_through
+                .is_some_and(|p| !p.before(self.snd_nxt + len as u32));
+        if short && (self.cork || self.more) && !pushed {
             return None;
         }
         // Nagle (`tcp_nagle_check` with Minshall's rule): a short
         // segment waits while another short one is unacknowledged, unless
         // it is the last before the FIN or NODELAY.
-        if !probe
-            && len < mss as usize
-            && len == unsent
+        if short
             && !self.cfg.nodelay
             && !pushed
             && in_flight > 0
             && self.snd_sml.after(self.snd_una)
-            && !self.fin_queued
         {
             return None;
         }
