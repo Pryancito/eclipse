@@ -10,3 +10,6 @@ std = []
 
 [dependencies]
 log = "0.4"
+
+[dev-dependencies]
+fscrypt = { path = "../fscrypt-rs" }

@@ -252,3 +252,107 @@ fn indexed_directory_made_linear() {
     let ls = String::from_utf8_lossy(&debugfs(&img.0, "ls /big")).into_owned();
     assert!(ls.contains("new") && !ls.contains("name-01000"));
 }
+
+/// An encrypted directory as fscrypt leaves one: contexts, names and
+/// contents encrypted, a symlink's target in `fscrypt_symlink_data`. It
+/// must pass `e2fsck` (which checks the contexts and names of encrypted
+/// directories), and read back through the same keys after a remount.
+#[test]
+fn encrypted_directory() {
+    use fscrypt::{names, Context, InodeKey, KeyRole, Policy};
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("crypt", 64, &["-O", "encrypt"]);
+    let master = [0x5au8; 64];
+    let policy = Policy::V2 {
+        contents: fscrypt::MODE_AES_256_XTS,
+        filenames: fscrypt::MODE_AES_256_CTS,
+        flags: 2,
+        log2_data_unit_size: 0,
+        identifier: fscrypt::key_identifier(&master),
+    };
+    let ctx = |n: u8| Context { policy, nonce: [n; 16] };
+    let uuid = [0u8; 16];
+    let key = |c: &Context, role, ino| InodeKey::new(&master, c, role, ino, &uuid, 12).unwrap();
+    let crypt_of = |k: &InodeKey| {
+        let k = k as *const InodeKey;
+        move |enc: bool| {
+            move |lblk: u64, b: &mut [u8]| unsafe {
+                let units = 12 - (*k).du_bits;
+                if enc {
+                    (*k).encrypt_units(lblk << units, b)
+                } else {
+                    (*k).decrypt_units(lblk << units, b)
+                }
+            }
+        }
+    };
+    let sizes = [1usize, 4096, 10_000, 70_000];
+    let (dir, files, link);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        dir = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
+        fs.set_context(dir, &ctx(1).to_bytes()).unwrap();
+        let dk = key(&ctx(1), KeyRole::Names, dir);
+        let mut v = Vec::new();
+        for (n, size) in sizes.iter().enumerate() {
+            let name = names::encrypt(&dk, format!("file-{n}").as_bytes(), 16, 255).unwrap();
+            let ino = fs.create(dir, &name, FileKind::Regular, 0o644, 0).unwrap();
+            let c = ctx(10 + n as u8);
+            fs.set_context(ino, &c.to_bytes()).unwrap();
+            let k = key(&c, KeyRole::Contents, ino);
+            let f = crypt_of(&k);
+            let (e, d) = (f(true), f(false));
+            let cr = ext4::Crypt { enc: &e, dec: &d };
+            fs.write_crypt(ino, 0, &pattern(*size, n as u8), &cr).unwrap();
+            if *size > 5000 {
+                // A tail cut inside a block, and a hole punched.
+                fs.truncate_crypt(ino, *size as u64 - 1000, &cr).unwrap();
+                fs.zero_crypt(ino, 100, 4100, &cr).unwrap();
+                fs.punch_hole(ino, 100, 4000).unwrap();
+            }
+            v.push((ino, c));
+        }
+        let lname = names::encrypt(&dk, b"link", 16, 255).unwrap();
+        let lc = ctx(30);
+        let lk = key(&lc, KeyRole::Names, 0);
+        let target = names::encrypt(&lk, b"file-0", 16, 4094).unwrap();
+        link = fs.symlink(dir, &lname, &names::symlink_to_disk(&target)).unwrap();
+        fs.set_context(link, &lc.to_bytes()).unwrap();
+        fs.sync().unwrap();
+        files = v;
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    let dk = key(&ctx(1), KeyRole::Names, dir);
+    let mut seen: Vec<String> = fs
+        .readdir(dir)
+        .unwrap()
+        .iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| String::from_utf8(names::decrypt(&dk, &e.name_bytes).unwrap()).unwrap())
+        .collect();
+    seen.sort();
+    assert_eq!(seen, ["file-0", "file-1", "file-2", "file-3", "link"]);
+    for (n, (ino, c)) in files.iter().enumerate() {
+        assert_eq!(Context::parse(&fs.get_context(*ino).unwrap().unwrap()), Some(*c));
+        let k = key(c, KeyRole::Contents, *ino);
+        let f = crypt_of(&k);
+        let (e, d) = (f(true), f(false));
+        let cr = ext4::Crypt { enc: &e, dec: &d };
+        let mut want = pattern(sizes[n], n as u8);
+        if sizes[n] > 5000 {
+            want.truncate(sizes[n] - 1000);
+            want[100..4100].fill(0);
+        }
+        let mut got = vec![0u8; want.len() + 10];
+        let len = fs.read_crypt(*ino, 0, &mut got, &cr).unwrap();
+        assert!(len == want.len() && got[..len] == want[..], "file {n}");
+    }
+    let lk = key(&ctx(30), KeyRole::Names, 0);
+    let disk = fs.read_link(link).unwrap();
+    let ct = names::symlink_from_disk(&disk).unwrap();
+    assert_eq!(names::decrypt(&lk, ct).unwrap(), b"file-0");
+}

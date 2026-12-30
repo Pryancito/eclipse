@@ -97,16 +97,6 @@ fn set_gid(raw: &mut [u8], v: u32) {
     le::put16(raw, I_GID_HIGH, (v >> 16) as u16);
 }
 
-fn check_name(name: &[u8]) -> Result<&[u8]> {
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
-    {
-        return Err(Error::Invalid);
-    }
-    if name.len() > NAME_MAX {
-        return Err(Error::NameTooLong);
-    }
-    Ok(name)
-}
 
 fn decode_rdev(raw: &[u8]) -> u64 {
     let b0 = le::u32(raw, I_BLOCK);
@@ -132,7 +122,22 @@ fn split_dev(dev: u64) -> (u32, u32) {
 }
 
 impl Ext4 {
-    fn ino32(&self, ino: u64) -> Result<u32> {
+    /// A name `dir` may hold: in an encrypted directory names are
+    /// ciphertext, any bytes but "." and "..".
+    fn check_name<'n>(&mut self, dir: u64, name: &'n [u8]) -> Result<&'n [u8]> {
+        if name.is_empty() || name == b"." || name == b".." {
+            return Err(Error::Invalid);
+        }
+        if name.len() > NAME_MAX {
+            return Err(Error::NameTooLong);
+        }
+        if (name.contains(&b'/') || name.contains(&0)) && !self.is_encrypted(dir).unwrap_or(false) {
+            return Err(Error::Invalid);
+        }
+        Ok(name)
+    }
+
+    pub(crate) fn ino32(&self, ino: u64) -> Result<u32> {
         u32::try_from(ino).map_err(|_| Error::NotFound)
     }
 
@@ -451,7 +456,9 @@ impl Ext4 {
         }
         self.add_blocks(ino, -(total as i64))?;
         self.account_tree(ino)?;
-        if size % bs != 0 {
+        // An encrypted file's tail is zeroed by its caller, in plaintext
+        // (`truncate_crypt`): zeros here would be ciphertext of nothing.
+        if size % bs != 0 && !self.encrypted32(ino)? {
             if let Mapping::Mapped {
                 pblk,
                 unwritten: false,
@@ -488,7 +495,7 @@ impl Ext4 {
         uid: u32,
         gid: u32,
     ) -> Result<u64> {
-        let name = check_name(name.as_ref())?;
+        let name = self.check_name(dir, name.as_ref())?;
         let d = self.ino32(dir)?;
         self.write_check()?;
         if self.kind_of(d)? != FileKind::Dir {
@@ -717,7 +724,7 @@ impl Ext4 {
     }
 
     pub fn link(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized), ino: u64) -> Result<()> {
-        let name = check_name(name.as_ref())?;
+        let name = self.check_name(dir, name.as_ref())?;
         let d = self.ino32(dir)?;
         let i = self.ino32(ino)?;
         self.write_check()?;
@@ -762,7 +769,7 @@ impl Ext4 {
         if name == b".." {
             return Err(Error::NotEmpty);
         }
-        let name = check_name(name)?;
+        let name = self.check_name(dir, name)?;
         let d = self.ino32(dir)?;
         self.write_check()?;
         if self.kind_of(d)? != FileKind::Dir {
@@ -952,8 +959,8 @@ impl Ext4 {
         to: u64,
         to_name: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<()> {
-        let name = check_name(name.as_ref())?;
-        let to_name = check_name(to_name.as_ref())?;
+        let name = self.check_name(from, name.as_ref())?;
+        let to_name = self.check_name(to, to_name.as_ref())?;
         let (fd, td) = (self.ino32(from)?, self.ino32(to)?);
         self.write_check()?;
         if self.kind_of(fd)? != FileKind::Dir || self.kind_of(td)? != FileKind::Dir {
@@ -1027,8 +1034,8 @@ impl Ext4 {
         b_dir: u64,
         b: &(impl AsRef<[u8]> + ?Sized),
     ) -> Result<()> {
-        let a = check_name(a.as_ref())?;
-        let b = check_name(b.as_ref())?;
+        let a = self.check_name(a_dir, a.as_ref())?;
+        let b = self.check_name(b_dir, b.as_ref())?;
         let (ad, bd) = (self.ino32(a_dir)?, self.ino32(b_dir)?);
         self.write_check()?;
         let fa = self.dir_find(ad, a)?.ok_or(Error::NotFound)?;
@@ -1235,10 +1242,12 @@ impl Ext4 {
         let bs = self.bs as u64;
         let end = offset.saturating_add(len);
         let (s0, e0) = (offset.div_ceil(bs), end / bs);
-        // The edges: zeros over what is written there.
+        // The edges: zeros over what is written there (for an encrypted
+        // file, its caller's, through `zero_crypt`).
         let _ = size;
+        let raw = !self.encrypted32(i)?;
         let zero = |fs: &mut Self, from: u64, to: u64| -> Result<()> {
-            if from >= to {
+            if from >= to || !raw {
                 return Ok(());
             }
             if let Mapping::Mapped {

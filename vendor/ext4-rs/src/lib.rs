@@ -18,6 +18,7 @@ extern crate alloc;
 
 pub mod acl;
 pub mod crc;
+pub mod crypt;
 pub mod device;
 mod dir;
 mod extent;
@@ -26,6 +27,7 @@ pub mod layout;
 mod ops;
 pub mod xattr;
 
+pub use crypt::Crypt;
 pub use device::BlockDevice;
 pub use fs::{DirEntry, Ext4, FileKind, FsStat, InodeStat};
 pub use ops::{linux_makedev, MappedExtent, LINK_MAX};
