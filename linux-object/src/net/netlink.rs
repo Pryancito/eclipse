@@ -163,7 +163,12 @@ impl NetlinkSocketState {
 impl NetlinkSocketState {
     /// One message off the queue (`consume`) or a look at it, answering
     /// what was copied, or the whole message's length (`full`).
-    async fn receive(&self, data: &mut [u8], consume: bool, full: bool) -> (LxResult<usize>, Endpoint) {
+    async fn receive(
+        &self,
+        data: &mut [u8],
+        consume: bool,
+        full: bool,
+    ) -> (LxResult<usize>, Endpoint) {
         let endpoint = Endpoint::Netlink(NetlinkEndpoint::new(0, 0));
         let non_block = self.flags.lock().contains(OpenFlags::NON_BLOCK);
 
@@ -173,7 +178,11 @@ impl NetlinkSocketState {
                 if buffer.is_empty() {
                     None
                 } else {
-                    let msg = if consume { buffer.remove(0) } else { buffer[0].clone() };
+                    let msg = if consume {
+                        buffer.remove(0)
+                    } else {
+                        buffer[0].clone()
+                    };
                     // Guard the header index: a short/partial buffer would panic
                     // on `msg[4]`/`msg[5]`.
                     let msg_type = if msg.len() >= 6 {
@@ -217,7 +226,6 @@ impl NetlinkSocketState {
             }
         }
     }
-
 }
 
 /// `nlmsg_pid` echoed in dump replies must match what userland put in the request
@@ -1520,7 +1528,8 @@ fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::
     let off = size_of::<NetlinkMessageHeader>();
     let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
     if msg.ifi_index > 0 {
-        let iface = crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV)?;
+        let iface =
+            crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV)?;
         if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
             return Err(errno::ENODEV);
         }

@@ -79,8 +79,8 @@ mod late_root;
 pub mod loopdev;
 mod memfd;
 mod mnt_ns;
-mod mount_ops;
 pub mod mount_fd;
+mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
@@ -2885,7 +2885,8 @@ async fn mount_fstab(root: &Arc<MNode>) {
 }
 
 pub use mount_ops::{
-    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
+    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
+    with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,

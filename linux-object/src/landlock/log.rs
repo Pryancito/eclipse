@@ -26,7 +26,9 @@ impl Details {
             return Details::default();
         };
         let proc = thread.proc();
-        let Some(linux) = proc.try_linux() else { return Details::default() };
+        let Some(linux) = proc.try_linux() else {
+            return Details::default();
+        };
         Details {
             pid: proc.id(),
             uid: linux.credentials().ruid,
@@ -40,22 +42,43 @@ impl Details {
 pub enum Request<'a> {
     /// A file system access, to the node at `path` (`dev`, `ino`), with
     /// the request of a refused `ioctl`.
-    Fs { path: &'a str, node: Option<(u64, u64)> },
+    Fs {
+        path: &'a str,
+        node: Option<(u64, u64)>,
+    },
     /// A refused device `ioctl` (`LSM_AUDIT_DATA_IOCTL_OP`).
-    Ioctl { path: &'a str, node: Option<(u64, u64)>, cmd: u32 },
+    Ioctl {
+        path: &'a str,
+        node: Option<(u64, u64)>,
+        cmd: u32,
+    },
     /// A mount, unmount or pivot (`fs.change_topology`), of the path where
     /// it is (`path=`), or of the root of the mount that goes (`name=`).
     Topology(Option<Topo<'a>>),
     /// A network access, with its address fields already written.
     Net(&'a str),
     /// A trace of the process `opid`, named `ocomm`.
-    Ptrace { opid: u64, ocomm: String },
+    Ptrace {
+        opid: u64,
+        ocomm: String,
+    },
     /// A signal to the process `opid`.
-    Signal { opid: u64, ocomm: String },
+    Signal {
+        opid: u64,
+        ocomm: String,
+    },
     /// A connection or a send to the abstract unix socket `name`.
-    AbstractUnix { name: &'a [u8] },
-    NsCreate { ns_type: u64, ns_id: u64 },
-    NsEnter { ns_type: u64, ns_id: u64 },
+    AbstractUnix {
+        name: &'a [u8],
+    },
+    NsCreate {
+        ns_type: u64,
+        ns_id: u64,
+    },
+    NsEnter {
+        ns_type: u64,
+        ns_id: u64,
+    },
     Capability(u32),
 }
 
@@ -109,14 +132,18 @@ fn denied_with(subject: &Subject, layer: usize, quiet: bool, missing: u32, req: 
     if quiet || !log_wanted(subject, layer) {
         return;
     }
-    let Some(l) = subject.domain.as_ref().and_then(|d| d.layers.get(layer)) else { return };
+    let Some(l) = subject.domain.as_ref().and_then(|d| d.layers.get(layer)) else {
+        return;
+    };
     l.denials.fetch_add(1, Ordering::Relaxed);
     if !audit::enabled() {
         return;
     }
     let mut body = alloc::format!("domain={:x} blockers=", l.id);
     match &req {
-        Request::Fs { .. } | Request::Ioctl { .. } => blockers(&mut body, "fs.", &FS_NAMES, missing),
+        Request::Fs { .. } | Request::Ioctl { .. } => {
+            blockers(&mut body, "fs.", &FS_NAMES, missing)
+        }
         Request::Topology(_) => body.push_str("fs.change_topology"),
         Request::Net(_) => blockers(&mut body, "net.", &NET_NAMES, missing),
         Request::Ptrace { .. } => body.push_str("ptrace"),
@@ -151,13 +178,22 @@ fn denied_with(subject: &Subject, layer: usize, quiet: bool, missing: u32, req: 
         Request::Topology(None) => {}
         Request::Net(fields) => body.push_str(fields),
         Request::Ptrace { opid, ocomm } | Request::Signal { opid, ocomm } => {
-            let _ = write!(body, " opid={} ocomm={}", opid, audit::untrusted(ocomm.as_bytes()));
+            let _ = write!(
+                body,
+                " opid={} ocomm={}",
+                opid,
+                audit::untrusted(ocomm.as_bytes())
+            );
         }
         Request::AbstractUnix { name } => {
             let _ = write!(body, " path={}", audit::hex(name));
         }
         Request::NsCreate { ns_type, ns_id } | Request::NsEnter { ns_type, ns_id } => {
-            let _ = write!(body, " namespace_type={:#x} namespace_id={}", ns_type, ns_id);
+            let _ = write!(
+                body,
+                " namespace_type={:#x} namespace_id={}",
+                ns_type, ns_id
+            );
         }
         Request::Capability(cap) => {
             let _ = write!(body, " capability={} ", cap);
@@ -238,7 +274,9 @@ pub fn denied_fs(
     path: &str,
     node: Option<(u64, u64)>,
 ) {
-    let Some((layer, missing)) = denied_layer(masks, access) else { return };
+    let Some((layer, missing)) = denied_layer(masks, access) else {
+        return;
+    };
     let path = if path.is_empty() { "/" } else { path };
     let quiet = object_quiet(subject, layer, masks.quiet[layer], missing, |q| q.fs);
     denied_with(subject, layer, quiet, missing, Request::Fs { path, node });
@@ -247,8 +285,12 @@ pub fn denied_fs(
 /// A refused mount-topology change, by the youngest layer handling the
 /// file system.
 pub fn denied_topology(subject: &Subject, at: Option<Topo<'_>>) {
-    let Some(d) = subject.domain.as_ref() else { return };
-    let Some(layer) = d.handles(ANY_FS) else { return };
+    let Some(d) = subject.domain.as_ref() else {
+        return;
+    };
+    let Some(layer) = d.handles(ANY_FS) else {
+        return;
+    };
     denied(subject, layer, false, Request::Topology(at));
 }
 
@@ -266,7 +308,9 @@ pub struct Topo<'a> {
 /// A network denial (`LANDLOCK_REQUEST_NET_ACCESS`), with its address
 /// fields.
 pub fn denied_net(subject: &Subject, masks: &LayerMasks, access: u32, fields: &str) {
-    let Some((layer, missing)) = denied_layer(masks, access) else { return };
+    let Some((layer, missing)) = denied_layer(masks, access) else {
+        return;
+    };
     let quiet = object_quiet(subject, layer, masks.quiet[layer], missing, |q| q.net);
     denied_with(subject, layer, quiet, missing, Request::Net(fields));
 }
@@ -274,7 +318,9 @@ pub fn denied_net(subject: &Subject, masks: &LayerMasks, access: u32, fields: &s
 /// A scope denial (signal, abstract unix socket, ptrace): Linux blames the
 /// youngest layer of the domain.
 pub fn denied_scope(subject: &Subject, req: Request) {
-    let Some(d) = subject.domain.as_ref() else { return };
+    let Some(d) = subject.domain.as_ref() else {
+        return;
+    };
     if d.layers.is_empty() {
         return;
     }

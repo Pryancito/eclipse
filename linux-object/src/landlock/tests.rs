@@ -82,7 +82,10 @@ fn every_layer_must_allow() {
     inner.fs.insert(
         key,
         Grant {
-            access: access_fs::READ_FILE | !(access_fs::READ_FILE | access_fs::WRITE_FILE) & access_fs::MASK & !access_fs::REFER,
+            access: access_fs::READ_FILE
+                | !(access_fs::READ_FILE | access_fs::WRITE_FILE)
+                    & access_fs::MASK
+                    & !access_fs::REFER,
             quiet: false,
         },
     );

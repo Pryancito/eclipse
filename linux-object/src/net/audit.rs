@@ -364,7 +364,13 @@ fn u16_at(b: &[u8], off: usize) -> Option<u16> {
 /// A reply to a request: `ty` with `payload`, to the asker's `seq`.
 fn reply(ty: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(NLMSG_HDRLEN + payload.len());
-    push_header(&mut msg, (NLMSG_HDRLEN + payload.len()) as u32, ty, flags, seq);
+    push_header(
+        &mut msg,
+        (NLMSG_HDRLEN + payload.len()) as u32,
+        ty,
+        flags,
+        seq,
+    );
     msg.extend_from_slice(payload);
     while msg.len() % 4 != 0 {
         msg.push(0);
@@ -388,7 +394,11 @@ fn status_bytes(st: &State) -> Vec<u8> {
         0,
         st.enabled,
         st.failure,
-        if st.daemon.strong_count() > 0 { st.pid } else { 0 },
+        if st.daemon.strong_count() > 0 {
+            st.pid
+        } else {
+            0
+        },
         st.rate_limit,
         st.backlog_limit,
         st.lost,
@@ -410,8 +420,7 @@ fn parse_rule(data: &[u8]) -> LxResult<Rule> {
     let action = w(1);
     let count = w(2) as usize;
     let list = flags & !0x10; // AUDIT_FILTER_PREPEND
-    if list >= AUDIT_NR_FILTERS || list == 3 || (action != AUDIT_NEVER && action != AUDIT_ALWAYS)
-    {
+    if list >= AUDIT_NR_FILTERS || list == 3 || (action != AUDIT_NEVER && action != AUDIT_ALWAYS) {
         return Err(LxError::EINVAL);
     }
     if count > AUDIT_MAX_FIELDS {
@@ -434,8 +443,14 @@ fn parse_rule(data: &[u8]) -> LxResult<Rule> {
         let op = w(base_flags + i) & OPERATORS;
         if !matches!(
             op,
-            OP_EQUAL | OP_NOT_EQUAL | OP_LESS_THAN | OP_LE | OP_GREATER_THAN | OP_GE
-                | OP_BIT_MASK | OP_BIT_TEST
+            OP_EQUAL
+                | OP_NOT_EQUAL
+                | OP_LESS_THAN
+                | OP_LE
+                | OP_GREATER_THAN
+                | OP_GE
+                | OP_BIT_MASK
+                | OP_BIT_TEST
         ) {
             return Err(LxError::EINVAL);
         }
@@ -461,9 +476,19 @@ fn parse_rule(data: &[u8]) -> LxResult<Rule> {
         if kind == AUDIT_MSGTYPE && list != AUDIT_FILTER_EXCLUDE && list != 6 {
             return Err(LxError::EINVAL);
         }
-        fields.push(Field { kind, op, value, text });
+        fields.push(Field {
+            kind,
+            op,
+            value,
+            text,
+        });
     }
-    Ok(Rule { list, action, mask, fields })
+    Ok(Rule {
+        list,
+        action,
+        mask,
+        fields,
+    })
 }
 
 /// `audit_krule_to_data`, for `AUDIT_LIST_RULES`.
@@ -550,7 +575,11 @@ impl AuditSocket {
 
     fn take(&self, data: &mut [u8], consume: bool, full: bool) -> Option<usize> {
         let mut q = self.queue.msgs.lock();
-        let msg = if consume { q.pop_front()? } else { q.front().cloned()? };
+        let msg = if consume {
+            q.pop_front()?
+        } else {
+            q.front().cloned()?
+        };
         if q.is_empty() {
             self.queue.bus.lock().clear(Event::READABLE);
         }
@@ -885,7 +914,12 @@ impl Socket for AuditSocket {
         const SOL_SOCKET: usize = 1;
         if level == SOL_SOCKET && (opt == 20 || opt == 21) {
             let tv = super::sockopt_timeval(data)?;
-            *if opt == 20 { &self.rcvtimeo } else { &self.sndtimeo }.lock() = tv;
+            *if opt == 20 {
+                &self.rcvtimeo
+            } else {
+                &self.sndtimeo
+            }
+            .lock() = tv;
             return Ok(0);
         }
         super::setsockopt_unstored(self, level, opt, data)
@@ -1017,7 +1051,9 @@ mod tests {
     #[test]
     fn a_rule_reads_back_as_it_was_given() {
         let mut data = alloc::vec![0u8; RULE_DATA_LEN + 4];
-        let put = |d: &mut Vec<u8>, i: usize, v: u32| d[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        let put = |d: &mut Vec<u8>, i: usize, v: u32| {
+            d[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes())
+        };
         put(&mut data, 0, AUDIT_FILTER_EXCLUDE);
         put(&mut data, 1, AUDIT_NEVER);
         put(&mut data, 2, 1);
@@ -1030,8 +1066,14 @@ mod tests {
         let rule = parse_rule(&data).unwrap();
         assert_eq!(rule.fields[0].text.as_deref(), Some(&b"/bin"[..]));
         assert_eq!(rule_bytes(&rule), data);
-        let me = Task { pid: 1, exe: Some("/bin".into()) };
-        let other = Task { pid: 1, exe: Some("/sbin".into()) };
+        let me = Task {
+            pid: 1,
+            exe: Some("/bin".into()),
+        };
+        let other = Task {
+            pid: 1,
+            exe: Some("/sbin".into()),
+        };
         assert!(!rule_matches(&rule, 1423, Some(&me)));
         assert!(rule_matches(&rule, 1423, Some(&other)));
         assert!(rule_matches(&rule, 1423, None));

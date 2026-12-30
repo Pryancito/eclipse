@@ -128,4 +128,3 @@ macro_rules! anon_file {
 
 anon_file!(FsContext, "anon_inode:[fscontext]");
 anon_file!(DetachedMount, "anon_inode:[mount]");
-

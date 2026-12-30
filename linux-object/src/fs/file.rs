@@ -1616,7 +1616,8 @@ impl File {
 
     /// The Landlock accesses it was opened with.
     pub fn landlock_allowed(&self) -> u32 {
-        self.landlock_allowed.load(core::sync::atomic::Ordering::Relaxed)
+        self.landlock_allowed
+            .load(core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Record the Landlock accesses it was opened with.

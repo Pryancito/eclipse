@@ -1179,12 +1179,20 @@ impl UnixSocketState {
         if !path.starts_with('\0') {
             return Ok(());
         }
-        let Some(sub) = crate::landlock::current() else { return Ok(()) };
+        let Some(sub) = crate::landlock::current() else {
+            return Ok(());
+        };
         let scope = crate::landlock::scope::ABSTRACT_UNIX_SOCKET;
-        if crate::landlock::is_scoped(sub.domain.as_ref().unwrap(), self.landlock.as_deref(), scope) {
+        if crate::landlock::is_scoped(
+            sub.domain.as_ref().unwrap(),
+            self.landlock.as_deref(),
+            scope,
+        ) {
             crate::landlock::log::denied_scope(
                 &sub,
-                crate::landlock::log::Request::AbstractUnix { name: path.as_bytes() },
+                crate::landlock::log::Request::AbstractUnix {
+                    name: path.as_bytes(),
+                },
             );
             return Err(LxError::EPERM);
         }

@@ -3,12 +3,12 @@
 //! domain then refuses is [`linux_object::landlock`]'s.
 
 use super::*;
+use core::convert::TryInto;
 use linux_object::fs::File;
 use linux_object::landlock::{
     self as ll, access_fs, access_net, permission, scope, Domain, LogConfig, Masks, Ruleset,
     Subject,
 };
-use core::convert::TryInto;
 use linux_object::process::CAP_SYS_ADMIN;
 
 /// `sizeof(struct landlock_ruleset_attr)`.
@@ -120,8 +120,15 @@ impl Syscall<'_> {
                 if flags != 0 {
                     return Err(LxError::EINVAL);
                 }
-                let [perms, allowed, quiet] = UserInPtr::<[u64; 3]>::from(rule_attr).read_unaligned()?;
-                Self::landlock_perm_rule(&ruleset, perms, allowed, quiet, permission::NAMESPACE_USE)?;
+                let [perms, allowed, quiet] =
+                    UserInPtr::<[u64; 3]>::from(rule_attr).read_unaligned()?;
+                Self::landlock_perm_rule(
+                    &ruleset,
+                    perms,
+                    allowed,
+                    quiet,
+                    permission::NAMESPACE_USE,
+                )?;
                 ruleset.add_ns_rule(allowed, quiet);
                 Ok(0)
             }
@@ -129,8 +136,15 @@ impl Syscall<'_> {
                 if flags != 0 {
                     return Err(LxError::EINVAL);
                 }
-                let [perms, allowed, quiet] = UserInPtr::<[u64; 3]>::from(rule_attr).read_unaligned()?;
-                Self::landlock_perm_rule(&ruleset, perms, allowed, quiet, permission::CAPABILITY_USE)?;
+                let [perms, allowed, quiet] =
+                    UserInPtr::<[u64; 3]>::from(rule_attr).read_unaligned()?;
+                Self::landlock_perm_rule(
+                    &ruleset,
+                    perms,
+                    allowed,
+                    quiet,
+                    permission::CAPABILITY_USE,
+                )?;
                 ruleset.add_cap_rule(allowed, quiet);
                 Ok(0)
             }
@@ -139,7 +153,13 @@ impl Syscall<'_> {
     }
 
     /// The checks a namespace or capability rule shares.
-    fn landlock_perm_rule(ruleset: &Ruleset, perms: u64, allowed: u64, quiet: u64, which: u32) -> LxResult {
+    fn landlock_perm_rule(
+        ruleset: &Ruleset,
+        perms: u64,
+        allowed: u64,
+        quiet: u64,
+        which: u32,
+    ) -> LxResult {
         if perms == 0 {
             return Err(LxError::ENOMSG);
         }
@@ -190,7 +210,12 @@ impl Syscall<'_> {
             return Err(LxError::EBADFD);
         }
         let is_dir = type_ == rcore_fs::vfs::FileType::Dir;
-        ruleset.add_fs_rule(inode, is_dir, allowed as u32, flags & ll::ADD_RULE_QUIET != 0)?;
+        ruleset.add_fs_rule(
+            inode,
+            is_dir,
+            allowed as u32,
+            flags & ll::ADD_RULE_QUIET != 0,
+        )?;
         Ok(0)
     }
 

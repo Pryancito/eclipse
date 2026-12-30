@@ -53,8 +53,7 @@ impl NsProxy {
     /// (`copy_time_ns`): `unshare` and `clone3` with `CLONE_NEWTIME`.
     pub fn with_new_time_for_children(&self) -> Self {
         Self {
-            time_for_children: NEXT_CGROUP_INUM
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            time_for_children: NEXT_CGROUP_INUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             ..self.clone()
         }
     }

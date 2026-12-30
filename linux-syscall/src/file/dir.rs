@@ -168,7 +168,12 @@ impl Syscall<'_> {
         }
         missing_in_proc(&inode)?;
         // `security_path_mkdir`, between `filename_create` and `vfs_mkdir`.
-        landlock_in_dir(proc, &walked, &inode, linux_object::landlock::access_fs::MAKE_DIR)?;
+        landlock_in_dir(
+            proc,
+            &walked,
+            &inode,
+            linux_object::landlock::access_fs::MAKE_DIR,
+        )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
@@ -401,7 +406,12 @@ impl Syscall<'_> {
         proc.check_link(&as_linkat)?;
         // `security_path_link`: Landlock's refer rules.
         if linux_object::landlock::current().is_some() {
-            let old_dir = parent_of_walk(proc, olddirfd, oldpath, flags.contains(AtFlags::EMPTY_PATH) && oldpath.is_empty());
+            let old_dir = parent_of_walk(
+                proc,
+                olddirfd,
+                oldpath,
+                flags.contains(AtFlags::EMPTY_PATH) && oldpath.is_empty(),
+            );
             linux_object::landlock::fs::refer_check(
                 &proc.root_inode(),
                 (&old_dir, None),
@@ -864,7 +874,12 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&inode)?;
-        landlock_in_dir(proc, &walked, &inode, linux_object::landlock::access_fs::MAKE_SYM)?;
+        landlock_in_dir(
+            proc,
+            &walked,
+            &inode,
+            linux_object::landlock::access_fs::MAKE_SYM,
+        )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
@@ -3168,7 +3183,9 @@ pub(crate) fn landlock_in_dir(
 /// descriptor is open on.
 fn parent_of_walk(proc: &LinuxProcess, dirfd: FileDesc, path: &str, by_fd: bool) -> String {
     let full = if by_fd {
-        proc.get_file(dirfd).map(|f| f.path().clone()).unwrap_or_default()
+        proc.get_file(dirfd)
+            .map(|f| f.path().clone())
+            .unwrap_or_default()
     } else {
         let (dir, _) = linux_object::fs::split_path(path);
         let dir = if dir.is_empty() { "." } else { dir };

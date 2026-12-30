@@ -329,7 +329,11 @@ fn send_sigio(fown: &Fown, fd: i32, code: SignalCode) {
 fn permitted(fown: &Fown, process: &Arc<Process>) -> bool {
     // `hook_file_send_sigiotask`: a domain that scoped signals when the
     // owner was set reaches only processes in it.
-    if let Some(sub) = fown.landlock.as_ref().filter(|_| process.id() != fown.setter_pid) {
+    if let Some(sub) = fown
+        .landlock
+        .as_ref()
+        .filter(|_| process.id() != fown.setter_pid)
+    {
         if !linux_object::landlock::may_signal(sub, process) {
             return false;
         }

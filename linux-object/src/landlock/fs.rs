@@ -30,9 +30,7 @@ impl Node {
         let mount_root = (inode as &dyn core::any::Any)
             .downcast_ref::<MNode>()
             .is_some_and(MNode::is_mount_root);
-        let is_dir = inode
-            .metadata()
-            .map_or(false, |m| m.type_ == FileType::Dir);
+        let is_dir = inode.metadata().map_or(false, |m| m.type_ == FileType::Dir);
         Node {
             key: node_key(inode),
             mount_root,
@@ -88,7 +86,10 @@ impl Walk {
                     // from under a bind mount too): its own ancestors, as
                     // Linux walks them.
                     if let Some(m) = (&**leaf as &dyn core::any::Any).downcast_ref::<MNode>() {
-                        return Walk { nodes: Self::up_from(m), nouser };
+                        return Walk {
+                            nodes: Self::up_from(m),
+                            nouser,
+                        };
                     }
                     nodes.push(mine)
                 }
@@ -121,14 +122,19 @@ impl Walk {
     ) -> Walk {
         let walk = Walk::of(root, path, Some(leaf));
         let Some(parent) = parent else { return walk };
-        let Some(m) = (&**parent as &dyn core::any::Any).downcast_ref::<MNode>() else { return walk };
+        let Some(m) = (&**parent as &dyn core::any::Any).downcast_ref::<MNode>() else {
+            return walk;
+        };
         // Only a walk that had to climb from the leaf alone needs it.
         if walk.nouser || walk.nodes.len() != 1 {
             return walk;
         }
         let mut nodes = walk.nodes;
         nodes.extend(Self::up_from(m));
-        Walk { nodes, nouser: false }
+        Walk {
+            nodes,
+            nouser: false,
+        }
     }
 
     /// `is_access_to_paths_allowed`'s walk from `leaf` by its parents: the
@@ -138,7 +144,9 @@ impl Walk {
     /// from under a bind) by that mount's root.
     fn up_from(leaf: &MNode) -> Vec<Node> {
         let mut nodes = Vec::new();
-        let Some(mut at) = leaf.this() else { return alloc::vec![Node::of(leaf)] };
+        let Some(mut at) = leaf.this() else {
+            return alloc::vec![Node::of(leaf)];
+        };
         for _ in 0..4096 {
             nodes.push(Node::of(&*at));
             // `jump_up`: from the root of a mount to where it is mounted,
@@ -153,7 +161,9 @@ impl Walk {
                     _ => return nodes,
                 }
             }
-            let Ok(parent) = at.backing_find("..") else { return nodes };
+            let Ok(parent) = at.backing_find("..") else {
+                return nodes;
+            };
             let here = at.backing_inode().node_identity();
             if here.is_some() && parent.backing_inode().node_identity() == here {
                 // `IS_ROOT`: a disconnected top. Linux carries on from the
@@ -182,7 +192,10 @@ impl Walk {
     fn from_mount_root(&self) -> (&[Node], &[Node]) {
         match self.nodes.iter().position(|n| n.mount_root) {
             Some(i) => (&self.nodes[..=i], &self.nodes[i..]),
-            None => (&self.nodes[..], &self.nodes[self.nodes.len().saturating_sub(1)..]),
+            None => (
+                &self.nodes[..],
+                &self.nodes[self.nodes.len().saturating_sub(1)..],
+            ),
         }
     }
 }
@@ -267,7 +280,12 @@ pub fn remove_access(type_: Option<FileType>) -> u32 {
 }
 
 /// `may_refer`.
-fn may_refer(src_parent: &LayerMasks, src_child: &LayerMasks, new_parent: &LayerMasks, child_is_dir: bool) -> bool {
+fn may_refer(
+    src_parent: &LayerMasks,
+    src_child: &LayerMasks,
+    new_parent: &LayerMasks,
+    child_is_dir: bool,
+) -> bool {
     for i in 0..MAX_LAYERS {
         let mut child = src_parent.access[i] & src_child.access[i];
         let mut parent = new_parent.access[i];
@@ -415,7 +433,8 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<(bool
     // The mount root is the first node of `mnt`; it was already looked at
     // by `collect`, as Linux's walk looks at it again.
     for node in mnt.iter() {
-        if dom_check && no_more_access(&lm1, &child1, child1_dir, &lm2, child2.as_ref(), child2_dir) {
+        if dom_check && no_more_access(&lm1, &child1, child1_dir, &lm2, child2.as_ref(), child2_dir)
+        {
             dom_check = false;
             masked1 = parent1;
             masked2 = parent2;
@@ -437,20 +456,27 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<(bool
     if allowed1 && allowed2 {
         return Ok(());
     }
-    let eacces = |m: &LayerMasks, req: u32| m.access.iter().any(|a| a & req & !access_fs::REFER != 0);
+    let eacces =
+        |m: &LayerMasks, req: u32| m.access.iter().any(|a| a & req & !access_fs::REFER != 0);
     let refused = eacces(&lm1, parent1) || eacces(&lm2, parent2);
     let mut denials = Vec::new();
     if !allowed1 {
-        denials.push((true, Denial {
-            access: masked1,
-            masks: lm1,
-        }));
+        denials.push((
+            true,
+            Denial {
+                access: masked1,
+                masks: lm1,
+            },
+        ));
     }
     if !allowed2 {
-        denials.push((false, Denial {
-            access: masked2,
-            masks: lm2,
-        }));
+        denials.push((
+            false,
+            Denial {
+                access: masked2,
+                masks: lm2,
+            },
+        ));
     }
     if refused {
         Err((LxError::EACCES, denials))
@@ -481,8 +507,12 @@ pub fn open_check(
     request: u32,
     device: bool,
 ) -> LxResult<Option<OpenGrant>> {
-    let Some(subject) = current() else { return Ok(None) };
-    let Some((domain, _)) = subject.applicable(ANY_FS) else { return Ok(None) };
+    let Some(subject) = current() else {
+        return Ok(None);
+    };
+    let Some((domain, _)) = subject.applicable(ANY_FS) else {
+        return Ok(None);
+    };
     let optional = access_fs::TRUNCATE | if device { access_fs::IOCTL_DEV } else { 0 };
     let full = request | optional;
     let walk = Walk::of_child(root, path, inode, parent);
@@ -497,7 +527,11 @@ pub fn open_check(
         // quiet rule was on its way.
         let by = |access: u32| {
             (full & !allowed & access != 0)
-                .then(|| (0..crate::landlock::MAX_LAYERS).rev().find(|i| masks.access[*i] & access != 0))
+                .then(|| {
+                    (0..crate::landlock::MAX_LAYERS)
+                        .rev()
+                        .find(|i| masks.access[*i] & access != 0)
+                })
                 .flatten()
                 .map(|i| (i, masks.quiet[i]))
         };
@@ -536,7 +570,11 @@ pub struct OptionalDenied {
 impl OptionalDenied {
     /// Log the refusal of `access` to the file at `path`.
     pub fn log(&self, access: u32, path: &str, ioctl: Option<u32>) {
-        let by = if access == access_fs::TRUNCATE { self.truncate } else { self.ioctl };
+        let by = if access == access_fs::TRUNCATE {
+            self.truncate
+        } else {
+            self.ioctl
+        };
         let Some((layer, quiet)) = by else { return };
         super::log::denied_optional(&self.subject, layer, quiet, access, path, self.node, ioctl);
     }
@@ -546,16 +584,29 @@ impl OptionalDenied {
 /// access `request` to the node at `path` (for the accesses that name a
 /// directory: making and removing names in it, or the node itself for
 /// `truncate`).
-pub fn path_check(root: &Arc<dyn INode>, path: &str, leaf: Option<&Arc<dyn INode>>, request: u32) -> LxResult {
-    let Some(subject) = current() else { return Ok(()) };
-    let Some((domain, _)) = subject.applicable(Masks::fs(request)) else { return Ok(()) };
+pub fn path_check(
+    root: &Arc<dyn INode>,
+    path: &str,
+    leaf: Option<&Arc<dyn INode>>,
+    request: u32,
+) -> LxResult {
+    let Some(subject) = current() else {
+        return Ok(());
+    };
+    let Some((domain, _)) = subject.applicable(Masks::fs(request)) else {
+        return Ok(());
+    };
     let walk = Walk::of(root, path, leaf);
     match check(domain, &walk, request) {
         Ok(()) => Ok(()),
         Err(d) => {
             let node = match leaf {
                 Some(l) => node_of(l),
-                None => walk.nodes.first().and_then(|n| n.key).map(|k| (0, k.1 as u64)),
+                None => walk
+                    .nodes
+                    .first()
+                    .and_then(|n| n.key)
+                    .map(|k| (0, k.1 as u64)),
             };
             super::log::denied_fs(&subject, &d.masks, d.access, path, node);
             Err(LxError::EACCES)
@@ -574,8 +625,12 @@ pub fn unix_find(
     server: Option<&Domain>,
 ) -> LxResult {
     let request = access_fs::RESOLVE_UNIX;
-    let Some(subject) = current() else { return Ok(()) };
-    let Some((domain, _)) = subject.applicable(Masks::fs(request)) else { return Ok(()) };
+    let Some(subject) = current() else {
+        return Ok(());
+    };
+    let Some((domain, _)) = subject.applicable(Masks::fs(request)) else {
+        return Ok(());
+    };
     let mut masks = LayerMasks::default();
     if domain.init_masks(request, KeyKind::Fs, &mut masks) == 0 {
         return Ok(());
@@ -622,8 +677,12 @@ pub fn refer_check(
     exchange: bool,
     whiteout: bool,
 ) -> LxResult {
-    let Some(subject) = current() else { return Ok(()) };
-    let Some((domain, _)) = subject.applicable(ANY_FS) else { return Ok(()) };
+    let Some(subject) = current() else {
+        return Ok(());
+    };
+    let Some((domain, _)) = subject.applicable(ANY_FS) else {
+        return Ok(());
+    };
     let old_walk = Walk::of(root, old_dir, old_dir_node);
     let new_walk = Walk::of(root, new_dir, new_dir_node);
     // `get_mode_access`: a whiteout (character 0:0) is guarded as a
@@ -657,8 +716,16 @@ pub fn refer_check(
         Ok(()) => Ok(()),
         Err((e, denials)) => {
             for (old_side, d) in &denials {
-                let (walk, dir) = if *old_side { (&old_walk, old_dir) } else { (&new_walk, new_dir) };
-                let node = walk.nodes.first().and_then(|n| n.key).map(|k| (0, k.1 as u64));
+                let (walk, dir) = if *old_side {
+                    (&old_walk, old_dir)
+                } else {
+                    (&new_walk, new_dir)
+                };
+                let node = walk
+                    .nodes
+                    .first()
+                    .and_then(|n| n.key)
+                    .map(|k| (0, k.1 as u64));
                 super::log::denied_fs(&subject, &d.masks, d.access, dir, node);
             }
             Err(e)
@@ -673,7 +740,9 @@ pub fn refer_check(
 /// `at` is the path the log names and its node, when there is one:
 /// `dentry` for an unmount, which names the root of the mount that goes.
 pub fn topology_check(at: Option<(&str, Option<&Arc<dyn INode>>, bool)>) -> LxResult {
-    let Some(subject) = current() else { return Ok(()) };
+    let Some(subject) = current() else {
+        return Ok(());
+    };
     match subject.applicable(ANY_FS) {
         Some(_) => {
             let topo = at.map(|(path, inode, dentry)| super::log::Topo {
@@ -696,5 +765,8 @@ pub fn topology_check(at: Option<(&str, Option<&Arc<dyn INode>>, bool)>) -> LxRe
 
 /// The device and inode number of `inode`, for the log.
 fn node_of(inode: &Arc<dyn INode>) -> Option<(u64, u64)> {
-    inode.metadata().ok().map(|m| (m.dev as u64, m.inode as u64))
+    inode
+        .metadata()
+        .ok()
+        .map(|m| (m.dev as u64, m.inode as u64))
 }

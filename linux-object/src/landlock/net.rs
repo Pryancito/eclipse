@@ -125,7 +125,12 @@ pub fn check_socket(
     let mut masks = LayerMasks::default();
     let denied = |masks: &mut LayerMasks| {
         domain.init_masks(request, KeyKind::Net, masks);
-        super::log::denied_net(&sub, masks, request, &net_fields(sk, AF_UNSPEC, addr, request));
+        super::log::denied_net(
+            &sub,
+            masks,
+            request,
+            &net_fields(sk, AF_UNSPEC, addr, request),
+        );
         Err(LxError::EACCES)
     };
     match family {
@@ -179,7 +184,12 @@ pub fn check_socket(
     if domain.unmask_net(port, &mut masks) {
         return Ok(());
     }
-    super::log::denied_net(&sub, &masks, request, &net_fields(sk, family, addr, request));
+    super::log::denied_net(
+        &sub,
+        &masks,
+        request,
+        &net_fields(sk, family, addr, request),
+    );
     Err(LxError::EACCES)
 }
 
@@ -204,12 +214,7 @@ pub fn bind(proto: Proto, sk: &Sock, addr: &[u8], addrlen: usize) -> LxResult<()
 }
 
 /// `hook_socket_connect`.
-pub fn connect(
-    proto: Proto,
-    sk: &Sock,
-    addr: &[u8],
-    addrlen: usize,
-) -> LxResult<()> {
+pub fn connect(proto: Proto, sk: &Sock, addr: &[u8], addrlen: usize) -> LxResult<()> {
     let request = match proto {
         Proto::Tcp => access_net::CONNECT_TCP,
         Proto::Udp => access_net::CONNECT_SEND_UDP,

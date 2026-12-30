@@ -175,7 +175,12 @@ impl Syscall<'_> {
         // `security_unix_find`.
         let server = sock.landlock_domain().cloned();
         drop(sock);
-        linux_object::landlock::fs::unix_find(&proc.root_inode(), &walked.path(), &inode, server.as_deref())?;
+        linux_object::landlock::fs::unix_find(
+            &proc.root_inode(),
+            &walked.path(),
+            &inode,
+            server.as_deref(),
+        )?;
         Ok(key)
     }
 
@@ -204,7 +209,12 @@ impl Syscall<'_> {
         };
         proc.check_access(&md, ACCESS_WRITE, true)?;
         let server = UnixSocketState::lookup(&name).and_then(|s| s.landlock_domain().cloned());
-        linux_object::landlock::fs::unix_find(&proc.root_inode(), &walked.path(), &inode, server.as_deref())?;
+        linux_object::landlock::fs::unix_find(
+            &proc.root_inode(),
+            &walked.path(),
+            &inode,
+            server.as_deref(),
+        )?;
         Ok(name)
     }
 

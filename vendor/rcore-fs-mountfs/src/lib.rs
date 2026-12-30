@@ -155,14 +155,18 @@ impl MountFS {
     /// parent answers at once. Linux's `follow_dotdot` then says `ENOENT`.
     pub fn reaches_root(&self, node: &Arc<dyn INode>) -> bool {
         let root = self.inner.root_inode();
-        let Some(root_id) = root.node_identity() else { return true };
+        let Some(root_id) = root.node_identity() else {
+            return true;
+        };
         match root.find("..").ok().and_then(|p| p.node_identity()) {
             Some(up) if up != root_id => {}
             _ => return true,
         }
         let mut at = node.clone();
         for _ in 0..4096 {
-            let Some(id) = at.node_identity() else { return true };
+            let Some(id) = at.node_identity() else {
+                return true;
+            };
             if id == root_id {
                 return true;
             }

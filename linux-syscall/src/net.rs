@@ -126,7 +126,9 @@ fn landlock_proto(socket: &dyn Socket) -> Option<(linux_object::landlock::net::P
     }
     match socket.socket_type()? {
         SocketType::SOCK_STREAM if matches!(protocol, 0 | 6) => Some((Proto::Tcp, family as u16)),
-        SocketType::SOCK_DGRAM if matches!(protocol, 0 | 17 | 136) => Some((Proto::Udp, family as u16)),
+        SocketType::SOCK_DGRAM if matches!(protocol, 0 | 17 | 136) => {
+            Some((Proto::Udp, family as u16))
+        }
         _ => None,
     }
 }
@@ -158,8 +160,12 @@ fn landlock_send(
     name: Option<(&SockAddr, usize)>,
     flags: usize,
 ) -> LxResult<()> {
-    let Ok(socket) = file_like.as_socket() else { return Ok(()) };
-    let Some((proto, family)) = landlock_proto(socket) else { return Ok(()) };
+    let Ok(socket) = file_like.as_socket() else {
+        return Ok(());
+    };
+    let Some((proto, family)) = landlock_proto(socket) else {
+        return Ok(());
+    };
     if !linux_object::landlock::current().is_some() {
         return Ok(());
     }
@@ -189,13 +195,17 @@ fn send_name(
     flags: usize,
 ) -> LxResult<Option<SockAddr>> {
     const MSG_FASTOPEN: usize = 0x2000_0000;
-    let Ok(socket) = file_like.as_socket() else { return Ok(Some(sa)) };
+    let Ok(socket) = file_like.as_socket() else {
+        return Ok(Some(sa));
+    };
     #[allow(unsafe_code)]
     let family = unsafe { sa.family };
     let protocol = socket.so_protocol().unwrap_or(0);
     let udp = matches!(protocol, 0 | 17 | 136);
     match (socket.so_domain(), socket.socket_type()) {
-        (Some(2) | Some(10), Some(SocketType::SOCK_STREAM)) if socket.is_tcp() || matches!(protocol, 0 | 6 | 262) => {
+        (Some(2) | Some(10), Some(SocketType::SOCK_STREAM))
+            if socket.is_tcp() || matches!(protocol, 0 | 6 | 262) =>
+        {
             Ok((flags & MSG_FASTOPEN != 0).then_some(sa))
         }
         (Some(2), Some(SocketType::SOCK_DGRAM)) if udp => {

@@ -358,9 +358,7 @@ impl Credentials {
     /// [`Self::capable`] with `CAP_OPT_NOAUDIT`: a probe that leaves no
     /// record of a refusal.
     pub fn capable_noaudit(&self, cap: u32) -> bool {
-        self.user_ns.is_initial()
-            && self.caps.has(cap)
-            && crate::landlock::cap_allowed_noaudit(cap)
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed_noaudit(cap)
     }
 
     /// `ns_capable(ns, cap)`: whether they hold `cap` over what the user

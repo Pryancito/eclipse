@@ -270,10 +270,10 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
-/// Sockets served by a network stack that runs as a process.
-pub mod user_stack;
 /// Network namespaces.
 pub mod netns;
+/// Sockets served by a network stack that runs as a process.
+pub mod user_stack;
 
 /// missing documentation
 pub mod packet;
@@ -288,10 +288,10 @@ pub use netlink::*;
 pub mod unix;
 pub use unix::*;
 
-/// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
-pub mod uevent;
 /// `NETLINK_AUDIT`: the audit socket and its records.
 pub mod audit;
+/// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
+pub mod uevent;
 
 pub mod dns;
 

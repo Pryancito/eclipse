@@ -101,8 +101,7 @@ pub mod access_fs {
     /// Every one of them.
     pub const MASK: u32 = (RESOLVE_UNIX << 1) - 1;
     /// What a rule on a file that is not a directory may allow.
-    pub const FILE: u32 =
-        EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX;
+    pub const FILE: u32 = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV | RESOLVE_UNIX;
     /// Denied as soon as a layer handles any file system access, handled
     /// or not (`_LANDLOCK_ACCESS_FS_INITIALLY_DENIED`).
     pub const INITIALLY_DENIED: u32 = REFER;
@@ -170,22 +169,42 @@ impl Masks {
 
     /// A request for file system accesses.
     pub const fn fs(fs: u32) -> Self {
-        Masks { fs, net: 0, scope: 0, perm: 0 }
+        Masks {
+            fs,
+            net: 0,
+            scope: 0,
+            perm: 0,
+        }
     }
 
     /// A request for network accesses.
     pub const fn net(net: u32) -> Self {
-        Masks { fs: 0, net, scope: 0, perm: 0 }
+        Masks {
+            fs: 0,
+            net,
+            scope: 0,
+            perm: 0,
+        }
     }
 
     /// A request for scopes.
     pub const fn scope(scope: u32) -> Self {
-        Masks { fs: 0, net: 0, scope, perm: 0 }
+        Masks {
+            fs: 0,
+            net: 0,
+            scope,
+            perm: 0,
+        }
     }
 
     /// A request for permissions.
     pub const fn perm(perm: u32) -> Self {
-        Masks { fs: 0, net: 0, scope: 0, perm }
+        Masks {
+            fs: 0,
+            net: 0,
+            scope: 0,
+            perm,
+        }
     }
 }
 
@@ -263,13 +282,18 @@ impl Ruleset {
 
     /// `landlock_append_fs_rule`: allow `access` beneath `inode` (a
     /// directory, or the file itself).
-    pub fn add_fs_rule(&self, inode: Arc<dyn INode>, is_dir: bool, access: u32, quiet: bool) -> LxResult {
+    pub fn add_fs_rule(
+        &self,
+        inode: Arc<dyn INode>,
+        is_dir: bool,
+        access: u32,
+        quiet: bool,
+    ) -> LxResult {
         if !is_dir && access & !access_fs::FILE != 0 {
             return Err(LxError::EINVAL);
         }
         // Relative to absolute: what the ruleset does not handle is allowed.
-        let access = access
-            | (access_fs::MASK & !(self.handled.fs | access_fs::INITIALLY_DENIED));
+        let access = access | (access_fs::MASK & !(self.handled.fs | access_fs::INITIALLY_DENIED));
         let key = node_key(&*inode).ok_or(LxError::EBADFD)?;
         let mut inner = self.inner.lock();
         let grant = inner.fs.entry(key).or_default();
@@ -653,8 +677,12 @@ impl Subject {
 /// Whether a denial by layer `layer` of `subject` is to be logged, by the
 /// rules of `LOG_SAME_EXEC_OFF`, `LOG_NEW_EXEC_ON` and `LOG_SUBDOMAINS_OFF`.
 pub fn log_wanted(subject: &Subject, layer: usize) -> bool {
-    let Some(d) = subject.domain.as_ref() else { return false };
-    let Some(l) = d.layers.get(layer) else { return false };
+    let Some(d) = subject.domain.as_ref() else {
+        return false;
+    };
+    let Some(l) = d.layers.get(layer) else {
+        return false;
+    };
     if l.log.disabled {
         return false;
     }
@@ -729,7 +757,9 @@ pub fn subject_of_process(proc: &zircon_object::task::Process) -> Option<Subject
 /// `hook_ptrace_traceme`: whether `parent` may become the tracer of the
 /// calling thread.
 pub fn may_be_traced_by(parent: &zircon_object::task::Process) -> bool {
-    let Some(tracer) = subject_of_process(parent) else { return true };
+    let Some(tracer) = subject_of_process(parent) else {
+        return true;
+    };
     if tracer.domain.is_none() {
         return true;
     }
@@ -750,7 +780,9 @@ pub fn may_be_traced_by(parent: &zircon_object::task::Process) -> bool {
 /// `hook_task_kill` / `hook_file_send_sigiotask`: whether `subject` may
 /// signal `target` (a process not its own), logging the refusal.
 pub fn may_signal(subject: &Subject, target: &zircon_object::task::Process) -> bool {
-    let Some(d) = subject.domain.as_ref() else { return true };
+    let Some(d) = subject.domain.as_ref() else {
+        return true;
+    };
     let other = domain_of_process(target);
     if !is_scoped(d, other.as_deref(), scope::SIGNAL) {
         return true;
@@ -777,7 +809,9 @@ pub fn cap_allowed_noaudit(cap: u32) -> bool {
 
 fn cap_allowed_as(cap: u32, audit: bool) -> bool {
     let Some(sub) = current() else { return true };
-    let Some(d) = sub.domain.as_ref() else { return true };
+    let Some(d) = sub.domain.as_ref() else {
+        return true;
+    };
     for (i, l) in d.layers.iter().enumerate().rev() {
         if !l.allows_cap(cap as usize) {
             if !audit {
@@ -805,12 +839,20 @@ pub fn check_ns(clone_bit: u64) -> LxResult<()> {
 /// creating one (`None`).
 pub fn check_ns_as(clone_bit: u64, ns_id: Option<u64>) -> LxResult<()> {
     let Some(sub) = current() else { return Ok(()) };
-    let Some(d) = sub.domain.as_ref() else { return Ok(()) };
+    let Some(d) = sub.domain.as_ref() else {
+        return Ok(());
+    };
     for (i, l) in d.layers.iter().enumerate().rev() {
         if !l.allows_ns(clone_bit) {
             let req = match ns_id {
-                Some(id) => log::Request::NsEnter { ns_type: clone_bit, ns_id: id },
-                None => log::Request::NsCreate { ns_type: clone_bit, ns_id: log::new_ns_id() },
+                Some(id) => log::Request::NsEnter {
+                    ns_type: clone_bit,
+                    ns_id: id,
+                },
+                None => log::Request::NsCreate {
+                    ns_type: clone_bit,
+                    ns_id: log::new_ns_id(),
+                },
             };
             log::denied(&sub, i, l.quiet_ns(clone_bit), req);
             return Err(LxError::EPERM);

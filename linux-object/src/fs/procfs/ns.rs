@@ -331,7 +331,17 @@ mod tests {
         let names: alloc::vec::Vec<&str> = KINDS.iter().map(|(n, _)| *n).collect();
         assert_eq!(
             names,
-            ["cgroup", "ipc", "mnt", "net", "pid", "user", "uts", "time", "time_for_children"]
+            [
+                "cgroup",
+                "ipc",
+                "mnt",
+                "net",
+                "pid",
+                "user",
+                "uts",
+                "time",
+                "time_for_children"
+            ]
         );
         assert_eq!(KINDS[5].1, 4026531837, "user: PROC_USER_INIT_INO");
         assert_eq!(KINDS[4].1, 4026531836, "pid: PROC_PID_INIT_INO");

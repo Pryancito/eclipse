@@ -19,9 +19,9 @@ use super::*;
 use alloc::string::String;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
+use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase};
 use linux_object::fs::{mount_fs, MS_BIND, MS_MOVE};
 use linux_object::process::CAP_SYS_ADMIN;
-use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase};
 use lock::Mutex;
 
 const FSOPEN_CLOEXEC: usize = 0x1;
@@ -84,10 +84,7 @@ lazy_static::lazy_static! {
 }
 
 fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
-    core::ptr::eq(
-        Arc::as_ptr(a) as *const u8,
-        Weak::as_ptr(b) as *const u8,
-    )
+    core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
 }
 
 /// The flags of a `mount(2)` the attribute bits of `fsmount` stand for.
@@ -342,7 +339,8 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let detached = flags & (OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE) != 0;
-        if flags & (OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE) == OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE {
+        if flags & (OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE) == OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE
+        {
             return Err(LxError::EINVAL);
         }
         if flags & AT_RECURSIVE != 0 && !detached {
