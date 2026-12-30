@@ -84,7 +84,7 @@ fn resolve_mnode(target: &str) -> LxResult<Arc<MNode>> {
 }
 
 /// [`resolve_mnode`] in the tree of the namespace `ns`.
-fn resolve_in(ns: &MountNamespace, target: &str) -> LxResult<Arc<MNode>> {
+pub(super) fn resolve_in(ns: &MountNamespace, target: &str) -> LxResult<Arc<MNode>> {
     resolve_from(&ns.root().ok_or(LxError::EINVAL)?, target)
 }
 
@@ -667,6 +667,16 @@ fn mount_fs_in(
         }
     }
     let read_only = flags_read_only(flags, data);
+    // btrfs's own options are read before the volume is touched: a value
+    // that means nothing is `EINVAL` (btrfs/220).
+    let btrfs_opts = match fstype {
+        "btrfs" => {
+            let mut o = super::btrfs_opts::BtrfsOpts::default();
+            let rest = o.apply(data, read_only)?;
+            Some((o, rest))
+        }
+        _ => None,
+    };
     // A read-write mount of a write-protected disk is EACCES (the open of
     // the disk for writing fails), and mount(8) answers it by mounting
     // read-only: "device write-protected, mounting read-only".
@@ -693,9 +703,12 @@ fn mount_fs_in(
     } else {
         fs
     };
+    let opts = match &btrfs_opts {
+        Some((o, rest)) => build_options_string(flags, &super::btrfs_opts::line_words(&fs, o, rest)),
+        None => build_options_string(flags, data),
+    };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
-    let opts = build_options_string(flags, data);
     super::record_mount(
         &mut ns.table().lock(),
         super::new_mount_entry(source, &target_norm, fstype, &opts, Some(state)),

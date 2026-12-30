@@ -754,6 +754,39 @@ impl Btrfs {
         Ok(at)
     }
 
+    /// The path of subvolume `id` from the top level, as `/proc/mounts`
+    /// shows a mount of it (`subvol=/a/b`): `/` for the top level.
+    pub fn subvol_path(&mut self, id: u64) -> Result<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = id;
+        for _ in 0..4096 {
+            if cur == FS_TREE {
+                break;
+            }
+            let mut found = None;
+            self.tree().iter_from(ROOT_TREE, Key::new(cur, ROOT_BACKREF_KEY, 0), |k, d| {
+                if k.objectid == cur && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
+                    let n = get_u16(d, 16) as usize;
+                    found = d.get(18..18 + n).map(|name| (k.offset, get_u64(d, 0), name.to_vec()));
+                }
+                Ok(false)
+            })?;
+            let (parent, dirid, name) = found.ok_or(Error::NotFound)?;
+            let dir = self.path_in_subvol(ino_handle(parent, dirid))?;
+            parts.push(alloc::format!("{}{}", dir, String::from_utf8_lossy(&name)));
+            cur = parent;
+        }
+        let mut out = String::new();
+        for p in parts.iter().rev() {
+            out.push('/');
+            out.push_str(p);
+        }
+        if out.is_empty() {
+            out.push('/');
+        }
+        Ok(out)
+    }
+
     /// The path of `ino` from the root of its subvolume, as
     /// `BTRFS_IOC_INO_LOOKUP` gives it: names joined by `/`, ending in `/`,
     /// empty for the subvolume's root itself.
