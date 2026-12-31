@@ -783,7 +783,16 @@ impl Btrfs {
         let mut copies: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut cursor = dst_off;
         for (n, (fo, ext, raw)) in src_ext.into_iter().enumerate() {
-            if n % 32 == 31 && self.interrupted() {
+            let stop = if n % 32 == 31 && self.interrupted() {
+                Some(Error::Interrupted)
+            } else if n > 0 && !self.room_for_step()? {
+                // Linux clones extent by extent and answers ENOSPC with
+                // what it cloned so far: the same, never half an extent.
+                Some(Error::NoSpace)
+            } else {
+                None
+            };
+            if let Some(err) = stop {
                 // What was cloned stays; the rest of the range is a hole.
                 self.insert_hole(dst, cursor, dst_off + blen)?;
                 di.size = di.size.max(cursor.min(dst_off + len));
@@ -792,7 +801,7 @@ impl Btrfs {
                 di.ctime = now;
                 self.write_inode(dst, &di)?;
                 self.commit(false)?;
-                return Err(Error::Interrupted);
+                return Err(err);
             }
             match ext {
                 FileExtent::Inline { ram_bytes, .. } => {
