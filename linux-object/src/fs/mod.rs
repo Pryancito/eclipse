@@ -145,6 +145,7 @@ mod signalfd;
 pub mod stdio;
 pub mod swap;
 pub mod ublk;
+pub mod zram;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
@@ -1927,6 +1928,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    zram::init_nodes(&devfs_root);
     devfs_mknod(
         &devfs_root,
         "btrfs-control",
@@ -3230,7 +3232,10 @@ pub fn register_shrinkers() -> bool {
     // EclipseFS's kept blocks are on its disk: giving one back is dropping
     // it, so direct reclaim may ask.
     let eclipsefs = kernel_hal::shrinker::register(&eclipsefs_cache::SHRINKER);
-    direct && deferred && eclipsefs
+    // Anonymous memory to swap sweeps page tables and the store may
+    // allocate: the worker only.
+    let anon = kernel_hal::shrinker::register_deferred(&crate::swap_reclaim::RECLAIMER);
+    direct && deferred && eclipsefs && anon
 }
 
 /// extension for INode

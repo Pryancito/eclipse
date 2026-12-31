@@ -1,0 +1,254 @@
+//! Pages of a plain anonymous object out in the swap store and back
+//! ([`crate::vm::swap`]).
+//!
+//! A page goes out only from an object no other one reads through: a root
+//! of its own (no zircon clone tree, no flat copy-on-write fork sharing its
+//! frames), with no file behind it, cached, not contiguous, its frame not
+//! pinned. Such a page is in `frames` or in `swapped`, never in both, and
+//! every operation that would hand the frames to another object (a fork, a
+//! clone) brings them all back first. A touch brings one back:
+//! `commit_page_internal` asks `swapped` before anything else.
+//!
+//! Going out is a decommit that keeps the bytes: writes are stopped first
+//! (the copy-on-write fault sequence, and `WRITE` out of every page-table
+//! entry of the range, as `fork_copy` does), the bytes go to the store
+//! under the family lock, the frame leaves `frames` inside the decommit
+//! window, and it goes back to the allocator only once no entry maps it.
+//! A fault between the two finds the page out and brings it back, and its
+//! entry is then refused by the decommit window and retried.
+
+use super::*;
+
+/// Pages moved out per turn of the family lock, which keeps interrupts off:
+/// a compressing store takes some microseconds a page.
+const SWAP_BATCH: usize = 16;
+
+impl PageState {
+    /// Whether this page may leave its frame: one of its own, unpinned.
+    fn swappable(&self) -> bool {
+        matches!(self.frame, PageFrame::Own(_)) && self.pin_count == 0
+    }
+}
+
+impl VMObjectPagedInner {
+    /// Whether this object's pages may go out (see the module).
+    fn may_swap(&self) -> bool {
+        matches!(self.type_, VMOType::Origin)
+            && self.parent.is_none()
+            && self.source.is_none()
+            && self.cache.is_none()
+            && !self.contiguous
+            && !self.shares_frames
+            && self.cache_policy == CachePolicy::Cached
+    }
+
+    /// Page `page_idx` back from swap if it is out there: its new frame.
+    /// `blank` for a page about to be zeroed whole, whose bytes are not
+    /// wanted: the slot just goes.
+    pub(super) fn swap_in_page(
+        &mut self,
+        page_idx: usize,
+        blank: bool,
+    ) -> ZxResult<Option<PhysAddr>> {
+        let Some(entry) = self.swapped.get(&page_idx) else {
+            return Ok(None);
+        };
+        let frame = if blank {
+            PhysFrame::new_user_zero()
+        } else {
+            PhysFrame::new_user()
+        };
+        let frame = frame.ok_or(ZxError::NO_MEMORY)?;
+        if !blank {
+            entry.load(frame.paddr())?;
+        }
+        self.swapped.remove(&page_idx);
+        let paddr = frame.paddr();
+        self.frames.insert(page_idx, PageState::new(frame));
+        Ok(Some(paddr))
+    }
+
+    /// Every page out in swap back in its frame: before the frames are
+    /// shared, copied or moved into a tree.
+    pub(super) fn swap_in_all(&mut self) -> ZxResult {
+        while let Some(&page_idx) = self.swapped.keys().next() {
+            self.swap_in_page(page_idx, false)?;
+        }
+        Ok(())
+    }
+
+    /// The pages of `range` out in swap are not wanted any more (a
+    /// decommit): their slots go, unread.
+    pub(super) fn drop_swapped(&mut self, range: Range<usize>) {
+        if self.swapped.is_empty() || range.is_empty() {
+            return;
+        }
+        let mut gone = self.swapped.split_off(&range.start);
+        let mut kept = gone.split_off(&range.end);
+        self.swapped.append(&mut kept);
+        drop(gone);
+    }
+
+    /// Page counts of this object: out in swap.
+    pub(super) fn swapped_len(&self) -> usize {
+        self.swapped.len()
+    }
+}
+
+impl VMObjectPaged {
+    /// [`VMObjectTrait::swap_out`].
+    pub(super) fn swap_out_range(&self, first: usize, end: usize) -> ZxResult<usize> {
+        let Some(store) = crate::vm::swap::store() else {
+            return Ok(0);
+        };
+        let may =
+            |inner: &VMObjectPagedInner| inner.may_swap() && !self.shared.load(Ordering::Relaxed);
+        let (mappings, end, _writers_stopped) = loop {
+            let inner = self.get_inner();
+            let end = end.min(inner.size / PAGE_SIZE);
+            if !may(&inner)
+                || first >= end
+                || !inner.frames.range(first..end).any(|(_, s)| s.swappable())
+            {
+                return Ok(0);
+            }
+            if let Some(guard) = CowFaultSeqGuard::try_begin(&self.cow_fault_seq) {
+                break (inner.collect_live_mappings().0, end, guard);
+            }
+            drop(inner);
+            core::hint::spin_loop();
+        };
+        // No store may change a page while its bytes are copied out: a write
+        // fault racing this sees the odd sequence and goes again.
+        for map in mappings.iter() {
+            map.range_change_blocking(first, end - first, RangeChangeOp::RemoveWrite);
+        }
+        let decommit = DecommitGuard::begin(self);
+        let mut graveyard = Graveyard::new();
+        let mut gone = 0;
+        let mut out: Option<(usize, usize)> = None;
+        let mut next = first;
+        'turns: loop {
+            let mut inner = self.get_inner_mut();
+            if !may(&inner) {
+                break;
+            }
+            for _ in 0..SWAP_BATCH {
+                let Some(page_idx) = inner
+                    .frames
+                    .range(next..end)
+                    .find(|(_, s)| s.swappable())
+                    .map(|(i, _)| i)
+                else {
+                    break 'turns;
+                };
+                let paddr = inner.frames.get(&page_idx).unwrap().frame.paddr();
+                let Some(entry) = SwapEntry::store(&store, paddr) else {
+                    // The store is full.
+                    break 'turns;
+                };
+                graveyard.extend(inner.frames.remove(&page_idx).map(PageState::take));
+                inner.swapped.insert(page_idx, entry);
+                gone += 1;
+                next = page_idx + 1;
+                out = Some(match out {
+                    None => (page_idx, page_idx + 1),
+                    Some((lo, _)) => (lo, page_idx + 1),
+                });
+            }
+        }
+        // No entry may go on pointing at the frames, and they go back to the
+        // allocator only once none does.
+        if let Some((lo, hi)) = out {
+            self.unmap_released(mappings, lo, hi - lo);
+        }
+        drop(graveyard);
+        drop(decommit);
+        Ok(gone)
+    }
+}
+
+/// Pages a sweep asks the mappings about per turn of the family lock.
+const SWEEP_BATCH: usize = 64;
+
+impl VMObjectPaged {
+    /// [`VMObjectTrait::swap_out_idle`]: one sweep at most, from the hand
+    /// round to it again, stopping once `want` pages went.
+    pub(super) fn swap_out_idle_pages(&self, want: usize) -> ZxResult<(usize, usize)> {
+        if want == 0 || crate::vm::swap::store().is_none() {
+            return Ok((0, 0));
+        }
+        let (pages, mappings) = {
+            let inner = self.get_inner();
+            if !inner.may_swap() || self.shared.load(Ordering::Relaxed) {
+                return Ok((0, 0));
+            }
+            (inner.size / PAGE_SIZE, inner.collect_live_mappings().0)
+        };
+        if pages == 0 {
+            return Ok((0, 0));
+        }
+        let start = self.swap_hand.load(Ordering::Relaxed) % pages;
+        let (mut gone, mut looked) = (0, 0);
+        // The run of idle pages not yet moved, `[lo, hi)`.
+        let mut run: Option<(usize, usize)> = None;
+        let mut at = start;
+        let mut wrapped = false;
+        'sweep: while gone < want {
+            let stop = if wrapped { start } else { pages };
+            let mut batch = [0usize; SWEEP_BATCH];
+            let mut n = 0;
+            {
+                let inner = self.get_inner();
+                for (idx, state) in inner.frames.range(at..stop) {
+                    if n == SWEEP_BATCH {
+                        break;
+                    }
+                    if state.swappable() {
+                        batch[n] = idx;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                if wrapped || start == 0 {
+                    at = stop;
+                    break;
+                }
+                wrapped = true;
+                at = 0;
+                continue;
+            }
+            for &idx in &batch[..n] {
+                looked += 1;
+                // Asked of every mapping: each forgets the access, so the
+                // next sweep sees only what came after this one.
+                let mut touched = false;
+                for map in mappings.iter() {
+                    touched |= map.take_accessed(idx) == Some(true);
+                }
+                if touched {
+                    if let Some((lo, hi)) = run.take() {
+                        gone += self.swap_out_range(lo, hi)?;
+                    }
+                } else {
+                    run = Some(run.map_or((idx, idx + 1), |(lo, _)| (lo, idx + 1)));
+                    if run.is_some_and(|(lo, hi)| hi - lo + gone >= want) {
+                        at = idx + 1;
+                        break 'sweep;
+                    }
+                }
+            }
+            at = batch[n - 1] + 1;
+        }
+        if let Some((lo, hi)) = run {
+            gone += self.swap_out_range(lo, hi)?;
+        }
+        self.swap_hand.store(at, Ordering::Relaxed);
+        Ok((gone, looked))
+    }
+}
+
+#[cfg(test)]
+#[path = "swap_tests.rs"]
+mod tests;

@@ -1,7 +1,7 @@
 use {
     super::*,
     crate::util::block_range::BlockIter,
-    alloc::collections::VecDeque,
+    alloc::collections::{BTreeMap, VecDeque},
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -585,6 +585,9 @@ pub struct VMObjectPaged {
     /// the file. Only grows on a question to the source, and comes down
     /// with a truncate ([`VMObjectTrait::note_eof`]). 0 for "not asked".
     eof_hint: core::sync::atomic::AtomicUsize,
+    /// Where reclaim's next sweep of this object for idle pages starts
+    /// (`swap_out_idle`): the hand of a clock.
+    swap_hand: core::sync::atomic::AtomicUsize,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -649,6 +652,10 @@ struct VMObjectPagedInner {
     /// Whether a flat copy-on-write fork ever shared a frame of this object
     /// (`flat_cow`). Never cleared: it only refuses the hidden-node tree.
     shares_frames: bool,
+    /// Pages moved out to the swap store (`swap`): never also in `frames`.
+    /// Only a plain anonymous object holds any; every operation that would
+    /// read the tree, share frames or copy them brings them back first.
+    swapped: BTreeMap<usize, SwapEntry>,
 }
 
 /// Page state in VMO.
@@ -747,6 +754,7 @@ impl VMObjectPaged {
                 source: None,
                 cache: None,
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             None,
         )
@@ -771,6 +779,7 @@ impl VMObjectPaged {
                 source: Some(source),
                 cache: None,
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             None,
         )
@@ -816,6 +825,7 @@ impl VMObjectPaged {
                 source: None,
                 cache: Some((cache, base, cache_len)),
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             None,
         )
@@ -891,6 +901,12 @@ impl VMObjectPaged {
             // Asked again every turn: a `pin` or a `create_child` may have
             // come in while the lock was down.
             may_copy(&inner)?;
+            // The child copies frames: pages out in swap come back first.
+            if !inner.swapped.is_empty() {
+                drop(inner);
+                self.get_inner_mut().swap_in_all()?;
+                continue;
+            }
             let mut more = None;
             for (copied, (idx, state)) in inner.frames.range(next..).enumerate() {
                 if copied == FORK_COPY_BATCH {
@@ -929,6 +945,7 @@ impl VMObjectPaged {
                 // `source` is carried for the demand-paged case.
                 cache,
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             None,
         ))
@@ -986,6 +1003,7 @@ impl VMObjectPaged {
             fill_epoch: AtomicU64::new(0),
             may_fill: core::sync::atomic::AtomicBool::new(may_fill),
             eof_hint: core::sync::atomic::AtomicUsize::new(0),
+            swap_hand: core::sync::atomic::AtomicUsize::new(0),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -1524,6 +1542,7 @@ impl VMObjectTrait for VMObjectPaged {
                     });
                 } else if inner.committed_pages_in_range(block.block, block.block + 1) != 0
                     || inner.uncommitted_page_reads_nonzero(block.block)
+                    || inner.swapped.contains_key(&block.block)
                 {
                     // check whether this page is initialized, otherwise nothing should be done
                     let paddr = inner.commit_page(block.block, MMUFlags::WRITE, range_changes)?;
@@ -1748,6 +1767,7 @@ impl VMObjectTrait for VMObjectPaged {
             } {
                 inner.decommit(page, &mut graveyard);
             }
+            inner.drop_swapped(range.clone());
             // A page read from the source before this (a truncate, which
             // decommits past the new end) must not land after it.
             self.note_source_change();
@@ -1983,6 +2003,32 @@ impl VMObjectTrait for VMObjectPaged {
                 .is_some_and(|at| cache.fault_past_eof(at / PAGE_SIZE));
         }
         false
+    }
+
+    fn swap_out(&self, first: usize, end: usize) -> ZxResult<usize> {
+        self.swap_out_range(first, end)
+    }
+
+    fn swapped_pages(&self) -> usize {
+        self.get_inner().swapped_len()
+    }
+
+    fn swap_in_all(&self) -> ZxResult {
+        self.get_inner_mut().swap_in_all()
+    }
+
+    fn resident_pages(&self) -> usize {
+        let inner = self.get_inner();
+        // A root holds every page it shows: its count is its map's length.
+        if inner.parent.is_none() && !inner.type_.is_hidden() {
+            return inner.frames.len();
+        }
+        drop(inner);
+        self.committed_pages_in_range(0, self.len() / PAGE_SIZE)
+    }
+
+    fn swap_out_idle(&self, want: usize) -> ZxResult<(usize, usize)> {
+        self.swap_out_idle_pages(want)
     }
 
     fn remove_write_all(&self) {
@@ -2456,6 +2502,13 @@ impl VMObjectPagedInner {
         child: &WeakRef,
         range_changes: &mut Deferred,
     ) -> ZxResult<CommitResult> {
+        // A page out in swap comes back before anything else is asked: only
+        // a plain anonymous root holds any (`swap`).
+        if !self.swapped.is_empty() {
+            if let Some(paddr) = self.swap_in_page(page_idx, range_changes.blank_fills)? {
+                return Ok(CommitResult::Ref(paddr));
+            }
+        }
         // A root that is not part of a copy-on-write tree, which is what every
         // anonymous mapping is: one search of `frames` answers the fault,
         // where the general path below takes two (three for a page already
@@ -2760,6 +2813,9 @@ impl VMObjectPagedInner {
 
     fn decommit(&mut self, page_idx: usize, graveyard: &mut Graveyard) {
         graveyard.extend(self.frames.remove(&page_idx).map(PageState::take));
+        if !self.swapped.is_empty() {
+            self.swapped.remove(&page_idx);
+        }
     }
 
     /// A page of demand-zero memory just got its own frame. A READ of it
@@ -3076,6 +3132,8 @@ impl VMObjectPagedInner {
         lock_ref: &Arc<Mutex<()>>,
     ) -> ZxResult<Arc<VMObjectPaged>> {
         self.validate_create_child()?;
+        // The tree moves frames between its nodes: none may be out in swap.
+        self.swap_in_all()?;
         // create child VMO
         let child = VMObjectPaged::wrap(
             VMObjectPagedInner {
@@ -3096,6 +3154,7 @@ impl VMObjectPagedInner {
                 source: None,
                 cache: None,
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             Some(lock_ref.clone()),
         );
@@ -3122,6 +3181,7 @@ impl VMObjectPagedInner {
                 source: self.source.take(),
                 cache: None,
                 shares_frames: false,
+                swapped: BTreeMap::new(),
             },
             Some(lock_ref.clone()),
         );
@@ -3530,6 +3590,7 @@ impl VMObjectPagedInner {
         graveyard: &mut Graveyard,
     ) {
         if new_size == 0 && new_size < self.size {
+            self.swapped.clear();
             graveyard.extend(
                 core::mem::take(&mut self.frames)
                     .into_iter()
@@ -3747,6 +3808,8 @@ const VM_PAGE_OBJECT_MAX_PIN_COUNT: u8 = 31;
 
 mod flat_cow;
 use flat_cow::PageFrame;
+mod swap;
+use crate::vm::swap::SwapEntry;
 mod page_map;
 use page_map::{Entry, PageMap};
 
