@@ -640,13 +640,12 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 spelled
             ),
         }
-        // Default is ON (see `COW_FORK`): the user-memory corruption that had it
-        // rolled back was a stale writable TLB entry after `protect_for_cow`, now
-        // fixed by the shootdown spin-pump — root cause and re-validation recorded
-        // there. `FORKCOW=0` is the kill-switch; `FORKCOW=1` stays accepted so
-        // existing command lines keep meaning what they say.
+        // Default is the EAGER fork: every committed page is copied
+        // (`COW_FORK` and `FLAT_COW_FORK` are both off, see `vmar.rs`).
         // `FORKCOW=flat`: Linux's copy-on-write fork, frames shared and
-        // counted with no tree (`zircon-object/src/vm/vmo/paged/flat_cow.rs`).
+        // counted with no tree (`zircon-object/src/vm/vmo/paged/flat_cow.rs`),
+        // opt-in until it has run on real machines. `FORKCOW=1`: the old
+        // snapshot tree, for experiments. `FORKCOW=0`: eager, as by default.
         if kernel_hal::cmdline::value(&options.cmdline, "FORKCOW") == Some("flat") {
             zircon_object::vm::set_flat_cow_fork(true);
             klog_info!("Eclipse: flat copy-on-write fork ENABLED (FORKCOW=flat)");

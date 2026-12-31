@@ -989,6 +989,14 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
         self.host_remote_flush(None);
     }
 
+    fn remote_flush_page(&self, vaddr: VirtAddr) {
+        // Inside a gather window, as `remote_flush_all`: the window pays.
+        if self.gather > 0 {
+            return;
+        }
+        self.host_remote_flush(Some(vaddr));
+    }
+
     /// Every table allocated below the root, and they are only freed with
     /// the whole table: an address space that unmapped a range still counts
     /// the tables that held it, where Linux frees them (`free_pgtables`).
