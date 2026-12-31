@@ -1,0 +1,26 @@
+[package]
+name = "eclipsefs-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz targets: EclipseFS images a forger prepared, against the code the kernel mounts them with"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Host-only, like eclipsefs-fuse: kept out of the kernel workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+eclipsefs = { path = "../../vendor/eclipsefs-rs", features = ["std"] }
+
+[[bin]]
+name = "mount_image"
+path = "fuzz_targets/mount_image.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
