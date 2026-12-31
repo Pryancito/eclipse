@@ -454,6 +454,17 @@ impl Btrfs {
             self.read(ino, e - sector, &mut buf[at..])?;
         }
         buf[(offset - s) as usize..(end - s) as usize].copy_from_slice(data);
+        // The file's partial last sector, when it is all that a shared
+        // extent would keep mapped after this sector, comes along: it would
+        // be an extent of its own, the one too many of generic/302.
+        let e = if self.shared_eof_sector_at(ino, inode, e)? {
+            let at = buf.len();
+            buf.resize(at + sec, 0);
+            self.read(ino, e, &mut buf[at..])?;
+            e + sector
+        } else {
+            e
+        };
         if self.qgroup_would_exceed(super::rt(ino), e - s) {
             return Err(Error::QuotaExceeded);
         }
@@ -506,6 +517,36 @@ impl Btrfs {
             pos += got;
         }
         self.apply_pending()
+    }
+
+    /// Whether the sector at `at` is the last, partial one of file `ino`,
+    /// mapped by a shared extent that maps nothing of the file past it.
+    fn shared_eof_sector_at(&mut self, ino: u64, inode: &InodeItem, at: u64) -> Result<bool> {
+        let sector = self.vol.sectorsize as u64;
+        if inode.size.is_multiple_of(sector) || inode.size.div_ceil(sector) * sector != at + sector
+        {
+            return Ok(false);
+        }
+        Ok(match self.extents_in_range(ino, at, at + sector)?.first() {
+            Some((
+                fo,
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    compression,
+                    ..
+                },
+                raw,
+            )) => {
+                *disk_bytenr != 0
+                    && *compression == COMPRESS_NONE
+                    && !prealloc::is_prealloc(raw)
+                    && *fo <= at
+                    && fo + num_bytes >= at + sector
+                    && self.is_shared(*disk_bytenr)
+            }
+            _ => false,
+        })
     }
 
     /// Where the last mapping of file `ino` (hole items included) ends.
