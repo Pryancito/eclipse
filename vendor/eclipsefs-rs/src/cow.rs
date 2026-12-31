@@ -65,6 +65,12 @@ const PURGE_BATCH: usize = 1024;
 /// whole file (truncate, `lseek(SEEK_DATA)`, FIEMAP, reflinks, defrag); see
 /// [`CowFs::extents_upto`].
 const EXTENT_BATCH: usize = 1024;
+/// Longest gap between two kept writes of a file that
+/// [`bridge_gaps`](CowFs::bridge_gaps) fills to join them: 8 blocks.
+const GAP_FILL: u64 = 8;
+/// Free blocks that gap filling never takes: it is an optimisation, and
+/// must not be what runs a nearly full volume out of room.
+const GAP_FILL_RESERVE: u64 = 4096;
 
 /// The smallest key greater than `k`, or `None` when `k` is [`Key::MAX`].
 ///
@@ -5026,7 +5032,101 @@ impl CowFs {
         at: Option<(u64, u32)>,
     ) -> Result<()> {
         let ino = self.at_rw(h)?;
-        self.write_many_l(ino, runs, at)
+        match self.bridge_gaps(ino, runs)? {
+            Some(joined) => {
+                let runs: Vec<(u64, &[u8])> = joined.iter().map(|(o, d)| (*o, &d[..])).collect();
+                self.write_many_l(ino, &runs, at)
+            }
+            None => self.write_many_l(ino, runs, at),
+        }
+    }
+
+    /// `runs` (kept writes, in file order) with the short gaps between them
+    /// filled with what the file holds there, so that they land as one run
+    /// of new blocks: `None` when no gap is worth it. Every write here goes
+    /// to new blocks (copy on write), so random 4 KiB writes over a file
+    /// left it in as many extents as writes, the old blocks in between
+    /// (generic/301: a reflinked 8 MiB file rewritten at random ended in
+    /// 1410 extents of 2048). XFS bounds this with its CoW extent size
+    /// hint, btrfs with autodefrag. A gap is filled only when it is at most
+    /// [`GAP_FILL`] blocks, block-aligned, and wholly mapped by written
+    /// blocks (a hole or a preallocated range stays one), and only while
+    /// the volume has ample room for the extra copies. No-COW files write
+    /// in place and keep their layout, and encrypted ones are left alone.
+    fn bridge_gaps(
+        &mut self,
+        ino: u64,
+        runs: &[(u64, &[u8])],
+    ) -> Result<Option<Vec<(u64, Vec<u8>)>>> {
+        // Only runs in file order that do not overlap, as kept writes come:
+        // a gap is read before any run is written, so a run written earlier
+        // in the list into a later gap would be undone by its old bytes.
+        let ordered = runs
+            .windows(2)
+            .all(|w| w[0].0 + w[0].1.len() as u64 <= w[1].0);
+        if runs.len() < 2 || !ordered {
+            return Ok(None);
+        }
+        let i = self.inode(ino)?;
+        if i.kind() != FileKind::Regular
+            || i.flags & (FL_NOCOW | FL_ENCRYPT) as u64 != 0
+            || immutable(&i)
+            || frozen(&i)
+        {
+            return Ok(None);
+        }
+        let mut gaps = Vec::new();
+        let mut room = self.sp.data_avail().saturating_sub(GAP_FILL_RESERVE);
+        for w in runs.windows(2) {
+            let (end, next) = (w[0].0 + w[0].1.len() as u64, w[1].0);
+            if next <= end || next - end > GAP_FILL * BS || end % BS != 0 || next % BS != 0 {
+                continue;
+            }
+            if next > i.size {
+                continue;
+            }
+            let (from, to) = (end / BS, next / BS);
+            if to - from > room {
+                break;
+            }
+            let exts = self.extents(ino, from, to)?;
+            let written = exts
+                .iter()
+                .filter(|e| !e.prealloc)
+                .map(|e| e.lblk.max(from)..(e.lblk + e.blocks).min(to))
+                .map(|r| r.end.saturating_sub(r.start))
+                .sum::<u64>();
+            if written == to - from {
+                room -= to - from;
+                gaps.push((end, next));
+            }
+        }
+        if gaps.is_empty() {
+            return Ok(None);
+        }
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut gap = gaps.iter().peekable();
+        for &(off, data) in runs {
+            let joins = out.last().is_some_and(|(o, d)| *o + d.len() as u64 == off);
+            if joins {
+                out.last_mut().unwrap().1.extend_from_slice(data);
+            } else {
+                out.push((off, data.to_vec()));
+            }
+            let end = off + data.len() as u64;
+            if let Some(&&(s, e)) = gap.peek() {
+                if s == end {
+                    gap.next();
+                    let mut old = vec![0u8; (e - s) as usize];
+                    let n = self.read_l(ino, s, &mut old)?;
+                    if n != old.len() {
+                        return Ok(None);
+                    }
+                    out.last_mut().unwrap().1.extend_from_slice(&old);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     pub fn truncate(&mut self, h: u64, new_size: u64) -> Result<()> {
