@@ -171,13 +171,50 @@ pub(super) struct Plan {
 /// `no_cookie` is the socket's `TCP_FASTOPEN_NO_COOKIE`, `user_mss` its
 /// `TCP_MAXSEG`.
 pub(super) fn plan(server: IpAddress, len: usize, no_cookie: bool, user_mss: Option<u32>) -> Plan {
+    plan_on(path_mtu(server), server, len, no_cookie, user_mss)
+}
+
+/// The MTU of the card a packet to `server` leaves by: the one on its
+/// network, else the one of the most particular route to it; Ethernet's
+/// when no card says.
+fn path_mtu(server: IpAddress) -> usize {
+    let cards = kernel_hal::drivers::all_net().as_vec().clone();
+    let cards = cards.iter().filter(|c| !c.is_loopback());
+    let mut best: Option<(u8, usize)> = None;
+    for card in cards {
+        if card
+            .get_ip_address()
+            .iter()
+            .any(|a| a.contains_addr(&server))
+        {
+            return card.get_mtu();
+        }
+        for route in card.get_routes() {
+            let prefix = route.dst.prefix_len();
+            if route.dst.contains_addr(&server) && best.is_none_or(|(p, _)| prefix > p) {
+                best = Some((prefix, card.get_mtu()));
+            }
+        }
+    }
+    best.map_or(1500, |(_, mtu)| mtu)
+}
+
+/// [`plan`] for a path of `mtu` bytes.
+fn plan_on(
+    mtu: usize,
+    server: IpAddress,
+    len: usize,
+    no_cookie: bool,
+    user_mss: Option<u32>,
+) -> Plan {
     let (mss, cookie, exp) = cache_get(server);
     // `tcp_mss_clamp` of the cached MSS (else ours), less the option
-    // room. Ours is the card's MTU's of Ethernet.
-    let ours: u32 = match server {
-        IpAddress::Ipv6(_) => 1440,
-        _ => 1460,
+    // room. Ours is what the card's MTU leaves (`__tcp_mtu_to_mss`).
+    let headers = match server {
+        IpAddress::Ipv6(_) => 60,
+        _ => 40,
     };
+    let ours = (mtu.saturating_sub(headers).min(u16::MAX as usize)) as u32;
     // `tcp_send_syn_data`: the cached MSS, but no more than the path's.
     let mut clamp = mss.map_or(ours, |m| (m as u32).min(ours));
     if let Some(user) = user_mss {
@@ -513,6 +550,12 @@ mod tests {
         let six = IpAddress::Ipv6(Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 77));
         heard(six, 9000, &[0, 0, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(plan(six, 20_000, false, None).take, 1440 - OPTION_SPACE);
+        // A card with a bigger MTU (packetdrill's ipv6 variant, 1520):
+        // the room its MSS leaves.
+        assert_eq!(
+            plan_on(1520, six, 20_000, false, None).take,
+            1460 - OPTION_SPACE
+        );
         forget(server);
         forget(six);
     }
