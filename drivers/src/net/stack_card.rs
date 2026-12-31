@@ -289,6 +289,13 @@ pub trait Wire: Send + Sync {
     fn route_metrics(&self, _card: u64, _dst: IpCidr, _m: crate::scheme::RouteMetrics) -> bool {
         false
     }
+
+    /// Tell the stack that its card `card` carries IP packets of up to
+    /// `mtu` bytes now (`ip link set mtu`). False when there is no stack
+    /// to tell.
+    fn card_mtu(&self, _card: u64, _mtu: usize) -> bool {
+        false
+    }
 }
 
 /// What can be asked of a stack about a card of its.
@@ -602,6 +609,15 @@ impl NetScheme for StackCard {
     fn set_route_metrics(&self, dst: IpCidr, m: crate::scheme::RouteMetrics) -> DeviceResult {
         let wire = self.wire.as_ref().ok_or(DeviceError::NotSupported)?;
         if wire.route_metrics(self.card, dst, m) {
+            Ok(())
+        } else {
+            Err(DeviceError::NotReady)
+        }
+    }
+
+    fn set_mtu(&self, mtu: usize) -> DeviceResult {
+        let wire = self.wire.as_ref().ok_or(DeviceError::NotSupported)?;
+        if wire.card_mtu(self.card, mtu) {
             Ok(())
         } else {
             Err(DeviceError::NotReady)

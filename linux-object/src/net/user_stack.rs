@@ -327,6 +327,7 @@ use core::time::Duration;
 use kernel_hal::drivers::net::stack_card::{Carried, More, Sixes};
 use kernel_hal::sync::Mutex;
 use log::warn;
+use zcore_drivers::scheme::RouteMetrics;
 use zcore_drivers::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv6Address, Ipv6Cidr};
 use zircon_object::impl_kobject;
 use zircon_object::ipc::{Channel, MessagePacket};
@@ -2032,13 +2033,12 @@ impl zcore_drivers::net::stack_card::Wire for StackLink {
         self.tell(queue_message(card, queue), true).is_ok()
     }
 
-    fn route_metrics(
-        &self,
-        card: u64,
-        dst: IpCidr,
-        m: zcore_drivers::scheme::RouteMetrics,
-    ) -> bool {
+    fn route_metrics(&self, card: u64, dst: IpCidr, m: RouteMetrics) -> bool {
         self.tell(route_message(card, dst, m), true).is_ok()
+    }
+
+    fn card_mtu(&self, card: u64, mtu: usize) -> bool {
+        self.tell(mtu_message(card, mtu), true).is_ok()
     }
 }
 

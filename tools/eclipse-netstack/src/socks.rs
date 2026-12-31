@@ -185,7 +185,13 @@ pub enum CardSaid {
     Queue(Option<u32>, bool),
     /// What the route to a network says ([`OP_ROUTE_METRICS`]).
     Route(IpCidr, ::tcp::conn::RouteMetrics),
+    /// The longest IP packet it carries now ([`OP_CARD_MTU`]).
+    Mtu(u32),
 }
+
+/// `CARD_MTU` (the header's socket is the card): the card carries IP
+/// packets of up to `16 u32` bytes now.
+pub const OP_CARD_MTU: u32 = 49;
 
 /// A `QUEUE` or a `ROUTE_METRICS`: of which card, and what it says.
 pub fn card_said(m: &[u8]) -> Option<(u64, CardSaid)> {
@@ -193,6 +199,10 @@ pub fn card_said(m: &[u8]) -> Option<(u64, CardSaid)> {
         return Some((card, CardSaid::Queue(most, paces)));
     }
     let (op, card) = parse_header(m)?;
+    if op == OP_CARD_MTU && m.len() >= HEADER_LEN + 4 {
+        let b = &m[HEADER_LEN..HEADER_LEN + 4];
+        return Some((card, CardSaid::Mtu(u32::from_le_bytes(b.try_into().ok()?))));
+    }
     if op != OP_ROUTE_METRICS || m.len() < HEADER_LEN + 31 {
         return None;
     }
@@ -690,6 +700,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             CardSaid::Route(cidr, metrics) => {
                 if let Some(own) = self.own.as_mut() {
                     own.route_metrics(cidr, metrics);
+                }
+            }
+            CardSaid::Mtu(mtu) => {
+                self.iface.device().set_mtu(mtu as usize);
+                let mtu = self.iface.device().capabilities().ip_mtu();
+                if let Some(own) = self.own.as_mut() {
+                    own.card_mtu(mtu);
                 }
             }
         }

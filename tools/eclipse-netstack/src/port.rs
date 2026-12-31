@@ -97,7 +97,12 @@ pub struct Port {
     state: RefCell<State>,
     /// A long frame, whole, while the stack reads it.
     joined: core::cell::UnsafeCell<Vec<u8>>,
+    /// The longest frame the card sends ([`Listened::set_mtu`]).
+    longest: core::cell::Cell<usize>,
 }
+
+/// The longest frame a transmit slot holds, past its headroom.
+pub const SLOT_FRAME_MAX: usize = BUF_SIZE - TX_HEADROOM;
 
 impl Port {
     /// The port of a window with `rx_slots` receive slots followed by
@@ -125,6 +130,7 @@ impl Port {
                 heard: VecDeque::new(),
             }),
             joined: core::cell::UnsafeCell::new(Vec::new()),
+            longest: core::cell::Cell::new(FRAME_MAX),
         })
     }
 
@@ -291,6 +297,9 @@ pub trait Listened {
     /// The frames copied since this was last asked, in the order they
     /// arrived.
     fn heard(&self) -> Vec<Vec<u8>>;
+    /// The card carries IP packets of up to `mtu` bytes now (`ip link
+    /// set mtu`): as long as a transmit slot holds, at most.
+    fn set_mtu(&self, mtu: usize);
 }
 
 /// The most frames kept for whoever listens: a program that does not
@@ -311,6 +320,11 @@ impl Listened for Port {
     fn heard(&self) -> Vec<Vec<u8>> {
         let mut state = self.state.borrow_mut();
         core::mem::take(&mut state.heard).into()
+    }
+
+    fn set_mtu(&self, mtu: usize) {
+        let frame = mtu.saturating_add(14).clamp(64, SLOT_FRAME_MAX);
+        self.longest.set(frame);
     }
 }
 
@@ -373,7 +387,7 @@ impl<'a> phy::Device<'a> for Port {
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
-        caps.max_transmission_unit = FRAME_MAX;
+        caps.max_transmission_unit = self.longest.get();
         // As the kernel's served interface: no burst size, which smoltcp
         // would clamp the TCP window with.
         caps.max_burst_size = None;
@@ -396,7 +410,7 @@ impl phy::TxToken for TxToken<'_> {
         F: FnOnce(&mut [u8]) -> smoltcp::Result<R>,
     {
         let port = self.port;
-        if len == 0 || len > FRAME_MAX {
+        if len == 0 || len > port.longest.get() {
             return Err(smoltcp::Error::Exhausted);
         }
         let slot = {
@@ -1410,6 +1424,27 @@ mod tests {
                 .consume(Instant::from_millis(1), 60, |_| Ok(()));
         }
         assert!(port.transmit().is_none());
+    }
+
+    /// A card told of a bigger MTU sends frames that long, and says so to
+    /// the stack; never longer than a slot holds.
+    #[test]
+    fn a_card_with_a_bigger_mtu_sends_longer_frames() {
+        use smoltcp::phy::{Device, TxToken};
+        let mut bench = Bench::new();
+        let port = bench.iface.device_mut();
+        assert_eq!(port.capabilities().ip_mtu(), 1500);
+        port.set_mtu(1520);
+        assert_eq!(port.capabilities().ip_mtu(), 1520);
+        let send = |port: &mut Port, len| {
+            port.transmit()
+                .unwrap()
+                .consume(Instant::from_millis(1), len, |_| Ok(len))
+        };
+        assert_eq!(send(port, 1534), Ok(1534));
+        assert_eq!(send(port, 1535), Err(smoltcp::Error::Exhausted));
+        port.set_mtu(65535);
+        assert_eq!(port.capabilities().max_transmission_unit, SLOT_FRAME_MAX);
     }
 
     #[test]
