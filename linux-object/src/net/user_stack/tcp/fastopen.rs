@@ -493,6 +493,8 @@ mod tests {
 
     #[test]
     fn the_cache_follows_linux_s_tries_of_the_old_option() {
+        // The cache is the machine's: no other test's resets it meanwhile.
+        let _lock = crate::net::NET_TEST_LOCK.lock();
         // tcp/fastopen/client/fallback-exp-opt.pkt
         reset_for_tests();
         let server = IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 9));
@@ -541,6 +543,8 @@ mod tests {
     /// fastopen/client/syn-data-mss.pkt: a cached 9000 on Ethernet).
     #[test]
     fn a_syn_carries_no_more_than_the_path_takes_whatever_the_cache_says() {
+        // The cache is the machine's: no other test's resets it meanwhile.
+        let _lock = crate::net::NET_TEST_LOCK.lock();
         let server = IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 77));
         heard(server, 9000, &[0, 0, 0x11, 0x22, 0x33, 0x44]);
         assert_eq!(plan(server, 20_000, false, None).take, 1460 - OPTION_SPACE);
