@@ -688,3 +688,62 @@ fn a_pass_waits_for_the_registry_instead_of_finding_nothing() {
         freed
     );
 }
+
+/// The same entry once the last file of it is gone too: nothing can read
+/// those pages again, so they are not "the only copy" of anything any more.
+/// A memfd whose process died: stress-ng `memfd` left 150 MiB of them for
+/// ~0.7 s after each OOM kill, and the killer took the shell and `timeout`
+/// for RAM that was garbage.
+#[test]
+fn a_shared_entry_nothing_can_reach_is_evicted() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let _settled = settle_registry();
+    let before = count();
+    let (root, node, wrapper, _) = probe_file(&[3u8; PAGE_SIZE]);
+    cache_one_page(&wrapper, true, Some(b"GONE"));
+    root.unlink("f").expect("unlink failed");
+    let gone = Arc::downgrade(&wrapper);
+    drop((root, node, wrapper));
+    assert!(
+        gone.upgrade().is_some(),
+        "the cache's page source holds the file"
+    );
+    assert_eq!(
+        count(),
+        before + PAGE_SIZE,
+        "the pages of a file nobody can reach are reclaimable"
+    );
+    assert!(scan(8 * PAGE_SIZE) >= PAGE_SIZE);
+    assert!(
+        gone.upgrade().is_none(),
+        "the cache went, and the file with it"
+    );
+}
+
+/// What the OOM path frees before it kills: the same unreachable pages, with
+/// no writeback and nothing else touched.
+#[test]
+fn drop_unreachable_takes_only_what_nothing_can_reach() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let _settled = settle_registry();
+    // Still open: kept.
+    let (kept_root, _kept_node, kept, _) = probe_file(&[4u8; PAGE_SIZE]);
+    cache_one_page(&kept, true, Some(b"OPEN"));
+    kept_root.unlink("f").expect("unlink failed");
+    // Closed and nameless: goes.
+    let (root, node, wrapper, writes) = probe_file(&[5u8; PAGE_SIZE]);
+    cache_one_page(&wrapper, true, Some(b"GONE"));
+    root.unlink("f").expect("unlink failed");
+    let gone = Arc::downgrade(&wrapper);
+    drop((root, node, wrapper));
+
+    assert_eq!(drop_unreachable(), PAGE_SIZE);
+    assert!(gone.upgrade().is_none());
+    assert_eq!(writes.load(Ordering::SeqCst), 0, "nothing to write it to");
+    assert!(
+        crate::fs::file::cache_vmo_of(&kept).is_some(),
+        "an unlinked file still open keeps its pages"
+    );
+}

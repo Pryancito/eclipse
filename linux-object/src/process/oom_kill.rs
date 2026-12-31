@@ -436,6 +436,12 @@ pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     if crate::swap_reclaim::reclaim(FAULT_SWAP_BYTES) > 0 {
         return FaultOom::Retry;
     }
+    // And the pages of files nothing can reach any more: a memfd whose last
+    // descriptor went with an earlier victim is RAM that victim never gave
+    // back, and a kill now takes somebody else for it.
+    if crate::fs::drop_unreachable_caches() > 0 {
+        return FaultOom::Retry;
+    }
     match locked_kill("page fault: out of memory", Need::Ram) {
         Some(outcome) => fault_oom_after(outcome),
         None => FaultOom::Retry,

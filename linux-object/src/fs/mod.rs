@@ -397,6 +397,7 @@ pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writ
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
+pub(crate) use file::drop_unreachable_caches;
 pub use file::release_removed_cache;
 pub use file::setid;
 #[cfg(test)]
