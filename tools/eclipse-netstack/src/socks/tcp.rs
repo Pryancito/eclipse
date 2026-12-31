@@ -1017,7 +1017,10 @@ mod tests {
                         let what = u16_at(rest, 8);
                         let len = u16_at(rest, 10) as usize;
                         let number = u32_at(rest, 12);
-                        events.push((sock, what, number, rest[16..16 + len].to_vec()));
+                        // What a write may take: of its own tests.
+                        if what != super::super::EV_ROOM {
+                            events.push((sock, what, number, rest[16..16 + len].to_vec()));
+                        }
                         rest = &rest[16 + len..];
                     }
                     if arrived == Arrived::All {

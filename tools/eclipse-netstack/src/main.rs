@@ -89,7 +89,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{exit, Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
@@ -818,6 +818,9 @@ struct Host {
     /// The thread that keeps time, once it runs: woken to tell the
     /// kernel what a turn carried too soon after the last telling.
     clock: OnceLock<Thread>,
+    /// When the thread that keeps time wakes next, in microseconds: a
+    /// turn that leaves a connection something to do sooner wakes it.
+    clock_at: AtomicU64,
     /// The card is gone (a TUN or TAP interface taken away): its threads
     /// end and its place is the next card's.
     gone: AtomicBool,
@@ -892,6 +895,16 @@ struct Kernel {
 fn turn<'a>(host: &'a Arc<Host>, mut shared: MutexGuard<'a, Shared>, data: &mut Vec<u8>) -> bool {
     let at = now();
     shared.stack.poll(at);
+    // A timer of the own TCP set or moved by this turn (a FIN sent, an
+    // RTO armed): the clock asleep for longer is woken to see it.
+    if let Some(due) = shared.stack.own_due() {
+        if (due.total_micros() as u64) < host.clock_at.load(Ordering::Acquire) {
+            host.clock_at.store(0, Ordering::Release);
+            if let Some(clock) = host.clock.get() {
+                clock.unpark();
+            }
+        }
+    }
     if let Some(lease) = shared.stack.lease_news() {
         // Not under the lock: the kernel may have to be told.
         drop(shared);
@@ -1650,7 +1663,10 @@ fn keep_time(host: Arc<Host>) {
         };
         let nap = idle.map_or(TICK_MAX, |d| Duration::from_micros(d.total_micros()));
         let nap = counts_due_in(&host, &counts).map_or(nap, |due| nap.min(due));
-        std::thread::park_timeout(nap.clamp(TICK_MIN, TICK_MAX));
+        let nap = nap.clamp(TICK_MIN, TICK_MAX);
+        let wakes = now().total_micros() as u64 + nap.as_micros() as u64;
+        host.clock_at.store(wakes, Ordering::Release);
+        std::thread::park_timeout(nap);
         {
             let guard = locked(&host.shared);
             tell_counts(&host, &guard.stack.device().counts(), now());
@@ -2303,6 +2319,7 @@ fn raise(
         driver_starts: AtomicU32::new(apart as u32),
         teller: Mutex::new(Teller::default()),
         clock: OnceLock::new(),
+        clock_at: AtomicU64::new(0),
         gone: AtomicBool::new(false),
     });
     (host, how)

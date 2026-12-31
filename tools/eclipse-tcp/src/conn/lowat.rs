@@ -20,6 +20,13 @@ struct Walk {
     in_flight: u32,
     packets_out: u32,
     taken: u32,
+    /// `sk_wmem_queued`, with what the walk added.
+    mem: u64,
+    /// The walk stopped for the send buffer.
+    full: bool,
+    /// Where the skbs it filled to the size goal end, short of the end of
+    /// the write (when asked for).
+    fulls: Option<alloc::vec::Vec<Seq>>,
 }
 
 impl Conn {
@@ -64,13 +71,36 @@ impl Conn {
     }
 
     /// What a write may hand over now, at most `most`, and whether a
-    /// `poll` says the socket is writable (`tcp_poll`: fewer than half
-    /// the mark wait unsent).
+    /// `poll` says the socket is writable (`tcp_poll`,
+    /// `__sk_stream_is_writeable`: a third of the send buffer free and
+    /// fewer than half the not-sent mark unsent).
     pub fn write_room(&self, most: u32) -> (u32, bool) {
+        let (room, writable, _) = self.write_room_bound(most);
+        (room, writable)
+    }
+
+    /// [`write_room`](Self::write_room), and whether the send buffer or
+    /// the not-sent mark is what bounds it (else `most` is).
+    pub fn write_room_bound(&self, most: u32) -> (u32, bool, bool) {
         let mark = self.notsent_lowat();
-        let walk = self.walk(most, mark);
-        let unsent = self.unsent_bytes();
-        (walk.taken, (unsent as u64) << 1 < mark as u64)
+        let walk = self.walk(most, mark, false);
+        let writable = self.stream_writeable(self.wmem_queued());
+        let bound = walk.taken < most || !writable;
+        (walk.taken, writable, bound)
+    }
+
+    /// What [`write_room`](Self::write_room) depends on: when it is the
+    /// same, so is the room.
+    pub fn room_key(&self) -> [u32; 7] {
+        [
+            self.snd_una.0,
+            self.snd_nxt.0,
+            self.tx.len() as u32,
+            self.sndbuf_in_force(),
+            self.snd_wnd,
+            self.cwnd,
+            self.notsent_lowat(),
+        ]
     }
 
     /// The bytes written that were not sent yet.
@@ -85,12 +115,24 @@ impl Conn {
 
     /// Where the skbs of `len` bytes written now end up: what
     /// [`write_room`](Self::write_room) walks, kept for the next write.
+    /// An skb it fills to the size goal is marked to push when the bytes
+    /// written are half the largest window past the last so marked
+    /// (`forced_push`, `tcp_mark_push`).
     pub(super) fn note_written(&mut self, len: u32) {
-        let walk = self.walk(len, u32::MAX);
+        let walk = self.walk(len, u32::MAX, true);
         self.tail_at = walk.t;
+        let half = self.max_window >> 1;
+        for end in walk.fulls.unwrap_or_default() {
+            if end.after(self.pushed_seq + half) {
+                if self.push_at.back().is_none_or(|b| end.after(*b)) {
+                    self.push_at.push_back(end);
+                }
+                self.pushed_seq = end;
+            }
+        }
     }
 
-    fn walk(&self, most: u32, mark: u32) -> Walk {
+    fn walk(&self, most: u32, mark: u32, fulls: bool) -> Walk {
         let mss = self.send_mss();
         let goal = self.size_goal();
         let w = self.data_start() + self.tx.len() as u32;
@@ -106,7 +148,12 @@ impl Conn {
             in_flight: self.book.in_flight(),
             packets_out: self.book.packets_out(),
             taken: 0,
+            mem: self.wmem_queued(),
+            full: false,
+            fulls: fulls.then(alloc::vec::Vec::new),
         };
+        let buf = self.sndbuf_in_force() as u64;
+        let head = super::sndbuf::SKB_HEAD as u64;
         let wnd_end = self.wnd_end();
         let start = |k: &Walk| if k.t.after(k.s) { k.t } else { k.s };
         // Bounded: each turn takes bytes or ends.
@@ -117,16 +164,28 @@ impl Conn {
                 let add = (goal - tail).min(most - k.taken);
                 k.w = k.w + add;
                 k.taken += add;
+                k.mem += add as u64;
             } else {
                 if unsent >= mark {
+                    break;
+                }
+                // `sk_stream_memory_free` (not of what was written).
+                if k.mem >= buf && k.fulls.is_none() {
+                    k.full = true;
                     break;
                 }
                 k.t = k.w;
                 let add = goal.min(most - k.taken);
                 k.w = k.w + add;
                 k.taken += add;
+                k.mem += head + add as u64;
             }
             let tail = k.w - start(&k);
+            if tail >= goal && k.taken < most {
+                if let Some(f) = k.fulls.as_mut() {
+                    f.push(k.w);
+                }
+            }
             // A full skb at the head of what is unsent goes now.
             if tail < goal || k.t.after(k.s) {
                 continue;
@@ -144,6 +203,10 @@ impl Conn {
                 continue;
             }
             let n = bytes.div_ceil(mss);
+            if bytes < tail {
+                // `tso_fragment`: what is left is an skb of its own.
+                k.mem += head;
+            }
             k.s = k.s + bytes;
             k.in_flight += n;
             k.packets_out += n;

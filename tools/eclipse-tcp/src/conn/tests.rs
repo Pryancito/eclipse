@@ -41,11 +41,8 @@ fn seg<'a>(
 }
 
 fn outs(c: &mut Conn, now: Instant) -> Vec<Out> {
-    let mut v = Vec::new();
-    while let Some(o) = c.output(now) {
-        v.push(o);
-        assert!(v.len() < 100, "a connection that never stops sending");
-    }
+    let v = c.output_all(now);
+    assert!(v.len() < 100, "a connection that never stops sending");
     v
 }
 
@@ -927,4 +924,81 @@ fn a_device_that_takes_nothing_is_probed_until_the_user_timeout() {
     assert_eq!(c.probes_out, 6);
     assert_eq!(c.info(t(6000)).backoff, 0);
     assert!(c.take_events().contains(&Event::TimedOut));
+}
+
+#[test]
+fn a_write_takes_what_the_send_buffer_holds() {
+    // epoll/epoll_out_edge.pkt: tcp_wmem's default 50000.
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(7),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut cfg = cfg();
+    cfg.wmem = [4096, 50000, 4194304];
+    let mut c = Conn::accept(cfg, Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(0));
+    assert_eq!(c.sndbuf(), 50000);
+    let (room, writable) = c.write_room(59000);
+    assert_eq!((room, writable), (58000, true));
+    c.send(&[0u8; 58000]);
+    c.set_nospace();
+    let sent: usize = outs(&mut c, t(0)).iter().map(|o| o.len()).sum();
+    assert_eq!(sent, 10000);
+    assert!(!c.write_room(59000).1);
+}
+
+#[test]
+fn a_small_send_buffer_takes_three_skbs() {
+    // timestamping/partial.pkt: SO_SNDBUF 1000, mss 988, window 2000.
+    let syn_opts = Options {
+        mss: Some(1000),
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 2000, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 2000, Options::default(), &[]), t(10));
+    c.set_sndbuf(Some(2000));
+    assert_eq!(c.write_room(10000).0, 3000);
+}
+
+#[test]
+fn the_urgent_pointer_marks_the_byte_before_it() {
+    use crate::wire::URG;
+    let mut c = established(false);
+    let mut s = seg(1, ACK | URG, ISS + 1, 257, Options::default(), &[1u8; 100]);
+    s.urgent = 100;
+    c.input(&s, t(100));
+    assert_eq!(c.take_urgent(), Some(99), "the last byte is the urgent one");
+    assert_eq!(c.take_urgent(), None, "said once");
+    // The same pointer again is no new mark; one behind it neither.
+    c.input(&s, t(110));
+    assert_eq!(c.take_urgent(), None);
+}
+
+#[test]
+fn the_final_fin_goes_whatever_the_congestion_window_says() {
+    let syn_opts = Options {
+        mss: Some(1000),
+        sack_perm: true,
+        wscale: Some(7),
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(10));
+    outs(&mut c, t(10));
+    c.send(&[0u8; 10000]);
+    assert_eq!(outs(&mut c, t(20)).len(), 10, "the whole initial window");
+    c.close();
+    let o = outs(&mut c, t(30));
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0].flags & wire::FIN, wire::FIN);
+    // The loss probe, 2 RTT and 2 ms after the FIN, sends it again.
+    assert_eq!(c.poll_at(), Some(t(52)));
 }

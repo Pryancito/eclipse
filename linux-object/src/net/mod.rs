@@ -2013,11 +2013,27 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `MSG_ZEROCOPY` of a send that queued something, on a socket with
     /// `SO_ZEROCOPY`: it is told of on the error queue once sent.
     fn send_zerocopy(&self) {}
+    /// Whether a `MSG_ZEROCOPY` send lends its pages: each element of
+    /// the send is a frag (`SO_ZEROCOPY` on a stream that has a device).
+    fn zerocopy_frags(&self) -> bool {
+        false
+    }
+    /// `tcp_read_sock`: the next byte is the urgent one, where a
+    /// `splice` from the socket stops with nothing.
+    fn at_urgent_mark(&self) -> bool {
+        false
+    }
     /// The oldest of the error queue, for `MSG_ERRQUEUE`: the level, the
     /// type and the bytes of its control message (a `sock_extended_err`
     /// and the offender's address). `None` when it is empty.
     fn recv_err(&self) -> Option<(i32, i32, alloc::vec::Vec<u8>)> {
         None
+    }
+    /// [`recv_err`](Self::recv_err) with all the control messages of the
+    /// entry, and whether its packet was cut (`MSG_TRUNC`).
+    #[allow(clippy::type_complexity)]
+    fn recv_err_all(&self) -> Option<(alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>, bool)> {
+        self.recv_err().map(|m| (alloc::vec![m], false))
     }
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait

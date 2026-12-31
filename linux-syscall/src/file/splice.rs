@@ -198,6 +198,10 @@ pub(super) async fn splice_bytes(
         return done(written, off_in, off_out);
     }
 
+    // `tcp_read_sock` stops at the urgent byte.
+    if file_in.as_socket().is_ok_and(|s| s.at_urgent_mark()) {
+        return done(0, off_in, off_out);
+    }
     let mut buf = crate::try_zeroed_buf(len)?;
     let n = match off_in {
         Some(off) => file_in.read_at(off as u64, &mut buf).await?,

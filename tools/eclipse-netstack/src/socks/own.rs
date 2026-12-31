@@ -34,8 +34,8 @@ use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACH
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
 use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
-    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_ZEROCOPY, HEADER_LEN,
-    MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_TSTAMP, EV_URG, EV_ZEROCOPY,
+    HEADER_LEN, MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
 };
 use std::collections::VecDeque;
 
@@ -133,6 +133,11 @@ pub fn set_knobs(text: &[u8]) {
                     cfg.rmem = [a, b, c];
                 }
             }
+            ("ipv4/tcp_wmem", _) => {
+                if let [a, b, c] = ints(value)[..] {
+                    cfg.wmem = [a, b, c];
+                }
+            }
             ("ipv4/tcp_fastopen", Some(n)) => {
                 FO_KNOBS.write().unwrap_or_else(|e| e.into_inner()).flags = n;
             }
@@ -212,9 +217,11 @@ impl Opts {
         into.sndbuf = self.sndbuf.or(into.sndbuf);
     }
 
-    /// What `link` may hold of the program's: its `SO_SNDBUF`.
+    /// What `link` may hold of the program's at most: its `SO_SNDBUF`,
+    /// if more than [`TX_BYTES`]. What a write takes within that is the
+    /// connection's (`Conn::write_room`).
     fn tx_max(&self) -> usize {
-        self.sndbuf.map_or(TX_BYTES, |b| b as usize)
+        self.sndbuf.map_or(TX_BYTES, |b| (b as usize).max(TX_BYTES))
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
@@ -244,6 +251,9 @@ impl Opts {
         }
         if let Some(ms) = self.user_timeout {
             conn.set_user_timeout((ms != 0).then(|| tcp::time::Duration::from_millis(ms as u64)));
+        }
+        if let Some(bytes) = self.sndbuf {
+            conn.set_sndbuf(Some(bytes));
         }
     }
 }
@@ -346,16 +356,32 @@ struct Link {
     written: u64,
     taken: u64,
     zerocopy: VecDeque<(u64, u32)>,
+    /// `SO_TIMESTAMPING` of the last byte of writes: where it ends (in
+    /// what was written), its key, what it is stamped at (bit 0 `SCHED`,
+    /// 1 `SND`, 2 `ACK`), and whether it was sent.
+    stamps: VecDeque<(u64, u32, u32, bool)>,
     /// The last [`EV_ROOM`] said: as of which byte written, what a write
     /// may take, whether it is writable.
     room_said: Option<(u64, u32, bool)>,
+    /// What the room was last worked out of (`Conn::room_key`), and
+    /// `written` then.
+    room_key: Option<([u32; 7], u64)>,
     /// What the program may have written and not acknowledged at most:
     /// `SO_SNDBUF` as Linux keeps it (doubled), or [`TX_BYTES`].
     tx_max: usize,
 }
 
 impl Link {
+    /// What the program may have written and not acknowledged at most
+    /// now: [`tx_max`](Self::tx_max), or the send buffer once it grew
+    /// past it.
+    fn cap(&self) -> usize {
+        self.tx_max.max(self.conn.sndbuf() as usize)
+    }
+
     fn new(mut conn: Conn, local: IpEndpoint, remote: IpEndpoint, window: usize) -> Link {
+        // A socket without `SO_SNDBUF` holds what it always held here.
+        conn.set_sndbuf_floor(TX_BYTES as u32);
         // Each segment written from what the program wrote straight into
         // the raw socket: no copy between.
         conn.set_payload_by_reference(true);
@@ -380,7 +406,9 @@ impl Link {
             written: 0,
             taken: 0,
             zerocopy: VecDeque::new(),
+            stamps: VecDeque::new(),
             room_said: None,
+            room_key: None,
         }
     }
 
@@ -490,6 +518,9 @@ pub(super) struct Own {
     /// The card's queueing discipline takes no frame (`pfifo limit 0`):
     /// what TCP sends fails ([`Conn::set_device_drops`]).
     pub(super) drops: bool,
+    /// The card's queueing discipline paces flows (`fq`): so do the
+    /// connections ([`Conn::set_pacing`]).
+    pub(super) paces: bool,
     v4: SocketHandle,
     v6: SocketHandle,
     cfg: Config,
@@ -700,14 +731,14 @@ impl Own {
         now: When,
     ) {
         let (v4, v6) = (self.v4, self.v6);
-        let drops = self.drops;
+        let (drops, paces) = (self.drops, self.paces);
         for (local, remote, out) in self.rsts.drain(..) {
             if !drops {
                 put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
             }
         }
         for link in self.open_links() {
-            put_link(iface, set, at, (v4, v6), link, now, drops);
+            put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
         }
         if self.closing_dirty || self.closing_next.is_some_and(|t| t <= now) {
             let late = instant(now);
@@ -718,7 +749,7 @@ impl Own {
                 if lingering && link.until.is_some_and(|u| late >= u) {
                     link.conn.abort(now);
                 }
-                put_link(iface, set, at, (v4, v6), link, now, drops);
+                put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
                 link.take_events();
             }
             // What closed has said its last (a RST included).
@@ -758,14 +789,14 @@ impl Own {
         touched: Touched,
     ) {
         let (v4, v6) = (self.v4, self.v6);
-        let drops = self.drops;
+        let (drops, paces) = (self.drops, self.paces);
         for (local, remote, out) in self.rsts.drain(..) {
             if !drops {
                 put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
             }
         }
         if let Some(link) = self.link(touched) {
-            put_link(iface, set, at, (v4, v6), link, now, drops);
+            put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
         }
         if let Touched::Closing(_) = touched {
             self.closing_dirty = true;
@@ -779,6 +810,7 @@ impl Own {
         Own {
             mib_said: true,
             drops: false,
+            paces: false,
             v4: set.add(raw(IpVersion::Ipv4, mtu)),
             v6: set.add(raw(IpVersion::Ipv6, mtu)),
             cfg,
@@ -879,11 +911,12 @@ fn put_link<D: for<'d> Device<'d>>(
     raws: (SocketHandle, SocketHandle),
     link: &mut Link,
     now: When,
-    drops: bool,
+    (drops, paces): (bool, bool),
 ) {
     let (local, remote, window) = (link.local, link.remote, link.window);
     let trace = trace();
     link.conn.set_device_drops(drops);
+    link.conn.set_pacing(paces);
     link.conn.output_each(now, |conn, out| {
         if drops {
             // The card's queue holds nothing: a pure ACK or a RST is
@@ -1175,6 +1208,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 _ => {}
             }
         }
+        if level == 6 && (0x7e10..=0x7e17).contains(&opt) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                link.stamps
+                    .push_back((link.written, value as u32, opt & 7, false));
+            }
+            return Ok(true);
+        }
         if (level, opt) == (6, SOCKOPT_ZEROCOPY) {
             if let Some(link) = own.conns.get_mut(&sock) {
                 link.zerocopy.push_back((link.written, value as u32));
@@ -1183,11 +1223,16 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
         // `MSG_EOR`: the record written so far ends; `MSG_MORE` of the
         // sends that follow; `TCP_CORK`.
-        if matches!((level, opt), (6, 0x7e01) | (6, 0x7e02) | (6, 3)) {
+        if matches!(
+            (level, opt),
+            (6, 0x7e01) | (6, 0x7e02) | (6, 0x7e04) | (6, 3)
+        ) {
             if let Some(link) = own.conns.get_mut(&sock) {
                 match opt {
                     0x7e01 => link.conn.mark_eor(),
                     0x7e02 => link.conn.set_more(value != 0),
+                    // A write found no room (`SOCK_NOSPACE`).
+                    0x7e04 => link.conn.set_nospace(),
                     _ => link.conn.set_cork(value != 0),
                 }
             }
@@ -1230,6 +1275,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             // More room now is said at once (`sk_stream_write_space`).
             link.tx_max = opts.tx_max();
             link.acked = link.acked.max(1);
+            // What a write may take is said again at once: the kernel
+            // waits for it.
+            link.room_said = Some((u64::MAX, 0, false));
         }
         if opt == 25 {
             // Said again at once, even if the same: the kernel waits.
@@ -1612,6 +1660,14 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 };
                 push_event(m, sock, EV_CONNECTED, link.credit as u32, &from);
             }
+            // A new urgent mark, ahead of the bytes it is among.
+            if let Some(at) = link.conn.take_urgent() {
+                if !fits(m, 0) {
+                    more = true;
+                    break;
+                }
+                push_event(m, sock, EV_URG, at, &[]);
+            }
             // What arrived, as far as the kernel has room.
             while link.window > 0 && link.conn.recv_queue() > 0 {
                 if !fits(m, 1) {
@@ -1640,6 +1696,48 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 }
                 push_event(m, sock, EV_EOF, 0, &[]);
                 link.eof_said = true;
+            }
+            // `SO_TIMESTAMPING`: a stamped byte handed to the device
+            // (`SCM_TSTAMP_SCHED`, then `SND`), and acknowledged (`ACK`).
+            let sent = link.taken + link.conn.sent_ahead() as u64;
+            for stamp in link.stamps.iter_mut() {
+                let (end, key, bits, ref mut out) = *stamp;
+                if *out {
+                    continue;
+                }
+                if sent < end {
+                    break;
+                }
+                if !fits(m, 2 * (RECORD_LEN + 1)) {
+                    more = true;
+                    break;
+                }
+                if bits & 1 != 0 {
+                    push_event(m, sock, EV_TSTAMP, key, &[1]);
+                }
+                if bits & 2 != 0 {
+                    push_event(m, sock, EV_TSTAMP, key, &[0]);
+                }
+                *out = true;
+            }
+            while let Some(&(end, key, bits, out)) = link.stamps.front() {
+                if more || !out {
+                    break;
+                }
+                if bits & 4 != 0 {
+                    if link.taken < end {
+                        break;
+                    }
+                    if !fits(m, 1) {
+                        more = true;
+                        break;
+                    }
+                    push_event(m, sock, EV_TSTAMP, key, &[2]);
+                }
+                link.stamps.pop_front();
+            }
+            if more {
+                break;
             }
             // The `MSG_ZEROCOPY` sends the peer has whole.
             while let Some(&(end, id)) = link.zerocopy.front() {
@@ -1680,9 +1778,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             }
             // Acknowledged bytes are room again, a quarter at a time.
             if link.conn.may_send() || link.acked > 0 {
-                let free = link.tx_max - link.conn.send_queue().min(link.tx_max);
+                let cap = link.cap();
+                let free = cap - link.conn.send_queue().min(cap);
                 let grant = free.saturating_sub(link.credit);
-                if grant >= link.tx_max / 4 {
+                if grant >= cap / 4 {
                     if !fits(m, 0) {
                         more = true;
                         break;
@@ -1692,24 +1791,36 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     link.acked = 0;
                 }
             }
-            // `TCP_NOTSENT_LOWAT`: what a write may take, once there is a
-            // mark (and once more when it is gone).
-            if link.conn.notsent_lowat() != u32::MAX || link.room_said.is_some() {
-                let now = if link.conn.notsent_lowat() == u32::MAX {
-                    (link.written, u32::MAX, true)
-                } else {
-                    let (room, writable) = link.conn.write_room(link.tx_max as u32);
+            // What a write may take, while the send buffer or
+            // `TCP_NOTSENT_LOWAT` bounds it (and once more when neither
+            // does).
+            let key = (link.conn.room_key(), link.written);
+            if (link.conn.may_send() || link.room_said.is_some()) && link.room_key != Some(key) {
+                link.room_key = Some(key);
+                let (room, writable, bound) = link.conn.write_room_bound(link.cap() as u32);
+                let now = if bound {
                     (link.written, room, writable)
+                } else {
+                    (link.written, u32::MAX, true)
                 };
                 let gone = now.1 == u32::MAX;
-                if link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
+                // While it is not writable, more room is not said: a writer
+                // waits for a third of the buffer to be free.
+                let little = link.room_said.is_some_and(|(at, was, w)| {
+                    !w && !now.2 && at == now.0 && !gone && was != u32::MAX && now.1 >= was
+                });
+                if !little && link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
                     if !fits(m, 9) {
+                        link.room_key = None;
                         more = true;
                         break;
                     }
                     let mut said = [0u8; 9];
                     said[..8].copy_from_slice(&now.0.to_le_bytes());
-                    said[8] = now.2 as u8;
+                    // Bit 1: the mark is in force, and a write since is not
+                    // writable until said again.
+                    let strict = link.conn.notsent_lowat() != u32::MAX;
+                    said[8] = now.2 as u8 | (strict as u8) << 1;
                     push_event(m, sock, EV_ROOM, now.1, &said);
                     link.room_said = (!gone).then_some(now);
                 }

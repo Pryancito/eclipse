@@ -180,6 +180,12 @@ pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
 /// byte written `0 u64`; `8 u8` whether `poll` says writable. A `number`
 /// of `u32::MAX` says there is no mark any more.
 pub const EV_ROOM: u16 = 13;
+/// A stamp of `SO_TIMESTAMPING`: `number` its key, `0 u8` its
+/// `SCM_TSTAMP_*` (the kernel's `own_opts`).
+pub const EV_TSTAMP: u16 = 15;
+/// Urgent data: `number` is how many bytes of the stream come before the
+/// urgent byte (`tcp_check_urg`), said before the byte itself.
+pub const EV_URG: u16 = 16;
 /// The counters of `/proc/net/netstat` and `snmp` the stack keeps, of
 /// socket 0: each its name's length (`u8`), the name, its value (`u64`).
 pub const EV_MIB: u16 = 14;
@@ -632,9 +638,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// The card's queueing discipline holds at most `most` packets now
     /// (`None`: it drops none on its own): with none at all, what TCP
     /// sends fails as Linux's does on a full device queue.
-    pub fn set_queue(&mut self, most: Option<u32>, _paces: bool) {
+    pub fn set_queue(&mut self, most: Option<u32>, paces: bool) {
         if let Some(own) = self.own.as_mut() {
             own.drops = most == Some(0);
+            own.paces = paces;
         }
     }
 
@@ -1021,6 +1028,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         } else {
             Arrived::All
         }
+    }
+
+    /// When the own TCP next has something to do.
+    pub fn own_due(&self) -> Option<Instant> {
+        self.own.as_ref().and_then(|own| own.poll_at())
     }
 
     /// How long until the stack has something to do that no frame and no
