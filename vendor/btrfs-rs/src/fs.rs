@@ -2120,6 +2120,27 @@ impl Btrfs {
         self.commit(false)
     }
 
+    /// Where `[logical, logical + len)` of the volume is on its device:
+    /// runs of (device offset, length), in order. `None` when a part of it
+    /// is in more than one place (a DUP or RAID chunk): a swap file must
+    /// be in one (`btrfs_swap_activate` takes single profiles only).
+    pub fn device_runs(&self, logical: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>> {
+        let mut out = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let (stripes, avail) = self.vol.map_logical(logical + done, len - done)?;
+            let [at] = stripes[..] else {
+                return Ok(None);
+            };
+            if avail == 0 {
+                return Err(Error::Corrupt("empty chunk mapping"));
+            }
+            out.push((at, avail));
+            done += avail;
+        }
+        Ok(Some(out))
+    }
+
     /// The extents of `ino` that map `[start, end)`, for `FS_IOC_FIEMAP`,
     /// neighbours that follow each other on the volume merged. The address
     /// is the volume's logical one, as Linux btrfs reports it; an inline
