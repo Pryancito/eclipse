@@ -278,7 +278,11 @@ impl Btrfs {
         };
         fs.alloc.nodesize = fs.vol.nodesize as u64;
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
-        fs.alloc.meta_reserve = GLOBAL_RESERVE_BLOCKS * fs.vol.nodesize as u64;
+        // Data in a mixed group leaves what the next operation must find
+        // free, not only the global reserve: else a volume filled with data
+        // refuses every later write, and a remount that writes (generic/735).
+        fs.alloc.meta_reserve =
+            (OP_RESERVE_BLOCKS + GLOBAL_RESERVE_BLOCKS) * fs.vol.nodesize as u64;
         fs.load_space_info()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
         if !read_only {
@@ -955,28 +959,36 @@ impl Btrfs {
         Ok(())
     }
 
+    /// Make room for `want` bytes of data: new data chunks while the device
+    /// has room, then what deletes freed (pinned until a commit) back with a
+    /// commit, as Linux's `btrfs_alloc_data_chunk_ondemand` commits the
+    /// transaction before it answers ENOSPC. `Ok` while any data space is
+    /// left: callers take what there is and stop at `NoSpace` themselves.
     fn ensure_data_space(&mut self, want: u64) -> Result<()> {
-        if self.alloc.data_free() >= want {
-            return Ok(());
-        }
-        let size = want.max(
-            DATA_CHUNK_SIZE.min(
-                self.alloc
-                    .dev_free
-                    .largest_in(0, u64::MAX)
-                    .map(|r| r.1)
-                    .unwrap_or(0),
-            ),
-        );
-        match self.create_chunk(BLOCK_GROUP_DATA, size) {
-            Ok(()) => return Ok(()),
-            Err(Error::NoSpace) => {}
-            Err(e) => return Err(e),
-        }
-        if self.alloc.data_free() < want {
+        let mut reclaimed = false;
+        while self.alloc.data_usable() < want {
+            let before = self.alloc.data_usable();
+            let size = (want - before).max(
+                DATA_CHUNK_SIZE.min(
+                    self.alloc
+                        .dev_free
+                        .largest_in(0, u64::MAX)
+                        .map(|r| r.1)
+                        .unwrap_or(0),
+                ),
+            );
+            match self.create_chunk(BLOCK_GROUP_DATA, size) {
+                Ok(()) if self.alloc.data_usable() > before => continue,
+                Ok(()) | Err(Error::NoSpace) => {}
+                Err(e) => return Err(e),
+            }
+            if reclaimed {
+                break;
+            }
+            reclaimed = true;
             self.reclaim_pinned(BLOCK_GROUP_DATA)?;
         }
-        if self.alloc.data_free() > 0 {
+        if self.alloc.data_usable() > 0 {
             Ok(())
         } else {
             Err(Error::NoSpace)
@@ -1799,10 +1811,14 @@ impl Btrfs {
             return Ok(());
         }
         self.open_inodes.remove(&ino);
-        if !self.orphans.remove(&ino) || self.read_only {
+        if !self.orphans.contains(&ino) || self.read_only {
             return Ok(());
         }
-        self.prepare_mutation()?;
+        // Freeing the inode frees space: it may use the global reserve, or
+        // a full volume could never get back what an unlinked file held
+        // (generic/735). Refused, the orphan stays for the next try.
+        self.prepare_release()?;
+        self.orphans.remove(&ino);
         self.reap_orphan(ino)?;
         self.commit(false)
     }
@@ -1874,7 +1890,9 @@ impl Btrfs {
         if left.is_empty() {
             return Ok(());
         }
-        self.prepare_mutation()?;
+        // As in `set_open`: freeing may use the global reserve, or a full
+        // volume with an orphan would not mount (ENOSPC).
+        self.prepare_release()?;
         for ino in left {
             self.reap_orphan(ino)?;
         }
@@ -2603,6 +2621,11 @@ impl Btrfs {
         let mut target = end.div_ceil(sector) * sector;
         // Current coverage: end of the last extent.
         let mut covered = 0u64;
+        // Where on disk the last real extent's mapping ends: a file that
+        // grows goes on right there when that space is free, so its data
+        // stays one run (generic/302 counts the clone's extents against
+        // its blocks: a last partial sector placed elsewhere is one more).
+        let mut disk_next = None;
         let mut inline = None;
         {
             // Scan backward past any hole extents (disk_bytenr == 0) to find
@@ -2624,6 +2647,8 @@ impl Btrfs {
                             Some(FileExtent::Regular {
                                 num_bytes,
                                 disk_bytenr,
+                                offset,
+                                compression,
                                 ..
                             }) => {
                                 if disk_bytenr != 0 {
@@ -2631,6 +2656,9 @@ impl Btrfs {
                                         .offset
                                         .checked_add(num_bytes)
                                         .ok_or(Error::Corrupt("file extent end"))?;
+                                    if compression == 0 {
+                                        disk_next = Some(disk_bytenr + offset + num_bytes);
+                                    }
                                     break;
                                 }
                                 // Hole extent (disk_bytenr == 0): keep scanning
@@ -2747,7 +2775,17 @@ impl Btrfs {
         let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
         let mut pos = from;
         while pos < alloc_target {
-            match self.alloc.alloc_data(alloc_target - pos) {
+            let got = match disk_next.take() {
+                Some(at) if pos == covered && target >= eof => {
+                    let slack = alloc_target.min(MAX_PREALLOC);
+                    // Room for the next growth too, in a new chunk if need
+                    // be, as Linux's allocator takes one rather than split.
+                    let _ = self.ensure_data_space(alloc_target - pos + slack);
+                    self.alloc.alloc_data_growing(at, alloc_target - pos, slack)
+                }
+                _ => self.alloc.alloc_data(alloc_target - pos),
+            };
+            match got {
                 Ok((bytenr, got)) => {
                     // Hole items there (a grow by truncate, a clone of a
                     // hole) give way, cut where they reach past it.

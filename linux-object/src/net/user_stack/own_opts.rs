@@ -141,6 +141,17 @@ pub fn route_message(
     m_
 }
 
+/// `CARD_MTU` (the header's socket is the card): the card carries IP
+/// packets of up to `16 u32` bytes now ([`mtu_message`]).
+pub const OP_CARD_MTU: u32 = 49;
+
+/// `CARD_MTU` of the card `card`.
+pub fn mtu_message(card: u64, mtu: usize) -> alloc::vec::Vec<u8> {
+    let mut m = super::header(OP_CARD_MTU, card, 4);
+    m.extend_from_slice(&(mtu.min(u32::MAX as usize) as u32).to_le_bytes());
+    m
+}
+
 /// The states of a [`Listed`](super::Listed).
 pub const TCP_ESTABLISHED: u8 = 1;
 pub const TCP_SYN_SENT: u8 = 2;

@@ -125,6 +125,40 @@ fn a_deferred_connect_sends_its_syn_with_the_first_write() {
     reset_for_tests();
 }
 
+/// A blocking write of more than the SYN carries waits for the
+/// connection, and the stack is told so: the rest goes with the
+/// handshake's ACK (`sk_write_pending`), as with a blocking `sendto`.
+#[test]
+fn a_blocking_deferred_write_says_it_waits() {
+    let _lock = LOCK.lock();
+    reset_for_tests();
+    let stack = stack();
+    let s = stream(&stack);
+    Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(1)).unwrap();
+    let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(c, Err(LxError::EINPROGRESS));
+    let told = stack.told().unwrap();
+    let (_, sock) = parse_header(&told).unwrap();
+    synack(&stack, sock, 1460, &[9; 8]);
+    drop(s);
+    while stack.told().is_some() {}
+
+    let s = ServedTcpSocket::new(stack.link.clone(), false).unwrap();
+    Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(1)).unwrap();
+    let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+    assert_eq!(c, Ok(0));
+    let data = [7u8; 4000];
+    assert_eq!(Socket::write(&s, &data, None), Err(LxError::EAGAIN));
+    let told = stack.told().unwrap();
+    let (_, sock) = parse_header(&told).unwrap();
+    let said = |waits| {
+        (0..data.len())
+            .any(|k| told == fastopen_message(sock, Some((&[9; 8], false)), &data[..k], waits))
+    };
+    assert!(said(true), "the stack is told the writer waits");
+    reset_for_tests();
+}
+
 #[test]
 fn the_options_of_fast_open_are_checked_as_linux_checks_them() {
     let _lock = LOCK.lock();

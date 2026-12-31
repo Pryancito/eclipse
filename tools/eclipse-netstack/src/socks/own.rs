@@ -811,7 +811,7 @@ impl Own {
     }
     pub(super) fn new(set: &mut SocketSet<'static>, mtu: usize) -> Own {
         let cfg = Config {
-            mss: (mtu - IP4_LEN - 20).min(u16::MAX as usize) as u16,
+            mss: mss_of(mtu),
             ..Config::default()
         };
         Own {
@@ -939,6 +939,12 @@ impl Own {
         }
     }
 
+    /// The card carries IP packets of up to `mtu` bytes now: what
+    /// connects after offers and sends segments to fit them.
+    pub(super) fn card_mtu(&mut self, mtu: usize) {
+        self.cfg.mss = mss_of(mtu);
+    }
+
     fn mss_for(&self, remote: IpAddress) -> u16 {
         match remote {
             // An IPv6 header is 20 bytes longer.
@@ -946,6 +952,11 @@ impl Own {
             _ => self.cfg.mss,
         }
     }
+}
+
+/// The MSS of an IPv4 segment in a packet of `mtu` bytes.
+fn mss_of(mtu: usize) -> u16 {
+    mtu.saturating_sub(IP4_LEN + 20).min(u16::MAX as usize) as u16
 }
 
 /// The address of `addrs` a packet to `to` leaves from: one on its

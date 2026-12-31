@@ -140,7 +140,11 @@ fn wake_readers(inner: &PacketSocketInner) {
     });
 }
 
-const MAX_FRAME_COPY: usize = 1518;
+/// The longest frame kept for the sockets: an IP packet as long as one
+/// can be, with a VLAN-tagged header. A TUN card with a bigger MTU than
+/// Ethernet's carries frames past 1518 bytes, which Linux hands over
+/// whole.
+const MAX_FRAME_COPY: usize = 18 + 65535;
 
 /// Bytes of L2 header (14, or 18 with 802.1Q) and EtherType.
 ///
@@ -889,6 +893,14 @@ mod tests {
         let frame = ipv4_udp_frame(28, 8, 18);
         let dgram = ipv4_datagram_from_eth_frame(&frame).expect("ipv4");
         assert_eq!(dgram.len(), 28);
+    }
+
+    /// A frame longer than Ethernet's (a TUN card with MTU 1520) is kept
+    /// whole, as Linux delivers it.
+    #[test]
+    fn a_frame_longer_than_ethernets_is_kept_whole() {
+        let frame = alloc::vec![7u8; 14 + 1520];
+        assert_eq!(frame_arc(&frame).unwrap().len(), 14 + 1520);
     }
 
     #[test]

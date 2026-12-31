@@ -25,6 +25,8 @@ pub(crate) struct Told {
     /// How many times it was brought up, and down.
     pub ups: usize,
     pub downs: usize,
+    /// Each MTU it was told to carry.
+    pub mtus: Vec<usize>,
 }
 
 pub(crate) struct Card {
@@ -209,6 +211,10 @@ impl NetScheme for Card {
     }
     fn get_mtu(&self) -> usize {
         self.mtu
+    }
+    fn set_mtu(&self, mtu: usize) -> DeviceResult {
+        self.told.lock().mtus.push(mtu);
+        Ok(())
     }
     fn poll(&self) -> DeviceResult {
         Ok(())
