@@ -1,6 +1,6 @@
 //! `MSG_ZEROCOPY` sends and the `MSG_ERRQUEUE` that tells of them on IP
 //! sockets (`ip_recv_error`), and reads into buffers that cannot be
-//! written.
+//! written; and the wait after a TCP `setsockopt` for what it makes.
 
 use super::*;
 use linux_object::net::MsgHdr;
@@ -38,6 +38,19 @@ pub(crate) async fn recv_buf_ok(
 const MSG_ERRQUEUE: usize = 0x2000;
 
 impl Syscall<'_> {
+    /// After a `setsockopt` of TCP: the socket's `tcp_settle`.
+    pub async fn tcp_settle(&self, sockfd: usize, level: usize, optname: usize) {
+        if level != 6 {
+            return;
+        }
+        let Ok(file_like) = self.linux_process().get_file_like(sockfd.into()) else {
+            return;
+        };
+        if let Ok(sock) = file_like.as_socket() {
+            sock.tcp_settle(level, optname).await;
+        }
+    }
+
     /// `MSG_ZEROCOPY` on a socket that takes it: a send that queued
     /// something is told of once the peer has it (`tcp_sendmsg_locked`
     /// gives it its number only then).

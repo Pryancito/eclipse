@@ -20,6 +20,7 @@ extern crate alloc;
 extern crate log;
 
 pub mod alloc_ext;
+pub mod codec;
 pub mod crc;
 pub mod device;
 pub mod fs;

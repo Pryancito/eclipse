@@ -142,13 +142,7 @@ impl Btrfs {
             if disk_bytenr != 0 {
                 // The new reference first, so the extent is never let go.
                 self.add_data_ref(disk_bytenr, disk_num_bytes, ino, to.wrapping_sub(eo))?;
-                self.drop_data_ref(
-                    disk_bytenr,
-                    disk_num_bytes,
-                    ino,
-                    from.wrapping_sub(eo),
-                    false,
-                )?;
+                self.drop_data_ref(disk_bytenr, disk_num_bytes, ino, from.wrapping_sub(eo))?;
             }
         }
         self.apply_pending()

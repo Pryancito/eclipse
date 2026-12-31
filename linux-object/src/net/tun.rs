@@ -608,6 +608,13 @@ impl NetScheme for TunCard {
         Ok(())
     }
 
+    fn set_queue(&self, queue: zcore_drivers::scheme::Queue) -> DeviceResult {
+        match self.said() {
+            Some(card) => card.set_queue(queue),
+            None => Err(DeviceError::NotReady),
+        }
+    }
+
     fn add_route(&self, cidr: IpCidr, gateway: Option<IpAddress>) -> DeviceResult {
         // A TUN interface is a line to one machine with no link layer:
         // what goes through a gateway there goes to the line, whoever the

@@ -693,3 +693,23 @@ fn a_store_to_a_shared_range_on_a_full_volume_has_no_room() {
     // Preallocated room is the file's own too.
     assert!(fs.can_store(c, 4096, 4096).unwrap());
 }
+
+#[test]
+fn a_clone_past_the_end_zeroes_the_old_last_sector() {
+    // xfstests generic/363: the bytes after the old end of file, up to the
+    // end of its sector, read back as zeros once a clone grows the file.
+    each_layout("eoftail", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &pattern(3, 0x40000)).unwrap();
+        fs.truncate(a, 0x6b74).unwrap();
+        let _ = fs.dedupe_range(a, 0x4000, a, 0, 0x1000).unwrap();
+        let w = pattern(9, 0x2de6c - 0x269e9);
+        fs.write(a, 0x269e9, &w).unwrap();
+        fs.sync().unwrap();
+        assert_eq!(fs.clone_range(a, 0x5000, a, 0x31000, 0x9000).unwrap(), 0x9000);
+        let mut buf = vec![0xffu8; 0x31000 - 0x2de6c];
+        assert_eq!(fs.read(a, 0x2de6c, &mut buf).unwrap(), buf.len());
+        assert!(buf.iter().all(|&b| b == 0), "stale bytes past the old end");
+    });
+}

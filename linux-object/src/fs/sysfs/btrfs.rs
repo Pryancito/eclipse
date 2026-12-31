@@ -44,7 +44,10 @@ pub(super) fn feature(name: &str) -> Option<Arc<dyn INode>> {
         n if NAMES[1..].contains(&n) => "0\n",
         _ => return None,
     };
-    Some(Arc::new(Pseudo::new(text, FileType::File)))
+    let at = NAMES.iter().position(|&n| n == name).unwrap_or(0);
+    Some(Arc::new(
+        Pseudo::new(text, FileType::File).numbered(super::ino::FS_BTRFS_FEATURE + at),
+    ))
 }
 
 #[cfg(test)]

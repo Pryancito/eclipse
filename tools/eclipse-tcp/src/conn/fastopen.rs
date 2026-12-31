@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 
+use super::sender::Ca;
 use super::{Config, Conn, Event, State};
 use crate::seq::Seq;
 use crate::time::Instant;
@@ -37,6 +38,10 @@ pub(super) struct Fo {
     /// The timestamp the first SYN said (`retrans_stamp`): a SYN-ACK
     /// that echoes one before it, or after now, is not for this SYN.
     pub(super) retrans_stamp: Option<u32>,
+    /// Where the data of a SYN the peer did not take ends: it goes again
+    /// as the one segment it was (its own skb in Linux's queue, marked
+    /// lost), before what was written after it.
+    pub(super) resend_to: Option<Seq>,
 }
 
 /// What the SYN-ACK of a Fast Open said, as `tcp_fastopen_cache_set` is
@@ -162,7 +167,13 @@ impl Conn {
         });
         if data_left {
             // `tcp_non_congestion_loss_retransmit`.
+            self.fo.resend_to = Some(self.snd_max);
             self.snd_nxt = self.snd_una;
+            if self.book.ca != Ca::Loss {
+                self.book.high_seq = self.snd_max;
+                self.ssthresh = self.ssthresh.max((self.cwnd >> 1) + (self.cwnd >> 2));
+                self.book.ca = Ca::Loss;
+            }
             self.fo.syn_data_acked = false;
         } else {
             self.fo.syn_data_acked = self.fo.syn_data;

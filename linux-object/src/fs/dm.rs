@@ -52,6 +52,10 @@ use zcore_drivers::{DeviceError, DeviceResult};
 use super::devfs::BlockDev;
 use crate::error::{LxError, LxResult};
 
+#[path = "dm/thin_meta.rs"]
+pub mod thin_meta;
+#[path = "dm/snap.rs"]
+pub mod snap;
 #[path = "dm/target.rs"]
 pub mod target;
 #[path = "dm/thin.rs"]
@@ -980,6 +984,12 @@ fn resume(d: &Arc<DmDevice>, p: &mut Params) -> LxResult {
     // changes.
     let going_live = new.clone().or_else(|| d.live_table());
     if let Some(t) = &going_live {
+        if let Err(e) = target::check_table_areas(&t.slots) {
+            if let Some(t) = new {
+                *d.inactive.lock() = Some(t);
+            }
+            return Err(e);
+        }
         for s in &t.slots {
             if let Err(e) = s.target.preresume(d.rdev()) {
                 if let Some(t) = new {

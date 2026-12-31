@@ -794,14 +794,53 @@ impl BtrfsMountFs {
         .map_err(map_err)
     }
 
-    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
-    /// its buffered writes down first.
-    pub(super) fn defrag(&self, ino: u64, start: u64, len: u64, thresh: u64) -> Result<()> {
+    /// `BTRFS_IOC_ENCODED_READ` of file `ino` at `pos` (see
+    /// `Btrfs::encoded_read`), its buffered writes down first.
+    pub(super) fn encoded_read(&self, ino: u64, pos: u64) -> Result<btrfs::fs::encoded::Encoded> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.flush_inode(&mut fs, ino)?;
+        fs.encoded_read(ino, pos).map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_ENCODED_WRITE` (see `Btrfs::encoded_write`), the file's
+    /// buffered writes down first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encoded_write(
+        &self,
+        ino: u64,
+        pos: u64,
+        len: u64,
+        unencoded_len: u64,
+        unencoded_offset: u64,
+        kind: u8,
+        data: &[u8],
+    ) -> Result<usize> {
         let mut fs = self.inner.lock();
         self.reap(&mut fs);
         self.up()?;
         self.flush_inode(&mut fs, ino)?;
-        fs.defrag_range(ino, start, len, thresh).map_err(map_err)
+        fs.encoded_write(ino, pos, len, unencoded_len, unencoded_offset, kind, data)
+            .map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
+    /// its buffered writes down first.
+    /// `compress`: the algorithm and level of a `defrag -c`.
+    pub(super) fn defrag(
+        &self,
+        ino: u64,
+        start: u64,
+        len: u64,
+        thresh: u64,
+        compress: Option<(u8, u8)>,
+    ) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.defrag_range_compress(ino, start, len, thresh, compress)
+            .map_err(map_err)
     }
 
     /// `FALLOC_FL_ZERO_RANGE` on file `ino` (see `Btrfs::zero_range`), its

@@ -204,6 +204,9 @@ mod ino {
     /// `queue/`, `dm/`, `holders/`), for up to `dm::MAX_DEVICES`; past
     /// `LOOP_DEV + 3 * loopdev::MAX_DEVICES`.
     pub const DM_DEV: usize = 0x24000;
+    /// Plus the place of the file in `/sys/fs/btrfs/features` (a file
+    /// numbered 0 is left out of a shell's glob: btrfs/354).
+    pub const FS_BTRFS_FEATURE: usize = 0x28000;
 }
 
 /// What `/sys/fs/btrfs/features` lists besides `verity`.
