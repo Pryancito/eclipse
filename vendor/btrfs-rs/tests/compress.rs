@@ -679,3 +679,42 @@ fn clone_of_a_compressed_inline_extent_into_a_snapshot() {
     }
     progs(&["check", "--check-data-csum"], &img.0);
 }
+
+/// btrfs/004 ("odd csum item"): a compressed file's extents freed by a
+/// truncate or a collapse take their checksums with them, so the room's
+/// next owner, a file without checksums, does not inherit them.
+#[test]
+fn freed_compressed_extents_leave_no_checksums_behind() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("freed-csums");
+    {
+        let mut fs = mount(&img.0);
+        fs.set_compression(Some(Compression {
+            kind: btrfs::structs::COMPRESS_LZO,
+            level: 0,
+            force: false,
+        }));
+        let top = fs.root_ino();
+        let a = fs.create(top, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &compressible(1 << 20, 1)).unwrap();
+        let b = fs.create(top, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(b, 0, &compressible(1 << 20, 2)).unwrap();
+        fs.sync().unwrap();
+        fs.collapse_range(a, 0, 512 << 10).unwrap();
+        fs.truncate(b, 4096).unwrap();
+        fs.sync().unwrap();
+        assert_eq!(read_all(&mut fs, a), compressible(1 << 20, 1)[512 << 10..]);
+        assert_eq!(read_all(&mut fs, b), compressible(4096, 2));
+        fs.set_compression(None);
+        for i in 0..8 {
+            let c = fs
+                .create(top, &format!("c{i}"), FileKind::Regular, 0o644, 0)
+                .unwrap();
+            fs.write(c, 0, &[i as u8 + 1; 256 << 10]).unwrap();
+        }
+        fs.sync().unwrap();
+    }
+    progs(&["check", "--check-data-csum"], &img.0);
+}

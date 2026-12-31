@@ -1762,8 +1762,7 @@ impl Btrfs {
     }
 
     /// Remove every item belonging to `ino`, freeing its data extents.
-    fn purge_inode(&mut self, ino: u64, inode: &InodeItem) -> Result<()> {
-        let had_csums = inode.flags & INODE_NODATASUM == 0;
+    fn purge_inode(&mut self, ino: u64, _inode: &InodeItem) -> Result<()> {
         // Collect all keys of this object plus the extents to free.
         let mut keys = Vec::new();
         let mut extents = Vec::new();
@@ -1799,7 +1798,7 @@ impl Btrfs {
             t.delete(rt(ino), key)?;
         }
         for (bytenr, len, backref) in extents {
-            self.drop_data_ref(bytenr, len, ino, backref, had_csums)?;
+            self.drop_data_ref(bytenr, len, ino, backref)?;
         }
         self.apply_pending()
     }
@@ -2962,7 +2961,6 @@ impl Btrfs {
                         disk_num_bytes,
                         offset: ext_off,
                         num_bytes,
-                        compression,
                         ..
                     } => {
                         if file_off >= keep {
@@ -2977,7 +2975,6 @@ impl Btrfs {
                                     disk_num_bytes,
                                     ino,
                                     file_off.wrapping_sub(ext_off),
-                                    false,
                                 )?;
                             }
                             // A hole maps no bytes: `nbytes` never counted it.
@@ -2986,17 +2983,10 @@ impl Btrfs {
                             }
                         } else if file_off + num_bytes > keep {
                             // Straddling: shrink the mapping (the disk extent
-                            // stays allocated in full). Only sound when the
-                            // extent is stored plain -- `num_bytes` then
-                            // matches the bytes on disk. On a compressed
-                            // extent, rewriting ram_bytes would tell the next
-                            // reader (us or Linux) to inflate to the wrong
-                            // size.
-                            if compression != COMPRESS_NONE {
-                                return Err(Error::Unsupported(
-                                    "truncate inside a compressed extent",
-                                ));
-                            }
+                            // stays allocated in full). A compressed one too,
+                            // as Linux does: `ram_bytes` keeps telling how far
+                            // the extent inflates, `num_bytes` how much of it
+                            // the file maps.
                             let new_len = keep - file_off;
                             let mut t = self.tree();
                             t.update_in_place(

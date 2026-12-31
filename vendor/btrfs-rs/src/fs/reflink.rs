@@ -191,15 +191,14 @@ impl Btrfs {
     }
 
     /// Take away one reference from inode `ino`, backref offset `off`, to
-    /// data extent `[bytenr, bytenr + len)`; the last one frees it (and its
-    /// checksums, when the file had them: `had_csums`).
+    /// data extent `[bytenr, bytenr + len)`; the last one frees it and its
+    /// checksums.
     pub(crate) fn drop_data_ref(
         &mut self,
         bytenr: u64,
         len: u64,
         ino: u64,
         off: u64,
-        had_csums: bool,
     ) -> Result<()> {
         self.note_extent_touched(bytenr)?;
         self.apply_pending()?;
@@ -226,9 +225,11 @@ impl Btrfs {
             self.drop_keyed_data_ref(bytenr, ino, off)?;
             self.shared.remove(&bytenr);
             self.alloc.unreserve_data(bytenr, len)?;
-            if had_csums {
-                self.remove_csum_range(bytenr, bytenr + len)?;
-            }
+            // Whoever drops the last reference, the extent's checksums go
+            // with it, as on Linux: a file without them may have shared it
+            // with one that had them, and stale ones left for the next
+            // owner of the room are "odd csum item" (btrfs/004).
+            self.remove_csum_range(bytenr, bytenr + len)?;
             return self.apply_pending();
         }
         match find_inline_data_ref(&item, super::rt(ino), super::ob(ino), off) {
@@ -303,7 +304,6 @@ impl Btrfs {
         start: u64,
         end: u64,
     ) -> Result<()> {
-        let had_csums = inode.flags & INODE_NODATASUM == 0;
         let generation = self.generation;
         for (fo, ext, raw) in self.extents_in_range(ino, start, end)? {
             let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
@@ -351,13 +351,9 @@ impl Btrfs {
                     inode.nbytes = inode.nbytes.saturating_sub(gone);
                     let backref = fo.wrapping_sub(eo);
                     match (head, tail) {
-                        (false, false) => self.drop_data_ref(
-                            disk_bytenr,
-                            disk_num_bytes,
-                            ino,
-                            backref,
-                            had_csums,
-                        )?,
+                        (false, false) => {
+                            self.drop_data_ref(disk_bytenr, disk_num_bytes, ino, backref)?
+                        }
                         (true, true) => {
                             self.add_data_ref(disk_bytenr, disk_num_bytes, ino, backref)?
                         }
