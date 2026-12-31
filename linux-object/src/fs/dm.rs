@@ -52,14 +52,14 @@ use zcore_drivers::{DeviceError, DeviceResult};
 use super::devfs::BlockDev;
 use crate::error::{LxError, LxResult};
 
-#[path = "dm/thin_meta.rs"]
-pub mod thin_meta;
 #[path = "dm/snap.rs"]
 pub mod snap;
 #[path = "dm/target.rs"]
 pub mod target;
 #[path = "dm/thin.rs"]
 pub mod thin;
+#[path = "dm/thin_meta.rs"]
+pub mod thin_meta;
 use target::{Opener, Target, SECTOR};
 
 /// The block major of the mapped devices. Linux takes a dynamic one, which

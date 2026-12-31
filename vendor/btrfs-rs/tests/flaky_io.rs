@@ -266,9 +266,13 @@ fn a_refused_write_over_a_shared_range_leaves_the_file_as_it_was() {
     {
         let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
         let root = fs.root_ino();
-        let a = fs.create(root, "file1", FileKind::Regular, 0o644, 0).unwrap();
+        let a = fs
+            .create(root, "file1", FileKind::Regular, 0o644, 0)
+            .unwrap();
         fs.write(a, 0, &want).unwrap();
-        let b = fs.create(root, "file2", FileKind::Regular, 0o644, 0).unwrap();
+        let b = fs
+            .create(root, "file2", FileKind::Regular, 0o644, 0)
+            .unwrap();
         fs.clone_range(a, 0, b, 0, 0).unwrap();
         fs.write(b, 1 << 20, &[0x63]).unwrap();
         fs.sync().unwrap();
@@ -285,7 +289,10 @@ fn a_refused_write_over_a_shared_range_leaves_the_file_as_it_was() {
     let b = fs.lookup(root, "file2").unwrap();
     let mut got = vec![0u8; len];
     assert_eq!(fs.read(b, 0, &mut got).unwrap(), len);
-    assert!(got == want, "file2 changed under a write the device refused");
+    assert!(
+        got == want,
+        "file2 changed under a write the device refused"
+    );
 }
 
 /// xfstests generic/250: a write over preallocated room that the device
@@ -306,7 +313,9 @@ fn a_refused_write_over_preallocated_room_leaves_it_as_it_was() {
     {
         let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
         let root = fs.root_ino();
-        let f = fs.create(root, "file2", FileKind::Regular, 0o644, 0).unwrap();
+        let f = fs
+            .create(root, "file2", FileKind::Regular, 0o644, 0)
+            .unwrap();
         fs.fallocate(f, 0, len as u64, false).unwrap();
         fs.write(f, 4096, &[0x63]).unwrap();
         fs.sync().unwrap();
@@ -321,5 +330,8 @@ fn a_refused_write_over_preallocated_room_leaves_it_as_it_was() {
     let f = fs.lookup(root, "file2").unwrap();
     let mut got = vec![1u8; len];
     assert_eq!(fs.read(f, 0, &mut got).unwrap(), len);
-    assert!(got == want, "file2 changed under a write the device refused");
+    assert!(
+        got == want,
+        "file2 changed under a write the device refused"
+    );
 }

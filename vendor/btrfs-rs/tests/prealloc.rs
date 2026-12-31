@@ -600,7 +600,10 @@ fn a_map_past_the_end_shows_nothing_of_the_room_before_it() {
 fn nbytes_stays_right_through_writes_and_fallocate() {
     // generic/083 (fsstress -f write -f fallocate): `btrfs check` found
     // "nbytes wrong" on files that mixed writes and preallocation.
-    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let seeds: u64 = std::env::var("SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
     for seed in 0..seeds {
         each_layout(&format!("nb{seed}"), |fs, img| {
             let root = fs.root_ino();
@@ -612,9 +615,16 @@ fn nbytes_stays_right_through_writes_and_fallocate() {
                 rng % m
             };
             let files: Vec<u64> = (0..3)
-                .map(|i| fs.create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0).unwrap())
+                .map(|i| {
+                    fs.create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0)
+                        .unwrap()
+                })
                 .collect();
-            for step in 0..std::env::var("STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(300usize) {
+            for step in 0..std::env::var("STEPS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300usize)
+            {
                 let f = files[next(3) as usize];
                 // fsstress: offsets up to a MiB past the end, writes up to
                 // 64 KiB, fallocate up to a MiB.
@@ -624,7 +634,8 @@ fn nbytes_stays_right_through_writes_and_fallocate() {
                 let off = if next(4) == 0 { next(4096) } else { off };
                 match next(3) {
                     0 | 1 => {
-                        fs.write(f, off, &vec![(step % 251) as u8; len as usize]).unwrap();
+                        fs.write(f, off, &vec![(step % 251) as u8; len as usize])
+                            .unwrap();
                     }
                     _ => {
                         // As the kernel does mode 0: room kept past the
@@ -656,7 +667,10 @@ fn a_fallocate_that_does_not_fit_keeps_nbytes_right() {
         for i in 0..8u64 {
             fs.write(a, i * 65536 + 100, &[5u8; 65536]).unwrap();
         }
-        assert_eq!(fs.fallocate(a, 7 * 65536, 4 << 30, true), Err(Error::NoSpace));
+        assert_eq!(
+            fs.fallocate(a, 7 * 65536, 4 << 30, true),
+            Err(Error::NoSpace)
+        );
         fs.sync().unwrap();
     });
 }
