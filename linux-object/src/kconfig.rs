@@ -55,9 +55,18 @@ const COMMON: &[(&str, &str)] = &[
     ("CONFIG_SYSFS", "/sys"),
     ("CONFIG_DEVTMPFS", "/dev"),
     ("CONFIG_TMPFS", "tmpfs"),
-    ("CONFIG_QUOTA", "disk quota on ext4 (fs/quota.rs, vendor/ext4-rs quota.rs)"),
-    ("CONFIG_QUOTACTL", "quotactl (linux-syscall file/file/quotactl.rs)"),
-    ("CONFIG_QFMT_V2", "the vfsv0/vfsv1 quota file format (vendor/ext4-rs quota.rs)"),
+    (
+        "CONFIG_QUOTA",
+        "disk quota on ext4 (fs/quota.rs, vendor/ext4-rs quota.rs)",
+    ),
+    (
+        "CONFIG_QUOTACTL",
+        "quotactl (linux-syscall file/file/quotactl.rs)",
+    ),
+    (
+        "CONFIG_QFMT_V2",
+        "the vfsv0/vfsv1 quota file format (vendor/ext4-rs quota.rs)",
+    ),
     ("CONFIG_QUOTA_TREE", "the quota file's radix tree"),
     (
         "CONFIG_TMPFS_XATTR",

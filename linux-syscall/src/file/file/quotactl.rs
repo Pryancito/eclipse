@@ -8,7 +8,13 @@ use linux_object::fs::quota;
 
 impl Syscall<'_> {
     /// `quotactl(cmd, special, id, addr)`: `cmd` is `QCMD(command, type)`.
-    pub fn sys_quotactl(&self, cmd: u32, special: UserInPtr<u8>, id: u32, addr: usize) -> SysResult {
+    pub fn sys_quotactl(
+        &self,
+        cmd: u32,
+        special: UserInPtr<u8>,
+        id: u32,
+        addr: usize,
+    ) -> SysResult {
         let (cmds, t) = (cmd >> quota::SUBCMDSHIFT, cmd & quota::SUBCMDMASK);
         if t as usize >= quota::MAXQUOTAS {
             return Err(LxError::EINVAL);

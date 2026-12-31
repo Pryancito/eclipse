@@ -188,8 +188,8 @@ pub(super) fn btrfs_uring_cmd(
 }
 mod btrfs_send;
 mod fs_flags;
-mod quotactl;
 mod landlock_ioctl;
+mod quotactl;
 mod verity;
 mod wb_err;
 use fs_flags::fs_flags_ioctl;

@@ -64,7 +64,10 @@ impl INode for ProcSysFsQuotaDirINode {
             "." => Ok(Arc::new(ProcSysFsQuotaDirINode)),
             ".." => Ok(PROC_SYS_FS_DIR.clone()),
             _ => {
-                let i = NAMES.iter().position(|n| *n == name).ok_or(FsError::EntryNotFound)?;
+                let i = NAMES
+                    .iter()
+                    .position(|n| *n == name)
+                    .ok_or(FsError::EntryNotFound)?;
                 Ok(Arc::new(ProcSysWritableINode {
                     inode: DIR_INODE + 1 + i,
                     generate: if name == "warnings" { one } else { zero },
