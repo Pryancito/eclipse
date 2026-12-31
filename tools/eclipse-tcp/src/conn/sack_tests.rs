@@ -244,3 +244,67 @@ fn the_receiver_says_its_holes_in_sack_blocks() {
     let o = outs(&mut c, t(114));
     assert_eq!(o[0].options.sack, [(Seq(1), Seq(1001))]);
 }
+
+#[test]
+fn cubic_bulk_166k_idle_restart() {
+    // cubic/cubic-bulk-166k-idle-restart.pkt
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(10),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let mut cfg = cfg();
+    cfg.timestamps = false;
+    cfg.min_tso_segs = 4;
+    cfg.tlp = false;
+    cfg.slow_start_after_idle = false;
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg, Seq(0), &syn, t(0));
+    c.set_pacing(true);
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, 1, 514, Options::default(), &[]), t(100));
+    c.take_events();
+    c.send(&[0u8; 40000]);
+    outs(&mut c, t(100));
+    let mut at = 100;
+    let mut cwnds = Vec::new();
+    for n in 1..=20u32 {
+        run_until(&mut c, at, at + 100);
+        at += 100;
+        c.input(
+            &seg(1, ACK, 1 + 2000 * n, 514, Options::default(), &[]),
+            t(at),
+        );
+        outs(&mut c, t(at));
+        cwnds.push(c.info(t(at)).snd_cwnd);
+    }
+    assert_eq!(cwnds[19], 48, "{:?}", cwnds);
+    run_until(&mut c, at, at + 4000);
+    at += 4000;
+    c.send(&[0u8; 160000]);
+    outs(&mut c, t(at));
+    for n in 21..=30u32 {
+        run_until(&mut c, at, at + 100);
+        at += 100;
+        c.input(
+            &seg(1, ACK, 1 + 2000 * n, 514, Options::default(), &[]),
+            t(at),
+        );
+        outs(&mut c, t(at));
+        cwnds.push(c.info(t(at)).snd_cwnd);
+    }
+    assert_eq!(cwnds[29], 48, "{:?}", cwnds);
+}
+
+/// Time goes from `from` to `to` ms: the timers (the pace among them)
+/// run when due, and what they let go is sent.
+fn run_until(c: &mut Conn, from: u64, to: u64) {
+    let mut now = Instant::from_millis(from);
+    let end = Instant::from_millis(to);
+    while let Some(due) = c.poll_at().filter(|&d| d < end) {
+        now = due.max(now);
+        c.poll(now);
+        outs(c, now);
+    }
+}

@@ -32,7 +32,8 @@ impl Conn {
     /// taken none of it: the probe timer is armed if no timer is
     /// (`tcp_check_probe_timer`, at `tcp_probe0_base`).
     pub(super) fn check_probe_timer(&mut self, now: Instant) {
-        let waiting = self.unsent_bytes() > 0 || (self.fin_queued && self.snd_nxt == self.fin_seq());
+        let waiting =
+            self.unsent_bytes() > 0 || (self.fin_queued && self.snd_nxt == self.fin_seq());
         if self.book.skbs.is_empty() && waiting && self.rto_at.is_none() {
             self.book.timer = Timer::Rto;
             self.rto_at = Some(now + self.rto.max(RTO_MIN));

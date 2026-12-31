@@ -37,6 +37,7 @@ mod chrono;
 mod ecn;
 mod fastopen;
 mod lowat;
+mod pacing;
 mod pmtu;
 mod probe;
 mod rxsack;
@@ -360,6 +361,14 @@ pub struct Conn {
     probes_stamp: Option<Instant>,
     /// The device drops all it is given ([`set_device_drops`]).
     dev_drops: bool,
+    /// The device paces what is sent (`sk_pacing_status`).
+    pacing: bool,
+    /// `tcp_wstamp_ns`: when the next segment may leave, if paced.
+    wstamp: Instant,
+    /// A send waits for [`wstamp`](Self::wstamp) (`pacing_timer`).
+    pace_at: Option<Instant>,
+    /// The next segment may join the GSO packet being made.
+    run_open: bool,
     /// The segment timed for an RTT sample when there are no timestamps:
     /// its end, and when it was sent.
     timed: Option<(Seq, Instant)>,
@@ -464,6 +473,10 @@ impl Conn {
             probes_out: 0,
             probes_stamp: None,
             dev_drops: false,
+            pacing: false,
+            wstamp: Instant::from_millis(0),
+            pace_at: None,
+            run_open: false,
             timed: None,
             ack_now: false,
             by_ref: false,
@@ -638,7 +651,18 @@ impl Conn {
             // worked out only when one does.
             let before = (self.book.in_flight(), self.book.packets_out());
             let max_before = self.snd_max;
-            let Some(out) = self.output(now) else { break };
+            // A segment that may go in the GSO packet of the one held is
+            // not paced apart from it: Linux paces packets.
+            self.run_open = pending.as_ref().is_some_and(|h| {
+                held_fresh
+                    && h.len() == mss
+                    && h.flags & (FIN | RST | SYN) == 0
+                    && run < cap
+                    && bytes + mss <= 65535
+            });
+            let out = self.output(now);
+            self.run_open = false;
+            let Some(out) = out else { break };
             // Only new data goes in GSO packets that say PSH: a segment
             // sent again says what it said (`tcp_retransmit_skb`).
             let fresh = !out.seq.before(max_before);
@@ -945,7 +969,7 @@ impl Conn {
 
     /// When [`poll`](Self::poll) is next due, if ever.
     pub fn poll_at(&self) -> Option<Instant> {
-        [self.rto_at, self.delack_at, self.time_wait_at]
+        [self.rto_at, self.delack_at, self.time_wait_at, self.pace_at]
             .into_iter()
             .flatten()
             .min()
@@ -953,6 +977,9 @@ impl Conn {
 
     /// Run the timers that are due at `now`.
     pub fn poll(&mut self, now: Instant) {
+        if self.pace_at.is_some_and(|t| t <= now) {
+            self.pace_at = None;
+        }
         if self.time_wait_at.is_some_and(|t| t <= now) {
             self.time_wait_at = None;
             self.state = State::Closed;
@@ -984,7 +1011,11 @@ impl Conn {
     fn on_timeout(&mut self, now: Instant) {
         let open = matches!(
             self.state,
-            State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck
+            State::Established
+                | State::CloseWait
+                | State::FinWait1
+                | State::Closing
+                | State::LastAck
         );
         if open && self.book.skbs.is_empty() && (self.send_queue() > 0 || self.fin_queued) {
             // Nothing in flight: the window is shut, or the device took
@@ -1625,6 +1656,8 @@ impl Conn {
             } else {
                 st.bytes_sent += len;
             }
+            let segs = st.data_segs_out;
+            self.paced_send(len, segs, now);
         }
         Some(out)
     }
@@ -1745,6 +1778,9 @@ impl Conn {
             self.check_probe_timer(now);
             return None;
         }
+        if self.pacing_check(now) {
+            return self.probe0_out(now);
+        }
         if let Some(out) = self.retransmit_out(now) {
             return Some(out);
         }
@@ -1756,17 +1792,22 @@ impl Conn {
         if let Some(out) = self.new_data_out(now, false, false) {
             return Some(out);
         }
-        if self.probe0_due {
-            self.probe0_due = false;
-            // `tcp_write_wakeup`: what of the next segment the window
-            // takes, else (`tcp_xmit_probe_skb`) an old sequence, which
-            // the peer answers with its window.
-            if let Some(out) = self.new_data_out(now, true, true) {
-                return Some(out);
-            }
-            return Some(self.ack_out(now, self.snd_una - 1, 0, Vec::new()));
+        self.probe0_out(now)
+    }
+
+    /// The zero window probe, when due.
+    fn probe0_out(&mut self, now: Instant) -> Option<Out> {
+        if !self.probe0_due {
+            return None;
         }
-        None
+        self.probe0_due = false;
+        // `tcp_write_wakeup`: what of the next segment the window
+        // takes, else (`tcp_xmit_probe_skb`) an old sequence, which
+        // the peer answers with its window.
+        if let Some(out) = self.new_data_out(now, true, true) {
+            return Some(out);
+        }
+        Some(self.ack_out(now, self.snd_una - 1, 0, Vec::new()))
     }
 
     /// The next segment of new data (or the FIN). A `probe` goes

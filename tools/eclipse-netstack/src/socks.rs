@@ -632,9 +632,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// The card's queueing discipline holds at most `most` packets now
     /// (`None`: it drops none on its own): with none at all, what TCP
     /// sends fails as Linux's does on a full device queue.
-    pub fn set_queue(&mut self, most: Option<u32>, _paces: bool) {
+    pub fn set_queue(&mut self, most: Option<u32>, paces: bool) {
         if let Some(own) = self.own.as_mut() {
             own.drops = most == Some(0);
+            own.paces = paces;
         }
     }
 
