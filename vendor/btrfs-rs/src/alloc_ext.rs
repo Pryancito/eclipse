@@ -323,6 +323,60 @@ impl FreeSpace {
         Err(Error::NoSpace)
     }
 
+    /// `want` bytes of DATA space for a file that grows, `at` being where
+    /// its last extent ends on disk: there when the free run at `at` also
+    /// has `slack` more for the next growth, else at the start of a run
+    /// that has, else right at `at` after all, else anywhere. A file
+    /// written in pieces then keeps its last pieces together, as one
+    /// allocated at writeback does (generic/302: the clone's last partial
+    /// sector, never rewritten, is one extent with the block before it
+    /// only if the original placed them together).
+    pub fn alloc_data_growing(&mut self, at: u64, want: u64, slack: u64) -> Result<(u64, u64)> {
+        let want = want.max(self.sectorsize).next_multiple_of(self.sectorsize);
+        let run = self.data_run_at(at);
+        if run >= want.saturating_add(slack) {
+            return self.take_data(at, want);
+        }
+        if let Some(b) = self.alloc_range(BLOCK_GROUP_DATA, want + slack, self.sectorsize) {
+            self.free.insert(b + want, slack);
+            if !self.in_meta_group(b) {
+                self.account(b, want, 1)?;
+                return Ok((b, want));
+            }
+            self.free.insert(b, want);
+        }
+        if run >= self.sectorsize {
+            return self.take_data(at, want.min(run / self.sectorsize * self.sectorsize));
+        }
+        self.alloc_data(want)
+    }
+
+    /// How much free space starts exactly at `at` in a data-only group.
+    fn data_run_at(&mut self, at: u64) -> u64 {
+        let Some(bg) = self.bgs.range(..=at).next_back().map(|(_, bg)| bg) else {
+            return 0;
+        };
+        if at >= bg.start + bg.len
+            || bg.flags & BLOCK_GROUP_DATA == 0
+            || bg.flags & BLOCK_GROUP_METADATA != 0
+            || self.read_only.contains(&bg.start)
+            || at % self.sectorsize != 0
+        {
+            return 0;
+        }
+        let bg_end = bg.start + bg.len;
+        match self.free.iter_overlapping(at, at + 1).next() {
+            Some((rs, rl)) if rs <= at => (rs + rl).min(bg_end) - at,
+            _ => 0,
+        }
+    }
+
+    fn take_data(&mut self, at: u64, len: u64) -> Result<(u64, u64)> {
+        self.free.take(at, len)?;
+        self.account(at, len, 1)?;
+        Ok((at, len))
+    }
+
     fn in_meta_group(&mut self, bytenr: u64) -> bool {
         self.bg_for(bytenr)
             .is_ok_and(|bg| bg.flags & BLOCK_GROUP_METADATA != 0)
