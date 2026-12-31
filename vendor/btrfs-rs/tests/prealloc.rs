@@ -674,3 +674,22 @@ fn a_fallocate_that_does_not_fit_keeps_nbytes_right() {
         fs.sync().unwrap();
     });
 }
+
+#[test]
+fn a_truncate_to_the_size_gives_back_the_room_past_it() {
+    // generic/092: falloc -k 0 10M, pwrite 0 5M, truncate 5M: nothing is
+    // left mapped past 5M.
+    each_layout("trunc-eq", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+        fs.fallocate(a, 0, 10 << 20, true).unwrap();
+        fs.write(a, 0, &vec![1u8; 5 << 20]).unwrap();
+        fs.truncate(a, 5 << 20).unwrap();
+        let k = kinds(fs, a);
+        assert!(k.iter().all(|e| e.0 + e.1 <= 5 << 20), "{k:x?}");
+        fs.fallocate(a, 5 << 20, 5 << 20, true).unwrap();
+        fs.truncate(a, 7 << 20).unwrap();
+        let k = kinds(fs, a);
+        assert!(k.iter().any(|e| e.2 && e.0 + e.1 == 10 << 20), "{k:x?}");
+    });
+}

@@ -716,3 +716,55 @@ fn a_clone_past_the_end_zeroes_the_old_last_sector() {
         assert!(buf.iter().all(|&b| b == 0), "stale bytes past the old end");
     });
 }
+
+#[test]
+fn a_dedupe_to_the_source_end_into_the_middle_answers_its_whole_length() {
+    // generic/517: the source's unaligned end deduplicated into the middle
+    // of another file is answered whole, and changes no byte.
+    each_layout("dedupe-eof", |fs, _| {
+        let root = fs.root_ino();
+        let foo = fs.create(root, "foo", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(foo, 0, &vec![0x6b; 524_388]).unwrap();
+        fs.write(foo, 524_388, &vec![0xae; 256 << 10]).unwrap();
+        let bar = fs.create(root, "bar", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(bar, 0, &vec![0x6b; 131_172]).unwrap();
+        let before = whole(fs, foo);
+        assert_eq!(
+            fs.dedupe_range(bar, 0, foo, 64 << 10, 131_172).unwrap(),
+            Some(131_172)
+        );
+        assert_eq!(whole(fs, foo), before);
+        let baz = fs.create(root, "baz", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(baz, 0, &[0xae; 100]).unwrap();
+        assert_eq!(
+            fs.dedupe_range(baz, 0, foo, 640 << 10, 100).unwrap(),
+            Some(100)
+        );
+        assert_eq!(whole(fs, foo), before);
+    });
+}
+
+#[test]
+fn a_clone_in_pieces_is_the_whole_clone() {
+    // The kernel clones a long range 1 MiB at a time (generic/733).
+    each_layout("pieces", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let data = pattern(5, (3 << 20) + 777);
+        fs.write(a, 0, &data).unwrap();
+        for i in (0..data.len() as u64 / 4096).step_by(2) {
+            fs.punch_hole(a, i * 4096, 4096).unwrap();
+        }
+        let want = whole(fs, a);
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        let total = fs.clone_len(a, 0, b, 0, 0).unwrap();
+        assert_eq!(total, data.len() as u64);
+        let mut done = 0;
+        while done < total {
+            let piece = (1u64 << 20).min(total - done);
+            done += fs.clone_range(a, done, b, done, piece).unwrap();
+        }
+        assert_eq!(whole(fs, b), want);
+        assert_eq!(fs.clone_len(a, 0, b, 0, 1 << 30), Err(Error::Invalid));
+    });
+}

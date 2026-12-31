@@ -624,6 +624,26 @@ impl Btrfs {
         Ok(Some((len, blen)))
     }
 
+    /// What [`Btrfs::clone_range`] would clone of the same arguments, or
+    /// its error, changing nothing: for a caller that clones a long range
+    /// in pieces ([`Btrfs::clone_range`] of each, in order), letting go of
+    /// the volume between them so reads go on (generic/733).
+    pub fn clone_len(
+        &mut self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> Result<u64> {
+        let (si, di) = (self.read_inode(src)?, self.read_inode(dst)?);
+        regular(&si)?;
+        regular(&di)?;
+        Ok(self
+            .remap_checks(src == dst, src_off, si.size, dst_off, di.size, len, false)?
+            .map_or(0, |(len, _)| len))
+    }
+
     /// `FICLONE`/`FICLONERANGE`: make `[dst_off, dst_off + len)` of file
     /// `dst` share the extents of `[src_off, src_off + len)` of `src`
     /// (`len` 0: to the end of `src`). Offsets are sector aligned, and so is
@@ -644,7 +664,8 @@ impl Btrfs {
     /// of `src` and `[dst_off, dst_off + len)` of `dst` hold the same
     /// bytes, `dst` shares the extents of `src` there. `len` is cut to
     /// whole sectors (unless both ranges run to their file's end). Returns
-    /// the bytes deduplicated, `None` if they differ.
+    /// the bytes deduplicated (all of `len` when it runs to the source's
+    /// end), `None` if they differ.
     pub fn dedupe_range(
         &mut self,
         src: u64,
@@ -656,10 +677,15 @@ impl Btrfs {
         let (si, di) = (self.read_inode(src)?, self.read_inode(dst)?);
         regular(&si)?;
         regular(&di)?;
+        // A range that runs to the source's end is answered whole, though
+        // its partial last block is only shared when the destination's
+        // range also ends at its end (generic/517: "deduped 131172/131172"
+        // into the middle of a file).
+        let to_eof = len != 0 && src_off.checked_add(len) == Some(si.size);
         let Some((n, _)) =
             self.remap_checks(src == dst, src_off, si.size, dst_off, di.size, len, true)?
         else {
-            return Ok(Some(0));
+            return Ok(Some(if to_eof { len } else { 0 }));
         };
         const CHUNK: u64 = 1 << 20;
         let mut a = alloc::vec![0u8; CHUNK.min(n) as usize];
@@ -674,7 +700,8 @@ impl Btrfs {
             }
             done += take as u64;
         }
-        self.remap(src, src_off, dst, dst_off, n, true).map(Some)
+        let done = self.remap(src, src_off, dst, dst_off, n, true)?;
+        Ok(Some(if to_eof { len } else { done }))
     }
 
     fn remap(
