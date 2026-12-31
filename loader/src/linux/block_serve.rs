@@ -1762,6 +1762,9 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // this disk.
     let server = Arc::downgrade(proc);
     let pid = proc.id() as usize;
+    // What it holds must not wait for a disk to come back: it may be this
+    // one.
+    linux_object::swap_reclaim::keep_resident(proc.id());
     link.killed_with(Box::new(move || {
         if let Err(e) = linux_object::process::kill_hung(pid, "served disk") {
             warn!("served disk: the hung driver {pid} was not killed: {e:?}");
