@@ -3610,6 +3610,9 @@ mod prefill_tests;
 mod shared_vmo_registry_tests;
 
 #[cfg(test)]
+mod suite_regress_tests;
+
+#[cfg(test)]
 mod terminal_subscription_tests {
     //! A terminal fd must answer `subscribe_readiness` with a subscription.
     //!
