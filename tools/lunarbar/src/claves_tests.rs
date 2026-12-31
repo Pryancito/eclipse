@@ -44,6 +44,8 @@ fn every_shipped_block_is_used_and_none_is_left_out() {
             // que abre `eclipse-pagina dispositivos`: llego con el catalogo y
             // esta lista se quedo sin ella, que es lo que deja rojo el job.
             "pagina-dispositivos",
+            "pagina-servicios",
+            "pagina-identidad",
             "seguridad",
             "identidad",
             "sesion",

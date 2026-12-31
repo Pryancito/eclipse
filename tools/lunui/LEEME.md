@@ -334,3 +334,34 @@ lee `claves.d` con `lunarbar::claves`, igual que el panel de control.
 * **Para observar un control de FerroUI no hace falta una subclase**:
   `property_changed` en el objeto basta (asi se oye el `SelectedIndex` del
   desplegable y el `Text` del campo).
+
+### Tablas que se editan, fichas sueltas y fichas con QR
+
+`paginas/servicios.xaml` y `paginas/identidad.xaml` (en `tools/lunarpagina`)
+usan lo que falta para una pagina que no es de ajustes:
+
+* **`<Fichas Valores="{Binding Filtros}" Valor="{Binding Filtro}"/>`**: las
+  fichas sueltas, para un filtro. `Valores` es `valor:Etiqueta` separados por
+  espacios (`_` donde la etiqueta lleva uno); `Valor` va en los dos sentidos.
+* **Una `Columna` puede llevar mas que texto**: `Punto="si"` (un punto del
+  color de la celda), `Firma` (las barras de una huella), `Barra` (lo que le
+  queda a algo, de 0 a 1), `Fichas` + `Opciones` (fichas que escriben en su
+  fila; `Fijo` las deja quietas), `Marca` (la raya de «sin aplicar») y
+  `Tono="acento"` (un color fijo para toda la columna, cuando no lo dice cada
+  fila con `Color`).
+* **La `Tabla` se maneja con el teclado**: arriba, abajo, Inicio, Fin y las
+  paginas eligen fila; izquierda y derecha mueven las fichas de la elegida.
+  Las fichas de una celda no cogen el foco: la tabla es una sola parada del
+  tabulador.
+* **`<Cabecera Qr="{Binding Codigo}">`** pinta el QR del texto (4 px por
+  modulo, con los 4 modulos de margen que pide la norma) y pone sus `<Dato>`
+  al lado: `Titulo` y `Texto`, `Firma` o `Llave` (una llave enlazada en los
+  dos sentidos), con `Debajo` en tenue. Los titulos son una columna que mide
+  lo que el mas largo (`src/pagina/identidad.rs`).
+* **`<Botones>`** es una fila de botones dentro de la pagina, a la derecha. Un
+  `Boton` (o un `Campo`) con `Ver="no"` no se ve ni deja hueco:
+  `Ver="{Binding Llave.Raiz}"` lo saca solo con la fila que toca.
+* **`<Seccion Nota="...">`** dice la nota a la derecha de la cabecera en vez
+  de la cuenta del grupo.
+* **Un tono vacio es el color del texto**: `set_foreground(None)` en un
+  `TextBlock` lo deja sin pincel, y no se ve.
