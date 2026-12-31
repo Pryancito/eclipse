@@ -15,7 +15,8 @@ use super::datos::{Datos, Lista};
 use ferroui_base::controls::ResourceKey;
 use ferroui_base::data::core::ValueTypes;
 use ferroui_base::input::{
-    InputElementImpl, InputElementImplExt, PointerPressedEventArgs, PointerWheelEventArgs,
+    InputElementImpl, InputElementImplExt, Key, KeyEventArgs, PointerPressedEventArgs,
+    PointerWheelEventArgs,
 };
 use ferroui_base::interactivity::InteractiveImpl;
 use ferroui_base::layout::LayoutableImpl;
@@ -52,6 +53,7 @@ pub(crate) const HUECO_COLUMNAS: f64 = 12.0;
 const NAMESPACES: &[(&str, &str)] = &[
     ("lunui::pagina::controles", "LunUI.Paginas"),
     ("lunui::pagina::ajustes", "LunUI.Paginas"),
+    ("lunui::pagina::identidad", "LunUI.Paginas"),
 ];
 
 const TYPES: &[&TypeInfo] = &[
@@ -69,6 +71,10 @@ const TYPES: &[&TypeInfo] = &[
     super::ajustes::Interruptores::TYPE,
     super::ajustes::Seccion::TYPE,
     super::ajustes::Campo::TYPE,
+    super::ajustes::Fichas::TYPE,
+    super::identidad::Cabecera::TYPE,
+    super::identidad::Dato::TYPE,
+    super::identidad::Botones::TYPE,
 ];
 
 /// Registra los controles para el lector de XAML. Barato y se puede llamar
@@ -452,8 +458,23 @@ impl Pagina {
 // ── Columna ─────────────────────────────────────────────────────────────────
 
 /// Una columna de una tabla: su titulo y que campo de cada fila muestra
-/// (`Texto`), cual debajo en tenue (`Debajo`) y cual dice su tono (`Color`).
+/// (`Texto`), cual debajo en tenue (`Debajo`) y cual dice su tono (`Color`,
+/// o `Tono="acento"` para toda la columna).
 /// No se pinta: la tabla la lee.
+///
+/// Ademas del texto, una celda puede llevar:
+/// * `Punto="si"`: un punto del color de la celda delante del texto (un
+///   estado que se lee de un vistazo).
+/// * `Firma="{Binding Bytes}"`: las barras de una huella (bytes en
+///   hexadecimal) delante del texto, en pequeño.
+/// * `Barra="{Binding Vida}"`: una barra debajo del texto, llena lo que diga
+///   el campo (de 0 a 1), del color de la celda.
+/// * `Fichas="{Binding AlArrancar}" Opciones="si:sí no:no"`: en vez de
+///   texto, fichas para elegir; lo elegido vuelve al campo de la fila.
+///   `Fijo="{Binding Esencial}"` las deja quietas en las filas que digan
+///   `si`.
+/// * `Marca="{Binding Cambiado}"`: la fila que diga `si` lleva a la izquierda
+///   la raya de «sin aplicar».
 #[repr(C)]
 pub struct Columna {
     base: Control,
@@ -475,6 +496,32 @@ ferro_properties! { impl Columna {
     }
     pub fn color_property() -> StyledProperty<Option<AssignedBinding>> {
         FerroProperty::register_with::<Columna, _>("Color", StyledPropertyOptions::new(None).assign_binding(true))
+    }
+    /// Un tono fijo para toda la columna (`Tono="acento"`), cuando no lo
+    /// dice cada fila con `Color`.
+    pub fn tono_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Columna, _>("Tono", None)
+    }
+    pub fn punto_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Columna, _>("Punto", None)
+    }
+    pub fn firma_property() -> StyledProperty<Option<AssignedBinding>> {
+        FerroProperty::register_with::<Columna, _>("Firma", StyledPropertyOptions::new(None).assign_binding(true))
+    }
+    pub fn barra_property() -> StyledProperty<Option<AssignedBinding>> {
+        FerroProperty::register_with::<Columna, _>("Barra", StyledPropertyOptions::new(None).assign_binding(true))
+    }
+    pub fn fichas_property() -> StyledProperty<Option<AssignedBinding>> {
+        FerroProperty::register_with::<Columna, _>("Fichas", StyledPropertyOptions::new(None).assign_binding(true))
+    }
+    pub fn opciones_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Columna, _>("Opciones", None)
+    }
+    pub fn fijo_property() -> StyledProperty<Option<AssignedBinding>> {
+        FerroProperty::register_with::<Columna, _>("Fijo", StyledPropertyOptions::new(None).assign_binding(true))
+    }
+    pub fn marca_property() -> StyledProperty<Option<AssignedBinding>> {
+        FerroProperty::register_with::<Columna, _>("Marca", StyledPropertyOptions::new(None).assign_binding(true))
     }
 } }
 
@@ -507,6 +554,66 @@ impl Columna {
     pub fn color(&self) -> Option<AssignedBinding> {
         self.get_value(Self::color_property())
     }
+
+    /// Lo que la tabla necesita saber de la columna, leido una vez.
+    fn forma(&self) -> FormaDeColumna {
+        let ruta = |p: &'static StyledProperty<Option<AssignedBinding>>| {
+            self.get_value(p).as_ref().and_then(camino)
+        };
+        FormaDeColumna {
+            punto: self.get_value(Self::punto_property()).as_deref() == Some("si"),
+            color: ruta(Self::color_property()),
+            tono: self.get_value(Self::tono_property()),
+            firma: ruta(Self::firma_property()),
+            barra: ruta(Self::barra_property()),
+            fichas: ruta(Self::fichas_property()),
+            opciones: super::ajustes::leer_valores(
+                &self
+                    .get_value(Self::opciones_property())
+                    .unwrap_or_default(),
+            ),
+            fijo: ruta(Self::fijo_property()),
+            marca: ruta(Self::marca_property()),
+        }
+    }
+}
+
+/// Lo que una columna pide, ademas del texto: los campos de cada fila que
+/// lee.
+#[derive(Clone, Default)]
+struct FormaDeColumna {
+    punto: bool,
+    color: Option<String>,
+    tono: Option<String>,
+    firma: Option<String>,
+    barra: Option<String>,
+    fichas: Option<String>,
+    opciones: Vec<(String, String)>,
+    fijo: Option<String>,
+    marca: Option<String>,
+}
+
+/// El punto de estado, de lado.
+const PUNTO: f64 = 8.0;
+/// Las barras de una firma en una celda: cuantas, su paso y su hueco.
+const FIRMA_BARRAS: usize = 16;
+const FIRMA_PASO: f64 = 4.0;
+/// La barra de debajo de una celda: su largo maximo, su alto y su aire.
+const BARRA_LARGO: f64 = 88.0;
+const BARRA_ALTO: f64 = 4.0;
+const BARRA_AIRE: f64 = 4.0;
+
+impl FormaDeColumna {
+    /// Lo que ocupa delante del texto lo que se pinta (punto o firma).
+    fn adorno(&self) -> f64 {
+        if self.firma.is_some() {
+            FIRMA_BARRAS as f64 * FIRMA_PASO + HUECO
+        } else if self.punto {
+            PUNTO + HUECO
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Lo que hace el programa con un `<Boton Orden="...">`.
@@ -533,13 +640,23 @@ pub struct Tabla {
     /// rueda desplaza.
     desde: Cell<usize>,
     caben: Cell<usize>,
+    /// Lo que pide cada columna, y donde empieza cada una.
+    formas: RefCell<Vec<FormaDeColumna>>,
+    xs: RefCell<Vec<f64>>,
 }
 
 struct FilaPintada {
     datos: Datos,
-    celdas: Vec<(Ref<TextBlock>, Ref<TextBlock>)>,
+    celdas: Vec<Celda>,
     /// Los vigias del tono de cada celda: mientras viva la fila.
     _vigias: Vec<Rc<dyn Fn()>>,
+}
+
+/// Una celda: su texto y el de debajo, o sus fichas.
+struct Celda {
+    arriba: Ref<TextBlock>,
+    abajo: Ref<TextBlock>,
+    fichas: Option<Ref<super::ajustes::Fichas>>,
 }
 
 ferro_class!(Tabla: Panel);
@@ -563,6 +680,9 @@ ferro_properties! { impl Tabla {
 impl FerroObjectImpl for Tabla {
     fn constructed(this: &Self) {
         Self::parent_constructed(this);
+        // Se recorre con las flechas: arriba y abajo eligen fila, izquierda y
+        // derecha mueven las fichas de la fila elegida.
+        this.set_focusable(true);
         // Un fondo transparente hace que toda la tabla reciba el clic, y no
         // solo la tinta de las letras.
         this.set_background(Some(
@@ -594,6 +714,7 @@ impl StyledElementImpl for Tabla {
 impl InputElementImpl for Tabla {
     fn on_pointer_pressed(this: &Self, e: &PointerPressedEventArgs) {
         Self::parent_on_pointer_pressed(this, e);
+        this.focus();
         let y = e.get_position(Some(this)).y - this.alto_cabecera.get();
         let mut arriba = 0.0;
         let altos = this.altos.borrow().clone();
@@ -627,6 +748,61 @@ impl InputElementImpl for Tabla {
             e.set_handled(true);
         }
     }
+
+    fn on_key_down(this: &Self, e: &KeyEventArgs) {
+        Self::parent_on_key_down(this, e);
+        let n = this.filas.borrow().len();
+        if n == 0 {
+            return;
+        }
+        let elegida = this.elegida();
+        let i = this
+            .filas
+            .borrow()
+            .iter()
+            .position(|f| Some(&f.datos) == elegida.as_ref());
+        let pagina = this.caben.get().max(1);
+        let nueva = match (e.key, i) {
+            (Key::Up | Key::Down | Key::Home | Key::PageUp | Key::PageDown, None) => 0,
+            (Key::End, _) => n - 1,
+            (Key::Up, Some(i)) => i.saturating_sub(1),
+            (Key::Down, Some(i)) => (i + 1).min(n - 1),
+            (Key::Home, Some(_)) => 0,
+            (Key::PageUp, Some(i)) => i.saturating_sub(pagina),
+            (Key::PageDown, Some(i)) => (i + pagina).min(n - 1),
+            (Key::Left | Key::Right, Some(i)) => {
+                let fichas = this.filas.borrow()[i]
+                    .celdas
+                    .iter()
+                    .find_map(|c| c.fichas.clone());
+                if let Some(f) = fichas.filter(|f| !f.es_fijo() && f.numero() > 0) {
+                    let j = f.indice();
+                    let j = if e.key == Key::Left {
+                        j.saturating_sub(1)
+                    } else {
+                        (j + 1).min(f.numero() - 1)
+                    };
+                    f.elegir(j);
+                    e.set_handled(true);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let datos = this.filas.borrow()[nueva].datos.clone();
+        this.set_current_value(Self::elegida_property(), Some(datos));
+        e.set_handled(true);
+    }
+
+    fn on_got_focus(this: &Self, e: &ferroui_base::input::FocusChangedEventArgs) {
+        Self::parent_on_got_focus(this, e);
+        this.invalidate_visual();
+    }
+
+    fn on_lost_focus(this: &Self, e: &ferroui_base::input::FocusChangedEventArgs) {
+        Self::parent_on_lost_focus(this, e);
+        this.invalidate_visual();
+    }
 }
 
 impl VisualImpl for Tabla {
@@ -642,11 +818,97 @@ impl VisualImpl for Tabla {
         }
         let filas = this.filas.borrow();
         let altos = this.altos.borrow();
+        let formas = this.formas.borrow();
+        let xs = this.xs.borrow();
+        let acento = pincel(this, "AccentFillColorDefaultBrush");
+        let pozo = pincel(this, "ControlStrokeColorDefaultBrush");
         for (i, alto) in this.visibles(&altos) {
-            if elegida.as_ref() == Some(&filas[i].datos) {
+            let fila = &filas[i];
+            let es_elegida = elegida.as_ref() == Some(&fila.datos);
+            if es_elegida {
                 if let Some(marca) = &marca {
                     contexto.fill_rectangle(marca, Rect::new(0.0, y, ancho, alto), 0.0);
                 }
+            }
+            let sin_aplicar = formas.iter().any(|f| {
+                f.marca
+                    .as_ref()
+                    .is_some_and(|m| texto_de(fila.datos.ruta(m)) == "si")
+            });
+            if sin_aplicar {
+                if let Some(a) = &acento {
+                    contexto.fill_rectangle(a, Rect::new(0.0, y, 2.0, alto), 0.0);
+                }
+            }
+            for (c, celda) in fila.celdas.iter().enumerate() {
+                let (Some(forma), Some(&x)) = (formas.get(c), xs.get(c)) else {
+                    continue;
+                };
+                let b = celda.arriba.bounds();
+                let tinta = celda
+                    .arriba
+                    .foreground()
+                    .or_else(|| pincel(this, "TextFillColorPrimaryBrush"));
+                if forma.punto {
+                    if let Some(t) = &tinta {
+                        let py = (b.y + (b.height - PUNTO) / 2.0).round();
+                        contexto.fill_rectangle(
+                            t,
+                            Rect::new(x, py, PUNTO, PUNTO),
+                            PUNTO as f32 / 2.0,
+                        );
+                    }
+                }
+                if let (Some(campo), Some(a)) = (&forma.firma, &acento) {
+                    let bytes = super::identidad::bytes_de(&texto_de(fila.datos.ruta(campo)));
+                    super::identidad::pintar_firma(
+                        contexto,
+                        a,
+                        &bytes[..bytes.len().min(FIRMA_BARRAS)],
+                        x,
+                        b.bottom(),
+                        (FIRMA_PASO, 1.0),
+                        b.height.max(8.0),
+                    );
+                }
+                if let Some(campo) = &forma.barra {
+                    let lleno = texto_de(fila.datos.ruta(campo)).parse::<f64>().ok();
+                    if let Some(lleno) = lleno {
+                        let debajo = if celda.abajo.text().is_some_and(|t| !t.is_empty()) {
+                            celda.abajo.bounds().bottom()
+                        } else {
+                            b.bottom()
+                        };
+                        let largo = BARRA_LARGO.min(b.width.max(BARRA_LARGO / 2.0));
+                        let caja = Rect::new(b.x, debajo + BARRA_AIRE, largo, BARRA_ALTO);
+                        if let Some(p) = &pozo {
+                            contexto.fill_rectangle(p, caja, 1.0);
+                        }
+                        let color = forma
+                            .color
+                            .as_ref()
+                            .map(|c| texto_de(fila.datos.ruta(c)))
+                            .or_else(|| forma.tono.clone())
+                            .filter(|t| !t.is_empty())
+                            .and_then(|t| pincel_de_tono(this, &t))
+                            .or_else(|| acento.clone());
+                        if let Some(p) = &color {
+                            let w = (largo * lleno.clamp(0.0, 1.0)).round();
+                            contexto.fill_rectangle(
+                                p,
+                                Rect::new(caja.x, caja.y, w, BARRA_ALTO),
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+            if es_elegida && this.is_focused() {
+                super::ajustes::pintar_foco(
+                    this,
+                    contexto,
+                    Rect::new(2.0, y + 2.0, (ancho - 4.0).max(0.0), (alto - 4.0).max(0.0)),
+                );
             }
             y += alto;
             if let Some(regla) = &regla {
@@ -686,16 +948,31 @@ impl LayoutableImpl for Tabla {
         for (i, t) in this.cabecera.borrow().iter().enumerate() {
             anchos[i] = anchos[i].max(t.desired_size().width);
         }
+        let formas = this.formas.borrow().clone();
         let mut altos = Vec::new();
         for fila in this.filas.borrow().iter() {
             let mut alto: f64 = 0.0;
-            for (i, (arriba, abajo)) in fila.celdas.iter().enumerate() {
-                anchos[i] = anchos[i]
-                    .max(arriba.desired_size().width)
-                    .max(abajo.desired_size().width);
+            for (i, celda) in fila.celdas.iter().enumerate() {
+                let forma = formas.get(i).cloned().unwrap_or_default();
+                if let Some(f) = &celda.fichas {
+                    anchos[i] = anchos[i].max(f.desired_size().width);
+                    alto = alto.max(f.desired_size().height);
+                    continue;
+                }
+                let (arriba, abajo) = (&celda.arriba, &celda.abajo);
+                let mut ancho = arriba.desired_size().width.max(abajo.desired_size().width);
+                if forma.barra.is_some() {
+                    ancho = ancho.max(BARRA_LARGO);
+                }
+                anchos[i] = anchos[i].max(ancho + forma.adorno());
                 let a = arriba.desired_size().height
                     + if abajo.text().is_some_and(|t| !t.is_empty()) {
                         abajo.desired_size().height
+                    } else {
+                        0.0
+                    }
+                    + if forma.barra.is_some() {
+                        BARRA_AIRE + BARRA_ALTO
                     } else {
                         0.0
                     };
@@ -768,9 +1045,19 @@ impl LayoutableImpl for Tabla {
         for columna in this.columnas() {
             columna.arrange(Rect::new(0.0, 0.0, 0.0, 0.0));
         }
+        let formas = this.formas.borrow().clone();
         for (i, t) in this.cabecera.borrow().iter().enumerate() {
-            t.arrange(Rect::new(xs[i], 0.0, anchos[i], t.desired_size().height));
+            let ad = formas
+                .get(i)
+                .map_or(0.0, |f| if f.punto { f.adorno() } else { 0.0 });
+            t.arrange(Rect::new(
+                xs[i] + ad,
+                0.0,
+                anchos[i],
+                t.desired_size().height,
+            ));
         }
+        *this.xs.borrow_mut() = xs.clone();
         let mut y = this.alto_cabecera.get();
         for (i, fila) in this.filas.borrow().iter().enumerate() {
             let se_ve = i >= desde && i < desde + caben;
@@ -782,18 +1069,25 @@ impl LayoutableImpl for Tabla {
             } else {
                 tamaño.height + RELLENO_FILA
             };
-            for (c, (arriba, abajo)) in fila.celdas.iter().enumerate() {
+            for (c, celda) in fila.celdas.iter().enumerate() {
+                let (arriba, abajo) = (&celda.arriba, &celda.abajo);
+                if let Some(f) = &celda.fichas {
+                    let d = f.desired_size();
+                    let y = arriba_de_fila + ((altos[i] - d.height) / 2.0).max(0.0);
+                    f.arrange(Rect::new(xs[c], y, d.width, d.height));
+                }
+                let ad = formas.get(c).map_or(0.0, FormaDeColumna::adorno);
                 let alto_arriba = arriba.desired_size().height;
                 arriba.arrange(Rect::new(
-                    xs[c],
+                    xs[c] + ad,
                     arriba_de_fila + RELLENO_FILA,
-                    anchos[c],
+                    (anchos[c] - ad).max(0.0),
                     alto_arriba,
                 ));
                 abajo.arrange(Rect::new(
-                    xs[c],
+                    xs[c] + ad,
                     arriba_de_fila + RELLENO_FILA + alto_arriba,
-                    anchos[c],
+                    (anchos[c] - ad).max(0.0),
                     abajo.desired_size().height,
                 ));
             }
@@ -816,6 +1110,8 @@ impl Tabla {
             alto_cabecera: Cell::new(0.0),
             desde: Cell::new(0),
             caben: Cell::new(0),
+            formas: RefCell::new(Vec::new()),
+            xs: RefCell::new(Vec::new()),
         }
     }
 
@@ -894,7 +1190,37 @@ impl Tabla {
 
     /// El texto de la celda `columna` de la fila `fila`, como se ve.
     pub fn celda(&self, fila: usize, columna: usize) -> Option<String> {
-        self.filas.borrow().get(fila)?.celdas.get(columna)?.0.text()
+        self.filas
+            .borrow()
+            .get(fila)?
+            .celdas
+            .get(columna)?
+            .arriba
+            .text()
+    }
+
+    /// Las fichas de la celda `columna` de la fila `fila`, si las lleva.
+    pub fn fichas_de(&self, fila: usize, columna: usize) -> Option<Ref<super::ajustes::Fichas>> {
+        self.filas
+            .borrow()
+            .get(fila)?
+            .celdas
+            .get(columna)?
+            .fichas
+            .clone()
+    }
+
+    /// Donde se ve la fila `fila`, en px de la tabla (si se ve).
+    pub fn caja_de_fila(&self, fila: usize) -> Option<Rect> {
+        let altos = self.altos.borrow();
+        let mut y = self.alto_cabecera.get();
+        for (i, alto) in self.visibles(&altos) {
+            if i == fila {
+                return Some(Rect::new(0.0, y, self.bounds().width, alto));
+            }
+            y += alto;
+        }
+        None
     }
 
     /// El ancho que el ultimo reparto dio a cada columna.
@@ -911,12 +1237,17 @@ impl Tabla {
             hijos.remove(t);
         }
         for fila in self.filas.borrow_mut().drain(..) {
-            for (a, b) in fila.celdas {
-                hijos.remove(a);
-                hijos.remove(b);
+            for c in fila.celdas {
+                hijos.remove(c.arriba);
+                hijos.remove(c.abajo);
+                if let Some(f) = c.fichas {
+                    hijos.remove(f);
+                }
             }
         }
         let columnas = self.columnas();
+        let formas: Vec<FormaDeColumna> = columnas.iter().map(|c| c.forma()).collect();
+        *self.formas.borrow_mut() = formas.clone();
         let tenue = pincel(self, "TextFillColorSecondaryBrush");
         let mut cabecera = Vec::new();
         for columna in &columnas {
@@ -935,7 +1266,7 @@ impl Tabla {
         for datos in lista.iter() {
             let mut celdas = Vec::new();
             let mut vigias = Vec::new();
-            for columna in &columnas {
+            for (columna, forma) in columnas.iter().zip(&formas) {
                 let arriba = TextBlock::new();
                 let abajo = TextBlock::new();
                 let contexto: ferroui_base::BoxedValue = Rc::new(datos.clone());
@@ -956,6 +1287,29 @@ impl Tabla {
                 if let Some(p) = &tenue {
                     abajo.set_foreground(Some(p.clone()));
                 }
+                // Lo que se pinta con los datos de la fila se vuelve a pintar
+                // cuando cambian.
+                for campo in [&forma.marca, &forma.barra, &forma.firma]
+                    .into_iter()
+                    .flatten()
+                {
+                    let tabla = self.to_ref().downgrade();
+                    vigias.push(datos.vigilar(campo, move || {
+                        if let Some(t) = tabla.upgrade() {
+                            t.invalidate_visual();
+                        }
+                    }));
+                }
+                let fichas = forma
+                    .fichas
+                    .as_ref()
+                    .map(|campo| self.fichas_para(datos, campo, forma, &mut vigias));
+                if let Some(f) = &fichas {
+                    hijos.add(f.clone());
+                }
+                if let Some(tono) = forma.tono.as_ref().filter(|_| forma.color.is_none()) {
+                    arriba.set_foreground(pincel_de_tono(self, tono));
+                }
                 if let Some(campo) = columna.color().as_ref().and_then(camino) {
                     let pintar = {
                         let arriba = arriba.downgrade();
@@ -968,7 +1322,12 @@ impl Tabla {
                                 return;
                             };
                             let tono = texto_de(datos.ruta(&campo));
-                            arriba.set_foreground(pincel_de_tono(&tabla, &tono));
+                            // Sin tono (o uno que no es de los del tema), el
+                            // color del texto: sin pincel no se veria.
+                            arriba.set_foreground(
+                                pincel_de_tono(&tabla, &tono)
+                                    .or_else(|| pincel(&tabla, "TextFillColorPrimaryBrush")),
+                            );
                         }
                     };
                     pintar();
@@ -976,7 +1335,11 @@ impl Tabla {
                 }
                 hijos.add(arriba.clone());
                 hijos.add(abajo.clone());
-                celdas.push((arriba, abajo));
+                celdas.push(Celda {
+                    arriba,
+                    abajo,
+                    fichas,
+                });
             }
             filas.push(FilaPintada {
                 datos: datos.clone(),
@@ -986,6 +1349,59 @@ impl Tabla {
         }
         *self.filas.borrow_mut() = filas;
         self.invalidate_measure();
+    }
+
+    /// Las fichas de una celda: muestran el campo de la fila y le devuelven
+    /// lo que se elige (y eligen la fila). No cogen el foco: la tabla se lo
+    /// da con las flechas.
+    fn fichas_para(
+        &self,
+        datos: &Datos,
+        campo: &str,
+        forma: &FormaDeColumna,
+        vigias: &mut Vec<Rc<dyn Fn()>>,
+    ) -> Ref<super::ajustes::Fichas> {
+        let f = super::ajustes::Fichas::new();
+        f.poner_valores(&forma.opciones);
+        let poner = {
+            let f = f.downgrade();
+            let datos = datos.clone();
+            let campo = campo.to_string();
+            move || {
+                if let Some(f) = f.upgrade() {
+                    f.poner(&texto_de(datos.ruta(&campo)));
+                }
+            }
+        };
+        poner();
+        vigias.push(datos.vigilar(campo, poner));
+        if let Some(fijo) = &forma.fijo {
+            let fijar = {
+                let f = f.downgrade();
+                let datos = datos.clone();
+                let fijo = fijo.clone();
+                move || {
+                    if let Some(f) = f.upgrade() {
+                        f.poner_fijo(texto_de(datos.ruta(&fijo)) == "si");
+                        f.set_focusable(false);
+                    }
+                }
+            };
+            fijar();
+            vigias.push(datos.vigilar(fijo, fijar));
+        }
+        f.set_focusable(false);
+        let tabla = self.to_ref().downgrade();
+        let datos = datos.clone();
+        let campo = campo.to_string();
+        f.al_cambiar(move |v| {
+            datos.poner(&campo, v);
+            if let Some(t) = tabla.upgrade() {
+                t.set_current_value(Self::elegida_property(), Some(datos.clone()));
+                t.focus();
+            }
+        });
+        f
     }
 }
 
@@ -1269,6 +1685,11 @@ ferro_properties! { impl Boton {
     pub fn principal_property() -> StyledProperty<Option<String>> {
         FerroProperty::register::<Boton, _>("Principal", None)
     }
+    /// `Ver="no"` lo quita (sin dejar hueco): `Ver="{Binding Llave.Raiz}"`
+    /// lo saca solo cuando la fila elegida es la raiz.
+    pub fn ver_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Boton, _>("Ver", None)
+    }
 } }
 
 impl FerroObjectImpl for Boton {
@@ -1279,6 +1700,8 @@ impl FerroObjectImpl for Boton {
             this.set_content(Some(
                 Rc::new(texto.to_uppercase()) as ferroui_base::BoxedValue
             ));
+        } else if cambio.property() == Self::ver_property().as_property() {
+            super::identidad::ver(this, this.get_value(Self::ver_property()));
         }
     }
 }

@@ -39,6 +39,27 @@ en      = Devices and drivers (LunUI page)
 ayuda   = La página escrita como fichero, en su ventana; se rehace al guardarlo
 ayuda.en = The page written as a file, in its own window; it rebuilds on save
 
+# Los servicios y la identidad, escritos igual: servicios.xaml e
+# identidad.xaml. Las páginas de siempre (grupos Servicios e Identidad)
+# siguen ahí mientras tanto.
+[pagina-servicios]
+grupo   = sistema
+tipo    = abrir
+orden   = /usr/local/bin/eclipse-pagina servicios
+es      = Servicios (página LunUI)
+en      = Services (LunUI page)
+ayuda   = Qué está en marcha y qué arranca al iniciar, en su ventana
+ayuda.en = What is running and what starts at boot, in its own window
+
+[pagina-identidad]
+grupo   = sistema
+tipo    = abrir
+orden   = /usr/local/bin/eclipse-pagina identidad
+es      = Identidad de la máquina (página LunUI)
+en      = Machine identity (LunUI page)
+ayuda   = El QR, la huella, las llaves y las máquinas cerca, en su ventana
+ayuda.en = The QR, fingerprint, keys and nearby machines, in its own window
+
 [seguridad]
 grupo   = sistema
 tipo    = abrir

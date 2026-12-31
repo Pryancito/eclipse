@@ -34,6 +34,9 @@ cliente-c = ["wayland-backend/client_system", "wayland-backend/dlopen"]
 # enlazar FerroUI, asi que la tabla no puede vivir aqui: si cada uno se la
 # copiara, Corona pintaria dos cianes distintos en la misma pantalla.
 lunacolor = { path = "../lunacolor" }
+# El QR de una `<Cabecera Qr="...">`: puro Rust, sin dependencias (el mismo
+# que ya usa lunarbar para el de la identidad).
+qrcodegen = "1.8"
 # ---------------------------------------------------------------------------
 # FerroUI (MIT, wieslawsoltes/FerroUI). The four crates of the stack, pinned to
 # 0.6: upstream says 0.7.0 may change the public API, so the bound is `~0.6`
