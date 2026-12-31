@@ -846,7 +846,11 @@ fn the_x86_entry_tells_an_access_once_and_keeps_everything_else() {
         fresh.raw() | X86_DIRTY,
         "only bit 5 goes: the frame, the permissions and D stay"
     );
-    assert_eq!(read.take_accessed(), Some(false), "an access was told twice");
+    assert_eq!(
+        read.take_accessed(),
+        Some(false),
+        "an access was told twice"
+    );
     // A global entry is the kernel's: it reads touched and keeps its bit.
     const X86_GLOBAL: u64 = 1 << 8;
     let mut global = X86PTE::from_raw(fresh.raw() | X86_GLOBAL);

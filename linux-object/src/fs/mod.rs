@@ -142,8 +142,8 @@ pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
 pub mod swap;
-pub mod zram;
 pub mod ublk;
+pub mod zram;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
