@@ -615,6 +615,17 @@ impl NetScheme for TunCard {
         }
     }
 
+    fn set_route_metrics(
+        &self,
+        dst: IpCidr,
+        metrics: zcore_drivers::scheme::RouteMetrics,
+    ) -> DeviceResult {
+        match self.said() {
+            Some(card) => card.set_route_metrics(dst, metrics),
+            None => Err(DeviceError::NotReady),
+        }
+    }
+
     fn add_route(&self, cidr: IpCidr, gateway: Option<IpAddress>) -> DeviceResult {
         // A TUN interface is a line to one machine with no link layer:
         // what goes through a gateway there goes to the line, whoever the

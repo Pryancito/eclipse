@@ -1441,10 +1441,11 @@ fn serve_sockets(kernel: Arc<Kernel>) {
             // The kernel's watch asking whether this thread still reads:
             // the same back at once, from the thread it asks of.
             let header = parse_header(said);
-            if let Some((card, most, paces)) = netstack::socks::queue_of(said) {
-                // The card's queueing discipline, for its stack.
+            if let Some((card, what)) = netstack::socks::card_said(said) {
+                // The card's queueing discipline, or what a route of its
+                // says of the way, for its stack.
                 if let Some(slot) = hosts.iter().position(|h| h.card() == card) {
-                    locked(&hosts[slot].shared).stack.set_queue(most, paces);
+                    locked(&hosts[slot].shared).stack.card_said(what);
                     // What waits may go, or the probe timer is armed.
                     sends |= 1 << slot;
                 }

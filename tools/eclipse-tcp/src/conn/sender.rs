@@ -868,6 +868,7 @@ impl Conn {
             return;
         }
         let (_, seq_t) = self.clean_rtx(ack, prior_fack, &mut flag, now);
+        self.mtup_acked(ack);
         let tsecr = seg.options.timestamp.filter(|_| self.ts_ok).map(|t| t.1);
         let mut rtt = None;
         if seq_t.is_some() || sack_t.is_some() || flag.data_acked {
