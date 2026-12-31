@@ -2682,24 +2682,47 @@ fn brk_plan(new_brk: usize, current_brk: usize, heap_base: usize) -> Option<BrkP
 /// owe their callers, and it was written out twice -- once each -- for a check
 /// neither of them varies. The walk stops at the first hole, so it never scans
 /// beyond the mapped span plus one page.
+///
+/// One lookup per mapping, not per page: Chromium's allocators `madvise`
+/// reservations of gigabytes, and a lookup per page (a tree search under the
+/// address-space lock each) kept a claude-desktop renderer in the kernel for
+/// minutes, four fifths of all kernel time, before its first paint.
 fn walk_mapped(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> SysResult {
-    let mut page = start;
-    while page < end {
-        if vmar.find_mapping(page).is_none() {
-            return Err(LxError::ENOMEM);
-        }
-        page += PAGE_SIZE;
+    walk_by(start, end, |at| span_at(vmar, at))
+}
+
+/// [`walk_mapped`] over any lookup (see [`prefix_by`]).
+fn walk_by(start: usize, end: usize, span: impl FnMut(usize) -> Option<usize>) -> SysResult {
+    match prefix_by(start, end, span) {
+        (_, true) => Err(LxError::ENOMEM),
+        (_, false) => Ok(0),
     }
-    Ok(0)
+}
+
+/// How many bytes of the mapping that holds `at` lie from `at` on.
+fn span_at(vmar: &Arc<VmAddressRegion>, at: usize) -> Option<usize> {
+    vmar.find_mapping(at)
+        .and_then(|m| m.vmo_span(at))
+        .map(|(_, _, rest, _)| rest)
 }
 
 /// How far from `start` the mappings run unbroken, up to `end`, and whether
 /// they stop short of it at a hole.
 fn mapped_prefix(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> (usize, bool) {
+    prefix_by(start, end, |at| span_at(vmar, at))
+}
+
+/// [`mapped_prefix`] over any lookup: `span(at)` is how far the mapping at
+/// `at` runs, `None` for a hole. Called once per mapping it crosses.
+fn prefix_by(
+    start: usize,
+    end: usize,
+    mut span: impl FnMut(usize) -> Option<usize>,
+) -> (usize, bool) {
     let mut at = start;
     while at < end {
-        match vmar.find_mapping(at).and_then(|m| m.vmo_span(at)) {
-            Some((_, _, rest, _)) if rest > 0 => at = at.saturating_add(rest).min(end),
+        match span(at) {
+            Some(rest) if rest > 0 => at = at.saturating_add(rest).min(end),
             _ => return (at, true),
         }
     }
@@ -3311,7 +3334,8 @@ mod mm_walk_tests {
     //! walk can be asked rather than reasoned about.
 
     use super::{
-        distinct_vmos, mincore_residency, mlock_args, walk_mapped, walk_mapped_msync, PAGE_SIZE,
+        distinct_vmos, mincore_residency, mlock_args, span_at, walk_by, walk_mapped,
+        walk_mapped_msync, PAGE_SIZE,
     };
     use alloc::sync::Arc;
     use linux_object::error::LxError;
@@ -3373,6 +3397,55 @@ mod mm_walk_tests {
         // And a range that starts in the hole, not just one that ends there.
         assert_eq!(
             walk_mapped(&vmar, addr + 2 * PAGE_SIZE, addr + 3 * PAGE_SIZE),
+            Err(LxError::ENOMEM)
+        );
+    }
+
+    #[test]
+    fn a_walk_looks_each_mapping_up_once_not_each_page() {
+        // 1 GiB, never touched: what a V8 cage or a PartitionAlloc pool
+        // looks like when it is madvised. A page at a time this was 262144
+        // lookups; one per mapping it is one.
+        let pages = (1 << 30) / PAGE_SIZE;
+        let (vmar, addr) = mapped(0x1000_0000, pages);
+        let len = pages * PAGE_SIZE;
+        let mut n = 0;
+        let mut counted = |at| {
+            n += 1;
+            span_at(&vmar, at)
+        };
+        assert_eq!(walk_by(addr, addr + len, &mut counted), Ok(0));
+        // A range that runs past the end: one lookup for the mapping, one
+        // for the hole that ends the walk.
+        assert_eq!(
+            walk_by(addr, addr + len + 4 * PAGE_SIZE, &mut counted),
+            Err(LxError::ENOMEM)
+        );
+        assert_eq!(n, 3);
+    }
+
+    #[test]
+    fn a_walk_crosses_from_one_mapping_into_the_next() {
+        let (vmar, addr) = mapped(0x500_0000, 2);
+        vmar.map_ext_min(
+            Some(0x500_0000 + 2 * PAGE_SIZE),
+            VmObject::new_paged(3),
+            0,
+            3 * PAGE_SIZE,
+            MMUFlags::RXW,
+            MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
+            false,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            walk_mapped(&vmar, addr + PAGE_SIZE, addr + 5 * PAGE_SIZE),
+            Ok(0)
+        );
+        assert_eq!(
+            walk_mapped(&vmar, addr + PAGE_SIZE, addr + 6 * PAGE_SIZE),
             Err(LxError::ENOMEM)
         );
     }
