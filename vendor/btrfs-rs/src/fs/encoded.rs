@@ -136,8 +136,8 @@ impl Btrfs {
             || count > MAX_EXTENT
             || count >= unencoded_len
             || len == 0
-            || pos % sector != 0
-            || unencoded_offset % sector != 0
+            || !pos.is_multiple_of(sector)
+            || !unencoded_offset.is_multiple_of(sector)
         {
             return Err(Error::Invalid);
         }
@@ -150,7 +150,7 @@ impl Btrfs {
             _ => return Err(Error::Invalid),
         }
         // Only the end of the file may be unaligned.
-        if pos + len < inode.size && (pos + len) % sector != 0 {
+        if pos + len < inode.size && !(pos + len).is_multiple_of(sector) {
             return Err(Error::Invalid);
         }
         // Compressed extents carry checksums: a file without them takes one

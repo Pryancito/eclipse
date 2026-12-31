@@ -178,7 +178,12 @@ mod fs_ioctl_ctx;
 use fs_ioctl_ctx::FsIoctlCtx;
 
 /// `IORING_OP_URING_CMD` on a btrfs file: its encoded read and write.
-pub(super) fn btrfs_uring_cmd(p: &LinuxProcess, f: &File, cmd: u32, arg: usize) -> Option<SysResult> {
+pub(super) fn btrfs_uring_cmd(
+    p: &LinuxProcess,
+    f: &File,
+    cmd: u32,
+    arg: usize,
+) -> Option<SysResult> {
     linux_object::fs::btrfs_encoded_ioctl(f, cmd, arg, &FsIoctlCtx { proc: p })
 }
 mod btrfs_send;

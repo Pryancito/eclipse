@@ -58,7 +58,7 @@ pub fn unpack(kind: u8, src: &[u8], ram_bytes: usize, sectorsize: usize) -> Resu
     }
 }
 
-fn put_len(out: &mut Vec<u8>, at: usize, len: usize) {
+fn put_len(out: &mut [u8], at: usize, len: usize) {
     out[at..at + LZO_LEN].copy_from_slice(&(len as u32).to_le_bytes());
 }
 

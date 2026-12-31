@@ -11,9 +11,9 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod backref;
 pub mod balance;
 pub mod compress;
-mod backref;
 mod defrag;
 pub mod encoded;
 mod flags;
@@ -2328,7 +2328,12 @@ impl Btrfs {
                 // offset 0, so the decompressed buffer is indexed by file
                 // offset directly. They are at most one sector, so there is
                 // nothing worth caching.
-                let plain = inflate(compression, &raw[data_off..], ram_bytes, self.vol.sectorsize)?;
+                let plain = inflate(
+                    compression,
+                    &raw[data_off..],
+                    ram_bytes,
+                    self.vol.sectorsize,
+                )?;
                 let lo = offset.max(file_off) as usize;
                 let hi = (end as usize).min(plain.len());
                 if lo < hi {

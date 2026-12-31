@@ -48,7 +48,7 @@ impl Btrfs {
         };
         buf.resize(new_size as usize, 0);
         buf[offset as usize..end as usize].copy_from_slice(data);
-        let sec = self.vol.sectorsize as usize;
+        let sec = self.vol.sectorsize;
         let packed = how
             .and_then(|(k, l)| Some((k, crate::codec::pack(k, l, &buf, sec)?)))
             .filter(|(_, z)| z.len() < buf.len() && z.len() as u64 <= MAX_INLINE);

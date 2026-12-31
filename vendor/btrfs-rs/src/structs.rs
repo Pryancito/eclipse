@@ -1465,14 +1465,11 @@ mod tests {
                 name
             );
         }
-        for (flag, name) in [(INCOMPAT_RAID56, "raid56")] {
-            assert_eq!(
-                INCOMPAT_SUPPORTED & flag,
-                0,
-                "{} is claimed and this crate has no code for it",
-                name
-            );
-        }
+        assert_eq!(
+            INCOMPAT_SUPPORTED & INCOMPAT_RAID56,
+            0,
+            "raid56 is claimed and this crate has no code for it"
+        );
         // Nothing outside the flags the format defines.
         let defined = INCOMPAT_MIXED_BACKREF
             | INCOMPAT_DEFAULT_SUBVOL
