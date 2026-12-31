@@ -556,7 +556,7 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
     let Some((key, vmo, inode_weak)) = found else {
         return Ok(());
     };
-    match inode_weak.upgrade() {
+    match super::entry_inode(&inode_weak, &vmo) {
         Some(inode) => {
             writeback_shared_vmo(key, &vmo, &inode, WriteBack::NonZero).map_err(LxError::from)
         }
@@ -621,7 +621,7 @@ fn flush_where(pick: &dyn Fn(&Key) -> bool) -> LxResult {
     }
     let mut result = Ok(());
     for (key, vmo, inode_weak) in todo {
-        let Some(inode) = inode_weak.upgrade() else {
+        let Some(inode) = super::entry_inode(&inode_weak, &vmo) else {
             continue;
         };
         if inode.metadata().map_or(true, |m| m.nlinks == 0) {
