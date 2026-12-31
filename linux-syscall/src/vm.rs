@@ -306,10 +306,8 @@ impl Syscall<'_> {
         // `mm_populate`: a locked mapping (not `MCL_ONFAULT`) and a
         // `MAP_POPULATE` one are faulted in now, what cannot be ignored.
         if lock == Some(LockKind::Locked) || flags & MAP_POPULATE != 0 {
-            // A private writable mapping is faulted for write, which takes
-            // its private copies now (`populate_vma_page_range`'s
-            // `FOLL_WRITE`): read-faulted, it went on showing the file's
-            // later stores until its own first write.
+            // Private writable: faulted for write, copies taken now
+            // (`FOLL_WRITE`); read-faulted, it showed later file stores.
             let private_write = flags & MAP_TYPE == MAP_PRIVATE && prot & 0x2 != 0;
             let _ = populate_for(&self.zircon_process().vmar(), at, end, private_write);
         }
@@ -1765,14 +1763,8 @@ impl Syscall<'_> {
         let Some(len) = madvise_args(addr, len, advice)? else {
             return Ok(0);
         };
-        // Of a huge-page mapping, whole huge pages from the start; the hole
-        // check below still walks all of `len`.
-        let discard = hugetlb::discard_len(
-            hugetlb::is_huge_at(&self.zircon_process().vmar(), addr),
-            addr,
-            len,
-            advice,
-        )?;
+        // Of huge pages, whole ones; the hole check below still walks `len`.
+        let discard = hugetlb::discard_len_at(&self.zircon_process().vmar(), addr, len, advice)?;
         // MADV_DONTNEED (4) / MADV_FREE (8) must actually DISCARD the pages:
         // Linux guarantees the range reads back as zero on next access. Memory
         // allocators rely on this — they decommit a region with MADV_DONTNEED

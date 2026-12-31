@@ -314,11 +314,18 @@ pub(super) fn discard_len(huge: bool, addr: usize, len: usize, advice: usize) ->
     Ok(len & !(HPAGE_SIZE - 1))
 }
 
-/// Whether the mapping at `addr` is made of huge pages.
-pub(super) fn is_huge_at(vmar: &VmAddressRegion, addr: usize) -> bool {
-    vmar.find_mapping(addr)
+/// [`discard_len`] of the mapping at `addr`.
+pub(super) fn discard_len_at(
+    vmar: &VmAddressRegion,
+    addr: usize,
+    len: usize,
+    advice: usize,
+) -> LxResult<usize> {
+    let huge = vmar
+        .find_mapping(addr)
         .and_then(|m| m.vmo_and_offset(addr))
-        .is_some_and(|(vmo, _)| hugetlb::is_huge(&vmo))
+        .is_some_and(|(vmo, _)| hugetlb::is_huge(&vmo));
+    discard_len(huge, addr, len, advice)
 }
 
 #[cfg(test)]
