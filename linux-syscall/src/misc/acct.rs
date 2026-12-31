@@ -28,3 +28,6 @@ impl Syscall<'_> {
         Ok(0)
     }
 }
+
+#[cfg(test)]
+mod tests;

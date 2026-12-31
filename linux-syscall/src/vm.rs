@@ -3914,6 +3914,14 @@ mod mmap_file_tests;
 #[cfg(test)]
 mod thp_align_tests;
 
+/// Lengths and addresses at the edges of the address space.
+#[cfg(test)]
+mod edge_lengths_tests;
+
+/// A huge sparse mapping forks and goes without a walk of its pages.
+#[cfg(test)]
+mod sparse_fork_tests;
+
 /// The 32-bit address-space ceiling, which only x86_64 has: `TASK_SIZE_32`
 /// is defined for that target alone, because it is the only one this kernel
 /// runs a 32-bit personality on.

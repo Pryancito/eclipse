@@ -431,6 +431,10 @@ mod cuda_failures;
 mod dispatch_args_tests;
 #[cfg(test)]
 mod dispatch_tests;
+
+/// Sizes, numbers and flags at their edges, by number.
+#[cfg(test)]
+mod edge_sizes_tests;
 mod file;
 mod heap_room;
 mod intarg;

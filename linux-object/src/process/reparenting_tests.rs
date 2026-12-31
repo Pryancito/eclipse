@@ -466,3 +466,28 @@ fn a_child_dies_with_the_signal_its_own_parent_chose() {
     assert!(pending.contains(LinuxSignal::SIGUSR1));
     assert!(!pending.contains(LinuxSignal::SIGCHLD));
 }
+
+/// Inside a PID namespace an orphan goes to the namespace's init, and once
+/// that init has died nobody outside takes what is left (#3518, from LTP
+/// pidns05): Linux's init reaps every one of them before its own death is
+/// reported (`zap_pid_ns_processes`), so none is ever handed to the
+/// machine's init, where it stayed a zombie `getpgid` still found.
+///
+/// Fixed pids live in 63_79x here.
+#[test]
+fn an_orphan_of_a_dying_pid_namespace_goes_to_nobody_outside() {
+    let outside = a_process(63_790);
+    let ns =
+        PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns()).unwrap();
+    let init = Process::fork_into(&outside, false, Some(ns.clone())).unwrap();
+    let member = a_child_of(&init);
+    assert!(Arc::ptr_eq(member.linux().pid_ns(), &ns), "the premise");
+    let reaper = ns_reaper(&member).map(|p| p.id());
+    assert_eq!(reaper, Some(init.id()), "a live namespace: its init");
+    ns.mark_dying();
+    assert_eq!(
+        ns_reaper(&member).map(|p| p.id()),
+        None,
+        "its init has died: nobody"
+    );
+}
