@@ -516,3 +516,6 @@ fn root_of_a_user_namespace_brings_its_lo_up_and_sets_its_mtu() {
 
 /// Every option of every socket, with lengths and bytes nobody should send.
 mod sockopt_sweep;
+
+/// Three descriptors received into every control room from 0 to 48 bytes.
+mod cmsg_room_sweep;

@@ -3168,3 +3168,8 @@ fn current_tid() -> Option<u64> {
     let t = kernel_hal::thread::get_current_thread()?;
     Some(t.downcast::<zircon_object::task::Thread>().ok()?.id())
 }
+
+/// A full stream soaked with writes, reads, peeks and descriptors: no byte
+/// lost and the end comes at `SHUT_WR`.
+#[cfg(test)]
+mod no_loss_soak_tests;
