@@ -426,6 +426,7 @@ type SharedVmoEntry = (Arc<VmObject>, alloc::sync::Weak<dyn INode>, bool);
 
 #[path = "page_cache_reclaim.rs"]
 pub(super) mod page_cache_reclaim;
+pub(crate) use page_cache_reclaim::drop_unreachable as drop_unreachable_caches;
 
 /// Registry key for a file: `(filesystem identity, inode number)`.
 ///
