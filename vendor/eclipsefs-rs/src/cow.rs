@@ -207,6 +207,8 @@ pub struct CowFs {
     direct: bool,
     pending_ops: u32,
     clock: Option<fn() -> (u64, u32)>,
+    /// See [`set_interrupt`](Self::set_interrupt).
+    interrupt: Option<fn() -> bool>,
     /// `compress=`: what new data of every file is compressed with.
     compress: Option<Compression>,
     /// The last compressed extent read: its first block and contents.
@@ -628,6 +630,7 @@ impl CowFs {
             nested: false,
             atomic: false,
             direct: false,
+            interrupt: None,
             pending_ops: 0,
             clock: None,
             compress: None,
@@ -679,6 +682,13 @@ impl CowFs {
     pub fn drop_caches(&mut self) {
         self.st.drop_clean();
         self.zcache = None;
+    }
+
+    /// What says the caller is being killed (the kernel's
+    /// `fatal_signal_pending`): a reflink stops between batches of extents
+    /// once it answers true.
+    pub fn set_interrupt(&mut self, interrupt: fn() -> bool) {
+        self.interrupt = Some(interrupt);
     }
 
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
@@ -3807,7 +3817,15 @@ impl CowFs {
             }
             None => {
                 let src = (split(src).0, s_ino);
-                self.share_extents(d_ino, &mut di, src, s0, d0, blocks)
+                match self.share_extents(d_ino, &mut di, src, s0, d0, blocks) {
+                    // Stopped for a kill: what was shared stays, and the
+                    // file grows to cover it, as far as its end.
+                    Ok(Some(done)) => {
+                        di.size = di.size.max(d_end.min(dst_off + done * BS));
+                        Err(Error::Interrupted)
+                    }
+                    r => r.map(|_| ()),
+                }
             }
         };
         if r.is_ok() {
@@ -3824,7 +3842,8 @@ impl CowFs {
     /// Map file blocks `d0..d0+blocks` of `ino` (in the current subvolume)
     /// to the blocks that file `src` (`(subvolume, inode)`) maps at `s0..`,
     /// as one more owner of them (holes stay holes). The ranges do not
-    /// overlap.
+    /// overlap. `Some(blocks done)` when it stopped part way for a caller
+    /// being killed ([`set_interrupt`](Self::set_interrupt)).
     ///
     /// The source extents are read a batch at a time, each with the source
     /// subvolume entered: a reflinked copy of a large file (`cp`, through
@@ -3837,7 +3856,7 @@ impl CowFs {
         s0: u64,
         d0: u64,
         blocks: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         if self.inline_data(ino)?.is_some() {
             self.uninline(ino, inode)?;
         }
@@ -3845,6 +3864,9 @@ impl CowFs {
         let dst_sv = self.subvol;
         let mut cur = s0;
         while cur < s0 + blocks {
+            if cur > s0 && self.interrupt.is_some_and(|killed| killed()) {
+                return Ok(Some(cur - s0));
+            }
             self.enter(src.0)?;
             let batch = self.extents_upto(src.1, cur, s0 + blocks, EXTENT_BATCH);
             self.enter(dst_sv)?;
@@ -3855,7 +3877,7 @@ impl CowFs {
             cur = last.lblk + last.blocks;
             self.share_batch(ino, inode, &batch, s0, d0, blocks)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn share_batch(

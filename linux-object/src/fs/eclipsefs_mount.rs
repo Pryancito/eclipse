@@ -74,6 +74,7 @@ fn map_err(e: EfsError) -> FsError {
         // `ReadOnly` is the VFS's `EROFS`, on the data path and on
         // directory operations alike.
         EfsError::ReadOnly => FsError::ReadOnly,
+        EfsError::Interrupted => FsError::Interrupted,
     }
 }
 
@@ -591,6 +592,8 @@ impl EclipseMountFs {
         }
         .map_err(map_err)?;
         fs.set_clock(wall_clock);
+        // A reflink of many extents stops for a caller being killed.
+        fs.set_interrupt(super::btrfs_mount::fatal_signal_pending);
         // Nonces of encrypted inodes.
         fs.set_random(kernel_hal::rand::fill_random);
         if let Some(algo) = opts.compress {

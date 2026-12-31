@@ -470,6 +470,15 @@ impl EclipseFS {
     }
 
     /// Clock used for timestamps (seconds, nanoseconds since the epoch).
+    /// What says the caller is being killed: a long reflink stops between
+    /// batches of extents with [`Error::Interrupted`] once it answers true.
+    /// v0.3 has no reflinks.
+    pub fn set_interrupt(&mut self, interrupt: fn() -> bool) {
+        if let Driver::V4(fs) = &mut self.driver {
+            fs.set_interrupt(interrupt);
+        }
+    }
+
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
         match &mut self.driver {
             Driver::V3(fs) => fs.set_clock(clock),

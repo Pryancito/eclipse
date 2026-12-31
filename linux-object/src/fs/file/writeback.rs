@@ -566,6 +566,15 @@ pub(in crate::fs) enum WriteBack {
 /// invoke this on every mapping in an `msync` range without filtering first.
 /// A page that cannot be written is the error (`EIO`, `ENOSPC`), as on Linux.
 pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
+    msync_shared_file_vmo(vmo, false)
+}
+
+/// [`sync_shared_file_vmo`], and with `durable` (`MS_SYNC`) the file's data
+/// then on the disk, as Linux's `msync` runs `vfs_fsync_range` for
+/// `MS_SYNC`: a filesystem that buffers what it is given (EclipseFS, btrfs)
+/// took the pages and answered `Ok`, and the disk's `EIO` was never seen
+/// (generic/283 maps a file over `dm-error` and expects `msync -s` to fail).
+pub fn msync_shared_file_vmo(vmo: &Arc<VmObject>, durable: bool) -> LxResult {
     if !vmo.is_shared_object() && !vmo.is_file_backed() {
         return Ok(());
     }
@@ -585,7 +594,11 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
     };
     match super::entry_inode(&inode_weak, &vmo) {
         Some(inode) => {
-            writeback_shared_vmo(key, &vmo, &inode, WriteBack::NonZero).map_err(LxError::from)
+            writeback_shared_vmo(key, &vmo, &inode, WriteBack::NonZero).map_err(LxError::from)?;
+            if durable {
+                inode.sync_data().map_err(LxError::from)?;
+            }
+            Ok(())
         }
         None => Ok(()),
     }

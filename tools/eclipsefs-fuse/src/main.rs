@@ -115,6 +115,7 @@ fn errno(e: Error) -> i32 {
         Error::NoKey => libc::ENOKEY,
         Error::CrossDevice => libc::EXDEV,
         Error::ReadOnly => libc::EROFS,
+        Error::Interrupted => libc::EINTR,
     }
 }
 

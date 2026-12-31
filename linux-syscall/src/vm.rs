@@ -1542,7 +1542,7 @@ impl Syscall<'_> {
         // it never looked at; for a `len` just below that the sum itself
         // wrapped, to an `end` under `addr`, with the same result.
         let vmar = self.zircon_process().vmar();
-        walk_mapped_msync(&vmar, addr, addr + len)
+        walk_mapped_msync(&vmar, addr, addr + len, flags & MS_SYNC != 0)
     }
 
     /// Determine whether pages are resident in memory
@@ -2828,12 +2828,12 @@ fn distinct_vmos(
 
 /// Like [`walk_mapped`], but also writebacks each distinct MAP_SHARED
 /// file-backed VMO touched by the range (Firefox / SQLite `msync(MS_SYNC)`).
-fn walk_mapped_msync(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> SysResult {
-    // Every mapping is written back; the first that failed is the answer
-    // (`EIO`, `ENOSPC`), as on Linux.
+fn walk_mapped_msync(vmar: &Arc<VmAddressRegion>, from: usize, to: usize, sync: bool) -> SysResult {
+    // Every mapping is written back (and, for `MS_SYNC`, its file synced);
+    // the first that failed is the answer (`EIO`, `ENOSPC`), as on Linux.
     let mut result = Ok(0);
-    for vmo in distinct_vmos(vmar, start, end)? {
-        if let Err(e) = linux_object::fs::sync_shared_file_vmo(&vmo) {
+    for vmo in distinct_vmos(vmar, from, to)? {
+        if let Err(e) = linux_object::fs::msync_shared_file_vmo(&vmo, sync) {
             if result.is_ok() {
                 result = Err(e);
             }
@@ -3544,10 +3544,9 @@ mod mm_walk_tests {
             1,
             "two pages of one object are one writeback, not two"
         );
+        let end = addr + 3 * PAGE_SIZE;
         assert_eq!(
-            distinct_vmos(&vmar, addr, addr + 3 * PAGE_SIZE)
-                .unwrap()
-                .len(),
+            distinct_vmos(&vmar, addr, end).unwrap().len(),
             2,
             "the second object in the range was not reached"
         );
@@ -3555,7 +3554,7 @@ mod mm_walk_tests {
             distinct_vmos(&vmar, addr, addr).unwrap().is_empty(),
             "an empty range touches nothing"
         );
-        assert_eq!(walk_mapped_msync(&vmar, addr, addr + 3 * PAGE_SIZE), Ok(0));
+        assert_eq!(walk_mapped_msync(&vmar, addr, end, false), Ok(0));
     }
 
     #[test]
@@ -3564,7 +3563,7 @@ mod mm_walk_tests {
         // a hole is not a range this syscall succeeded over.
         let (vmar, addr) = mapped(0x800_0000, 2);
         assert_eq!(
-            walk_mapped_msync(&vmar, addr, addr + 3 * PAGE_SIZE),
+            walk_mapped_msync(&vmar, addr, addr + 3 * PAGE_SIZE, false),
             Err(LxError::ENOMEM)
         );
         assert_eq!(

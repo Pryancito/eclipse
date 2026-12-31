@@ -25,8 +25,8 @@ pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{
-    cache_grew, flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
-    sync_shared_file_vmo,
+    cache_grew, flush_before_stat, grow_cached, msync_shared_file_vmo, punch_cached, resize_cached,
+    sync_page_cache, sync_shared_file_vmo,
 };
 
 bitflags::bitflags! {

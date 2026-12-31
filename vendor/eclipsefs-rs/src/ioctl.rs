@@ -87,6 +87,7 @@ pub mod errno {
     pub const EFBIG: Errno = 27;
     pub const ENOSPC: Errno = 28;
     pub const EROFS: Errno = 30;
+    pub const EINTR: Errno = 4;
     pub const ERANGE: Errno = 34;
     pub const ENAMETOOLONG: Errno = 36;
     pub const ENOTEMPTY: Errno = 39;
@@ -322,6 +323,7 @@ pub fn errno_of(e: Error) -> Errno {
         Error::NoKey => ENOKEY,
         Error::CrossDevice => EXDEV,
         Error::ReadOnly => EROFS,
+        Error::Interrupted => EINTR,
     }
 }
 
