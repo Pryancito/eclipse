@@ -3923,6 +3923,9 @@ mod clone_parent_wiring_tests;
 mod wait_family_wiring_tests;
 
 #[cfg(test)]
+mod wait_signal_pending_tests;
+
+#[cfg(test)]
 mod execve_refusal_wiring_tests;
 
 #[cfg(test)]

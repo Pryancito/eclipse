@@ -3899,6 +3899,10 @@ mod mprotect_mremap_tests;
 #[cfg(test)]
 mod mmap_file_tests;
 
+/// Anonymous mappings of whole huge pages start on a huge page.
+#[cfg(test)]
+mod thp_align_tests;
+
 /// The 32-bit address-space ceiling, which only x86_64 has: `TASK_SIZE_32`
 /// is defined for that target alone, because it is the only one this kernel
 /// runs a 32-bit personality on.

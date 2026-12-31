@@ -314,3 +314,65 @@ fn a_sign_extended_command_still_fills_the_struct() {
         })
     });
 }
+
+/// No struct at all is a bad argument, `EINVAL`, not a fault (#3518, from
+/// what LTP's `ioctl_pidfd05` found): `pidfd_info` refuses a NULL `arg`
+/// before it reads anything.
+#[test]
+fn a_null_struct_is_einval() {
+    let target = a_process(63_720);
+    let t = target.clone();
+    on_a_thread(&a_process(63_721), move |sys| {
+        Box::pin(async move {
+            let fd = sys
+                .linux_process()
+                .add_file(PidFd::new(t, OpenFlags::empty()))
+                .unwrap();
+            assert_eq!(
+                sys.sys_ioctl(fd, PIDFD_GET_INFO, 0, 0, 0).await,
+                Err(LxError::EINVAL)
+            );
+        })
+    });
+}
+
+/// A caller inside a PID namespace of its own (#3518, `ioctl_pidfd06`):
+/// a process with no number there is `ESRCH`, and the numbers it is told
+/// are the ones it sees (`task_pid_vnr`): it is pid 1, and its parent,
+/// outside, is ppid 0.
+#[test]
+fn numbers_are_the_callers_pid_namespace() {
+    let outside = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 63_722).unwrap();
+    let container = linux_object::process::PidNamespace::new_child(
+        &linux_object::process::PidNamespace::initial(),
+        outside.linux().user_ns().clone(),
+    )
+    .unwrap();
+    let inside = Process::fork_into(&outside, false, Some(container)).unwrap();
+    assert!(!inside.linux().pid_ns().is_initial(), "the premise");
+    let (o, me) = (outside.clone(), inside.clone());
+    on_a_thread(&inside, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let out_fd = lp.add_file(PidFd::new(o, OpenFlags::empty())).unwrap();
+            let mut buf = [0u8; 72];
+            assert_eq!(
+                sys.sys_ioctl(out_fd, PIDFD_GET_INFO, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Err(LxError::ESRCH),
+                "a process the caller has no number for"
+            );
+            assert_eq!(buf, [0u8; 72], "and nothing is written");
+
+            let own_fd = lp.add_file(PidFd::new(me, OpenFlags::empty())).unwrap();
+            assert_eq!(
+                sys.sys_ioctl(own_fd, PIDFD_GET_INFO, buf.as_mut_ptr() as usize, 0, 0)
+                    .await,
+                Ok(0)
+            );
+            assert_eq!(u32_at(&buf, 16), 1, "pid: the caller is its namespace's 1");
+            assert_eq!(u32_at(&buf, 20), 1, "tgid");
+            assert_eq!(u32_at(&buf, 24), 0, "ppid: the parent is outside");
+        })
+    });
+}
