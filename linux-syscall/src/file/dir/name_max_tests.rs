@@ -55,7 +55,11 @@ fn a_name_past_name_max_is_enametoolong_everywhere() {
                 e,
                 "open(O_CREAT)"
             );
-            assert_eq!(sys.sys_mkdirat(FileDesc::CWD, at(&longc), 0o755), e, "mkdir");
+            assert_eq!(
+                sys.sys_mkdirat(FileDesc::CWD, at(&longc), 0o755),
+                e,
+                "mkdir"
+            );
             assert_eq!(
                 sys.sys_mknodat(FileDesc::CWD, at(&longc), 0o100644, 0),
                 e,
