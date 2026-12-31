@@ -2775,7 +2775,13 @@ impl CowFs {
     ) -> Result<()> {
         self.growable()?;
         let mut i = self.inode(ino)?;
-        permit(frozen(&i))?;
+        // An append-only file takes new times (`utime(path, NULL)`: the
+        // VFS refuses explicit ones before this) but no new mode or owner;
+        // an immutable one takes nothing (generic/079).
+        let owner_or_mode = mode.is_some_and(|m| m & 0o7777 != i.mode & 0o7777)
+            || uid.is_some_and(|u| u != i.uid)
+            || gid.is_some_and(|g| g != i.gid);
+        permit(immutable(&i) || frozen(&i) && owner_or_mode)?;
         if let Some(m) = mode {
             i.mode = (i.mode & 0o170000) | (m & 0o7777);
         }
@@ -4779,6 +4785,21 @@ impl CowFs {
     ) -> Result<()> {
         let ino = self.at_rw(h)?;
         self.set_attr_l(ino, mode, uid, gid, atime, mtime)
+    }
+
+    /// Whether a store of `len` bytes at `offset` of regular file `h`,
+    /// written back later, will find room: every block of a file is
+    /// written to a new place (copy on write), so it takes as many free
+    /// blocks as the range covers. Linux's `page_mkwrite`, whose `ENOSPC`
+    /// makes a store through a shared mapping `SIGBUS` (generic/173).
+    pub fn can_store(&mut self, h: u64, offset: u64, len: u64) -> Result<bool> {
+        let ino = self.at(h)?;
+        if self.inode(ino)?.kind() != FileKind::Regular {
+            return Ok(true);
+        }
+        let end = offset.saturating_add(len.max(1));
+        let need = end.div_ceil(BS) - offset / BS;
+        Ok(self.sp.ensure_data_room(need))
     }
 
     /// A read moved the access time of `h` to `t` (`touch_atime`): no

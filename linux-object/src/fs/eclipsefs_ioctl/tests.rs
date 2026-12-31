@@ -613,6 +613,16 @@ fn fideduperange_refuses_ranges_past_the_end_and_fifos() {
     assert_eq!(dedupe_result(&arg, 0), (0, einval));
     // The good one beside them still goes.
     assert_eq!(dedupe_result(&arg, 1), (4096, FILE_DEDUPE_RANGE_SAME));
+    // Into a device node of this filesystem, opened as its device.
+    let null = root
+        .create2("null", FileType::CharDevice, 0o666, (1 << 8) | 3)
+        .unwrap();
+    let device = rcore_fs_ramfs::RamFS::new().root_inode();
+    let opened = super::super::node_device::wrap(null.clone(), device);
+    let n = ctx.open(opened, OpenFlags::RDWR);
+    let mut arg = dedupe_arg(0, 4096, &[(n, 0)]);
+    ctx.ioctl(s, FIDEDUPERANGE, &mut arg).unwrap();
+    assert_eq!(dedupe_result(&arg, 0), (0, einval));
 }
 
 #[test]

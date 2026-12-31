@@ -606,6 +606,15 @@ impl EclipseFS {
         dispatch!(self, fs => fs.set_attr(ino, mode, uid, gid, atime, mtime))
     }
 
+    /// Whether a later write of `len` bytes at `offset` of `ino` will find
+    /// room (`page_mkwrite`). A v0.3 image writes in place: always.
+    pub fn can_store(&mut self, ino: u64, offset: u64, len: u64) -> Result<bool> {
+        match &mut self.driver {
+            Driver::V3(_) => Ok(true),
+            Driver::V4(fs) => fs.guard(|fs| fs.can_store(ino, offset, len)),
+        }
+    }
+
     /// A read moved the access time of `ino` to `t`: no change time with
     /// it. A v0.3 image keeps the times it has.
     pub fn touch_atime(&mut self, ino: u64, t: (u64, u32)) -> Result<()> {

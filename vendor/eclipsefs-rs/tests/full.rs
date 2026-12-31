@@ -335,3 +335,38 @@ fn what_statfs_calls_available_can_be_reserved() {
         assert!(after <= 512 * 1024, "{mib} MiB: {after} still available");
     }
 }
+
+/// generic/173: whether a store through a shared mapping will find room
+/// when it is written back. Every write goes to new blocks, so on a full
+/// volume the answer is no (and the store is `SIGBUS`), and once room is
+/// made it is yes again.
+#[test]
+fn a_store_on_a_full_volume_is_refused_before_it_is_made() {
+    let (_d, mut fs) = fresh(16 * MIB);
+    let root = fs.root_ino();
+    let f = fs.create(root, "big", FileKind::Regular, 0o644, 0).unwrap();
+    write_all(&mut fs, f, 0, &pattern(1024 * 1024, 2));
+    fs.sync().unwrap();
+    assert_eq!(fs.can_store(f, 0, 4096), Ok(true));
+    let spc = fs.create(root, "spc", FileKind::Regular, 0o644, 0).unwrap();
+    let mut at = 0;
+    loop {
+        let avail = fs.fsinfo().avail_bytes;
+        if avail == 0 || fs.fallocate(spc, 0, at, avail).is_err() {
+            break;
+        }
+        at += avail;
+        fs.sync().unwrap();
+    }
+    assert_eq!(
+        fs.can_store(f, 0, 4096),
+        Ok(false),
+        "{} left",
+        fs.fsinfo().avail_bytes
+    );
+    // A directory has no data to store.
+    assert_eq!(fs.can_store(root, 0, 4096), Ok(true));
+    fs.unlink(root, "spc").unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.can_store(f, 0, 4096), Ok(true));
+}

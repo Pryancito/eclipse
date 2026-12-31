@@ -357,6 +357,42 @@ fn append_only_files_only_grow() {
     clean(&mut fs);
 }
 
+/// generic/079: `utime(path, NULL)` on an append-only file works (its
+/// times move), a new mode or owner does not; an immutable file takes no
+/// new times either.
+#[test]
+fn append_only_files_take_new_times_but_no_new_owner() {
+    let (_disk, mut fs) = fresh(16 * MIB);
+    let root = fs.root_ino();
+    let f = file(&mut fs, root, "log", b"x");
+    fs.set_flags(f, FL_APPEND).unwrap();
+    let st = fs.stat(f).unwrap();
+    let now = Some((st.mtime.0 + 10, 0));
+    fs.set_attr(f, Some(st.mode), Some(st.uid), Some(st.gid), now, now)
+        .unwrap();
+    assert_eq!(fs.stat(f).unwrap().mtime, now.unwrap());
+    let same = (Some(st.uid), Some(st.gid));
+    assert_eq!(
+        fs.set_attr(f, Some(0o600), same.0, same.1, now, now),
+        Err(EPERM)
+    );
+    assert_eq!(
+        fs.set_attr(f, Some(st.mode), Some(7), same.1, now, now),
+        Err(EPERM)
+    );
+    assert_eq!(
+        fs.set_attr(f, Some(st.mode), same.0, Some(7), now, now),
+        Err(EPERM)
+    );
+    let i = file(&mut fs, root, "frozen", b"x");
+    fs.set_flags(i, FL_IMMUTABLE).unwrap();
+    let st = fs.stat(i).unwrap();
+    assert_eq!(
+        fs.set_attr(i, Some(st.mode), Some(st.uid), Some(st.gid), now, now),
+        Err(EPERM)
+    );
+}
+
 #[test]
 fn new_files_inherit_nocow_and_compression_flags() {
     let (_disk, mut fs) = fresh(16 * MIB);

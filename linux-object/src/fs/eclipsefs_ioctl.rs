@@ -182,17 +182,28 @@ impl Kernel<'_> {
         let flags = file.flags();
         let inode = file.inode();
         // An open FIFO is a pipe end standing for the node it was opened
-        // by: a dedupe or reflink into it is EINVAL (not a regular file),
-        // not EXDEV (generic/158).
+        // by, and an open device node its device with the node's
+        // attributes: a dedupe or reflink with either is EINVAL (not a
+        // regular file), not EXDEV (generic/157, 158).
         let node = match inode.downcast_ref::<super::Pipe>() {
             Some(pipe) => pipe.fifo_node(),
             None => Some(inode.clone()),
         };
-        let ino = node
-            .as_ref()
-            .and_then(efs_of)
-            .filter(|(fs, _)| Arc::ptr_eq(fs, &self.target.fs))
-            .map(|(_, ino)| ino);
+        let ino = match node.as_ref().and_then(efs_of) {
+            Some((fs, ino)) => Arc::ptr_eq(&fs, &self.target.fs).then_some(ino),
+            None => inode
+                .metadata()
+                .ok()
+                .filter(|m| {
+                    m.dev == self.target.fs.dev()
+                        && matches!(
+                            m.type_,
+                            rcore_fs::vfs::FileType::CharDevice
+                                | rcore_fs::vfs::FileType::BlockDevice
+                        )
+                })
+                .map(|m| m.inode as u64),
+        };
         let open = Open {
             ino,
             readable: flags.readable(),

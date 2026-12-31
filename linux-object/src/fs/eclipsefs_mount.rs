@@ -677,6 +677,11 @@ impl EclipseMountFs {
         });
     }
 
+    /// `st_dev` of the mount's files.
+    pub(crate) fn dev(&self) -> usize {
+        self.dev
+    }
+
     pub(crate) fn inode(&self, ino: u64) -> Arc<EclipseMountINode> {
         if self.live.hold(ino) {
             self.load_acls(ino);
@@ -1012,6 +1017,20 @@ impl EclipseMountINode {
 }
 
 impl INode for EclipseMountINode {
+    /// `page_mkwrite`: a store through a shared mapping is written back
+    /// to new blocks, and on a full volume there are none: `SIGBUS`
+    /// (generic/173), not a write lost at writeback. Answered `true` when
+    /// the volume is busy: the fault may come from a copy made with it held.
+    fn may_write_page(&self, offset: usize) -> bool {
+        if self.fs.read_only {
+            return true;
+        }
+        let Some(mut fs) = self.fs.inner.try_lock() else {
+            return true;
+        };
+        fs.can_store(self.ino, offset as u64, 4096).unwrap_or(true)
+    }
+
     /// A device node opens the device it names (`chrdev_open`,
     /// generic/184): it opened as the node itself, which no write took.
     fn device_number(&self) -> Option<usize> {
@@ -2932,6 +2951,35 @@ mod tests {
         assert_eq!(f.device_number(), None);
         let p = root.create("p", FileType::NamedPipe, 0o644).unwrap();
         assert_eq!(p.device_number(), None);
+    }
+
+    /// generic/173: a store through a shared mapping on a full volume is
+    /// refused when it is made (`page_mkwrite`, `SIGBUS`), where it was
+    /// let through and lost when written back.
+    #[test]
+    fn a_shared_store_on_a_full_volume_is_refused() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let f = root.create("big", FileType::File, 0o644).unwrap();
+        f.write_at(0, &[7u8; 64 * 1024]).unwrap();
+        assert!(f.may_write_page(0));
+        let spc = root.create("spc", FileType::File, 0o644).unwrap();
+        let ino = spc.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        let mut at = 0;
+        loop {
+            let avail = fs.inner.lock().fsinfo().avail_bytes;
+            if avail == 0 || fs.inner.lock().fallocate(ino, 0, at, avail).is_err() {
+                break;
+            }
+            at += avail;
+            fs.sync().unwrap();
+        }
+        assert!(!f.may_write_page(0));
+        root.unlink("spc").unwrap();
+        drop(spc);
+        fs.sync().unwrap();
+        assert!(f.may_write_page(0));
     }
 
     /// A disk that fills up: what is kept never outgrows the room there is,
