@@ -12,55 +12,98 @@
 use super::*;
 use crate::vm::VmAddressRegion;
 use core::cell::Cell;
+use core::sync::atomic::{AtomicIsize, Ordering};
 use std::alloc::{GlobalAlloc, Layout, System};
 
-/// The system allocator, with the bytes each thread holds and its peak.
+/// The system allocator, with the bytes each thread's allocations still hold
+/// and that thread's peak.
+///
+/// Every block carries, just before it, the counter of the thread that
+/// allocated it, and its free is taken off THAT counter, whichever thread
+/// frees it: a block this thread made and another thread freed is not held
+/// here any more.
+///
+/// What is still counted here and is not this test's: a node of a structure
+/// every test goes through (the test frame arena's map, with each page-table
+/// frame in it) that this thread allocated and that other tests' entries keep
+/// alive. That is tens of KiB while tests run alongside, the same however
+/// many rounds this one makes, which is why the bounds below are per round
+/// over a long run. A total over a thousand rounds failed about one run in
+/// four with ~17 KiB "left behind" by nothing this test did.
 struct Counting;
 
+/// The counter for blocks allocated before a thread has its own: the one
+/// allocation that makes the thread's counter, chiefly.
+static NOBODY: AtomicIsize = AtomicIsize::new(0);
+
 std::thread_local! {
-    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static OWN: Cell<*const AtomicIsize> = const { Cell::new(core::ptr::null()) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
 }
 
-fn note(delta: isize) {
-    // `try_with`: an allocation made while the thread's locals are being torn
-    // down is simply not counted.
-    let _ = LIVE.try_with(|live| {
-        let now = live.get() + delta;
-        live.set(now);
+/// This thread's counter, made on first use. Leaked: a block can be freed
+/// after the thread that allocated it has gone.
+fn owner() -> &'static AtomicIsize {
+    let Ok(own) = OWN.try_with(|own| {
+        if own.get().is_null() {
+            own.set(&NOBODY);
+            let made: &'static AtomicIsize =
+                std::boxed::Box::leak(std::boxed::Box::new(AtomicIsize::new(0)));
+            own.set(made);
+        }
+        own.get()
+    }) else {
+        return &NOBODY;
+    };
+    // SAFETY: either `NOBODY` or a leaked counter: both live for ever.
+    unsafe { &*own }
+}
+
+/// Room in front of a block for its owner, keeping the block's alignment.
+fn front(layout: Layout) -> usize {
+    layout.align().max(core::mem::size_of::<usize>())
+}
+
+fn padded(layout: Layout) -> Option<Layout> {
+    Layout::from_size_align(layout.size().checked_add(front(layout))?, layout.align()).ok()
+}
+
+unsafe fn counted(base: *mut u8, layout: Layout) -> *mut u8 {
+    if base.is_null() {
+        return base;
+    }
+    let block = base.add(front(layout));
+    let own = owner();
+    (block as *mut *const AtomicIsize).sub(1).write(own);
+    let now = own.fetch_add(layout.size() as isize, Ordering::Relaxed) + layout.size() as isize;
+    if !core::ptr::eq(own, &NOBODY) {
         let _ = PEAK.try_with(|peak| {
             if now > peak.get() {
                 peak.set(now)
             }
         });
-    });
+    }
+    block
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc(layout);
-        if !p.is_null() {
-            note(layout.size() as isize);
+        match padded(layout) {
+            Some(full) => counted(System.alloc(full), layout),
+            None => core::ptr::null_mut(),
         }
-        p
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc_zeroed(layout);
-        if !p.is_null() {
-            note(layout.size() as isize);
+        match padded(layout) {
+            Some(full) => counted(System.alloc_zeroed(full), layout),
+            None => core::ptr::null_mut(),
         }
-        p
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        System.dealloc(p, layout);
-        note(-(layout.size() as isize));
-    }
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new: usize) -> *mut u8 {
-        let q = System.realloc(p, layout, new);
-        if !q.is_null() {
-            note(new as isize - layout.size() as isize);
-        }
-        q
+        let own = (p as *const *const AtomicIsize).sub(1).read();
+        (*own).fetch_sub(layout.size() as isize, Ordering::Relaxed);
+        // `padded` answered for this layout when the block was made.
+        System.dealloc(p.sub(front(layout)), padded(layout).unwrap());
     }
 }
 
@@ -68,7 +111,7 @@ unsafe impl GlobalAlloc for Counting {
 static COUNTING: Counting = Counting;
 
 fn live() -> isize {
-    LIVE.with(|l| l.get())
+    owner().load(Ordering::Relaxed)
 }
 
 /// Run `f`; give back what it left allocated and the most it held at once
@@ -106,22 +149,28 @@ fn mapping_and_unmapping_a_lasting_object_holds_no_heap_per_round() {
     for _ in 0..16 {
         round();
     }
+    const ROUNDS: isize = 4000;
     let (kept, _) = heap_of(|| {
-        for _ in 0..1000 {
+        for _ in 0..ROUNDS {
             round();
         }
     });
     let listed = paged(&vmo).get_inner().mappings.len();
     assert!(
         listed <= 16,
-        "1016 mappings come and gone, none live, and the object still lists {} of them",
+        "{} mappings come and gone, none live, and the object still lists {} of them",
+        ROUNDS + 16,
         listed
     );
+    // A leaked mapping record is ~170 B a round; what other tests running
+    // alongside leave counted here does not grow with the rounds (see
+    // `Counting`).
     assert!(
-        kept < 16 * 1024,
-        "a thousand map/unmap rounds left {} B of heap behind ({} B a round)",
+        kept / ROUNDS < 48,
+        "{} map/unmap rounds left {} B of heap behind ({} B a round)",
+        ROUNDS,
         kept,
-        kept / 1000
+        kept / ROUNDS
     );
 }
 

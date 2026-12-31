@@ -206,6 +206,11 @@ pub(super) trait Card: Send + Sync {
     fn gone(&self) -> bool {
         false
     }
+    /// The longest frame it sends: a TUN or TAP card whose MTU is more
+    /// than Ethernet's takes what its program is to read that long.
+    fn longest(&self) -> usize {
+        MAX_FRAME
+    }
 }
 
 /// How many of the kernel's cards are lent now: no more than the boot
@@ -218,6 +223,14 @@ struct KernelCard(Arc<dyn NetScheme>);
 impl Card for KernelCard {
     fn send(&self, frame: &[u8]) -> Result<(), DeviceError> {
         self.0.send(frame).map(|_| ())
+    }
+
+    fn longest(&self) -> usize {
+        if self.0.is_virtual() {
+            MAX_FRAME.max(self.0.get_mtu().saturating_add(14))
+        } else {
+            MAX_FRAME
+        }
     }
 
     fn gone(&self) -> bool {
@@ -383,7 +396,8 @@ impl LentCard {
                         return;
                     }
                     state.tx_busy |= 1 << at;
-                    if !frame_len_ok(len) || off > SLOT || len > SLOT - off {
+                    let long = len > MAX_FRAME && len <= self.card.longest();
+                    if !(frame_len_ok(len) || long) || off > SLOT || len > SLOT - off {
                         // Nothing is sent, and the slot goes back, as for a
                         // frame the card refuses: the borrower reuses a slot
                         // only once `OP_TX` comes back for it, so keeping it
@@ -1006,6 +1020,8 @@ mod tests {
         back: lock::Mutex<usize>,
         /// How many times it was looked at.
         looks: lock::Mutex<usize>,
+        /// The longest frame it sends, when more than Ethernet's.
+        longest: usize,
     }
 
     impl Wire {
@@ -1031,6 +1047,9 @@ mod tests {
         }
         fn give_back(&self) {
             *self.back.lock() += 1;
+        }
+        fn longest(&self) -> usize {
+            self.longest.max(MAX_FRAME)
         }
     }
 
@@ -1283,6 +1302,26 @@ mod tests {
         assert!(wire.sent.lock().is_empty());
         assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(1)));
         assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
+    }
+
+    /// A card that sends longer frames than Ethernet's (a TUN card with a
+    /// bigger MTU) is given them, up to its longest; one longer still is
+    /// dropped and its slot comes back.
+    #[test]
+    fn a_card_with_a_bigger_mtu_sends_frames_that_long() {
+        let wire = Arc::new(Wire {
+            room: lock::Mutex::new(8),
+            longest: 1534,
+            ..Wire::default()
+        });
+        let card = lent(&wire, 1, 2);
+        let window = window(&card, &[(0, 1, 1534), (1, 2, 1535)]);
+        card.given((OP_TX, 0, 1534, 16), Some(&window[..]));
+        card.given((OP_TX, 1, 1535, 16), Some(&window[..]));
+        card.flush();
+        assert_eq!(*wire.sent.lock(), [frame(1, 1534)]);
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(1)));
     }
 
     #[test]

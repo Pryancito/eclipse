@@ -768,3 +768,49 @@ fn a_clone_in_pieces_is_the_whole_clone() {
         assert_eq!(fs.clone_len(a, 0, b, 0, 1 << 30), Err(Error::Invalid));
     });
 }
+
+#[test]
+fn random_overwrites_of_a_clone_stay_few_extents() {
+    // generic/302: 8 MiB + 1 cloned, then 8 passes of random 4 KiB writes
+    // over the clone; at most one extent per block.
+    let seeds: u64 = std::env::var("SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    each_layout("cow302", |fs, _| {
+        let root = fs.root_ino();
+        let size = (8u64 << 20) + 1;
+        let mut worst = 0;
+        for seed in 0..seeds {
+            let a = fs
+                .create(root, &format!("a{seed}"), FileKind::Regular, 0o644, 0)
+                .unwrap();
+            for off in (0..size).step_by(1 << 20) {
+                let n = (1u64 << 20).min(size - off) as usize;
+                fs.write(a, off, &vec![0x61; n]).unwrap();
+            }
+            if seed % 2 == 1 {
+                fs.sync().unwrap();
+            }
+            let b = fs
+                .create(root, &format!("b{seed}"), FileKind::Regular, 0o644, 0)
+                .unwrap();
+            fs.clone_range(a, 0, b, 0, 0).unwrap();
+            let mut rng = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+            // xfs_io never picks the last whole block; the other seeds do.
+            let blocks = 2048 - seed / 2 % 2;
+            for _ in 0..8 * 2048 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                fs.write(b, (rng % blocks) * 4096, &[0x63; 4096]).unwrap();
+            }
+            let n = fs.file_extents(b, 0, u64::MAX).unwrap().len();
+            eprintln!("COW302 seed {seed}: {n} extents");
+            worst = worst.max(n);
+            fs.unlink(root, &format!("a{seed}")).unwrap();
+            fs.unlink(root, &format!("b{seed}")).unwrap();
+        }
+        assert!(worst <= 2048, "{worst} extents");
+    });
+}

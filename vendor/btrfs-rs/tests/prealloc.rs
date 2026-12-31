@@ -693,3 +693,61 @@ fn a_truncate_to_the_size_gives_back_the_room_past_it() {
         assert!(k.iter().any(|e| e.2 && e.0 + e.1 == 10 << 20), "{k:x?}");
     });
 }
+
+#[test]
+fn a_write_into_preallocated_space_works_once_a_full_disk_frees_some() {
+    // generic/735: preallocate, shift the file far out, fill the disk
+    // with preallocations, free 1 MiB, append two blocks; after a remount
+    // a write still has room.
+    if !have_progs() {
+        return;
+    }
+    // `_scratch_mkfs_sized` makes one this small mixed.
+    // On a bigger device, as the scratch one is.
+    let img = mkfs("full735", 512 << 20, &["--mixed", "-b", "80M"]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let tmp = fs.create(root, "tmp", FileKind::Regular, 0o644, 0).unwrap();
+    fs.fallocate(tmp, 0, 1 << 20, false).unwrap();
+    let f = fs
+        .create(root, "file", FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.fallocate(f, 0, 10 << 20, false).unwrap();
+    let max_pos = 0xffff_ffffu64 * 4096;
+    fs.insert_range(f, 1 << 20, max_pos - (12 << 20)).unwrap();
+    // `_fill_fs`: preallocate files, halving the size after each that
+    // does not fit, down to one block.
+    let st = fs.fsinfo();
+    let mut size = (st.total_bytes - st.bytes_used) / 4096 * 4096;
+    let mut n = 0;
+    while size >= 4096 {
+        let fits = match fs.create(root, &format!("fill{n}"), FileKind::Regular, 0o644, 0) {
+            Ok(g) => fs.fallocate(g, 0, size, false).is_ok(),
+            Err(_) => false,
+        };
+        if !fits {
+            size /= 2;
+        }
+        n += 1;
+    }
+    fs.sync().unwrap();
+    let st = fs.fsinfo();
+    eprintln!(
+        "735 room {} free {}",
+        fs.data_room(),
+        st.total_bytes - st.bytes_used
+    );
+    fs.unlink(root, "tmp").unwrap();
+    let st = fs.fsinfo();
+    // `open -a`: the write goes at the end, near the last block a file
+    // may have.
+    let eof = fs.read_inode(f).unwrap().size;
+    fs.write(f, eof, &[0xff; 8192]).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let mut fs = mount(&img.0);
+    let f = fs.lookup(fs.root_ino(), "file").unwrap();
+    fs.write(f, 0, &[0xee; 4096]).unwrap();
+    drop(fs);
+    check(&img.0);
+}

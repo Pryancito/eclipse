@@ -1733,6 +1733,30 @@ mod tests {
         assert_eq!(first + m.len(), 100_000 + 2 * HEADER_LEN + 2 * RECORD_LEN);
         assert_eq!(wire.stack.arrived(&mut m), Arrived::Nothing);
     }
+    /// A card whose MTU was raised (`ip link set mtu 1520`) has the own
+    /// TCP offer an MSS to fit it, as Linux's SYN does.
+    #[test]
+    fn own_a_syn_offers_the_mss_of_the_cards_mtu_now() {
+        use smoltcp::phy::ChecksumCapabilities;
+        use smoltcp::wire::{Ipv4Packet, TcpPacket, TcpRepr};
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        let mut wire = Wire::new();
+        wire.stack.card_said(crate::socks::CardSaid::Mtu(1520));
+        wire.stack
+            .request(&connect(1, THEIR_IP, 80, 50000, 1000))
+            .unwrap();
+        wire.stack.poll(Instant::from_millis(wire.ms));
+        let syn = turn(wire.stack.device())
+            .into_iter()
+            .find(|m| m.op == OP_TX);
+        let ip = ipv4_of(&wire.window.sent(&syn.unwrap()));
+        let ip = Ipv4Packet::new_checked(&ip[..]).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        let caps = ChecksumCapabilities::default();
+        let tcp = TcpRepr::parse(&tcp, &OUR_IP.into(), &THEIR_IP.into(), &caps).unwrap();
+        assert_eq!(tcp.max_seg_size, Some(1480));
+    }
+
     // The same, on the own TCP. Not the two that look inside smoltcp's
     // sockets or time a connect as it does (30 s; Linux tries for 127).
     #[test]

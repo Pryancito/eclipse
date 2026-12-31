@@ -454,6 +454,17 @@ impl Btrfs {
             self.read(ino, e - sector, &mut buf[at..])?;
         }
         buf[(offset - s) as usize..(end - s) as usize].copy_from_slice(data);
+        // The file's partial last sector, when it is all that a shared
+        // extent would keep mapped after this sector, comes along: it would
+        // be an extent of its own, the one too many of generic/302.
+        let e = if self.shared_eof_sector_at(ino, inode, e)? {
+            let at = buf.len();
+            buf.resize(at + sec, 0);
+            self.read(ino, e, &mut buf[at..])?;
+            e + sector
+        } else {
+            e
+        };
         if self.qgroup_would_exceed(super::rt(ino), e - s) {
             return Err(Error::QuotaExceeded);
         }
@@ -506,6 +517,42 @@ impl Btrfs {
             pos += got;
         }
         self.apply_pending()
+    }
+
+    /// Whether the sector at `at` is the last, partial one of file `ino`,
+    /// mapped by a shared extent that maps nothing of the file past it.
+    fn shared_eof_sector_at(&mut self, ino: u64, inode: &InodeItem, at: u64) -> Result<bool> {
+        let sector = self.vol.sectorsize as u64;
+        if inode.size.is_multiple_of(sector) || inode.size.div_ceil(sector) * sector != at + sector
+        {
+            return Ok(false);
+        }
+        // The lookup may also give the extent that ends right at `at`.
+        let extents = self.extents_in_range(ino, at, at + sector)?;
+        let found = extents.iter().find(|(fo, ext, _)| match ext {
+            FileExtent::Regular { num_bytes, .. } => *fo <= at && at < fo + num_bytes,
+            FileExtent::Inline { .. } => false,
+        });
+        Ok(match found {
+            Some((
+                fo,
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    compression,
+                    ..
+                },
+                raw,
+            )) => {
+                *disk_bytenr != 0
+                    && *compression == COMPRESS_NONE
+                    && !prealloc::is_prealloc(raw)
+                    && *fo <= at
+                    && fo + num_bytes >= at + sector
+                    && self.is_shared(*disk_bytenr)
+            }
+            _ => false,
+        })
     }
 
     /// Where the last mapping of file `ino` (hole items included) ends.
@@ -783,7 +830,16 @@ impl Btrfs {
         let mut copies: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut cursor = dst_off;
         for (n, (fo, ext, raw)) in src_ext.into_iter().enumerate() {
-            if n % 32 == 31 && self.interrupted() {
+            let stop = if n % 32 == 31 && self.interrupted() {
+                Some(Error::Interrupted)
+            } else if n > 0 && !self.room_for_step()? {
+                // Linux clones extent by extent and answers ENOSPC with
+                // what it cloned so far: the same, never half an extent.
+                Some(Error::NoSpace)
+            } else {
+                None
+            };
+            if let Some(err) = stop {
                 // What was cloned stays; the rest of the range is a hole.
                 self.insert_hole(dst, cursor, dst_off + blen)?;
                 di.size = di.size.max(cursor.min(dst_off + len));
@@ -792,7 +848,7 @@ impl Btrfs {
                 di.ctime = now;
                 self.write_inode(dst, &di)?;
                 self.commit(false)?;
-                return Err(Error::Interrupted);
+                return Err(err);
             }
             match ext {
                 FileExtent::Inline { ram_bytes, .. } => {
