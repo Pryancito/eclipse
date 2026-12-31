@@ -1,6 +1,9 @@
 //! Pages of anonymous memory out in swap and back (`swap.rs`).
 use super::*;
-use crate::vm::swap::{self as swap_store, ram::{install, RamStore}};
+use crate::vm::swap::{
+    self as swap_store,
+    ram::{install, RamStore},
+};
 use crate::vm::{VmAddressRegion, VmObject};
 /// `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` of `n` pages, page `i` holding
 /// `i + 1` in its first byte and `0xa5` in its last.
@@ -155,7 +158,11 @@ fn a_slot_a_fork_shares_stays_until_the_last_side_lets_go() {
     vmo.swap_out(0, 1).unwrap();
     let child = vmo.fork_copy().unwrap();
     drop(vmo);
-    assert_eq!(swap.store.kept(), 1, "the child's page went with the parent");
+    assert_eq!(
+        swap.store.kept(),
+        1,
+        "the child's page went with the parent"
+    );
     assert_eq!(child.test_read(0), 1);
     assert_eq!(swap.store.kept(), 0);
 }
@@ -278,7 +285,11 @@ fn every_slot_goes_when_both_sides_of_a_fork_go_unread() {
         let vmo = anon(4);
         vmo.swap_out(0, 4).unwrap();
         let child = vmo.fork_copy().unwrap();
-        assert_eq!(swap_store::swapped_pages(), before + 4, "a fork counted twice");
+        assert_eq!(
+            swap_store::swapped_pages(),
+            before + 4,
+            "a fork counted twice"
+        );
         if parent_first {
             drop(vmo);
             drop(child);
