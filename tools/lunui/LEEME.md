@@ -297,3 +297,40 @@ Lo que costo averiguar, para el que añada un control:
   lleva fondo transparente.
 * **Una celda oculta mide cero.** Las filas de la tabla que no caben no se
   ocultan: se colocan fuera del recorte (`clip_to_bounds`).
+
+### Los controles de editar (`src/pagina/ajustes.rs`)
+
+Una pagina de ajustes no lleva textos: cada control nombra un ajuste por su
+clave y lo demas sale de los datos (nombre, ayuda, valores, el valor elegido).
+
+```xml
+<Pagina xmlns="https://github.com/ferroui" Titulo="Apariencia" Datos="claves">
+  <Campo Texto="{Binding Filtro}" Pista="buscar ajuste"/>
+  <Seccion Grupo="fondo">
+    <Interruptor Clave="fondo.animado"/>
+    <Deslizador Clave="fondo.fps"/>
+    <Opciones Clave="fondo.lecturas"/>
+    <Interruptores Titulo="En el fondo" Claves="fondo.reloj lectura.*"/>
+  </Seccion>
+</Pagina>
+```
+
+`Interruptor` (un si-no, como llave), `Desplegable` (el `ComboBox` de
+FerroUI), `Opciones` (fichas), `Deslizador` (un riel que solo se para en los
+valores admitidos), `Interruptores` (rejilla de si-no por patron), `Seccion`
+(cabecera del grupo; desaparece si el filtro deja fuera todas sus filas) y
+`Campo` (el `TextBox` de FerroUI). Los datos que esperan estan al principio de
+`ajustes.rs`; en Eclipse los da la fuente `claves` de `tools/lunarpagina`, que
+lee `claves.d` con `lunarbar::claves`, igual que el panel de control.
+
+* **Un control que no cuadra con su ajuste no se esconde**: en su sitio sale
+  una linea de aviso (`Interruptor pide un si-no y el bloque es elegir con 6
+  valores`).
+* **La columna de los controles es una para toda la pagina**: la `Pagina` la
+  mide con el control mas ancho (`columna_de_ajustes`).
+* **Sin tabla, lo de en medio se desplaza** con la rueda, y el control que
+  coge el foco se pone a la vista; titulo y pie se quedan quietos y tapan lo
+  que pasa por debajo (fondo de la ventana, `z_index` 1).
+* **Para observar un control de FerroUI no hace falta una subclase**:
+  `property_changed` en el objeto basta (asi se oye el `SelectedIndex` del
+  desplegable y el `Text` del campo).

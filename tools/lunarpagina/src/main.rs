@@ -11,6 +11,7 @@
 //! [`fuentes`]. Lo que no sea una fuente conocida se abre con datos vacios: el
 //! fichero se ve, y sus `{Binding}` se quedan en blanco.
 
+mod claves;
 mod fuentes;
 
 use lunarbar::look::Look;
@@ -167,6 +168,21 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         Dispatcher::ui_thread().run_jobs(None);
+        // Se aplico el aspecto o el idioma: la pagina se abre otra vez, ya
+        // vestida con el nuevo, y esta se cierra.
+        let reabrir = fuente.borrow_mut().as_mut().is_some_and(|f| f.reabrir());
+        if reabrir {
+            match std::env::current_exe() {
+                Ok(yo) => {
+                    if let Err(e) = std::process::Command::new(yo).arg(&arg).spawn() {
+                        eprintln!("lunarpagina: no se pudo abrir de nuevo: {e}");
+                        continue;
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => eprintln!("lunarpagina: no se pudo abrir de nuevo: {e}"),
+            }
+        }
     }
     ExitCode::SUCCESS
 }

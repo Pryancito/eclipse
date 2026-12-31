@@ -51,3 +51,16 @@ es      = Formato del reloj
 en      = Clock format
 ayuda   = La barra y la pantalla de bloqueo
 ayuda.en = The bar and the lock screen
+
+# Toda la apariencia (aspecto, escritorio, fondo y barra) en una pagina
+# escrita como fichero (XAML de LunUI), abierta en su ventana:
+# /usr/share/eclipse/paginas/apariencia.xaml, o una copia en
+# /etc/eclipse/paginas que la tape. Se rehace al guardar.
+[pagina-apariencia]
+grupo   = apariencia
+tipo    = abrir
+orden   = /usr/local/bin/eclipse-pagina apariencia
+es      = Toda la apariencia (página LunUI)
+en      = All of the appearance (LunUI page)
+ayuda   = Aspecto, escritorio, fondo y barra en una página; se rehace al guardarla
+ayuda.en = Look, desktop, wallpaper and bar on one page; it rebuilds on save
