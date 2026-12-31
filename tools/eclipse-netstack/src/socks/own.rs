@@ -593,7 +593,13 @@ impl Own {
     }
 
     /// A TCP segment that arrived: to its connection, its listener, or a RST.
-    fn segment(&mut self, p: &[u8], now: When, has: impl Fn(IpAddress) -> bool) -> Touched {
+    fn segment(
+        &mut self,
+        p: &[u8],
+        gso: u16,
+        now: When,
+        has: impl Fn(IpAddress) -> bool,
+    ) -> Touched {
         let Some((src, dst, bytes)) = split(p) else {
             return Touched::None;
         };
@@ -624,7 +630,7 @@ impl Own {
         let found = own.find(local, remote);
         if let Some(link) = own.link(found) {
             link.conn.set_arrival_ecn(ecn_of(p));
-            link.conn.input(&seg, now);
+            link.conn.input_gro(&seg, gso, now);
             if let Touched::Conn(sock) = found {
                 own.hint = Some(sock);
             }
@@ -1554,10 +1560,12 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 let touched;
                 {
                     let mut socket = set.get::<RawSocket>(handle);
-                    let Ok(p) = socket.recv() else {
+                    // With the GSO size of the frame it came in, when the
+                    // card joined segments (a TUN card's virtio header).
+                    let Ok((gso, p)) = socket.recv_tagged() else {
                         break;
                     };
-                    touched = own.segment(p, now, |addr| iface.has_ip_addr(addr));
+                    touched = own.segment(p, gso, now, |addr| iface.has_ip_addr(addr));
                 }
                 own.put_touched(iface, set, at, now, touched);
             }
