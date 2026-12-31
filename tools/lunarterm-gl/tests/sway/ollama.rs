@@ -46,6 +46,42 @@ pub fn ollama_de_mentira(trozos: Vec<String>) -> String {
     direccion
 }
 
+/// **El mismo, contestando por turnos y guardando lo que se le pregunto.**
+///
+/// Hace falta para la investigacion de varios pasos: a cada `/api/generate` le
+/// toca la respuesta siguiente (la ultima se repite si se le pregunta de mas), y
+/// **las peticiones quedan guardadas**, que es donde se ve lo unico que de
+/// verdad prueba que el lazo anda: que la salida del paso anterior va dentro de
+/// la pregunta del siguiente.
+pub fn ollama_por_turnos(
+    respuestas: Vec<Vec<String>>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let oreja = std::net::TcpListener::bind("127.0.0.1:0").expect("sin puerto");
+    let direccion = oreja.local_addr().unwrap().to_string();
+    let peticiones = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let guardadas = std::sync::Arc::clone(&peticiones);
+    std::thread::spawn(move || {
+        let mut turno = 0usize;
+        for conexion in oreja.incoming() {
+            let Ok(mut conexion) = conexion else {
+                continue;
+            };
+            let Some(peticion) = leer_la_peticion(&mut conexion) else {
+                continue;
+            };
+            if peticion.contains("/api/show") {
+                contestar(&mut conexion, vec!["{\"capabilities\":[\"completion\"]}".to_string()]);
+                continue;
+            }
+            guardadas.lock().unwrap().push(peticion);
+            let cual = turno.min(respuestas.len() - 1);
+            turno += 1;
+            contestar(&mut conexion, respuestas[cual].clone());
+        }
+    });
+    (direccion, peticiones)
+}
+
 /// La peticion entera, cabecera y cuerpo.
 fn leer_la_peticion(conexion: &mut std::net::TcpStream) -> Option<String> {
     let mut peticion = Vec::new();

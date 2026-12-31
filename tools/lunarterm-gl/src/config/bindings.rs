@@ -123,6 +123,12 @@ pub enum Action {
     /// Lo que conteste **se escribe en el indicador, no se ejecuta**.
     ProponerConIa,
 
+    /// **Lo de Eclipse**: que gemma4 **averigue algo en varios pasos**.
+    ///
+    /// Cada paso pasa por los tres niveles igual que una orden suelta, hay un
+    /// tope de pasos y `Escape` la para.
+    AveriguarConIa,
+
     /// **Lo de Eclipse**: pasar el foco al cajetin fijo de la IA, y volver.
     ///
     /// La misma tecla en los dos sentidos, que es como lo pidio Moebius, y
@@ -477,6 +483,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         // quitarselos a un programa de dentro seria romperlo.
         "e", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ExplicarConIa;
         "p", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ProponerConIa;
+        "a", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::AveriguarConIa;
         "i", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::EnfocarBarraIa;
         // Vi mode.
         Space, ModifiersState::SHIFT | ModifiersState::CONTROL, ~BindingMode::SEARCH; Action::ToggleViMode;
