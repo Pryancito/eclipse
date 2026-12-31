@@ -1,6 +1,7 @@
 //! Generic netlink (`NETLINK_GENERIC`): the controller, `nlctrl`, which
-//! names the families, and the one family behind it, `TASKSTATS`
-//! (`kernel/taskstats.c`): per-task and per-process statistics asked by pid.
+//! names the families, and the families behind it: `TASKSTATS`
+//! (`kernel/taskstats.c`), per-task and per-process statistics asked by
+//! pid, and `tcp_metrics` ([`super::tcp_metrics`]).
 
 use super::*;
 use crate::process::ProcessExt;
@@ -48,7 +49,7 @@ struct Family {
     maxattr: u32,
 }
 
-const FAMILIES: [Family; 2] = [
+const FAMILIES: [Family; 3] = [
     Family {
         name: "nlctrl",
         id: GENL_ID_CTRL,
@@ -61,11 +62,17 @@ const FAMILIES: [Family; 2] = [
         version: 1,
         maxattr: 4,
     },
+    Family {
+        name: "tcp_metrics",
+        id: super::tcp_metrics::TCP_METRICS_FAMILY_ID,
+        version: super::tcp_metrics::TCP_METRICS_VERSION,
+        maxattr: super::tcp_metrics::TCP_METRICS_MAXATTR,
+    },
 ];
 
 /// The attributes of `body`, `(type, payload)`, as `nla_for_each_attr`
 /// walks them; a truncated one ends the walk.
-pub fn attrs(body: &[u8]) -> Vec<(u16, &[u8])> {
+pub(super) fn attrs(body: &[u8]) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     let mut off = 0;
     while body.len().saturating_sub(off) >= 4 {
@@ -80,7 +87,7 @@ pub fn attrs(body: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
-fn put_attr(msg: &mut Vec<u8>, ty: u16, payload: &[u8]) {
+pub(super) fn put_attr(msg: &mut Vec<u8>, ty: u16, payload: &[u8]) {
     msg.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
     msg.extend_from_slice(&ty.to_ne_bytes());
     msg.extend_from_slice(payload);
@@ -89,7 +96,7 @@ fn put_attr(msg: &mut Vec<u8>, ty: u16, payload: &[u8]) {
 
 /// A message of family `ty` answering `req`, genl command `cmd`, with the
 /// attributes `body` (already laid out).
-fn reply(
+pub(super) fn reply(
     req: &NetlinkMessageHeader,
     nl_pid: u32,
     ty: u16,
@@ -131,6 +138,7 @@ pub(super) fn handle(
     header: &NetlinkMessageHeader,
     data: &[u8],
     nl_pid: u32,
+    admin: bool,
     buffer: &mut Vec<Vec<u8>>,
 ) {
     let hdr = size_of::<NetlinkMessageHeader>();
@@ -142,6 +150,9 @@ pub(super) fn handle(
     let answer = match header.nlmsg_type {
         GENL_ID_CTRL => control(header, cmd, body, nl_pid, buffer),
         TASKSTATS_FAMILY_ID => taskstats(header, cmd, body, nl_pid, buffer),
+        super::tcp_metrics::TCP_METRICS_FAMILY_ID => {
+            super::tcp_metrics::handle(header, cmd, body, nl_pid, admin, buffer)
+        }
         // `genl_family_rcv_msg`: no such family.
         _ => Err(errno::ENOENT),
     };
@@ -351,7 +362,7 @@ mod tests {
         };
         let msg = reply(&req, 0, ty, flags, cmd, 1, &body);
         let mut out = Vec::new();
-        handle(&req, &msg, 77, &mut out);
+        handle(&req, &msg, 77, true, &mut out);
         out
     }
 
@@ -385,7 +396,7 @@ mod tests {
         );
         assert_eq!(error_of(&out[0]), Some(-errno::ENOENT));
         let out = ask(GENL_ID_CTRL, 1 | 0x300, CTRL_CMD_GETFAMILY, &[]);
-        assert_eq!(out.len(), 3, "two families and DONE");
+        assert_eq!(out.len(), 4, "three families and DONE");
     }
 
     #[test]

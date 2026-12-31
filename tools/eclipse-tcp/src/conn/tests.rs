@@ -747,3 +747,184 @@ fn a_segment_too_long_for_the_way_goes_again_cut() {
     c.path_mss(1400, t(120));
     assert_eq!(c.send_mss(), 960);
 }
+
+#[test]
+fn slow_start_after_win_update_grows_by_what_is_acked() {
+    // slow_start/slow-start-after-win-update.pkt
+    let cfg = Config {
+        min_tso_segs: 10,
+        ..cfg()
+    };
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(7),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 65535, syn_opts, &[]);
+    let mut c = Conn::accept(cfg, Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 511, Options::default(), &[]), t(100));
+    c.send(&[0u8; 26000]);
+    let o = outs(&mut c, t(100));
+    assert_eq!(o.iter().map(|o| o.len()).sum::<usize>(), 10000);
+    assert_eq!(c.info(t(100)).snd_cwnd, 10);
+    c.input(
+        &seg(1, ACK, ISS + 10001, 511, Options::default(), &[]),
+        t(200),
+    );
+    assert_eq!(c.info(t(200)).snd_cwnd, 20);
+    let o = outs(&mut c, t(200));
+    assert_eq!(o.iter().map(|o| o.len()).sum::<usize>(), 16000);
+    c.input(
+        &seg(1, ACK, ISS + 26001, 0, Options::default(), &[]),
+        t(300),
+    );
+    assert_eq!(c.info(t(300)).snd_cwnd, 36);
+}
+
+#[test]
+fn the_chronographs_count_busy_and_window_limited_time() {
+    // tcp_info/tcp-info-rwnd-limited.pkt
+    let mut c = Conn::connect(cfg(), Seq(ISS), t(0));
+    outs(&mut c, t(0));
+    let synack = Options {
+        mss: Some(1000),
+        sack_perm: true,
+        ..Options::default()
+    };
+    c.input(&seg(0, SYN | ACK, ISS + 1, 0, synack, &[]), t(10));
+    outs(&mut c, t(10));
+    assert_eq!(c.info(t(10)).rwnd_limited, 0);
+    c.send(&[0u8; 1000]);
+    assert!(outs(&mut c, t(10)).is_empty());
+    assert_eq!(c.info(t(110)).rwnd_limited, 100_000);
+    c.input(&seg(1, ACK, ISS + 1, 2000, Options::default(), &[]), t(210));
+    let o = outs(&mut c, t(210));
+    assert_eq!(o.len(), 1);
+    assert_eq!(c.info(t(210)).rwnd_limited, 200_000);
+    c.input(
+        &seg(1, ACK, ISS + 1001, 10, Options::default(), &[]),
+        t(240),
+    );
+    c.send(&[0u8; 1000]);
+    assert!(outs(&mut c, t(240)).is_empty());
+    c.input(
+        &seg(1, ACK, ISS + 1001, 2000, Options::default(), &[]),
+        t(340),
+    );
+    let i = c.info(t(340));
+    assert_eq!((i.rwnd_limited, i.busy_time), (300_000, 330_000));
+    outs(&mut c, t(340));
+    c.input(
+        &seg(1, ACK, ISS + 2001, 2000, Options::default(), &[]),
+        t(360),
+    );
+    assert_eq!(c.info(t(400)).busy_time, 350_000);
+}
+
+#[test]
+fn https_client_pushes_each_gso_packet() {
+    // nagle/https_client.pkt
+    let cfg = Config {
+        timestamps: false,
+        nodelay: true,
+        ..cfg()
+    };
+    let mut c = Conn::connect(cfg, Seq(ISS), t(0));
+    outs(&mut c, t(0));
+    let synack = Options {
+        mss: Some(974),
+        wscale: Some(7),
+        sack_perm: true,
+        ..Options::default()
+    };
+    c.input(&seg(0, SYN | ACK, ISS + 1, 5792, synack, &[]), t(100));
+    c.output_all(t(100));
+    c.send(&[0u8; 517]);
+    c.output_all(t(100));
+    c.input(
+        &seg(1, ACK, ISS + 518, 229, Options::default(), &[]),
+        t(200),
+    );
+    c.input(
+        &seg(
+            1,
+            ACK | PSH,
+            ISS + 518,
+            229,
+            Options::default(),
+            &[1u8; 143],
+        ),
+        t(200),
+    );
+    c.output_all(t(200));
+    c.recv_all();
+    c.send(&[0u8; 51]);
+    c.output_all(t(200));
+    c.send(&[0u8; 2002]);
+    let o = c.output_all(t(230));
+    let got: Vec<(usize, bool)> = o.iter().map(|o| (o.len(), o.flags & PSH != 0)).collect();
+    assert_eq!(got, [(974, false), (974, true), (54, true)]);
+}
+
+#[test]
+fn a_write_takes_what_the_unsent_mark_lets_it() {
+    // notsent_lowat/notsent-lowat-setsockopt.pkt
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(7),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(10));
+    c.set_notsent_lowat(Some(4000));
+    // write(4, ..., 59000) = 26000; > P. 1:10001(10000)
+    let (room, writable) = c.write_room(59000);
+    assert_eq!((room, writable), (26000, true));
+    c.send(&[0u8; 26000]);
+    let sent: usize = outs(&mut c, t(10)).iter().map(|o| o.len()).sum();
+    assert_eq!(sent, 10000);
+    assert_eq!(c.write_room(59000), (0, false));
+    // Each ACK of 2000 lets 4000 more go; below 2000 unsent it is writable.
+    for (i, ack) in [2001u32, 4001, 6001, 8001].into_iter().enumerate() {
+        let now = t(20 + 10 * i as u64);
+        c.input(&seg(1, ACK, ISS + ack, 257, Options::default(), &[]), now);
+        let sent: usize = outs(&mut c, now).iter().map(|o| o.len()).sum();
+        assert_eq!(sent, 4000);
+        assert_eq!(c.write_room(59000).1, ack == 8001);
+    }
+}
+
+/// `user_timeout/user-timeout-probe.pkt`: what the device does not take
+/// waits for the probe timer, which tries again every 500 ms with no
+/// backoff, and the user timeout ends the connection.
+#[test]
+fn a_device_that_takes_nothing_is_probed_until_the_user_timeout() {
+    let mut c = established(false);
+    c.set_user_timeout(Some(Duration::from_millis(3000)));
+    c.set_device_drops(true);
+    c.send(&[0u8; 24]);
+    let start = c.rto.max(RTO_MIN).millis();
+    let mut ended = None;
+    for ms in (100..6000).step_by(10) {
+        c.poll(t(ms));
+        assert!(outs(&mut c, t(ms)).iter().all(|o| o.len() == 0));
+        if ended.is_none() && c.state() == State::Closed {
+            ended = Some(ms);
+        }
+    }
+    // The first probe a timer's base after the write, then one every
+    // 500 ms: 6 before the 3 s of the user timeout.
+    let ended = ended.expect("timed out");
+    assert!(
+        (100 + start + 3000..=100 + start + 3020).contains(&ended),
+        "ended at {ended}, start {start}"
+    );
+    assert_eq!(c.probes_out, 6);
+    assert_eq!(c.info(t(6000)).backoff, 0);
+    assert!(c.take_events().contains(&Event::TimedOut));
+}

@@ -1995,9 +1995,10 @@ impl ProcNetDirINode {
     /// path -- got a directory shaped like nothing else in the tree. `find`
     /// answered them from `find()`, which is why a lookup by name worked and
     /// only the listing was short.
-    fn entries() -> [&'static str; 11] {
+    fn entries() -> [&'static str; 13] {
         [
             ".", "..", "dev", "route", "arp", "if_inet6", "tcp", "udp", "unix", "tcp6", "udp6",
+            "netstat", "snmp",
         ]
     }
 }
@@ -2045,6 +2046,14 @@ impl INode for ProcNetDirINode {
             "unix" => Ok(PROC_NET_UNIX.clone()),
             "tcp6" => Ok(PROC_NET_TCP6.clone()),
             "udp6" => Ok(PROC_NET_UDP6.clone()),
+            "netstat" => Ok(Arc::new(ProcSeqINode {
+                inode: 194,
+                generate: crate::net::mib::netstat,
+            })),
+            "snmp" => Ok(Arc::new(ProcSeqINode {
+                inode: 195,
+                generate: crate::net::mib::snmp,
+            })),
             _ => Err(FsError::EntryNotFound),
         }
     }

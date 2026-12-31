@@ -1063,11 +1063,11 @@ impl Syscall<'_> {
             {
                 Arc::new(linux_object::net::audit::AuditSocket::new(socket_type))
             }
-            // Generic netlink: the controller and `TASKSTATS`.
             (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
                 if protocol_num == NETLINK_GENERIC =>
             {
-                Arc::new(NetlinkSocketState::new_generic(socket_type))
+                let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
+                Arc::new(NetlinkSocketState::new_generic(socket_type, admin))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)

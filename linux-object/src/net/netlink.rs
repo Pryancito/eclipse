@@ -131,10 +131,10 @@ impl NetlinkSocketState {
     }
 
     /// A `NETLINK_GENERIC` socket ([`genl`]).
-    pub fn new_generic(sock_type: SocketType) -> Self {
+    pub fn new_generic(sock_type: SocketType, admin: bool) -> Self {
         Self {
             generic: true,
-            ..Self::new_of(sock_type, false)
+            ..Self::new_of(sock_type, admin)
         }
     }
 
@@ -337,7 +337,15 @@ impl Socket for NetlinkSocketState {
             let reply_pid = reply_nl_pid(header, local_port);
             let mut buffer = self.data.lock();
             if self.generic {
-                genl::handle(header, data, reply_pid, &mut buffer);
+                genl::handle(header, data, reply_pid, self.admin, &mut buffer);
+                continue;
+            }
+            if let NetlinkMessageType::Unknown(
+                ty @ (qdisc::RTM_NEWQDISC | qdisc::RTM_DELQDISC | qdisc::RTM_GETQDISC),
+            ) = message_type
+            {
+                qdisc::prune();
+                qdisc::handle(ty, header, data, reply_pid, self.admin, &mut buffer);
                 continue;
             }
             // `rtnetlink_rcv_msg`: everything that is not a `GET` is for
@@ -3238,3 +3246,5 @@ mod connect_tests {
 #[cfg(test)]
 mod dump_tests;
 mod genl;
+pub mod qdisc;
+mod tcp_metrics;

@@ -52,6 +52,25 @@ pub fn forget_all() {
     CACHE.lock().clear();
 }
 
+/// What is kept of each server, oldest first: its address, the MSS its
+/// SYN-ACK said and its cookie (`tcp_metrics_fill_info`).
+pub fn kept() -> Vec<(IpAddress, u16, Vec<u8>)> {
+    let cache = CACHE.lock();
+    cache
+        .iter()
+        .map(|(at, k)| (*at, k.mss, k.cookie.clone()))
+        .collect()
+}
+
+/// Forget what is kept of `server`: whether there was anything
+/// (`tcp_metrics_nl_cmd_del` of an address).
+pub fn forget(server: IpAddress) -> bool {
+    let mut cache = CACHE.lock();
+    let before = cache.len();
+    cache.retain(|(at, _)| *at != server);
+    cache.len() != before
+}
+
 /// `net.ipv4.tcp_fastopen` now.
 pub(super) fn flags() -> i64 {
     crate::net::sysctl::int("ipv4", "tcp_fastopen").unwrap_or(CLIENT_ENABLE)
