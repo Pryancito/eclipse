@@ -144,6 +144,13 @@ struct Dying {
     /// For a kill made for the kernel heap, the heap's room when it was made
     /// (see [`heap_kill_helped`]); `None` for a kill made for RAM.
     heap_room_at_kill: Option<usize>,
+    /// Every pid that outlived the grace of a kill that signalled it, whoever
+    /// the kills since took: `MMF_OOM_SKIP`, which Linux leaves on the mm for
+    /// good. Remembering only the last kill's pids, the killer took two
+    /// processes that no `SIGKILL` could end turn about, one every grace,
+    /// for as long as the shortage lasted, and never the one filling memory.
+    /// A pid leaves the list when its process leaves the census.
+    skip: Vec<KoID>,
 }
 
 impl Dying {
@@ -153,6 +160,7 @@ impl Dying {
         progress_ms: 0,
         ram_low: None,
         heap_room_at_kill: None,
+        skip: Vec::new(),
     };
 }
 
@@ -212,16 +220,28 @@ fn mark_dying_at(pids: Vec<KoID>, now_ms: u64, ram_used: Option<usize>, heap_roo
     drop(old);
 }
 
-/// Forget the last kill.
+/// Forget every kill.
 #[cfg(test)]
 fn clear_dying() {
     mark_dying(Vec::new(), 0);
+    let old = core::mem::take(&mut DYING.lock().skip);
+    drop(old);
 }
 
-/// The pids the last kill signalled, for [`select_and_kill`] to leave
-/// alone: a process already signalled is not picked twice.
+/// The pids the last kill signalled and every pid stuck past an earlier
+/// kill's grace, for [`select_and_kill`] to leave alone: a process already
+/// signalled is not picked twice.
 fn dying_pids() -> Vec<KoID> {
-    DYING.lock().pids.clone()
+    let dying = DYING.lock();
+    let mut pids = dying.pids.clone();
+    pids.extend(
+        dying
+            .skip
+            .iter()
+            .copied()
+            .filter(|p| !dying.pids.contains(p)),
+    );
+    pids
 }
 
 /// Whether a process this killer signalled is still on its way out, and so
@@ -261,8 +281,13 @@ fn still_dying_at(
     now_ms: u64,
     ram_used: Option<usize>,
 ) -> bool {
+    let mut present: Vec<KoID> = present.into_iter().collect();
+    present.sort_unstable();
+    let present = |pid: &KoID| present.binary_search(pid).is_ok();
     let mut dying = DYING.lock();
-    if dying.pids.is_empty() || !present.into_iter().any(|pid| dying.pids.contains(&pid)) {
+    // A stuck pid whose process has gone is free for the next process.
+    dying.skip.retain(|pid| present(pid));
+    if dying.pids.is_empty() || !dying.pids.iter().any(present) {
         return false;
     }
     if let (Some(now), Some(low)) = (ram_used, dying.ram_low) {
@@ -271,7 +296,18 @@ fn still_dying_at(
             dying.progress_ms = now_ms;
         }
     }
-    grace_left(dying.since_ms, dying.progress_ms, now_ms)
+    if grace_left(dying.since_ms, dying.progress_ms, now_ms) {
+        return true;
+    }
+    // Past the grace: whoever of the kill is still here is stuck, and stays
+    // out of every ranking from now on.
+    let Dying { pids, skip, .. } = &mut *dying;
+    for pid in pids.iter().filter(|pid| present(pid)) {
+        if !skip.contains(pid) {
+            skip.push(*pid);
+        }
+    }
+    false
 }
 
 /// Whether a kill made at `since_ms`, whose victims last gave memory back
