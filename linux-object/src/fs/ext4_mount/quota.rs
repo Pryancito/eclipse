@@ -11,11 +11,11 @@ use ext4::quota::{Dqblk, MAXQUOTAS};
 use rcore_fs::vfs::{FileSystem, INode};
 
 use super::{Ext4MountFs, Ext4MountINode};
-use crate::process::ProcessExt;
 use crate::error::{LxError, LxResult};
 use crate::fs::quota::{
     QcDqblk, QuotaOps, TypeState, FS_QUOTA_GDQ_ACCT, FS_QUOTA_PDQ_ACCT, FS_QUOTA_UDQ_ACCT,
 };
+use crate::process::ProcessExt;
 
 /// The mount's quota options (`EXT4_MOUNT_QUOTA` and the per-type ones).
 pub(super) const OPT_QUOTA: u8 = 1;
@@ -45,7 +45,10 @@ fn err(e: ext4::Error) -> LxError {
 /// journaled-quota names of `mount(2)`'s `data`. On a volume with hidden
 /// quota files a type's option turns its limits on (`ext4_enable_quotas`).
 pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxResult<()> {
-    let Some(e) = fs.as_any_ref().and_then(|a| a.downcast_ref::<Ext4MountFs>()) else {
+    let Some(e) = fs
+        .as_any_ref()
+        .and_then(|a| a.downcast_ref::<Ext4MountFs>())
+    else {
         return Ok(());
     };
     let mut opts = 0u8;
@@ -86,7 +89,14 @@ pub(crate) fn kept_quota_words(old_line: &str, data: &str) -> Option<alloc::stri
     let is_quota = |w: &str| {
         matches!(
             w.split('=').next().unwrap_or(""),
-            "usrquota" | "grpquota" | "prjquota" | "quota" | "noquota" | "usrjquota" | "grpjquota" | "jqfmt"
+            "usrquota"
+                | "grpquota"
+                | "prjquota"
+                | "quota"
+                | "noquota"
+                | "usrjquota"
+                | "grpjquota"
+                | "jqfmt"
         )
     };
     if data.split(',').any(|w| is_quota(w.trim())) {
@@ -282,13 +292,17 @@ pub fn ext4_statfs_project(inode: &Arc<dyn INode>, info: &mut rcore_fs::vfs::FsI
         return;
     };
     let mut fs = node.fs.locked();
-    if fs.inode_flags(node.ino).map_or(true, |f| f & FL_PROJINHERIT == 0)
+    if fs
+        .inode_flags(node.ino)
+        .map_or(true, |f| f & FL_PROJINHERIT == 0)
         || !fs.quota_state(PRJQUOTA).is_some_and(|s| s.limits)
     {
         return;
     }
     let Ok(st) = fs.stat(node.ino) else { return };
-    let Ok(d) = fs.quota_get(PRJQUOTA, st.projid) else { return };
+    let Ok(d) = fs.quota_get(PRJQUOTA, st.projid) else {
+        return;
+    };
     let least = |soft: u64, hard: u64| match (soft, hard) {
         (0, h) => h,
         (s, h) if h != 0 && s > h => h,

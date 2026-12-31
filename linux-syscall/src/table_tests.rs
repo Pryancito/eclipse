@@ -230,7 +230,10 @@ fn quotactl_without_a_device_syncs_or_is_enodev() {
             )
         })
     });
-    assert_eq!(got, (-(LxError::ENODEV as isize), 0, -(LxError::EINVAL as isize)));
+    assert_eq!(
+        got,
+        (-(LxError::ENODEV as isize), 0, -(LxError::EINVAL as isize))
+    );
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -23,7 +23,11 @@ fn ext4_disk(extra: &[&str]) -> Option<Arc<RamDisk>> {
         .ok()?;
     let bytes = std::fs::read(&path).ok()?;
     let _ = std::fs::remove_file(&path);
-    out.status.success().then(|| Arc::new(RamDisk { bytes: Mutex::new(bytes) }))
+    out.status.success().then(|| {
+        Arc::new(RamDisk {
+            bytes: Mutex::new(bytes),
+        })
+    })
 }
 
 /// quota-tools find the mount of a path by comparing its `st_dev` with the
@@ -59,26 +63,39 @@ fn a_volume_in_a_file_keeps_its_own_number_at_each_mount() {
 #[test]
 fn statfs_of_a_project_directory_says_the_project_limit() {
     use ext4::quota::{Dqblk, PRJQUOTA, QC_SPC_HARD};
-    let Some(disk) = ext4_disk(&["-O", "quota,project", "-I", "256"]) else { return };
+    let Some(disk) = ext4_disk(&["-O", "quota,project", "-I", "256"]) else {
+        return;
+    };
     let node: Arc<dyn INode> = Arc::new(BlockDev::new(3, disk, String::from("sdd")));
     let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
     let root = fs.root_inode();
-    let dir = root.create("dir", rcore_fs::vfs::FileType::Dir, 0o755).unwrap();
+    let dir = root
+        .create("dir", rcore_fs::vfs::FileType::Dir, 0o755)
+        .unwrap();
     let base = fs.info();
     let mut info = fs.info();
     ext4_statfs_project(&dir, &mut info);
     assert_eq!(info.blocks, base.blocks, "no limits yet");
-    let e4 = fs.as_any_ref().unwrap().downcast_ref::<Ext4MountFs>().unwrap();
+    let e4 = fs
+        .as_any_ref()
+        .unwrap()
+        .downcast_ref::<Ext4MountFs>()
+        .unwrap();
     {
         let mut v = e4.locked();
         v.quota_enforce(PRJQUOTA, true).unwrap();
-        let lim = Dqblk { bhardlimit: 1 << 20, ..Default::default() };
+        let lim = Dqblk {
+            bhardlimit: 1 << 20,
+            ..Default::default()
+        };
         v.quota_set(PRJQUOTA, 55, QC_SPC_HARD, &lim).unwrap();
     }
     assert_eq!(ext4_set_projid(&dir, 55), Some(Ok(())));
     let flags = dir.fs_flags().unwrap();
     dir.set_fs_flags(flags | 0x2000_0000).unwrap().unwrap();
-    let f = dir.create("f", rcore_fs::vfs::FileType::File, 0o644).unwrap();
+    let f = dir
+        .create("f", rcore_fs::vfs::FileType::File, 0o644)
+        .unwrap();
     f.write_at(0, &[1u8; 8192]).unwrap();
     let mut info = fs.info();
     ext4_statfs_project(&dir, &mut info);

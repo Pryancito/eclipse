@@ -310,7 +310,11 @@ impl Ext4 {
         Some(QuotaState {
             limits,
             sysfile,
-            format: if version == 0 { QFMT_VFS_V0 } else { QFMT_VFS_V1 },
+            format: if version == 0 {
+                QFMT_VFS_V0
+            } else {
+                QFMT_VFS_V1
+            },
             ino: ino as u64,
             blocks,
             bgrace,
@@ -358,7 +362,11 @@ impl Ext4 {
         let (s, n) = self.now();
         let node = self.node(i)?;
         let flags = le::u32(&node.raw, I_FLAGS) & !(FL_NOATIME | FL_IMMUTABLE);
-        le::put32(&mut node.raw, I_FLAGS, flags | (f.saved_flags & (FL_NOATIME | FL_IMMUTABLE)));
+        le::put32(
+            &mut node.raw,
+            I_FLAGS,
+            flags | (f.saved_flags & (FL_NOATIME | FL_IMMUTABLE)),
+        );
         set_time(&mut node.raw, I_MTIME, I_MTIME_EXTRA, s, n);
         set_time(&mut node.raw, I_CTIME, I_CTIME_EXTRA, s, n);
         node.dirty = true;
@@ -810,7 +818,7 @@ impl Ext4 {
             match self.map(ino)?.lookup(lblk) {
                 crate::extent::Mapping::Mapped { len, .. } => lblk += len as u64,
                 crate::extent::Mapping::Hole { len } => {
-                    let n = (len as u64).min(last - lblk);
+                    let n = len.min(last - lblk);
                     let room = match self.quota_room(ino, holes + n) {
                         Ok(r) => r,
                         Err(Error::QuotaExceeded) => 0,
@@ -866,7 +874,8 @@ impl Ext4 {
         let mut d = self.dq_get(t, id)?;
         if bytes > 0 {
             d.curspace = d.curspace.saturating_add(bytes as u64);
-            if limits && !d.fake() && d.bsoftlimit != 0 && d.curspace > d.bsoftlimit && d.btime == 0 {
+            if limits && !d.fake() && d.bsoftlimit != 0 && d.curspace > d.bsoftlimit && d.btime == 0
+            {
                 d.btime = now + bgrace;
             }
         } else if bytes < 0 {
@@ -877,7 +886,12 @@ impl Ext4 {
         }
         if inodes > 0 {
             d.curinodes += inodes as u64;
-            if limits && !d.fake() && d.isoftlimit != 0 && d.curinodes > d.isoftlimit && d.itime == 0 {
+            if limits
+                && !d.fake()
+                && d.isoftlimit != 0
+                && d.curinodes > d.isoftlimit
+                && d.itime == 0
+            {
                 d.itime = now + igrace;
             }
         } else if inodes < 0 {
@@ -1035,7 +1049,12 @@ impl Ext4 {
     }
 
     /// `Q_SETINFO`: the grace times of type `t`.
-    pub fn quota_set_grace(&mut self, t: usize, bgrace: Option<u64>, igrace: Option<u64>) -> Result<()> {
+    pub fn quota_set_grace(
+        &mut self,
+        t: usize,
+        bgrace: Option<u64>,
+        igrace: Option<u64>,
+    ) -> Result<()> {
         self.write_check()?;
         let Some(f) = self.quota.files.get_mut(t).and_then(|f| f.as_mut()) else {
             return Err(Error::NoQuota);

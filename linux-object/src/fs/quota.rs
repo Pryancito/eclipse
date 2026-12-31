@@ -178,7 +178,14 @@ pub struct Caller<'a> {
 pub fn cmd_writes(cmd: u32) -> bool {
     !matches!(
         cmd,
-        Q_GETFMT | Q_GETINFO | Q_SYNC | Q_XGETQSTAT | Q_XGETQSTATV | Q_XGETQUOTA | Q_XGETNEXTQUOTA | Q_XQUOTASYNC
+        Q_GETFMT
+            | Q_GETINFO
+            | Q_SYNC
+            | Q_XGETQSTAT
+            | Q_XGETQSTATV
+            | Q_XGETQUOTA
+            | Q_XGETNEXTQUOTA
+            | Q_XQUOTASYNC
     )
 }
 
@@ -670,7 +677,10 @@ mod tests {
         let i = do_quotactl(&m, &who, USRQUOTA, Q_GETINFO, 0, &no_input, None).unwrap();
         assert_eq!((get64(&i, 0), get64(&i, 8)), (604800, 3600));
         assert_eq!(get32(&i, 16), DQF_SYS_FILE);
-        assert_eq!(do_quotactl(&m, &who, 3, Q_GETFMT, 0, &no_input, None).err(), Some(LxError::EINVAL));
+        assert_eq!(
+            do_quotactl(&m, &who, 3, Q_GETFMT, 0, &no_input, None).err(),
+            Some(LxError::EINVAL)
+        );
     }
 
     #[test]
@@ -705,7 +715,10 @@ mod tests {
         let b = do_quotactl(&m, &who, PRJQUOTA, Q_GETQUOTA, 3, &no_input, None).unwrap();
         assert_eq!(b.len(), IF_DQBLK_LEN);
         // 1025 bytes is two 1 KiB blocks; usage stays in bytes.
-        assert_eq!((get64(&b, 0), get64(&b, 16), get32(&b, 64)), (2, 3 * 4096, QIF_ALL));
+        assert_eq!(
+            (get64(&b, 0), get64(&b, 16), get32(&b, 64)),
+            (2, 3 * 4096, QIF_ALL)
+        );
         let x = do_quotactl(&m, &who, PRJQUOTA, Q_XGETNEXTQUOTA, 1, &no_input, None).unwrap();
         assert_eq!(x.len(), FS_DISK_QUOTA_LEN);
         assert_eq!((x[0], x[1], get32(&x, 4)), (1, 2, 7));

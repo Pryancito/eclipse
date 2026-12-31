@@ -24,10 +24,10 @@ mod quota;
 #[cfg(test)]
 mod tests;
 mod verity;
-pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
-pub use quota::{ext4_projid, ext4_set_projid, ext4_statfs_project};
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
+pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
+pub use quota::{ext4_projid, ext4_set_projid, ext4_statfs_project};
 use rcore_fs::vfs::{
     AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result,
     Timespec, XattrCall, XattrOut,
