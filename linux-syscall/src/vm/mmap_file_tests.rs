@@ -537,3 +537,42 @@ fn a_mapping_of_a_device_that_cannot_be_mapped_is_enodev() {
         })
     });
 }
+
+/// `MAP_PRIVATE | MAP_POPULATE` of a writable mapping takes its private
+/// copies at the `mmap` (`populate_vma_page_range` faults a private
+/// writable mapping for write): a store into the file made after it, through
+/// a shared mapping, is not seen through the private one. kselftest
+/// `map_populate`. The private mapping showed the file's later bytes.
+#[test]
+fn a_populated_private_mapping_does_not_see_later_stores_to_the_file() {
+    const MAP_POPULATE: usize = 0x8000;
+    let (proc, one, two) = a_process_with_one_file_open_twice(49_420, "populated");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let vmar = sys.zircon_process().vmar();
+            let shared = sys
+                .sys_mmap(0, PAGE, RW, FILE_SHARED, FileDesc::from(one), 0)
+                .await
+                .unwrap();
+            vmar.write_memory(shared, b"before").unwrap();
+            let private = sys
+                .sys_mmap(
+                    0,
+                    PAGE,
+                    RW,
+                    FILE_PRIVATE | MAP_POPULATE,
+                    FileDesc::from(two),
+                    0,
+                )
+                .await
+                .unwrap();
+            vmar.write_memory(shared, b"after!").unwrap();
+            let mut got = [0u8; 6];
+            vmar.read_memory(private, &mut got).unwrap();
+            assert_eq!(
+                &got, b"before",
+                "a populated private mapping saw a later store to the file"
+            );
+        })
+    });
+}
