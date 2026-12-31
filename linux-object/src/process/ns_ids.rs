@@ -114,14 +114,20 @@ impl LinuxProcess {
     /// `current_chrooted()`: whether its root is not its mount namespace's.
     /// In the initial namespace the root is init's, which a root found late
     /// in the boot (`late_root`) moves with every process on the old one.
-    fn chrooted(&self) -> bool {
+    pub(crate) fn chrooted(&self) -> bool {
         let root = self.root_inode();
         let ns = self.mnt_ns();
         if !ns.is_initial() {
             return !ns.is_root(&root);
         }
         let Some(init) = find_task(1).and_then(|p| p.try_linux().map(|lp| lp.root_inode())) else {
-            return false;
+            // No init (the host tests): a root that is not the root of its
+            // file system's tree is one a `chroot` made.
+            let top = root.fs().root_inode();
+            return match (root.metadata(), top.metadata()) {
+                (Ok(a), Ok(b)) => a.inode != b.inode || a.dev != b.dev,
+                _ => false,
+            };
         };
         fn node(i: &Arc<dyn INode>) -> Option<&rcore_fs_mountfs::MNode> {
             (&**i as &dyn core::any::Any).downcast_ref::<rcore_fs_mountfs::MNode>()
