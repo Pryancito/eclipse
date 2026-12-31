@@ -1,0 +1,233 @@
+//! Pages of anonymous memory out in swap and back (`swap.rs`).
+use super::*;
+use crate::vm::swap::{self as swap_store, ram::RamStore, SwapStore};
+use crate::vm::{VmAddressRegion, VmObject};
+use std::sync::{Mutex as StdMutex, MutexGuard as StdGuard};
+
+/// The store is one for the whole kernel: one test at a time installs it.
+static SERIAL: StdMutex<()> = StdMutex::new(());
+
+/// `store` installed until the guard goes.
+struct Installed {
+    store: Arc<RamStore>,
+    _serial: StdGuard<'static, ()>,
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        swap_store::set_store(None);
+    }
+}
+
+fn install(store: RamStore) -> Installed {
+    let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let store = Arc::new(store);
+    swap_store::set_store(Some(store.clone() as Arc<dyn SwapStore>));
+    Installed {
+        store,
+        _serial: serial,
+    }
+}
+
+/// `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` of `n` pages, page `i` holding
+/// `i + 1` in its first byte and `0xa5` in its last.
+fn anon(n: usize) -> Arc<VmObject> {
+    let vmo = VmObject::new_paged_with_resizable(true, n);
+    vmo.set_anon_private();
+    for page in 0..n {
+        vmo.test_write(page, page as u8 + 1);
+        vmo.write(page * PAGE_SIZE + PAGE_SIZE - 1, &[0xa5])
+            .unwrap();
+    }
+    vmo
+}
+
+fn last_byte(vmo: &VmObject, page: usize) -> u8 {
+    let mut b = [0];
+    vmo.read(page * PAGE_SIZE + PAGE_SIZE - 1, &mut b).unwrap();
+    b[0]
+}
+
+#[test]
+fn a_page_out_in_swap_leaves_its_frame_and_reads_back_whole() {
+    let swap = install(RamStore::default());
+    let vmo = anon(4);
+    assert_eq!(vmo.swap_out(1, 3).unwrap(), 2);
+    assert!(vmo.committed_paddr(1).is_none() && vmo.committed_paddr(2).is_none());
+    assert!(vmo.committed_paddr(0).is_some() && vmo.committed_paddr(3).is_some());
+    assert_eq!(vmo.swapped_pages(), 2);
+    assert_eq!(swap.store.kept(), 2);
+    assert_eq!(
+        vmo.committed_pages_in_range(0, 4),
+        2,
+        "a page in swap is no resident page"
+    );
+    assert_eq!((vmo.test_read(1), last_byte(&vmo, 1)), (2, 0xa5));
+    assert_eq!((vmo.test_read(2), last_byte(&vmo, 2)), (3, 0xa5));
+    assert_eq!(swap.store.kept(), 0, "a page back in memory keeps no slot");
+    assert_eq!(vmo.swapped_pages(), 0);
+    assert!(vmo.committed_paddr(1).is_some());
+}
+
+#[test]
+fn a_write_to_a_page_in_swap_keeps_the_rest_of_its_bytes() {
+    let swap = install(RamStore::default());
+    let vmo = anon(1);
+    assert_eq!(vmo.swap_out(0, 1).unwrap(), 1);
+    vmo.write(100, &[7]).unwrap();
+    assert_eq!((vmo.test_read(0), last_byte(&vmo, 0)), (1, 0xa5));
+    let mut b = [0];
+    vmo.read(100, &mut b).unwrap();
+    assert_eq!(b[0], 7);
+    assert_eq!(swap.store.kept(), 0);
+}
+
+#[test]
+fn nothing_leaves_without_a_store_or_once_it_is_full() {
+    {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let vmo = anon(2);
+        assert_eq!(vmo.swap_out(0, 2).unwrap(), 0);
+        assert!(vmo.committed_paddr(0).is_some());
+    }
+    let swap = install(RamStore::with_room(1));
+    let vmo = anon(3);
+    assert_eq!(vmo.swap_out(0, 3).unwrap(), 1, "only one page had room");
+    assert_eq!(swap.store.kept(), 1);
+    assert_eq!(vmo.committed_pages_in_range(0, 3), 2);
+    for page in 0..3 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}
+
+#[test]
+fn decommit_shrink_and_whole_page_zero_let_slots_go_unread() {
+    let swap = install(RamStore::default());
+    let vmo = anon(6);
+    assert_eq!(vmo.swap_out(0, 6).unwrap(), 6);
+    vmo.decommit(0, PAGE_SIZE).unwrap();
+    vmo.zero(PAGE_SIZE, PAGE_SIZE).unwrap();
+    vmo.set_len(4 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        swap.store.kept(),
+        2,
+        "pages 2 and 3 are all that is left out"
+    );
+    assert_eq!(swap.store.loads(), 0, "pages not wanted were read back");
+    assert_eq!((vmo.test_read(0), vmo.test_read(1)), (0, 0));
+    assert_eq!((vmo.test_read(2), vmo.test_read(3)), (3, 4));
+    vmo.set_len(6 * PAGE_SIZE).unwrap();
+    assert_eq!(vmo.test_read(5), 0, "a page cut off came back after a grow");
+    drop(vmo);
+    assert_eq!(swap.store.kept(), 0);
+}
+
+#[test]
+fn zeroing_part_of_a_page_in_swap_keeps_the_other_part() {
+    let _swap = install(RamStore::default());
+    let vmo = anon(1);
+    vmo.swap_out(0, 1).unwrap();
+    vmo.zero(0, 16).unwrap();
+    assert_eq!((vmo.test_read(0), last_byte(&vmo, 0)), (0, 0xa5));
+}
+
+#[test]
+fn a_dropped_object_lets_its_slots_go() {
+    let swap = install(RamStore::default());
+    let vmo = anon(3);
+    vmo.swap_out(0, 3).unwrap();
+    let before = swap_store::swapped_pages();
+    drop(vmo);
+    assert_eq!(swap.store.kept(), 0);
+    assert_eq!(swap_store::swapped_pages(), before - 3);
+}
+
+#[test]
+fn a_fork_brings_pages_back_into_both_sides() {
+    let swap = install(RamStore::default());
+    let vmo = anon(3);
+    vmo.swap_out(0, 3).unwrap();
+    let child = vmo.fork_copy().unwrap();
+    assert_eq!(swap.store.kept(), 0);
+    vmo.test_write(1, 9);
+    for page in 0..3 {
+        assert_eq!(child.test_read(page), page as u8 + 1);
+    }
+    assert_eq!(vmo.test_read(1), 9);
+}
+
+#[test]
+fn a_zircon_clone_brings_pages_back_and_its_parent_stops_swapping() {
+    let swap = install(RamStore::default());
+    let vmo = anon(2);
+    vmo.swap_out(0, 2).unwrap();
+    let clone = vmo.create_child(false, 0, 2 * PAGE_SIZE).unwrap();
+    assert_eq!(swap.store.kept(), 0);
+    assert_eq!((clone.test_read(0), clone.test_read(1)), (1, 2));
+    assert_eq!(
+        vmo.swap_out(0, 2).unwrap(),
+        0,
+        "a clone reads through its parent"
+    );
+}
+
+#[test]
+fn pinned_shared_and_file_pages_stay() {
+    let _swap = install(RamStore::default());
+    let pinned = anon(2);
+    pinned.pin(0, PAGE_SIZE).unwrap();
+    assert_eq!(pinned.swap_out(0, 2).unwrap(), 1, "the pinned page left");
+    assert!(pinned.committed_paddr(0).is_some());
+    pinned.unpin(0, PAGE_SIZE).unwrap();
+
+    let shared = VmObject::new_paged(1);
+    shared.set_share_on_fork();
+    shared.test_write(0, 1);
+    assert_eq!(shared.swap_out(0, 1).unwrap(), 0);
+
+    let plain = VmObject::new_paged(1);
+    plain.test_write(0, 1);
+    assert_eq!(
+        plain.swap_out(0, 1).unwrap(),
+        0,
+        "only marked anonymous memory goes"
+    );
+}
+
+#[test]
+fn a_page_that_cannot_be_read_back_fails_every_touch() {
+    let swap = install(RamStore::default());
+    let vmo = anon(1);
+    vmo.swap_out(0, 1).unwrap();
+    swap.store.break_loads();
+    let mut b = [0];
+    assert_eq!(vmo.read(0, &mut b), Err(ZxError::IO));
+    assert_eq!(
+        vmo.read(0, &mut b),
+        Err(ZxError::IO),
+        "the page became zeros"
+    );
+    assert_eq!(swap.store.kept(), 1);
+}
+
+#[test]
+fn a_mapped_page_leaves_the_page_table_and_faults_back() {
+    let _swap = install(RamStore::default());
+    let vmar = VmAddressRegion::new_root_zircon();
+    let vmo = anon(2);
+    let rw = MMUFlags::READ | MMUFlags::WRITE;
+    vmar.map_at(0, vmo.clone(), 0, 2 * PAGE_SIZE, rw).unwrap();
+    let base = vmar.addr();
+    vmar.handle_page_fault(base, MMUFlags::WRITE).unwrap();
+    let mapping = vmar.find_mapping(base).unwrap();
+    let mapped = |m: &VmMapping| m.query_vaddr(base).is_ok();
+    assert!(mapped(&mapping), "the fault mapped nothing");
+    assert_eq!(vmo.swap_out(0, 2).unwrap(), 2);
+    assert!(
+        !mapped(&mapping),
+        "the page table still maps a frame that went to swap"
+    );
+    vmar.handle_page_fault(base, MMUFlags::READ).unwrap();
+    assert!(mapped(&mapping));
+    assert_eq!(vmo.test_read(0), 1);
+}

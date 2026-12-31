@@ -257,6 +257,19 @@ pub trait VMObjectTrait: Sync + Send {
     /// the file became swap.
     fn remove_write_all(&self) {}
 
+    /// Move the committed pages of `first..end` that nothing pins out to the
+    /// swap store ([`crate::vm::swap`]), taking them out of every mapping:
+    /// how many went. The next touch brings each back. Only a plain
+    /// anonymous object has pages to give; the rest answer 0.
+    fn swap_out(&self, _first: usize, _end: usize) -> ZxResult<usize> {
+        Ok(0)
+    }
+
+    /// Pages of this object out in swap.
+    fn swapped_pages(&self) -> usize {
+        0
+    }
+
     /// The file this object caches is now `len` bytes long (a truncate).
     fn note_eof(&self, _len: usize) {}
 
@@ -1148,6 +1161,32 @@ impl VmObject {
     /// entries (not from its permission): see [`VMObjectTrait::remove_write_all`].
     pub fn remove_write_all(&self) {
         self.trait_.remove_write_all()
+    }
+
+    /// Move pages `first..end` of private anonymous memory out to the swap
+    /// store: see [`VMObjectTrait::swap_out`]. Anything else (a file's
+    /// cache, memory shared with other processes, a zircon clone's parent,
+    /// contiguous or physical memory) keeps its pages: 0.
+    pub fn swap_out(&self, first: usize, end: usize) -> ZxResult<usize> {
+        if !self
+            .anon_private
+            .load(core::sync::atomic::Ordering::Relaxed)
+            || self.is_shared_object()
+            || self
+                .inner
+                .lock()
+                .children
+                .iter()
+                .any(|c| c.strong_count() != 0)
+        {
+            return Ok(0);
+        }
+        self.trait_.swap_out(first, end)
+    }
+
+    /// Pages of this object out in swap (`VmSwap`).
+    pub fn swapped_pages(&self) -> usize {
+        self.trait_.swapped_pages()
     }
 
     /// The file this object caches was cut or grown to `len` bytes.

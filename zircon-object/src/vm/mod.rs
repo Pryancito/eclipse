@@ -2,6 +2,7 @@
 
 mod page_flags;
 mod stream;
+pub mod swap;
 mod vmar;
 mod vmo;
 
