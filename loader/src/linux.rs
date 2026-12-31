@@ -249,7 +249,9 @@ fn spawn(
     let job = zircon_object::task::ROOT_JOB.clone();
     let proc =
         Process::create_linux(&job, rootfs.clone(), vt, shared_root, pid).expect("create_linux");
-    let thread = Thread::create_linux(&proc).expect("create_linux thread");
+    // Ended if any step below gives up; its thread is made only at the
+    // start, as one that never ran could not take the kill.
+    let half_built = spawn_abandon::HalfBuilt::new(&proc);
     // Use the pivoted root (e.g. installed btrfs/ext2), not the initramfs SFS passed in.
     let root_inode = proc.linux().root_inode().clone();
     let loader = LinuxElfLoader {
@@ -379,6 +381,7 @@ fn spawn(
     // the rest of its context; an `execve` sets it again from the new image.
     #[cfg(target_arch = "x86_64")]
     let compat32 = abi.is_32bit();
+    let thread = Thread::create_linux(&proc).expect("create_linux thread");
     thread
         .start_with(
             |ctx| {
@@ -389,6 +392,7 @@ fn spawn(
             thread_fn,
         )
         .expect("failed to start main thread");
+    half_built.started();
 
     // Mount the non-root /etc/fstab entries (/boot/efi vfat, /home, …) as a
     // deferred kernel task, off the synchronous boot path: the blocking
@@ -3832,6 +3836,7 @@ mod syncobj_serve;
 mod usb_announce;
 
 mod rseq_step;
+mod spawn_abandon;
 use rseq_step::{rseq_on_delivery, rseq_resume};
 
 #[cfg(test)]
