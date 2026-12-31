@@ -1135,6 +1135,21 @@ impl INode for EclipseMountINode {
         r
     }
 
+    /// `O_DIRECT`: the data on the disk before the file's extents point
+    /// at it, under the lock (kept writes of the file go in first, so none
+    /// lands over it later). The disk's error fails the write and the
+    /// file keeps what it had there: buffered, the write went through and
+    /// the refused blocks were mapped at the next commit (generic/250).
+    fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        let mut fs = self.fs.inner.lock();
+        if buf.is_empty() || fs.stat(self.ino).map_err(map_err)?.kind != FileKind::Regular {
+            drop(fs);
+            return self.write_at(offset, buf);
+        }
+        fs.write_direct(self.ino, offset as u64, buf)
+            .map_err(map_err)
+    }
+
     fn poll(&self) -> Result<PollStatus> {
         let st = self.fs.stat(self.ino)?;
         Ok(PollStatus {
@@ -1603,6 +1618,10 @@ pub(crate) mod testdisk {
 #[cfg(test)]
 #[path = "eclipsefs_mount/cache_tests.rs"]
 mod cache_tests;
+
+#[cfg(test)]
+#[path = "eclipsefs_mount/direct_tests.rs"]
+mod direct_tests;
 
 #[cfg(test)]
 mod tests {

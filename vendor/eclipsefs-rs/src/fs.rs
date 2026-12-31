@@ -800,6 +800,16 @@ impl EclipseFS {
         dispatch!(self, fs => fs.write(ino, offset, data))
     }
 
+    /// [`write`](Self::write) for `O_DIRECT`: on the device when it
+    /// returns, and a block the device refuses leaves the file as it was
+    /// there. v0.3 writes through its own device as for any write.
+    pub fn write_direct(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
+        match &mut self.driver {
+            Driver::V3(fs) => fs.write(ino, offset, data),
+            Driver::V4(fs) => fs.write_direct(ino, offset, data),
+        }
+    }
+
     /// [`write`](Self::write), with `at` as the file's modification and
     /// change time instead of now: for a write taken at `at` and handed
     /// over later (see [`write_check_shared`](Self::write_check_shared)).

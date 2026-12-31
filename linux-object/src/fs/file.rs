@@ -1577,8 +1577,13 @@ fn write_to_inode(
         setid::remove_privs_on_write(inode);
     }
     // The write and its copy into the page cache, apart from a writeback.
+    let direct = flags.contains(OpenFlags::DIRECT);
     let written = writeback::write_mirrored(inode, offset as usize, buf, |buf| {
-        inode.write_at_dense(offset as usize, buf)
+        if direct {
+            inode.write_direct(offset as usize, buf)
+        } else {
+            inode.write_at_dense(offset as usize, buf)
+        }
     })
     .map_err(|e| fs_grow_error(inode, e));
     let written = match inode.downcast_ref::<super::devfs::BlockDev>() {

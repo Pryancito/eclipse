@@ -202,6 +202,9 @@ pub struct CowFs {
     /// A write that must not stop short ([`write_atomic`](Self::write_atomic)
     /// checked the room up front, and its size is bounded).
     atomic: bool,
+    /// An `O_DIRECT` write is under way ([`write_direct`](Self::write_direct)):
+    /// its data blocks are on the device before the extents point at them.
+    direct: bool,
     pending_ops: u32,
     clock: Option<fn() -> (u64, u32)>,
     /// `compress=`: what new data of every file is compressed with.
@@ -624,6 +627,7 @@ impl CowFs {
             settled: 0,
             nested: false,
             atomic: false,
+            direct: false,
             pending_ops: 0,
             clock: None,
             compress: None,
@@ -2118,7 +2122,18 @@ impl CowFs {
             if let Some(k) = &keys {
                 k.encrypt_blocks(lb, &mut buf, BS as usize);
             }
-            self.raw.write_at(pblk * BS, &buf)?;
+            // A block the device refuses is mapped nowhere: the new blocks
+            // go back (they were leaked until a repair), and what was
+            // written before them stays a short write.
+            if let Err(e) = self.put_data(pblk, &buf) {
+                if in_place.is_none() {
+                    self.sp_decref(pblk, got)?;
+                }
+                if written_to > off {
+                    break;
+                }
+                return Err(e);
+            }
             for (i, block) in buf.chunks(BS as usize).enumerate() {
                 let c = (!nocow).then(|| crc32c(block));
                 self.sp.csums.insert(pblk + i as u64, c);
@@ -2204,6 +2219,18 @@ impl CowFs {
         Ok((pos - off) as usize)
     }
 
+    /// Data blocks from `pblk` on the device: buffered as any write, or,
+    /// for an `O_DIRECT` write, on the device when this returns, so that
+    /// the device's error comes back here, before any extent points at
+    /// blocks that never got their data.
+    fn put_data(&mut self, pblk: u64, buf: &[u8]) -> Result<()> {
+        self.raw.write_at(pblk * BS, buf)?;
+        if self.direct {
+            self.raw.sync()?;
+        }
+        Ok(())
+    }
+
     /// Remember file bytes `off..off+n` of `ino` for compression at commit.
     fn pend(&mut self, ino: u64, off: u64, n: usize) {
         if n > 0 {
@@ -2235,7 +2262,10 @@ impl CowFs {
             return Ok(false);
         };
         self.zcache = None;
-        self.raw.write_at(pb * BS, &p)?;
+        if let Err(e) = self.put_data(pb, &p) {
+            self.sp_decref(pb, need)?;
+            return Err(e);
+        }
         for (i, block) in p.chunks(BS as usize).enumerate() {
             self.sp.csums.insert(pb + i as u64, Some(crc32c(block)));
         }
@@ -4933,6 +4963,19 @@ impl CowFs {
     pub fn write(&mut self, h: u64, offset: u64, data: &[u8]) -> Result<usize> {
         let ino = self.at_rw(h)?;
         self.write_l(ino, offset, data, None)
+    }
+
+    /// [`write`](Self::write) for `O_DIRECT`: the data is on the device
+    /// when this returns. Where the device refuses it, the write fails (or
+    /// is short) and the file keeps what it had there, as Linux's direct
+    /// I/O leaves an extent that failed unwritten (generic/250): a buffered
+    /// write would map the new blocks first and find the error only at the
+    /// commit.
+    pub fn write_direct(&mut self, h: u64, offset: u64, data: &[u8]) -> Result<usize> {
+        self.direct = true;
+        let r = self.write(h, offset, data);
+        self.direct = false;
+        r
     }
 
     /// [`write`](Self::write), with `at` as the file's new modification
