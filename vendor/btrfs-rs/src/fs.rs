@@ -543,13 +543,14 @@ impl Btrfs {
     /// was not written is dropped.
     fn still_on_device(&mut self) -> Result<()> {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        let ours = self
-            .vol
-            .dev
-            .read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)
-            .is_ok()
-            && Superblock { raw }.fsid() == self.vol.sb.fsid();
-        if ours {
+        // A device that cannot be read (dm-error, a disk that died) is an
+        // I/O error, not another filesystem: what is not written stays in
+        // memory, where the trees this mount reads still point at it. With
+        // the trees copied on write, dropping it would leave them pointing
+        // at blocks that were never written (generic/648's umount then
+        // failed on a stat of the root).
+        self.vol.dev.read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)?;
+        if (Superblock { raw }).fsid() == self.vol.sb.fsid() {
             return Ok(());
         }
         warn!("btrfs: the device holds another filesystem now; nothing more is written");
