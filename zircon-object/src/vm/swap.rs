@@ -218,7 +218,6 @@ pub(crate) mod ram {
         pub(crate) fn break_loads(&self) {
             self.inner.lock().broken = true;
         }
-
     }
 
     impl SwapStore for RamStore {

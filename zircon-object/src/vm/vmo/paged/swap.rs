@@ -60,7 +60,8 @@ impl VMObjectPagedInner {
             return Ok(None);
         };
         if !blank && entry.may_block() {
-            let Some(frame) = range_changes.take_staged_swap(&self.self_ref, page_idx, entry) else {
+            let Some(frame) = range_changes.take_staged_swap(&self.self_ref, page_idx, entry)
+            else {
                 return Err(range_changes.need_swap(self, page_idx));
             };
             self.swapped.remove(&page_idx);
