@@ -804,6 +804,17 @@ impl Syscall<'_> {
                             if flags.contains(OpenFlags::EXCLUSIVE) {
                                 return Err(LxError::EEXIST);
                             }
+                            // `may_create_in_sticky`: another user's file or
+                            // FIFO in a sticky directory others may write to
+                            // (`fs.protected_regular`, `fs.protected_fifos`).
+                            let found = file_inode.metadata()?;
+                            if found.type_ != FileType::SymLink {
+                                linux_object::fs::protected::may_open_in_sticky(
+                                    &dir_metadata,
+                                    &found,
+                                    proc.credentials().fsuid,
+                                )?;
+                            }
                             // `O_CREAT` over a name that is already a symbolic
                             // link still opens what the link points AT:
                             // `open_last_lookups` resolves the final component

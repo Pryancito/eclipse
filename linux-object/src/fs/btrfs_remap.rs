@@ -217,8 +217,8 @@ fn clone(
         return Err(LxError::EINVAL);
     }
     dst.may_change()?;
-    // Not for a dedupe, which leaves the data as it was.
-    super::setid::remove_privs_by_current(&dst.inode);
+    // `generic_remap_file_range_prep`: `file_modified` first.
+    super::file::setid::remove_privs(&dst.inode);
     cache_flush(&src.inode, src_off as usize, len_or_all(len));
     cache_flush(&dst.inode, dst_off as usize, len_or_all(len));
     let old = size_of(&dst.inode);
@@ -226,7 +226,13 @@ fn clone(
         .fs
         .remap(src.ino, src_off, dst.ino, dst_off, len, false)?
         .unwrap_or(0);
-    reload(&dst.inode, dst_off, n, old);
+    reload(&dst.inode, dst_off, n);
+    // A destination opened `O_SYNC`/`O_DSYNC` or marked `chattr +S` has
+    // the remap on the disk when the call returns (generic/628).
+    let sync_inode = dst.inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
+    if file.flags().contains(super::OpenFlags::DSYNC) || sync_inode {
+        dst.inode.sync_all()?;
+    }
     Ok(0)
 }
 

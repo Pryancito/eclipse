@@ -336,6 +336,10 @@ pub struct BtrfsMountFs {
     /// any, read with their ACLs: what immutable and append-only forbid
     /// is checked here without a lookup.
     chattr: Mutex<BTreeMap<u64, u64>>,
+    /// Inodes known to have neither `security.capability` nor a set-id
+    /// bit (Linux's `S_NOSEC`): a write to one has nothing to take off,
+    /// and asks no lookup. A new attribute or mode forgets the inode.
+    nosec: Mutex<alloc::collections::BTreeSet<u64>>,
     /// `FS_IOC_SHUTDOWN` took it down: every operation is `EIO`.
     down: AtomicBool,
     /// Inode numbers whose last object went, for `reap` to tell the code:
@@ -502,6 +506,7 @@ impl BtrfsMountFs {
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
             chattr: Mutex::new(BTreeMap::new()),
+            nosec: Mutex::new(alloc::collections::BTreeSet::new()),
             let_go: Mutex::new(Vec::new()),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
@@ -1158,7 +1163,34 @@ impl INode for BtrfsMountINode {
     }
 
     /// Extended attributes, in the volume's own `XATTR_ITEM`s.
+    fn privs_to_kill(&self) -> bool {
+        if self.fs.nosec.lock().contains(&self.ino) {
+            return false;
+        }
+        let mut fs = self.fs.inner.lock();
+        let setid = fs.stat(self.ino).map_or(true, |st| {
+            st.mode & 0o6000 != 0 || st.mode & 0o170000 != 0o100000
+        });
+        if setid {
+            return true;
+        }
+        match fs.get_xattr(self.ino, b"security.capability") {
+            Ok(None) => {}
+            _ => return true,
+        }
+        drop(fs);
+        let mut nosec = self.fs.nosec.lock();
+        if nosec.len() >= 4096 {
+            nosec.clear();
+        }
+        nosec.insert(self.ino);
+        false
+    }
+
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
+        if matches!(call, XattrCall::Set { .. }) {
+            self.fs.nosec.lock().remove(&self.ino);
+        }
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         if let Err(e) = self.fs.up() {
@@ -1499,6 +1531,9 @@ impl INode for BtrfsMountINode {
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
+        if metadata.mode & 0o6000 != 0 {
+            self.fs.nosec.lock().remove(&self.ino);
+        }
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
@@ -1719,6 +1754,11 @@ impl INode for BtrfsMountINode {
             return Err(FsError::NotPermitted);
         }
         fs.truncate(self.ino, len as u64).map_err(map_err)
+    }
+
+    fn write_out(&self) -> Result<()> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.flush_inode(&mut fs, self.ino)
     }
 
     fn sync_all(&self) -> Result<()> {

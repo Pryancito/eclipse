@@ -495,6 +495,14 @@ impl INode for OvlNode {
         self.top().sync_data()
     }
 
+    fn write_out(&self) -> Result<()> {
+        self.top().write_out()
+    }
+
+    fn privs_to_kill(&self) -> bool {
+        self.top().privs_to_kill()
+    }
+
     fn resize(&self, len: usize) -> Result<()> {
         if self.type_ != FileType::File {
             return self.top().resize(len);
