@@ -113,6 +113,7 @@ fn each_request_says_its_own_length_and_whether_it_answers() {
 fn every_request_that_changes_the_network_says_so() {
     for changes in [
         SIOCSIFFLAGS,
+        SIOCSIFMTU,
         SIOCSIFADDR,
         SIOCSIFBRDADDR,
         SIOCSIFNETMASK,
@@ -230,3 +231,6 @@ fn a_loser_is_owed_the_turn_when_the_stamp_it_lost_to_is_old_itself() {
     assert!(!super::claim_interval_seen(&slot, 0, 10_000, 1_000));
     assert_eq!(slot.load(Ordering::Relaxed), 9_500, "untouched");
 }
+
+/// Every network ioctl with requests no program should send.
+mod ioctl_sweep;

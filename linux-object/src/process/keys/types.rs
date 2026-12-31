@@ -223,7 +223,11 @@ impl KeyType for FscryptProvisioning {
     fn describe(&self, payload: &Payload) -> String {
         match payload {
             Payload::Bytes(b) if b.len() >= 4 => {
-                alloc::format!(": {} [{}]", b.len(), u32::from_le_bytes(b[..4].try_into().unwrap()))
+                alloc::format!(
+                    ": {} [{}]",
+                    b.len(),
+                    u32::from_le_bytes(b[..4].try_into().unwrap())
+                )
             }
             _ => String::new(),
         }

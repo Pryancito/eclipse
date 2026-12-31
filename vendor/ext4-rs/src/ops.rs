@@ -458,7 +458,7 @@ impl Ext4 {
         self.account_tree(ino)?;
         // An encrypted file's tail is zeroed by its caller, in plaintext
         // (`truncate_crypt`): zeros here would be ciphertext of nothing.
-        if size % bs != 0 && !self.encrypted32(ino)? {
+        if !size.is_multiple_of(bs) && !self.encrypted32(ino)? {
             if let Mapping::Mapped {
                 pblk,
                 unwritten: false,
@@ -1274,7 +1274,7 @@ impl Ext4 {
             zero(self, offset, end)?;
         } else {
             zero(self, offset, (s0 * bs).min(end))?;
-            if end % bs != 0 {
+            if !end.is_multiple_of(bs) {
                 zero(self, e0 * bs, end)?;
             }
             let freed = self.map(i)?.remove(s0, e0);

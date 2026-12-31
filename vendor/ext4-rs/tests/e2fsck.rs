@@ -487,3 +487,46 @@ fn time_100k_creates() {
     drop(fs);
     check(&img.0);
 }
+
+#[test]
+fn verity_metadata_past_the_end() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("verity", 64, &["-O", "verity"]);
+    let data = pattern(10_000, 3);
+    let tree = pattern(8192, 9);
+    let desc = pattern(256, 5);
+    let f;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        f = fs.create(root, "v", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(f, 0, &data).unwrap();
+        // Room an fallocate kept past the end goes first.
+        fs.fallocate(f, 10_000, 200_000, true).unwrap();
+        fs.verity_drop(f).unwrap();
+        let at = ext4::verity::metadata_pos(10_000);
+        assert_eq!(at, 65536);
+        fs.verity_write(f, at, &tree, None).unwrap();
+        fs.verity_finish(f, tree.len() as u64, &desc, None).unwrap();
+        assert!(fs.is_verity(f).unwrap());
+        assert_eq!(fs.stat(f).unwrap().size, 10_000);
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    assert_eq!(fs.verity_descriptor(f, None).unwrap(), desc);
+    let mut back = vec![0u8; tree.len()];
+    fs.verity_read(f, 65536, &mut back, None).unwrap();
+    assert_eq!(back, tree);
+    let mut d = vec![0u8; 10_000];
+    assert_eq!(fs.read(f, 0, &mut d).unwrap(), 10_000);
+    assert_eq!(d, data);
+    // As Linux's debugfs reads it: EXTENTS | VERITY, the data's 3 blocks
+    // and the metadata's 3 (two of tree, one of descriptor).
+    let out = debugfs(&img.0, "stat /v");
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("Flags: 0x180000"), "{text}");
+    assert!(text.contains("Blockcount: 48"), "{text}");
+}

@@ -125,3 +125,53 @@ impl INode for ProcPidMemINode {
         crate::fs::procfs::proc_fs()
     }
 }
+
+/// What #3452 fixed from gVisor's `proc_test`: the memory of a process that
+/// is gone reads and writes as nothing (Linux's once the `mm` is gone), and
+/// the file has no end to seek from (`mem_lseek`: `SEEK_END` is `EINVAL`).
+///
+/// Fixed pids live in 63_74x here.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::LxError;
+    use crate::fs::{File, OpenFlags, SeekFrom};
+    use crate::thread::ThreadExt;
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::task::ROOT_JOB;
+
+    #[test]
+    fn a_pid_nobody_has_reads_and_writes_nothing() {
+        let mem = ProcPidMemINode { pid: 63_749 };
+        let mut buf = [7u8; 16];
+        assert_eq!(mem.read_at(0x1000, &mut buf), Ok(0));
+        assert_eq!(buf, [7u8; 16], "and nothing was written into the buffer");
+        assert_eq!(mem.write_at(0x1000, &buf), Ok(0));
+    }
+
+    #[test]
+    fn a_process_that_has_exited_reads_and_writes_nothing() {
+        // A child its parent has not waited for yet: a zombie, still found.
+        let parent = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 63_740).unwrap();
+        let proc = Process::fork_from(&parent).unwrap();
+        zircon_object::task::Thread::create_linux(&proc).unwrap();
+        proc.exit(0);
+        assert!(
+            crate::process::find_task(proc.id()).is_some(),
+            "the premise: the dead process is still found"
+        );
+        let mem = ProcPidMemINode { pid: proc.id() };
+        let mut buf = [7u8; 16];
+        assert_eq!(mem.read_at(0x1000, &mut buf), Ok(0));
+        assert_eq!(mem.write_at(0x1000, &buf), Ok(0));
+    }
+
+    #[test]
+    fn seek_from_the_end_is_einval() {
+        let inode: Arc<dyn INode> = Arc::new(ProcPidMemINode { pid: 63_748 });
+        assert!(is_pid_mem(&*inode));
+        let f = File::new(inode, OpenFlags::RDONLY, String::from("/proc/63748/mem"));
+        assert_eq!(f.seek(SeekFrom::End(0)), Err(LxError::EINVAL));
+        assert_eq!(f.seek(SeekFrom::Start(0x4000)), Ok(0x4000));
+    }
+}

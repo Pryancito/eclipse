@@ -573,6 +573,8 @@ fn a_write_into_a_dup_chunk_reaches_every_stripe_of_it() {
 
     let mut block = vec![0u8; nodesize];
     header::set_bytenr(&mut block, logical);
+    // A block of the running transaction: `write_block` refuses any other.
+    header::set_generation(&mut block, vol.transid);
     for (i, b) in block.iter_mut().enumerate().skip(HEADER_SIZE) {
         // Not a constant run, so a stripe left as zeros cannot pass.
         *b = (i % 251) as u8;

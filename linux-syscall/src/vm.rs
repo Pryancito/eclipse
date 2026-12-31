@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use bitflags::bitflags;
 use linux_object::error::LxResult;
 use linux_object::loader::heap_base_for;
-use linux_object::process::vm_attrs::LockKind;
+use linux_object::process::vm_attrs::{Accounted, LockKind};
 use linux_object::process::{CAP_IPC_LOCK, RLIMIT_AS, RLIMIT_DATA, RLIMIT_MEMLOCK, RLIM_INFINITY};
 use zircon_object::vm::{
     pages, round_down_pages, roundup_pages, MMUFlags, VmAddressRegion, VmObject, PAGE_SIZE,
@@ -285,8 +285,19 @@ impl Syscall<'_> {
         } else {
             at + roundup_pages(len)
         };
+        // `VM_ACCOUNT`: a private writable mapping is charged to the commit,
+        // and with `MAP_NORESERVE` only under `OVERCOMMIT_NEVER`.
+        let accounted = (flags & MAP_TYPE == MAP_PRIVATE
+            && prot & 0x2 != 0 // PROT_WRITE
+            && (flags & MAP_NORESERVE == 0 || linux_object::sysctl::overcommit_memory() == 2))
+            .then_some(if flags & MMAP_ANONYMOUS != 0 {
+                Accounted::Anonymous
+            } else {
+                Accounted::File
+            });
         let lock = self.linux_process().with_mm_attrs(|a| {
             a.mapped(at, end, map_locked);
+            a.accounted.set(at, end, accounted);
             if flags & (MAP_GROWSDOWN | MMAP_ANONYMOUS) == MAP_GROWSDOWN | MMAP_ANONYMOUS {
                 a.grows_down.set(at, end, Some(()));
             }
@@ -3898,6 +3909,10 @@ mod mprotect_mremap_tests;
 /// -- and the three refusals of `sys_mmap` that had never been asked for.
 #[cfg(test)]
 mod mmap_file_tests;
+
+/// Anonymous mappings of whole huge pages start on a huge page.
+#[cfg(test)]
+mod thp_align_tests;
 
 /// The 32-bit address-space ceiling, which only x86_64 has: `TASK_SIZE_32`
 /// is defined for that target alone, because it is the only one this kernel

@@ -20,12 +20,14 @@ use super::btrfs_mount::DevAdapter;
 use super::yielding::YieldingMutex;
 
 mod crypt;
+mod verity;
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{
     AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result,
     Timespec, XattrCall, XattrOut,
 };
+pub(super) use verity::{ext4_note_writer, ext4_verity_target};
 
 impl ext4::BlockDevice for DevAdapter {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ext4::Result<()> {
@@ -106,6 +108,8 @@ pub struct Ext4MountFs {
     down: AtomicBool,
     /// fscrypt: the master keys, and the inodes unlocked.
     crypt: crypt::CryptState,
+    /// fs-verity: the verity files seen, and those being enabled.
+    verity: super::verity_files::VerityFiles,
 }
 
 impl Ext4MountFs {
@@ -125,6 +129,7 @@ impl Ext4MountFs {
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
             crypt: Default::default(),
+            verity: Default::default(),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
         if arc.inner.lock().has_feature_encrypt() {
@@ -178,6 +183,7 @@ impl Ext4MountFs {
             if fs.stat(ino).map_or(true, |st| st.nlink == 0) {
                 // Unlinked: freed below, and its number free for another.
                 self.forget_unlocked(ino);
+                self.verity.forget(ino);
             }
             self.crypt_release(ino);
             if self.is_shut_down() {
@@ -404,6 +410,20 @@ fn split(name: &str) -> Result<(u8, Vec<u8>, bool)> {
 }
 
 impl Ext4MountINode {
+    /// Whether this is a verity file.
+    fn is_verity(&self, fs: &mut Ext4) -> Result<bool> {
+        Ok(Ext4MountFs::flags_of(fs, self.ino)? & ext4::layout::FL_VERITY != 0)
+    }
+
+    /// `EPERM` for a change to a verity file, or one being made one
+    /// (whose bytes are being hashed).
+    fn no_verity_change(&self, flags: u32) -> Result<()> {
+        if flags & ext4::layout::FL_VERITY != 0 || self.fs.verity.enabling(self.ino) {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
     fn kind(&self, fs: &mut Ext4) -> Result<FileKind> {
         let mut k = self.kind.lock();
         if let Some(kind) = *k {
@@ -430,6 +450,13 @@ impl INode for Ext4MountINode {
                 let target = fs.read_link(self.ino).map_err(map_err)?;
                 let target = self.shown_target(&mut fs, &target)?;
                 Ok(read_from(&target, offset, buf))
+            }
+            FileKind::Regular if self.is_verity(&mut fs)? => {
+                let flags = Ext4MountFs::flags_of(&mut fs, self.ino)?;
+                match self.fs.verity_file(&mut fs, self.ino, flags)? {
+                    Some(file) => self.fs.read_verity(&mut fs, &file, self.ino, offset, buf),
+                    None => Err(FsError::DeviceError),
+                }
             }
             FileKind::Regular => match self.crypt(&mut fs)?.need_key()? {
                 None => fs.read(self.ino, offset as u64, buf).map_err(map_err),
@@ -478,6 +505,7 @@ impl INode for Ext4MountINode {
         if flags & FL_IMMUTABLE != 0 {
             return Err(FsError::NotPermitted);
         }
+        self.no_verity_change(flags)?;
         let kind = self.kind(&mut fs)?;
         if flags & FL_APPEND != 0 {
             let size = fs.stat(self.ino).map_err(map_err)?.size;
@@ -727,6 +755,8 @@ impl INode for Ext4MountINode {
     fn resize(&self, len: usize) -> Result<()> {
         let mut fs = self.lock()?;
         Ext4MountFs::no_change(&mut fs, self.ino)?;
+        // `fsverity_prepare_setattr`.
+        self.no_verity_change(Ext4MountFs::flags_of(&mut fs, self.ino)?)?;
         // `fscrypt_prepare_setattr`: a size change needs the key.
         match self.crypt(&mut fs)?.need_key()? {
             None => fs.truncate(self.ino, len as u64).map_err(map_err),
@@ -794,6 +824,11 @@ impl INode for Ext4MountINode {
         if let Err(e) = Ext4MountFs::no_change(&mut fs, self.ino) {
             return Some(Err(e));
         }
+        if let Err(e) =
+            Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f))
+        {
+            return Some(Err(e));
+        }
         // An encrypted file's partial blocks are zeroed in plaintext first.
         match self.crypt(&mut fs).and_then(|c| c.need_key()) {
             Err(e) => return Some(Err(e)),
@@ -824,6 +859,11 @@ impl INode for Ext4MountINode {
             Ok(fs) => fs,
             Err(e) => return Some(Err(e)),
         };
+        if let Err(e) =
+            Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f))
+        {
+            return Some(Err(e));
+        }
         Some(
             fs.fallocate(self.ino, offset as u64, len as u64, true)
                 .map_err(map_err),
@@ -954,6 +994,7 @@ pub fn fscrypt_file_open(inode: &Arc<dyn INode>) -> crate::error::LxResult<()> {
 
 /// The extents of an ext4 file in `[start, end)`, as FIEMAP reports
 /// them: (logical, physical, length, unwritten), bytes.
+#[allow(clippy::type_complexity)]
 pub(super) fn ext4_extents(
     inode: &Arc<dyn INode>,
     start: u64,

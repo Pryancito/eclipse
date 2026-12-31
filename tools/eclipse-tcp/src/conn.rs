@@ -2397,5 +2397,8 @@ fn copy_out(q: &VecDeque<u8>, off: usize, len: usize) -> Vec<u8> {
     v
 }
 
+/// PSH on a segment sent again (packetdrill fast_recovery).
+#[cfg(test)]
+mod psh_resend_tests;
 #[cfg(test)]
 mod tests;

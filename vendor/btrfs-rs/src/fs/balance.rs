@@ -294,11 +294,7 @@ impl Btrfs {
         if a.flags & ARGS_PROFILES != 0 && a.profiles & profile_of(bg.flags) == 0 {
             return false;
         }
-        let pct = if bg.len == 0 {
-            0
-        } else {
-            bg.used * 100 / bg.len
-        };
+        let pct = (bg.used * 100).checked_div(bg.len).unwrap_or(0);
         if a.flags & ARGS_USAGE != 0 && pct >= a.usage.min(100) && a.usage < 100 {
             return false;
         }
@@ -308,10 +304,10 @@ impl Btrfs {
                 return false;
             }
         }
-        if a.flags & ARGS_DEVID != 0 {
-            if !chunk.is_some_and(|c| c.stripes.iter().any(|s| s.devid == a.devid)) {
-                return false;
-            }
+        if a.flags & ARGS_DEVID != 0
+            && !chunk.is_some_and(|c| c.stripes.iter().any(|s| s.devid == a.devid))
+        {
+            return false;
         }
         if a.flags & ARGS_DRANGE != 0 {
             let hit = chunk.is_some_and(|c| {
@@ -334,13 +330,9 @@ impl Btrfs {
                 return false;
             }
         }
-        if a.flags & ARGS_CONVERT != 0
+        !(a.flags & ARGS_CONVERT != 0
             && a.flags & ARGS_SOFT != 0
-            && profile_of(bg.flags) == a.target
-        {
-            return false;
-        }
-        true
+            && profile_of(bg.flags) == a.target)
     }
 
     /// Move everything out of block group `start` into chunks of profile
@@ -369,12 +361,11 @@ impl Btrfs {
             match k.item_type {
                 EXTENT_ITEM_KEY | METADATA_ITEM_KEY => {
                     let meta = k.item_type == METADATA_ITEM_KEY;
-                    if inside(k.objectid) {
-                        if d.len() >= EXTENT_ITEM_LEN
-                            && get_u64(d, 16) & EXTENT_FLAG_FULL_BACKREF != 0
-                        {
-                            bad = true;
-                        }
+                    if inside(k.objectid)
+                        && d.len() >= EXTENT_ITEM_LEN
+                        && get_u64(d, 16) & EXTENT_FLAG_FULL_BACKREF != 0
+                    {
+                        bad = true;
                     }
                     match inline_parents(d, meta) {
                         Some(p) if p.iter().any(|&v| inside(v)) => bad = true,
@@ -382,10 +373,8 @@ impl Btrfs {
                         None => bad = true,
                     }
                 }
-                SHARED_BLOCK_REF_KEY | SHARED_DATA_REF_KEY => {
-                    if inside(k.offset) {
-                        bad = true;
-                    }
+                SHARED_BLOCK_REF_KEY | SHARED_DATA_REF_KEY if inside(k.offset) => {
+                    bad = true;
                 }
                 _ => {}
             }
@@ -600,8 +589,8 @@ impl Btrfs {
         for (&old, &new) in &moved {
             let len = exts[&old].0;
             self.move_csums(old, new, len)?;
-            self.alloc.account(old, len, -1)?;
-            self.alloc.free.insert(old, len);
+            // The committed trees still point at the old copy: pinned.
+            self.alloc.release(old, len)?;
             if self.shared.remove(&old) {
                 self.shared.insert(new);
             }
@@ -703,6 +692,7 @@ impl Btrfs {
             return Err(Error::Corrupt("tree level mismatch"));
         }
         let mut buf: Option<Vec<u8>> = None;
+        let transid = self.vol.transid;
         if level > 0 {
             let n = header::nritems(&block) as usize;
             for slot in 0..n {
@@ -711,11 +701,17 @@ impl Btrfs {
                 if nc != child {
                     let b = buf.get_or_insert_with(|| (*block).clone());
                     node::set_blockptr(b, slot, nc);
+                    // Every block moved is one of this transaction.
+                    node::set_generation(b, slot, transid);
                 }
             }
         }
         let nodesize = self.vol.nodesize as u64;
-        let out = if bytenr >= range.0 && bytenr < range.1 {
+        // A block that moves, or that changed and belongs to a committed
+        // transaction, goes to a new address: the old one is what the
+        // superblock on the device may point at.
+        let committed = header::generation(&block) != transid;
+        let out = if (bytenr >= range.0 && bytenr < range.1) || (buf.is_some() && committed) {
             let ty = tree_block_type(header::owner(&block));
             let new = self
                 .alloc
@@ -724,11 +720,11 @@ impl Btrfs {
             self.alloc.account(new, nodesize, 1)?;
             let mut b = buf.unwrap_or_else(|| (*block).clone());
             header::set_bytenr(&mut b, new);
+            header::set_generation(&mut b, transid);
             drop(block);
             self.vol.write_block(new, b)?;
             self.vol.forget_block(bytenr);
-            self.alloc.account(bytenr, nodesize, -1)?;
-            self.alloc.free.insert(bytenr, nodesize);
+            self.alloc.release(bytenr, nodesize)?;
             moved.push((bytenr, new));
             new
         } else {

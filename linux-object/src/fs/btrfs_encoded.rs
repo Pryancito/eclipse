@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
-use btrfs::structs::{COMPRESS_LZO, COMPRESS_NONE, COMPRESS_ZLIB, COMPRESS_ZSTD};
+use btrfs::structs::{COMPRESS_LZO, COMPRESS_ZLIB, COMPRESS_ZSTD};
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 
 use super::btrfs_mount::btrfs_of;
@@ -124,7 +124,7 @@ fn io_compression(kind: u8) -> u32 {
         COMPRESS_ZLIB => IO_ZLIB,
         COMPRESS_ZSTD => IO_ZSTD,
         COMPRESS_LZO => IO_LZO_4K,
-        COMPRESS_NONE | _ => 0,
+        _ => 0,
     }
 }
 

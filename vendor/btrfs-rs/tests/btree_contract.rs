@@ -93,6 +93,38 @@ impl Engine {
         }
     }
 
+    /// A metadata block group of the allocator's own, far past the image,
+    /// for the copies an edit makes of the blocks it goes through.
+    fn room_for_copies(&mut self) {
+        let start = 1u64 << 40;
+        let len = 1u64 << 30;
+        self.alloc.bgs.insert(
+            start,
+            btrfs::alloc_ext::BlockGroup {
+                start,
+                len,
+                flags: btrfs::structs::BLOCK_GROUP_METADATA,
+                used: 0,
+                dirty: false,
+                pinned: 0,
+            },
+        );
+        self.alloc.free.insert(start, len);
+        // And one over the image, with nothing free in it, for the blocks
+        // the copies replace to be given back to (pinned).
+        self.alloc.bgs.insert(
+            0,
+            btrfs::alloc_ext::BlockGroup {
+                start: 0,
+                len: start,
+                flags: btrfs::structs::BLOCK_GROUP_METADATA,
+                used: start,
+                dirty: false,
+                pinned: 0,
+            },
+        );
+    }
+
     fn tree(&mut self) -> Tree<'_> {
         Tree {
             vol: &mut self.vol,
@@ -548,7 +580,12 @@ fn a_node_where_a_leaf_belongs_is_an_error_for_every_walk_that_descends() {
         "iterating across the crafted pointer"
     );
 
+    // An edit copies each block of a committed transaction before it goes
+    // below it, so these two need somewhere to put the copies: a metadata
+    // block group past the end of the image, which only the cache sees
+    // (nothing here is flushed).
     let mut e = Engine::open(&path);
+    e.room_for_copies();
     assert_eq!(
         e.tree().insert(FS_TREE, hi, &[0u8; 8]),
         Err(Error::Corrupt("tree level mismatch")),
@@ -556,6 +593,7 @@ fn a_node_where_a_leaf_belongs_is_an_error_for_every_walk_that_descends() {
     );
 
     let mut e = Engine::open(&path);
+    e.room_for_copies();
     assert_eq!(
         e.tree().delete(FS_TREE, hi),
         Err(Error::Corrupt("tree level mismatch")),

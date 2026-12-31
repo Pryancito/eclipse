@@ -16,6 +16,10 @@ const AT_RECURSIVE: usize = 0x8000;
 const OPEN_TREE_CLONE: usize = 1;
 const MOVE_MOUNT_F_EMPTY_PATH: usize = 4;
 const MOVE_MOUNT_T_EMPTY_PATH: usize = 0x40;
+const O_PATH: usize = 0o10000000;
+const O_DIRECTORY: usize = 0o200000;
+const O_WRONLY: usize = 1;
+const O_CREAT: usize = 0o100;
 
 /// Whether `name` from `fd` is on another filesystem than the descriptor
 /// itself: each tmpfs here is one of its own, so a mount is there.
@@ -131,4 +135,61 @@ fn a_clone_is_a_tree_of_its_own_nowhere() {
         "a mount is not moved onto itself"
     );
     assert!(sub, "what was put somewhere is copied as any mount there");
+}
+
+/// generic/633 (`hardlink_crossing_mounts`, `rename_crossing_mounts`): a
+/// tree made by `open_tree(OPEN_TREE_CLONE)` is a mount of its own, so a
+/// `linkat` or `renameat` from a name under its descriptor to the tree it
+/// was cloned from crosses mounts and is `EXDEV`, though both name the
+/// same filesystem. Inside the clone, both ends on it, it is a plain link.
+/// Both used to go through, linking across two mounts. (The clone's own
+/// check and the mount comparison of the two walks each catch it now.)
+#[test]
+fn link_and_rename_from_a_clone_to_its_source_cross_mounts() {
+    let top = "clx";
+    let proc = a_process(48_798, top);
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            sys.sys_unshare(CLONE_NEWNS).unwrap();
+            let src = format!("/{}/src", top);
+            mount(sys, Some("t"), &src, Some("tmpfs"), 0).await.unwrap();
+            sys.sys_mkdirat(
+                FileDesc::from(AT_FDCWD),
+                at(&Some(c(&format!("{}/d", src)))),
+                0o755,
+            )
+            .unwrap();
+            sys.sys_openat(
+                FileDesc::from(AT_FDCWD),
+                at(&Some(c(&format!("{}/f", src)))),
+                O_CREAT | O_WRONLY,
+                0o644,
+            )
+            .unwrap();
+            // As the test does: the clone is made from a descriptor of the
+            // directory itself (`AT_EMPTY_PATH`), and both descriptors
+            // name the same directory of the same filesystem.
+            let cwd = FileDesc::from(
+                sys.sys_openat(
+                    FileDesc::from(AT_FDCWD),
+                    at(&Some(c(&src))),
+                    O_PATH | O_DIRECTORY,
+                    0,
+                )
+                .unwrap() as i32,
+            );
+            let clone = FileDesc::from(
+                sys.sys_open_tree(cwd, at(&Some(c(""))), OPEN_TREE_CLONE | AT_EMPTY_PATH)
+                    .unwrap(),
+            );
+            let link_out = sys.sys_linkat(clone, at(&Some(c("f"))), cwd, at(&Some(c("g"))), 0);
+            let rename_out = sys.sys_renameat(clone, at(&Some(c("d"))), cwd, at(&Some(c("e"))));
+            let rename_in = sys.sys_renameat(clone, at(&Some(c("d"))), clone, at(&Some(c("e"))));
+            (link_out, rename_out, rename_in)
+        })
+    });
+    let (link_out, rename_out, rename_in) = got;
+    assert_eq!(link_out, Err(LxError::EXDEV), "linkat out of the clone");
+    assert_eq!(rename_out, Err(LxError::EXDEV), "renameat out of the clone");
+    assert_eq!(rename_in, Ok(0), "a rename inside the clone is a rename");
 }

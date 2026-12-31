@@ -1709,6 +1709,9 @@ fn new_inode_id() -> usize {
 }
 
 #[cfg(test)]
+mod holes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use core::time::Duration;
@@ -1842,6 +1845,7 @@ mod tests {
 
     #[test]
     fn a_punched_hole_gives_its_blocks_back_and_reads_as_zeros() {
+        let _g = shared();
         // xfstests generic/539 (seek_sanity_test 21): three blocks of 'a',
         // the middle one punched, is data / hole / data.
         let fs = RamFS::new();
@@ -3166,7 +3170,7 @@ mod tests {
 
     /// Run alongside other ordinary tests, never during one that changes
     /// the shared accounting.
-    fn shared() -> spin::RwLockReadGuard<'static, ()> {
+    pub(super) fn shared() -> spin::RwLockReadGuard<'static, ()> {
         ACCOUNTING.read()
     }
 
@@ -3326,6 +3330,7 @@ mod tests {
     /// gives its blocks back.
     #[test]
     fn a_limited_ramfs_is_full_at_its_size() {
+        let _g = shared();
         let fs = RamFS::new_limited(8 * BLOCK);
         let root = fs.root_inode();
         let f = root.create("f", FileType::File, 0o644).unwrap();
@@ -3352,6 +3357,7 @@ mod tests {
     /// 512-byte units of the pages it holds, holes not counted.
     #[test]
     fn stat_gives_a_page_for_blksize_and_counts_only_written_pages() {
+        let _g = shared();
         let fs = RamFS::new();
         let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
         f.write_at(0, b"abc").unwrap();

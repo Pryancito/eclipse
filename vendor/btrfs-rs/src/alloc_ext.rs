@@ -49,6 +49,10 @@ pub struct BlockGroup {
     pub flags: u64,
     pub used: u64,
     pub dirty: bool,
+    /// Bytes of this group freed in the running transaction but still
+    /// pointed at by the committed trees: not free yet (see
+    /// [`FreeSpace::pinned`]).
+    pub pinned: u64,
 }
 
 /// Free-range map: start → len, non-overlapping, coalesced.
@@ -175,6 +179,14 @@ impl RangeMap {
         self.map.is_empty()
     }
 
+    /// Whether all of `[start, start+len)` is in the map.
+    pub fn contains(&self, start: u64, len: u64) -> bool {
+        self.map
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(&rs, &rl)| rs + rl >= start + len)
+    }
+
     /// Remove whatever part of `[start, start+len)` is free.
     pub fn remove_overlap(&mut self, start: u64, len: u64) {
         let end = start + len;
@@ -212,6 +224,23 @@ pub struct FreeSpace {
     /// Block groups being emptied by a balance (`crate::fs::balance`):
     /// nothing new is allocated in them and their room is not counted free.
     pub read_only: alloc::collections::BTreeSet<u64>,
+    /// Space freed since the last superblock went to the device that the
+    /// trees it commits still use (Linux's pinned extents). Handed out
+    /// again only by [`FreeSpace::unpin`], once a superblock that no longer
+    /// points at it is on the device: a power cut before then comes back to
+    /// the old trees, and their blocks and data must still be there.
+    pub pinned: RangeMap,
+    /// What the last commit freed: pinned until the flush that makes its
+    /// superblock durable (the next commit's, or a sync's).
+    pub committing: RangeMap,
+    /// Space allocated in the running transaction. Nothing committed points
+    /// into it, so freed again before the commit it goes straight back to
+    /// the free map instead of being pinned (Linux frees a tree block of
+    /// the running transaction that was never written at once too).
+    pub fresh: RangeMap,
+    /// Metadata bytes data allocations leave alone in mixed block groups
+    /// (see [`FreeSpace::alloc_data`]).
+    pub meta_reserve: u64,
 }
 
 impl FreeSpace {
@@ -260,8 +289,7 @@ impl FreeSpace {
         _flags: u64,
     ) -> Result<()> {
         let nodesize = self.nodesize;
-        self.free.insert(bytenr, nodesize);
-        self.account(bytenr, nodesize, -1)?;
+        self.release(bytenr, nodesize)?;
         self.pending.push(PendingOp::DelMeta {
             bytenr,
             owner,
@@ -273,7 +301,34 @@ impl FreeSpace {
     /// Allocate up to `want` bytes of contiguous DATA space (at least
     /// `sectorsize`). Returns (bytenr, got).
     pub fn alloc_data(&mut self, want: u64) -> Result<(u64, u64)> {
-        let want = want.max(self.sectorsize);
+        let mut want = want.max(self.sectorsize);
+        // In a mixed block group data and tree blocks share the room, and
+        // data must not take what a commit needs to copy the trees it
+        // touches (Linux's global block reserve): a full volume could then
+        // never commit again, not even the unlink that would free it.
+        for _ in 0..4 {
+            let (bytenr, got) = self.alloc_data_once(want)?;
+            let short = self.meta_reserve.saturating_sub(self.meta_free());
+            if short == 0 || !self.in_meta_group(bytenr) {
+                return Ok((bytenr, got));
+            }
+            self.account(bytenr, got, -1)?;
+            self.fresh.remove_overlap(bytenr, got);
+            self.free.insert(bytenr, got);
+            want = got.saturating_sub(short) / self.sectorsize * self.sectorsize;
+            if want == 0 {
+                return Err(Error::NoSpace);
+            }
+        }
+        Err(Error::NoSpace)
+    }
+
+    fn in_meta_group(&mut self, bytenr: u64) -> bool {
+        self.bg_for(bytenr)
+            .is_ok_and(|bg| bg.flags & BLOCK_GROUP_METADATA != 0)
+    }
+
+    fn alloc_data_once(&mut self, want: u64) -> Result<(u64, u64)> {
         // Try a contiguous allocation first, then fall back to the largest
         // available range in any data block group.
         if let Some(bytenr) = self.alloc_range(BLOCK_GROUP_DATA, want, self.sectorsize) {
@@ -304,8 +359,7 @@ impl FreeSpace {
     /// Return a just-allocated (but not yet recorded) data range to the free
     /// pool — used to back out of multi-extent reservations on ENOSPC.
     pub fn unreserve_data(&mut self, bytenr: u64, len: u64) -> Result<()> {
-        self.free.insert(bytenr, len);
-        self.account(bytenr, len, -1)
+        self.release(bytenr, len)
     }
 
     pub fn note_data_extent(
@@ -347,8 +401,68 @@ impl FreeSpace {
 
     /// The last ref of a data extent went: its space is free again.
     pub fn release_data(&mut self, bytenr: u64, len: u64) -> Result<()> {
-        self.free.insert(bytenr, len);
-        self.account(bytenr, len, -1)
+        self.release(bytenr, len)
+    }
+
+    /// `[bytenr, bytenr + len)` is not used any more: free at once if the
+    /// running transaction allocated it, pinned until the next commit
+    /// otherwise.
+    pub fn release(&mut self, bytenr: u64, len: u64) -> Result<()> {
+        self.account(bytenr, len, -1)?;
+        if self.fresh.contains(bytenr, len) {
+            self.fresh.remove_overlap(bytenr, len);
+            self.free.insert(bytenr, len);
+        } else {
+            self.fresh.remove_overlap(bytenr, len);
+            self.pinned.insert(bytenr, len);
+            self.bg_for(bytenr)?.pinned += len;
+        }
+        Ok(())
+    }
+
+    /// The superblock of the last commit is durable: what that commit freed
+    /// is free.
+    pub fn unpin_committed(&mut self) {
+        let done = core::mem::take(&mut self.committing);
+        for (s, l) in done.iter() {
+            self.free.insert(s, l);
+            // Ranges coalesce across block groups: each takes its own part.
+            let e = s + l;
+            for bg in self.bgs.values_mut() {
+                let a = s.max(bg.start);
+                let b = e.min(bg.start + bg.len);
+                if b > a {
+                    bg.pinned = bg.pinned.saturating_sub(b - a);
+                }
+            }
+        }
+    }
+
+    /// A superblock committing the running transaction was written (not
+    /// yet flushed): what the transaction freed waits for that flush, and
+    /// what it allocated is committed.
+    pub fn rotate_pins(&mut self) {
+        let pinned = core::mem::take(&mut self.pinned);
+        for (s, l) in pinned.iter() {
+            self.committing.insert(s, l);
+        }
+        self.fresh = RangeMap::default();
+    }
+
+    /// The commit that would have committed the transaction failed: what it
+    /// allocated may be on the device under a superblock, so it is treated
+    /// as committed, and what is pinned stays pinned.
+    pub fn commit_failed(&mut self) {
+        self.fresh = RangeMap::default();
+    }
+
+    /// Pinned bytes in groups whose flags intersect `flags`.
+    pub fn pinned_in_groups(&self, flags: u64) -> u64 {
+        self.bgs
+            .values()
+            .filter(|bg| bg.flags & flags != 0)
+            .map(|bg| bg.pinned)
+            .sum()
     }
 
     pub(crate) fn alloc_range(&mut self, flags: u64, len: u64, align: u64) -> Option<u64> {
@@ -374,6 +488,9 @@ impl FreeSpace {
             bg.used = bg.used.saturating_sub(len);
         }
         bg.dirty = true;
+        if sign > 0 {
+            self.fresh.insert(bytenr, len);
+        }
         self.bytes_used_delta += sign * len as i64;
         self.fst_touched.insert(bytenr, len);
         Ok(())
@@ -402,7 +519,7 @@ impl FreeSpace {
         self.bgs
             .values()
             .filter(|bg| bg.flags & flags != 0 && !self.read_only.contains(&bg.start))
-            .map(|bg| bg.len.saturating_sub(bg.used))
+            .map(|bg| bg.len.saturating_sub(bg.used + bg.pinned))
             .sum()
     }
 
@@ -538,6 +655,7 @@ mod tests {
                     flags,
                     used: 0,
                     dirty: false,
+                    pinned: 0,
                 },
             );
             fs.free.insert(start, len);

@@ -103,3 +103,6 @@ pub fn thaw(fs: &Arc<dyn FileSystem>) -> LxResult<()> {
     COUNT.fetch_sub(1, Ordering::AcqRel);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

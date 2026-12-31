@@ -403,6 +403,9 @@ fn pages(len: usize) -> usize {
 }
 
 #[cfg(test)]
+mod syscall_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

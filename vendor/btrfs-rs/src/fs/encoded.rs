@@ -177,7 +177,7 @@ impl Btrfs {
         self.note_compress_kind(kind);
         if inline {
             self.unmap_range(ino, &mut inode, 0, end)?;
-            let mut item = FileExtent::encode_inline(self.generation, data);
+            let mut item = FileExtent::encode_inline(self.vol.transid, data);
             put_u64(&mut item, 8, len); // ram_bytes
             item[16] = kind;
             self.tree()
@@ -223,7 +223,7 @@ impl Btrfs {
                 pos.wrapping_sub(unencoded_offset),
             );
             let mut item = FileExtent::encode_regular(
-                self.generation,
+                self.vol.transid,
                 bytenr,
                 dlen,
                 unencoded_offset,

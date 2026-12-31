@@ -328,17 +328,45 @@ impl OvlNode {
         // An upper directory the index knows: one this overlay copied up,
         // not one made in the upper layer beside a lower one.
         let indexed = |n: &OvlNode| n.upper().is_some_and(|u| fs.is_indexed_dir(&u));
+        // The lower layer (counted from 1, topmost first) of a node's top
+        // lower object.
+        let roots = fs.root.snapshot().lowers;
+        let layer_of = |n: &OvlNode| {
+            n.snapshot().lowers.first().and_then(|l| {
+                roots
+                    .iter()
+                    .position(|r| super::is_under(l, r))
+                    .map(|k| k + 1)
+            })
+        };
+        // `ovl_connectable_layer`: the lowest layer from which the overlay
+        // can find a node again: any from the root, none from an upper
+        // directory the index does not know.
+        let connectable = |n: &OvlNode| {
+            if n.place.lock().parent.is_none() {
+                usize::MAX
+            } else if n.upper().is_some() && !indexed(n) {
+                0
+            } else {
+                layer_of(n).unwrap_or(0)
+            }
+        };
+        let Some(origin_layer) = layer_of(self) else {
+            return Ok(());
+        };
+        // `ovl_connect_layer`: copy up the topmost ancestor that its own
+        // parent cannot lead to in the directory's layer.
         let mut next = self.arc();
         loop {
             let parent = match next.place.lock().parent.clone() {
                 Some(p) => p,
                 None => return Ok(()),
             };
+            if connectable(&parent) < origin_layer {
+                return next.copy_up();
+            }
             if parent.place.lock().parent.is_none() || indexed(&parent) {
                 return Ok(());
-            }
-            if parent.upper().is_some() {
-                return next.copy_up();
             }
             next = parent;
         }

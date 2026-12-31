@@ -180,3 +180,64 @@ fn tcp_maxseg_goes_before_the_syn_and_unread_bytes_reset_at_close() {
     assert_eq!(stack.told(), Some(sockopt_message(sock, 1, 13, 0)));
     assert_eq!(stack.told(), Some(close_message(sock)));
 }
+
+/// A blocking write that sends the SYN of a `TCP_FASTOPEN_CONNECT`
+/// connect waits for the connection (`__inet_stream_connect`): it says
+/// `EAGAIN` to the system call, which waits, and once the connection is
+/// made it is what the SYN took; when the connection fails, its error
+/// (packetdrill's blocking-connect-bypass-errno and cookie-less-sendto).
+#[test]
+fn a_blocking_fast_open_write_waits_for_its_connection() {
+    let _lock = LOCK.lock();
+    reset_for_tests();
+    let stack = stack();
+    let cookie = [7u8; 8];
+    // A cookie for HOST, as the first connection would have brought it.
+    let s = stream(&stack);
+    assert_eq!(send_fastopen(&s, b"x"), Some(Err(LxError::EINPROGRESS)));
+    let (_, sock) = parse_header(&stack.told().unwrap()).unwrap();
+    stack.told();
+    synack(&stack, sock, 1460, &cookie);
+    drop(s);
+    while stack.told().is_some() {}
+
+    let blocking = |stack: &Stack| {
+        let s = ServedTcpSocket::new(stack.link.clone(), false).unwrap();
+        assert_eq!(
+            Socket::setsockopt(&s, 6, TCP_FASTOPEN_CONNECT, &int(1)),
+            Ok(0)
+        );
+        let c = async_std::task::block_on(Socket::connect(&s, Endpoint::Ip(at(HOST, 80))));
+        assert_eq!(c, Ok(0));
+        s
+    };
+
+    // All of it fits the SYN: the stack is not told the writer waits.
+    let s = blocking(&stack);
+    assert_eq!(Socket::write(&s, b"hola", None), Err(LxError::EAGAIN));
+    let told = stack.told().unwrap();
+    let (_, sock) = parse_header(&told).unwrap();
+    assert_eq!(
+        told,
+        fastopen_message(sock, Some((&cookie, false)), b"hola", false)
+    );
+    while stack.told().is_some() {}
+    synack(&stack, sock, 1460, &[]);
+    assert_eq!(Socket::write(&s, b"hola", None), Ok(4), "what the SYN took");
+    assert_eq!(stack.told(), None, "and nothing goes again");
+    drop(s);
+    while stack.told().is_some() {}
+
+    // Another whose connection is refused: the write that waited says so.
+    let s = blocking(&stack);
+    assert_eq!(Socket::write(&s, b"hola", None), Err(LxError::EAGAIN));
+    let (_, sock) = parse_header(&stack.told().unwrap()).unwrap();
+    while stack.told().is_some() {}
+    let mut m = events_message();
+    push_event(&mut m, sock, EV_FAILED, WHY_REFUSED, &[]);
+    stack.say(m);
+    assert_eq!(Socket::write(&s, b"hola", None), Err(LxError::ECONNREFUSED));
+    drop(s);
+    while stack.told().is_some() {}
+    reset_for_tests();
+}

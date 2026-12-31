@@ -20,8 +20,10 @@ pub mod verity_sig;
 pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
     file::cache_flush(inode, 0, usize::MAX);
 }
-pub use btrfs_mount::verity::{
-    btrfs_verity_target, note_writer as note_btrfs_writer, BtrfsVerity, VerityFile,
+pub mod verity_files;
+pub use btrfs_mount::verity::{btrfs_verity_target, BtrfsVerity};
+pub use verity_files::{
+    note_writer as note_verity_writer, verity_target, VerityFile, VerityTarget,
 };
 pub mod cgroupfs;
 pub mod ctty;
@@ -37,9 +39,9 @@ pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod ext4_mount;
 pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
-pub mod fscrypt;
 mod eclipsefs_pending;
 pub(crate) mod epoll;
+pub mod fscrypt;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
 /// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.

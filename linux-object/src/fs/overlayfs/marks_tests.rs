@@ -835,3 +835,51 @@ fn a_redirect_on_the_way_of_an_absolute_one_is_followed() {
         mark
     );
 }
+
+#[test]
+fn a_handle_of_a_directory_under_a_redirected_lower_one_copies_it_up() {
+    // xfstests overlay/055: the middle layer's `merged` says its contents
+    // are at `origin` in the bottom one.
+    let base = RamFS::new();
+    let root = base.root_inode();
+    let mid = root.create("mid", FileType::Dir, 0o755).unwrap();
+    let low = root.create("low", FileType::Dir, 0o755).unwrap();
+    let upper = root.create("u", FileType::Dir, 0o755).unwrap();
+    let work = root.create("w", FileType::Dir, 0o755).unwrap();
+    let origin = low.create("origin", FileType::Dir, 0o755).unwrap();
+    let dir = origin.create("dir", FileType::Dir, 0o755).unwrap();
+    dir.create("subdir", FileType::Dir, 0o755).unwrap();
+    let parent = origin.create("parent", FileType::Dir, 0o755).unwrap();
+    parent.create("child", FileType::Dir, 0o755).unwrap();
+    let merged = mid.create("merged", FileType::Dir, 0o755).unwrap();
+    let mut o =
+        parse("lowerdir=/m:/l,upperdir=/u,workdir=/w,redirect_dir=on,index=on,nfs_export=on")
+            .unwrap();
+    o.lowers.truncate(2);
+    let ovl = OvlFs::new(
+        Layers {
+            upper: Some(upper.clone()),
+            work: Some(work),
+            lowers: alloc::vec![mid, low],
+            data: alloc::vec::Vec::new(),
+        },
+        &o,
+        (0, 0),
+    )
+    .unwrap();
+    ovl.set_mark(&merged, "redirect", b"origin").unwrap();
+    let m = ovl.root_inode().find("merged").unwrap();
+    let d = m.find("dir").unwrap();
+    super::before_handle(&d).unwrap();
+    let ud = upper.find("merged").and_then(|u| u.find("dir"));
+    assert!(ud.is_ok(), "merged/dir is copied up");
+    super::before_handle(&d.find("subdir").unwrap()).unwrap();
+    assert!(ud.unwrap().find("subdir").is_err(), "its parent is indexed");
+    let c = m.find("parent").unwrap().find("child").unwrap();
+    super::before_handle(&c).unwrap();
+    let up = upper.find("merged").unwrap().find("parent");
+    assert!(up
+        .expect("merged/parent is copied up")
+        .find("child")
+        .is_err());
+}

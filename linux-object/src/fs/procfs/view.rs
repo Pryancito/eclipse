@@ -310,6 +310,78 @@ mod tests {
         );
     }
 
+    /// `hidepid=` as `has_pid_permissions` decides it, for a caller of
+    /// uid 1000 looking at a process of uid 2000 and at itself (#3479, from
+    /// kselftest `proc-multiple-procfs`): `(listed, looked up, its files
+    /// open, own files open)`.
+    ///
+    /// Fixed pids live in 63_76x here.
+    fn seen_with(caller: u64, other: u64, opts: &str) -> (bool, bool, bool, bool) {
+        use crate::process::ProcessExt;
+        use crate::thread::ThreadExt;
+        use alloc::string::ToString;
+        use rcore_fs_ramfs::RamFS;
+        use zircon_object::task::{Thread, ROOT_JOB};
+        let of = |pid, uid| {
+            let p = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, pid).unwrap();
+            p.linux().set_resuid(uid, uid, uid).unwrap();
+            p
+        };
+        let them = of(other, 2000);
+        let me = of(caller, 1000);
+        let thread = Thread::create_linux(&me).unwrap();
+        let seen = async_std::task::block_on(async {
+            kernel_hal::thread::set_current_thread(Some(thread.clone()));
+            let fs = ProcViewFS::new(Arc::new(ProcFS::new()), ViewOptions::parse(opts).unwrap());
+            let root = fs.root_inode();
+            let (o, s) = (them.id().to_string(), me.id().to_string());
+            let listed = root.root_listing().contains(&o);
+            let dir = root.find(&o);
+            let opens = match &dir {
+                Ok(d) => match d.find("status") {
+                    Ok(_) => true,
+                    Err(e) => {
+                        assert_eq!(e, FsError::NoPermission, "a barred file is EACCES");
+                        false
+                    }
+                },
+                Err(e) => {
+                    assert_eq!(*e, FsError::EntryNotFound, "a hidden one is ENOENT");
+                    false
+                }
+            };
+            let own = root.find(&s).is_ok_and(|d| d.find("status").is_ok());
+            kernel_hal::thread::set_current_thread(None);
+            (listed, dir.is_ok(), opens, own)
+        });
+        thread.terminate_abandoned();
+        seen
+    }
+
+    #[test]
+    fn hidepid_0_hides_nothing() {
+        assert_eq!(
+            seen_with(63_760, 63_761, "hidepid=0"),
+            (true, true, true, true)
+        );
+    }
+
+    #[test]
+    fn hidepid_1_lists_another_users_process_but_bars_its_files() {
+        assert_eq!(
+            seen_with(63_762, 63_763, "hidepid=noaccess"),
+            (true, true, false, true)
+        );
+    }
+
+    #[test]
+    fn hidepid_2_hides_another_users_process_altogether() {
+        assert_eq!(
+            seen_with(63_764, 63_765, "hidepid=2"),
+            (false, false, false, true)
+        );
+    }
+
     trait Listing {
         fn root_listing(&self) -> Vec<String>;
     }

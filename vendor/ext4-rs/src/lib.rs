@@ -25,6 +25,7 @@ mod extent;
 mod fs;
 pub mod layout;
 mod ops;
+pub mod verity;
 pub mod xattr;
 
 pub use crypt::Crypt;

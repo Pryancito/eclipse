@@ -196,6 +196,45 @@ pub struct MmAttrs {
     /// `VM_GROWSDOWN`: the `MAP_GROWSDOWN` ranges, which a fault below
     /// grows (`super::grows_down`). A forked child keeps them.
     pub grows_down: RangeMap<()>,
+    /// `VM_ACCOUNT`: the private writable ranges `mmap` charged to the
+    /// commit (`vm.overcommit_memory`), by kind ([`Accounted`]), which a
+    /// fork charges again for the child. A forked child keeps them.
+    pub accounted: RangeMap<Accounted>,
+}
+
+/// What an accounted range maps: Linux merges adjacent anonymous VMAs into
+/// one, and adjacent file ones of the same file, never the two together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accounted {
+    /// Private anonymous memory.
+    Anonymous,
+    /// A private writable file mapping.
+    File,
+}
+
+/// `dup_mmap`'s `security_vm_enough_memory_mm` for each `VM_ACCOUNT` VMA of
+/// a forking parent, the VMAs being `accounted`'s runs: what this kernel
+/// keeps as several adjacent mappings Linux has merged into one VMA (an
+/// `mmap` next to an anonymous one extends it), so a run of them is what
+/// Linux would check. Each run is asked of [`crate::sysctl::enough_memory`]
+/// with what the runs before it already charged on top of `used`: under the
+/// heuristic a fork that would duplicate a range bigger than the RAM fails
+/// with `ENOMEM` (LTP fork14, whose 16 thousand adjacent 1 GiB mappings
+/// are one 16 TiB VMA to Linux), and under `OVERCOMMIT_NEVER` one that would
+/// pass the commit limit.
+pub fn fork_commit_ok(
+    accounted: &RangeMap<Accounted>,
+    dontfork: &RangeMap<()>,
+    used: usize,
+    total: usize,
+) -> crate::error::LxResult<()> {
+    let mut charged = used;
+    for (start, end, _) in accounted.pieces(0, usize::MAX) {
+        let len = (end - start).saturating_sub(dontfork.bytes_in(start, end));
+        crate::sysctl::enough_memory(len, charged, total)?;
+        charged = charged.saturating_add(len);
+    }
+    Ok(())
 }
 
 impl MmAttrs {
@@ -212,6 +251,7 @@ impl MmAttrs {
             dontdump: self.dontdump.clone(),
             sealed: self.sealed.clone(),
             grows_down: self.grows_down.clone(),
+            accounted: self.accounted.clone(),
         }
     }
 
@@ -223,6 +263,7 @@ impl MmAttrs {
         self.dontfork.set(start, end, None);
         self.dontdump.set(start, end, None);
         self.grows_down.set(start, end, None);
+        self.accounted.set(start, end, None);
         let lock = if map_locked {
             Some(self.lock_future.unwrap_or(LockKind::Locked))
         } else {
@@ -237,6 +278,7 @@ impl MmAttrs {
         self.dontfork.set(start, end, None);
         self.dontdump.set(start, end, None);
         self.grows_down.set(start, end, None);
+        self.accounted.set(start, end, None);
         self.locked.set(start, end, None);
     }
 
@@ -246,6 +288,7 @@ impl MmAttrs {
         self.dontfork.moved(from, old_len, to, new_len);
         self.dontdump.moved(from, old_len, to, new_len);
         self.grows_down.moved(from, old_len, to, new_len);
+        self.accounted.moved(from, old_len, to, new_len);
         self.locked.moved(from, old_len, to, new_len);
     }
 }
@@ -253,6 +296,30 @@ impl MmAttrs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_charges_each_run_of_adjacent_accounted_mappings() {
+        const G: usize = 1 << 30;
+        let mut accounted = RangeMap::default();
+        // Four adjacent 1 GiB anonymous mappings are one 4 GiB VMA to Linux.
+        for i in 0..4 {
+            accounted.set(i * G, (i + 1) * G, Some(Accounted::Anonymous));
+        }
+        let none = RangeMap::default();
+        assert_eq!(fork_commit_ok(&accounted, &none, 0, 8 * G), Ok(()));
+        assert_eq!(
+            fork_commit_ok(&accounted, &none, 0, 3 * G),
+            Err(crate::error::LxError::ENOMEM)
+        );
+        // Apart, or a file mapping between them, they are checked one by one.
+        accounted.set(G, 2 * G, Some(Accounted::File));
+        assert_eq!(fork_commit_ok(&accounted, &none, 0, 3 * G), Ok(()));
+        // And what `MADV_DONTFORK` keeps from the child is not charged.
+        accounted.set(G, 2 * G, Some(Accounted::Anonymous));
+        let mut dontfork = RangeMap::default();
+        dontfork.set(0, 2 * G, Some(()));
+        assert_eq!(fork_commit_ok(&accounted, &dontfork, 0, 3 * G), Ok(()));
+    }
 
     fn runs(m: &RangeMap<u8>) -> Vec<(usize, usize, u8)> {
         m.pieces(0, usize::MAX)

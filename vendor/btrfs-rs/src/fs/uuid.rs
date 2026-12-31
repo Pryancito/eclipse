@@ -30,7 +30,7 @@ impl Btrfs {
         let mut t = self.tree();
         match t.get(UUID_TREE, key)? {
             Some(mut ids) => {
-                if ids.chunks_exact(8).any(|c| get_u64(c, 0) == id) {
+                if ids.as_chunks::<8>().0.iter().any(|c| get_u64(c, 0) == id) {
                     return Ok(());
                 }
                 ids.extend_from_slice(&id.to_le_bytes());
@@ -38,7 +38,6 @@ impl Btrfs {
             }
             None => t.insert(UUID_TREE, key, &id.to_le_bytes())?,
         }
-        drop(t);
         self.apply_pending()
     }
 
@@ -51,8 +50,10 @@ impl Btrfs {
         let mut t = self.tree();
         if let Some(ids) = t.get(UUID_TREE, key)? {
             let rest: Vec<u8> = ids
-                .chunks_exact(8)
-                .filter(|c| get_u64(c, 0) != id)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter(|c| get_u64(&c[..], 0) != id)
                 .flatten()
                 .copied()
                 .collect();
@@ -62,7 +63,6 @@ impl Btrfs {
                 t.set_item(UUID_TREE, key, &rest)?;
             }
         }
-        drop(t);
         self.apply_pending()
     }
 
@@ -99,7 +99,7 @@ impl Btrfs {
         }
         let old: [u8; 16] = item[279..295].try_into().unwrap();
         self.uuid_tree_remove(&old, UUID_KEY_RECEIVED_SUBVOL, id)?;
-        let rtransid = self.generation;
+        let rtransid = self.vol.transid;
         let now = self.now();
         self.tree().update_in_place(ROOT_TREE, key, |d| {
             d[279..295].copy_from_slice(&uuid);

@@ -723,3 +723,58 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
         })
     });
 }
+
+#[test]
+fn a_name_that_is_not_utf8_is_its_bytes() {
+    // generic/454: an attribute name is bytes, as a path is. `setxattr`
+    // with `user.urk\xc0\xafmoo` was EINVAL (the name was read as text);
+    // it is kept, found by the same bytes, and listed as them. Its length
+    // is judged on the bytes too: 255 of them are allowed even where each
+    // one is kept escaped.
+    let proc = a_process(48_108, "xattr-bytes");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            a_file_named(sys.linux_process(), "bytes");
+            let path = c("/x/bytes");
+            let p = at(&path);
+            let raw: &[u8] = b"user.urk\xc0\xafmoo";
+            let mut name = Vec::from(raw);
+            name.push(0);
+            let n = at(&name);
+            let set = [p, n, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0];
+            assert_eq!(by_number(sys, crate::Sys::SETXATTR, set).await, 0);
+            assert_eq!(
+                by_number(sys, crate::Sys::GETXATTR, [p, n, 0, 0, 0, 0]).await,
+                3
+            );
+            let mut list = [0u8; 64];
+            let got = by_number(
+                sys,
+                crate::Sys::LISTXATTR,
+                [p, list.as_mut_ptr() as usize, list.len(), 0, 0, 0],
+            )
+            .await;
+            assert_eq!(got, name.len() as isize);
+            assert_eq!(&list[..name.len()], &name[..], "listed otherwise");
+
+            // `XATTR_NAME_MAX` is 255 bytes.
+            let long = |len: usize| {
+                let mut v = Vec::from(&b"user."[..]);
+                v.resize(len, 0xff);
+                v.push(0);
+                v
+            };
+            let at_max = long(255);
+            let past = long(256);
+            let try_set = |name: usize| {
+                by_number(
+                    sys,
+                    crate::Sys::SETXATTR,
+                    [p, name, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0],
+                )
+            };
+            assert_eq!(try_set(at(&at_max)).await, 0);
+            assert_eq!(try_set(at(&past)).await, errno(LxError::ERANGE));
+        })
+    });
+}

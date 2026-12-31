@@ -51,6 +51,7 @@ impl Drop for Unlocked {
 
 /// What a mount keeps for fscrypt.
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 pub(super) struct CryptState {
     pub keys: FsKeys,
     /// The unlocked inodes, by number, while an inode object of theirs

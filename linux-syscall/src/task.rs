@@ -3804,6 +3804,9 @@ mod sched_attr_tests;
 mod setpgid_argument_tests;
 
 #[cfg(test)]
+mod pgid_in_pid_ns_tests;
+
+#[cfg(test)]
 mod failed_exec_exit_tests;
 
 #[cfg(test)]
@@ -3921,6 +3924,9 @@ mod clone_parent_wiring_tests;
 
 #[cfg(test)]
 mod wait_family_wiring_tests;
+
+#[cfg(test)]
+mod wait_signal_pending_tests;
 
 #[cfg(test)]
 mod execve_refusal_wiring_tests;

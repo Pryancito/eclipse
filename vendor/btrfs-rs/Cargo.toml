@@ -20,6 +20,12 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 # (`src/codec.rs`). Both no_std + alloc; ruzstd is the one EclipseFS uses.
 lzokay = { version = "2.0.1", default-features = false, features = ["alloc", "compress", "decompress"] }
 ruzstd = { version = "0.8", default-features = false }
+# lzokay pulls zerocopy. 0.8.66, what a fresh resolve picks (the served
+# tools keep no Cargo.lock), takes `core::alloc::Allocator` as stable on any
+# 1.100 rustc, and the tree's nightly-2026-09-01 (1.100.0-nightly) still has
+# it behind `allocator_api`: E0658 in zerocopy, `eclipse-btrfs` does not
+# build. 0.8.27 is what the kernel's Cargo.lock already has.
+zerocopy = { version = "=0.8.27", default-features = false }
 
 # `cfg(kani)` is set by `cargo kani` (see `src/kani_proofs.rs`).
 [lints.rust]
