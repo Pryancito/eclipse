@@ -214,3 +214,6 @@ fn shutdown(proc: &LinuxProcess, file: &File, arg: usize) -> LxResult<usize> {
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(test)]
+mod trim_tests;
