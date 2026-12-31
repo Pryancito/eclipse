@@ -18,8 +18,13 @@ use zircon_object::task::{Process, ROOT_JOB};
 const PAGE: usize = PAGE_SIZE;
 /// 64 TiB: half of what an x86_64 process may map.
 const HUGE: usize = 1 << 46;
-/// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE`.
-const ANON_NORESERVE: usize = 0x22 | 0x4000;
+/// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED`.
+const ANON_NORESERVE: usize = 0x22 | 0x4000 | 0x10;
+/// 16 TiB up to 80 TiB. On the host the guest's pages are the test
+/// binary's own addresses, so the two touched pages must stay clear of its
+/// image (0x55..), libraries and stacks (0x7f..), which a top-down pick
+/// near 128 TiB would land on.
+const AT: usize = 1 << 44;
 const RW: usize = 0x3;
 
 fn touch(sys: &Syscall<'_>, at: usize, byte: u8) {
@@ -45,7 +50,7 @@ fn sixty_four_tib_reserved_and_two_pages_touched_forks_and_goes_at_once() {
             let start = std::time::Instant::now();
             let at = sys
                 .sys_mmap(
-                    0,
+                    AT,
                     HUGE,
                     RW,
                     ANON_NORESERVE,
@@ -54,6 +59,7 @@ fn sixty_four_tib_reserved_and_two_pages_touched_forks_and_goes_at_once() {
                 )
                 .await
                 .expect("64 TiB of address space, nothing behind it");
+            assert_eq!(at, AT);
             touch(sys, at, 1);
             touch(sys, at + HUGE - PAGE, 2);
             let child = Process::fork_from(&parent).expect("the fork");
