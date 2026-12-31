@@ -231,3 +231,34 @@ fn move_extents_keeps_the_data_on_the_donors_blocks() {
         Err(LxError::EINVAL)
     );
 }
+
+/// generic/472 on ext4: an area in a file takes pages into the file's own
+/// blocks of the disk, past the filesystem.
+#[test]
+fn an_ext4_swap_file_takes_pages_into_its_own_blocks() {
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let _one = crate::swap_reclaim::SERIAL.lock();
+    zircon_object::vm::swap::set_store(None);
+    let fs = Ext4MountFs::open(&MountBackend::Block(disk.clone()), false, None).unwrap();
+    let f = fs
+        .root_inode()
+        .create("swap", rcore_fs::vfs::FileType::File, 0o600)
+        .unwrap();
+    const LEN: usize = 1 << 20;
+    f.write_at(0, &alloc::vec![0x61u8; LEN]).unwrap();
+    let mut header = alloc::vec![0u8; 4096];
+    header[4096 - 10..].copy_from_slice(b"SWAPSPACE2");
+    header[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
+    header[1028..1032].copy_from_slice(&((LEN / 4096 - 1) as u32).to_ne_bytes());
+    f.write_at(0, &header).unwrap();
+    crate::fs::swap::activate(f.clone(), String::from("/mnt/e4/swap"), 0).unwrap();
+    let extents: Vec<(u64, u64, u64)> = ext4_extents(&f, 0, LEN as u64)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(l, p, n, _)| (l, p, n))
+        .collect();
+    crate::fs::swap::tests::pages_go_to_the_files_blocks(&disk, &extents, 8);
+    crate::fs::swap::deactivate(&*f).unwrap();
+    assert!(zircon_object::vm::swap::store().is_none());
+}

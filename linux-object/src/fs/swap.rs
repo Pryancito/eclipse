@@ -420,7 +420,7 @@ pub fn activate(inode: Arc<dyn INode>, path: String, flags: usize) -> LxResult<(
             )?)),
             None => disk_store(&inode, &header, size / PAGE)?,
         },
-        Key::File { .. } => None,
+        Key::File { .. } => file_store(&inode, &header, size)?,
     };
     claim.commit(pages, flags, store);
     Ok(())
@@ -549,6 +549,49 @@ fn disk_store(
     Ok(Some(store))
 }
 
+/// The store of an area in the file `inode`, of `size` bytes: its pages
+/// are written to the disk under its filesystem, where its extents are
+/// (`swap_activate` / `iomap_swapfile_activate`). What its page cache still
+/// holds goes to the disk first, or a late write-back would land on a page
+/// out. `None` when its filesystem is not on a disk of its own (on a
+/// file): the area is taken, and takes no pages.
+fn file_store(
+    inode: &Arc<dyn INode>,
+    header: &Header,
+    size: usize,
+) -> LxResult<Option<Arc<dyn AreaStore>>> {
+    super::file::flush_for_swap(inode)?;
+    let found = if let Some(node) = super::btrfs_mount::btrfs_inode_of(inode) {
+        node.swap_extents(size as u64)?
+    } else if let Some(disk) = super::ext4_mount::ext4_disk(inode) {
+        match disk {
+            Some(disk) => {
+                let extents = super::ext4_mount::ext4_extents(inode, 0, size as u64)
+                    .ok_or(LxError::EINVAL)??;
+                let extents = extents.into_iter().map(|(l, p, n, _)| (l, p, n)).collect();
+                Some((disk, extents))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let Some((disk, extents)) = found else {
+        return Ok(None);
+    };
+    let ram = kernel_hal::mem::memory_usage().1;
+    let store = Arc::new(super::swap_disk::DiskSwap::in_file(
+        disk,
+        header.last_page,
+        &header.bad,
+        size / PAGE,
+        super::swap_disk::front_limit(ram),
+        super::swap_disk::runs_of(&extents),
+    )?);
+    store.start();
+    Ok(Some(store))
+}
+
 /// Every page out in `store` back in memory, with no page going to it
 /// meanwhile; `ENOMEM` (and the store taking pages again) when some could
 /// not come back.
@@ -604,4 +647,4 @@ pub fn counted_kb() -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

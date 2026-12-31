@@ -14,8 +14,9 @@ use crate::fs::{File, FileLike, OpenFlags};
 use alloc::string::ToString;
 use alloc::vec;
 
-/// The areas are one table for the whole kernel: one test at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
+/// The areas, and the swap store an area in a file now installs, are one
+/// for the whole kernel: one test at a time, with the other swap tests.
+use crate::swap_reclaim::SERIAL;
 
 /// A fresh btrfs of 64 MiB, mounted read-write, with a volume id of its
 /// own (`seed`): its files are not the same as another test's.
@@ -343,4 +344,101 @@ fn a_disk_mapping_leaves_no_stale_cache_behind() {
     let mut back = [0u8; 8];
     async_std::task::block_on(FileLike::read_at(&*again, 16 * 4096 - 8, &mut back)).unwrap();
     assert_eq!(&back, b"from fs!");
+}
+
+/// Pages of `bytes` equal to `page`, at page boundaries: where on a disk a
+/// page out went.
+fn found(bytes: &[u8], page: &[u8]) -> Vec<usize> {
+    bytes
+        .chunks(PAGE)
+        .enumerate()
+        .filter(|(_, c)| *c == page)
+        .map(|(i, _)| i * PAGE)
+        .collect()
+}
+
+/// A page that is neither the file's filler nor zeros.
+fn marked(i: u8) -> Vec<u8> {
+    (0..PAGE)
+        .map(|b| i.wrapping_mul(31).wrapping_add((b % 251) as u8))
+        .collect()
+}
+
+/// Pages out of a swap file land in its own blocks, `want` of them, on
+/// `disk` under its filesystem, and come back from there.
+pub(crate) fn pages_go_to_the_files_blocks(
+    disk: &RamDisk,
+    extents: &[(u64, u64, u64)],
+    want: usize,
+) {
+    use zircon_object::vm::VmObject;
+    assert!(
+        zircon_object::vm::swap::store().is_some(),
+        "a swap file installed no store"
+    );
+    let vmo = VmObject::new_paged(want);
+    vmo.set_anon_private();
+    for p in 0..want {
+        vmo.write(p * PAGE, &marked(p as u8)).unwrap();
+    }
+    assert_eq!(vmo.swap_out(0, want).unwrap(), want);
+    for p in 0..want {
+        let mut waited = 0;
+        let at = loop {
+            let at = found(&disk.bytes.lock(), &marked(p as u8));
+            if !at.is_empty() {
+                break at;
+            }
+            assert!(waited < 500, "page {} reached the disk in no 5 s", p);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += 1;
+        };
+        assert_eq!(at.len(), 1, "page {} written more than once", p);
+        let at = at[0] as u64;
+        assert!(
+            extents.iter().any(|&(file, dev, len)| {
+                dev <= at && at + PAGE as u64 <= dev + len && file + (at - dev) >= PAGE as u64
+            }),
+            "page {} went to {:#x}, outside the file past its header",
+            p,
+            at
+        );
+    }
+    vmo.swap_in_all().unwrap();
+    for p in 0..want {
+        let mut b = vec![0u8; PAGE];
+        vmo.read(p * PAGE, &mut b).unwrap();
+        assert_eq!(b, marked(p as u8));
+    }
+}
+
+/// generic/472 and every swap test after it: an area in a btrfs file takes
+/// pages, into the file's own blocks, and nothing else of the disk.
+#[test]
+fn a_btrfs_swap_file_takes_pages_into_its_own_blocks() {
+    let _one = SERIAL.lock();
+    zircon_object::vm::swap::set_store(None);
+    let disk = Arc::new(RamDisk {
+        bytes: Mutex::new(vec![0u8; 64 * 1024 * 1024]),
+    });
+    let opts = btrfs::mkfs::MkfsOptions {
+        label: "S".into(),
+        fsid: [0x3a; 16],
+        chunk_uuid: [1; 16],
+        dev_uuid: [2; 16],
+        subvol_uuid: [3; 16],
+        now: (1_700_000_000, 0),
+    };
+    btrfs::mkfs::format(&Formatter(disk.clone()), &opts).unwrap();
+    let fs = BtrfsMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+    let f = swapfile(&fs, "swap", 1 << 20);
+    on(&f, "/mnt/s9/swap").unwrap();
+    let (_, extents) = crate::fs::btrfs_mount::btrfs_inode_of(&f)
+        .unwrap()
+        .swap_extents(1 << 20)
+        .unwrap()
+        .unwrap();
+    pages_go_to_the_files_blocks(&disk, &extents, 8);
+    deactivate(&*f).unwrap();
+    assert!(zircon_object::vm::swap::store().is_none());
 }

@@ -31,8 +31,64 @@ const SECTORS: usize = PAGE / 512;
 /// Pages the writer writes before it lets others run.
 const BATCH: usize = 64;
 
+/// A stretch of a swap file on its disk: `pages` pages from page `page` of
+/// the file are at byte `at` of the disk on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Run {
+    pub page: usize,
+    pub at: u64,
+    pub pages: usize,
+}
+
+/// The runs of a file whose extents are `(file offset, disk offset, length)`
+/// in bytes, sorted by file offset: the whole pages of each that start on
+/// a sector of the disk. A page of the file in none of them cannot hold a
+/// slot (`swap_activate` leaves it out the same way). Pure.
+pub fn runs_of(extents: &[(u64, u64, u64)]) -> Vec<Run> {
+    let page = PAGE as u64;
+    let mut out: Vec<Run> = Vec::new();
+    for &(file, at, len) in extents {
+        let first = file.div_ceil(page);
+        let end = (file + len) / page;
+        if end <= first {
+            continue;
+        }
+        let at = at + (first * page - file);
+        if !at.is_multiple_of(512) {
+            continue;
+        }
+        let (first, n) = (first as usize, (end - first) as usize);
+        match out.last_mut() {
+            Some(r) if r.page + r.pages == first && r.at + (r.pages * PAGE) as u64 == at => {
+                r.pages += n
+            }
+            _ => out.push(Run {
+                page: first,
+                at,
+                pages: n,
+            }),
+        }
+    }
+    out
+}
+
+/// The pages of `0..len` that no run covers. Pure.
+fn uncovered(runs: &[Run], len: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut next = 0;
+    for r in runs {
+        out.extend(next.min(len)..r.page.min(len));
+        next = next.max(r.page + r.pages);
+    }
+    out.extend(next.min(len)..len);
+    out
+}
+
 pub struct DiskSwap {
     disk: Arc<dyn BlockScheme>,
+    /// Where each slot is on the disk, for an area in a file; empty for a
+    /// partition, whose slot `n` is its page `n`.
+    runs: Vec<Run>,
     /// The pages not written yet, compressed.
     front: Arc<Zram>,
     state: Mutex<State>,
@@ -68,19 +124,48 @@ impl DiskSwap {
         pages: usize,
         front_bytes: usize,
     ) -> LxResult<Self> {
+        Self::in_file(disk, last_page, bad, pages, front_bytes, Vec::new())
+    }
+
+    /// [`Self::new`] for an area in a file: its pages are at `runs` of
+    /// `disk`, and one in none of them holds nothing. With no runs, the
+    /// area is the whole disk.
+    pub fn in_file(
+        disk: Arc<dyn BlockScheme>,
+        last_page: usize,
+        bad: &[usize],
+        pages: usize,
+        front_bytes: usize,
+        runs: Vec<Run>,
+    ) -> LxResult<Self> {
         let len = (last_page + 1).min(pages);
+        let mut bad = bad.to_vec();
+        if !runs.is_empty() {
+            bad.extend(uncovered(&runs, len));
+        }
         let front = Zram::hidden(len * PAGE, front_bytes)?;
         Ok(DiskSwap {
             disk,
+            runs,
             front,
             state: Mutex::new(State {
-                slots: Slots::new(len, bad)?,
+                slots: Slots::new(len, &bad)?,
                 queue: VecDeque::new(),
                 writing: None,
                 cancelled: false,
             }),
             write_errors: AtomicUsize::new(0),
         })
+    }
+
+    /// The first sector of slot `slot` on the disk.
+    fn sector(&self, slot: usize) -> usize {
+        if self.runs.is_empty() {
+            return slot * SECTORS;
+        }
+        let i = self.runs.partition_point(|r| r.page <= slot) - 1;
+        let r = &self.runs[i];
+        (r.at as usize + (slot - r.page) * PAGE) / 512
     }
 
     /// Slots of the area, and how many are taken.
@@ -137,7 +222,7 @@ impl DiskSwap {
             let Some(slot) = self.next(&mut buf) else {
                 break;
             };
-            let ok = self.disk.write_block(slot * SECTORS, &buf).is_ok();
+            let ok = self.disk.write_block(self.sector(slot), &buf).is_ok();
             self.written(slot, ok);
             n += 1;
         }
@@ -158,9 +243,9 @@ async fn writer(store: Weak<DiskSwap>) {
             let Some(slot) = me.next(&mut buf) else {
                 break;
             };
-            let ok = match me.disk.write_block_async(slot * SECTORS, &buf) {
+            let ok = match me.disk.write_block_async(me.sector(slot), &buf) {
                 Some(f) => f.await.is_ok(),
-                None => me.disk.write_block(slot * SECTORS, &buf).is_ok(),
+                None => me.disk.write_block(me.sector(slot), &buf).is_ok(),
             };
             me.written(slot, ok);
             n += 1;
@@ -207,7 +292,7 @@ impl SwapStore for DiskSwap {
             .map_err(|_| ZxError::NO_MEMORY)?;
         buf.resize(PAGE, 0);
         self.disk
-            .read_block(slot * SECTORS, &mut buf)
+            .read_block(self.sector(slot), &mut buf)
             .map_err(|_| ZxError::IO)?;
         kernel_hal::mem::pmem_write(dst, &buf);
         Ok(())

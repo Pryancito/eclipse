@@ -228,3 +228,97 @@ fn swapon_of_a_partition_writes_pages_to_it_and_swapoff_brings_them_back() {
     crate::fs::swap::deactivate(&*node).unwrap();
     assert!(swap::store().is_none(), "swapoff left the store in place");
 }
+
+#[test]
+fn a_files_extents_become_runs_of_whole_pages() {
+    const P: u64 = PAGE as u64;
+    // Two extents that follow each other on the disk are one run; one
+    // that does not starts another.
+    assert_eq!(
+        runs_of(&[
+            (0, 10 * P, 2 * P),
+            (2 * P, 12 * P, P),
+            (3 * P, 40 * P, 2 * P)
+        ]),
+        [
+            Run {
+                page: 0,
+                at: 10 * P,
+                pages: 3
+            },
+            Run {
+                page: 3,
+                at: 40 * P,
+                pages: 2
+            },
+        ]
+    );
+    // Extents of 1 KiB blocks: only the whole pages count, the rest of
+    // each is no slot.
+    assert_eq!(
+        runs_of(&[(1024, 7 * P + 1024, 2 * P)]),
+        [Run {
+            page: 1,
+            at: 8 * P,
+            pages: 1
+        }]
+    );
+    // Not on a sector of the disk: nothing.
+    assert!(runs_of(&[(0, 100, 4 * P)]).is_empty());
+}
+
+#[test]
+fn a_page_of_a_file_in_no_run_holds_no_slot() {
+    let runs = [
+        Run {
+            page: 0,
+            at: 0,
+            pages: 2,
+        },
+        Run {
+            page: 4,
+            at: 0,
+            pages: 1,
+        },
+    ];
+    assert_eq!(uncovered(&runs, 7), [2, 3, 5, 6]);
+    assert_eq!(uncovered(&[], 3), [0, 1, 2]);
+}
+
+#[test]
+fn a_slot_of_a_file_is_written_where_its_page_is_on_the_disk() {
+    let disk = Platter::new(64);
+    // Pages 0-1 of the file at disk pages 10-11, pages 3-4 at 30-31; page 2
+    // is nowhere (a hole the header did not list).
+    let runs = alloc::vec![
+        Run {
+            page: 0,
+            at: 10 * PAGE as u64,
+            pages: 2
+        },
+        Run {
+            page: 3,
+            at: 30 * PAGE as u64,
+            pages: 2
+        },
+    ];
+    let s = DiskSwap::in_file(disk.clone(), 4, &[], 5, 1 << 20, runs).unwrap();
+    assert_eq!(s.usage(), (3, 0), "slots 1, 3 and 4");
+    let slots: Vec<u64> = (0..3)
+        .map(|i| s.store(frame_with(&pattern(i + 10)).paddr()).unwrap())
+        .collect();
+    assert!(s.store(frame_with(&pattern(20)).paddr()).is_none());
+    assert_eq!(s.write_out(8), 3);
+    let at = |slot: u64| match slot {
+        1 => 11,
+        3 => 30,
+        4 => 31,
+        other => panic!("slot {} is no page of the file", other),
+    };
+    for (i, &slot) in slots.iter().enumerate() {
+        assert_eq!(disk.page(at(slot)), pattern(i as u8 + 10));
+        let out = PhysFrame::new().unwrap();
+        s.load(slot, out.paddr()).unwrap();
+        assert_eq!(read_frame(&out), pattern(i as u8 + 10));
+    }
+}
