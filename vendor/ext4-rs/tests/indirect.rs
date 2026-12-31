@@ -211,3 +211,36 @@ fn ext2_style_volume_with_1k_blocks() {
 fn ext3_volume_with_a_journal() {
     run("ext3", &["-t", "ext3", "-b", "4096"], 4096);
 }
+
+/// Data that fills the volume leaves room for the pointer blocks that map
+/// it: they are taken with the data, so the map can still be written and
+/// nothing written is lost (ext4/306 fills such a volume).
+#[test]
+fn a_full_volume_still_writes_its_block_maps() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("full", &["-b", "4096", "-O", "^extents,^64bit"]);
+    let mut written = 0u64;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let f = fs
+            .create_as(root, "fill", FileKind::Regular, 0o644, 0, 0, 0)
+            .unwrap();
+        let chunk = vec![3u8; 1 << 20];
+        while let Ok(n) = fs.write(f, written, &chunk) {
+            written += n as u64;
+        }
+        assert!(written > 60 << 20, "{written}");
+        fs.sync().expect("the map of a file that filled the volume");
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let f = fs.lookup(root, "fill").unwrap();
+    assert_eq!(fs.stat(f).unwrap().size, written);
+    let mut got = vec![0u8; 4096];
+    fs.read(f, written - 4096, &mut got).unwrap();
+    assert!(got.iter().all(|&v| v == 3));
+}

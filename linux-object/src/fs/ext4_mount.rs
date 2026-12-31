@@ -25,7 +25,9 @@ mod quota;
 mod tests;
 mod verity;
 pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
-pub use quota::{ext4_fallocate_check, ext4_projid, ext4_set_projid, ext4_statfs_project};
+pub use quota::{
+    ext4_fallocate_check, ext4_projid, ext4_resize_fs, is_ext4_inode, ext4_set_projid, ext4_statfs_project,
+};
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{

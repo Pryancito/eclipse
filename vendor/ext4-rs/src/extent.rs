@@ -63,6 +63,47 @@ pub(crate) struct ExtMap {
     pub indirect: Option<Vec<u64>>,
 }
 
+/// The pointer blocks an indirect map of `list` takes: the single tree's
+/// block, and the nodes of the double and triple trees its blocks fall in.
+/// `list` is sorted, so the nodes come in order and each is counted once.
+fn indirect_nodes(list: &[Extent], per: u64) -> u64 {
+    let d0 = 12 + per;
+    let t0 = d0 + per * per;
+    // The last node counted, by kind: single, double top, double leaf,
+    // triple top, triple middle, triple leaf.
+    let mut last = [u64::MAX; 6];
+    let mut n = 0u64;
+    let mut count = |slot: usize, lo: u64, hi: u64, n: &mut u64| {
+        let lo = if last[slot] != u64::MAX && lo <= last[slot] {
+            last[slot] + 1
+        } else {
+            lo
+        };
+        if lo <= hi {
+            *n += hi - lo + 1;
+            last[slot] = hi;
+        }
+    };
+    for e in list {
+        let (s, end) = (e.lblk as u64, e.end());
+        if s < d0 && end > 12 {
+            count(0, 0, 0, &mut n);
+        }
+        if s < t0 && end > d0 {
+            let (a, b) = (s.max(d0) - d0, end.min(t0) - 1 - d0);
+            count(1, 0, 0, &mut n);
+            count(2, a / per, b / per, &mut n);
+        }
+        if end > t0 {
+            let (a, b) = (s.max(t0) - t0, end - 1 - t0);
+            count(3, 0, 0, &mut n);
+            count(4, a / (per * per), b / (per * per), &mut n);
+            count(5, a / per, b / per, &mut n);
+        }
+    }
+    n
+}
+
 impl ExtMap {
     pub fn empty() -> Self {
         ExtMap {
@@ -464,6 +505,53 @@ impl Ext4 {
     pub fn is_indirect(&mut self, ino: u64) -> Result<bool> {
         let i = self.ino32(ino)?;
         self.maps_indirect(i)
+    }
+
+    /// Map `n` new blocks from `p` at `lblk` of `ino`. A file mapped by
+    /// indirect blocks takes the pointer blocks they need now, as ext2
+    /// does, so a volume the data filled still has them when the map is
+    /// written; without room the blocks are not mapped but given back, and
+    /// the error returned.
+    pub(crate) fn map_insert(
+        &mut self,
+        ino: u32,
+        lblk: u64,
+        p: u64,
+        n: u32,
+        unwritten: bool,
+    ) -> Result<()> {
+        self.map(ino)?.insert(lblk, p, n, unwritten);
+        if !self.maps_indirect(ino)? {
+            return Ok(());
+        }
+        let per = (self.bs / 4) as u64;
+        let (need, have) = {
+            let m = self.map(ino)?;
+            let have = m.indirect.as_ref().map_or(0, |v| v.len()) + m.tree.len();
+            (indirect_nodes(&m.list, per), have as u64)
+        };
+        let mut taken = Vec::new();
+        while have + (taken.len() as u64) < need {
+            let want = (need - have - taken.len() as u64) as u32;
+            match self.alloc_blocks(p, want) {
+                Ok((b, k)) => taken.extend(b..b + k as u64),
+                Err(e) => {
+                    for b in taken {
+                        self.free_blocks(b, 1)?;
+                    }
+                    for (q, k) in self.map(ino)?.remove(lblk, lblk + n as u64) {
+                        self.free_blocks(q, k)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let k = taken.len() as i64;
+        self.map(ino)?
+            .indirect
+            .get_or_insert_with(Vec::new)
+            .extend(taken);
+        self.add_blocks(ino, k)
     }
 
     /// The blocks a file mapped by indirect blocks can reach.

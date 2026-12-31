@@ -412,7 +412,7 @@ impl Ext4 {
                     let (p, got) = self.alloc_blocks(goal, want)?;
                     let stop = ((lblk + got as u64) * bs).min(end);
                     self.write_fresh(p, lblk, got as u64, offset, data, pos, stop)?;
-                    self.map(ino)?.insert(lblk, p, got, false);
+                    self.map_insert(ino, lblk, p, got, false)?;
                     self.add_blocks(ino, got as i64)?;
                     pos = stop;
                 }
@@ -749,7 +749,7 @@ impl Ext4 {
         let mut block = vec![0u8; bs];
         block[..target.len()].copy_from_slice(target);
         self.dev.write_at(p * bs as u64, &block)?;
-        self.map(i)?.insert(0, p, 1, false);
+        self.map_insert(i, 0, p, 1, false)?;
         self.add_blocks(i, 1)?;
         let node = self.node(i)?;
         set_inode_size(&mut node.raw, target.len() as u64);
@@ -1342,7 +1342,10 @@ impl Ext4 {
                             k += n;
                         }
                     }
-                    self.map(i)?.insert(lblk, p, got, !indirect);
+                    if let Err(e) = self.map_insert(i, lblk, p, got, !indirect) {
+                        failed = Some(e);
+                        break;
+                    }
                     self.add_blocks(i, got as i64)?;
                     lblk += got as u64;
                 }

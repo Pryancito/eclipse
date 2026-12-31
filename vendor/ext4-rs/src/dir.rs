@@ -355,7 +355,7 @@ impl Ext4 {
             write_entry(b, 0, ino, rec_len_to_disk(area, bs), name, ftype);
         }
         self.seal_dir_block(dir, p)?;
-        self.map(dir)?.insert(n, p, 1, false);
+        self.map_insert(dir, n, p, 1, false)?;
         self.note_name(dir, name, Some((n, 0)))?;
         self.add_blocks(dir, 1)?;
         self.account_tree(dir)?;
@@ -437,7 +437,7 @@ impl Ext4 {
             write_entry(b, 12, parent, rec_len_to_disk(area - 12, bs), b"..", ft);
         }
         self.seal_dir_block(dir, p)?;
-        self.map(dir)?.insert(0, p, 1, false);
+        self.map_insert(dir, 0, p, 1, false)?;
         self.add_blocks(dir, 1)?;
         self.node(dir)?.names = None;
         crate::ops::set_inode_size(&mut self.node(dir)?.raw, bs as u64);

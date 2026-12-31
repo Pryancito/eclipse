@@ -294,6 +294,29 @@ pub fn ext4_fallocate_check(
     Ok(())
 }
 
+/// Whether `inode` is a file of a mounted ext4.
+pub fn is_ext4_inode(inode: &Arc<dyn INode>) -> bool {
+    inode.downcast_ref::<Ext4MountINode>().is_some()
+}
+
+/// `EXT4_IOC_RESIZE_FS`: the volume of `inode` grows to `new_blocks`
+/// blocks while mounted (`resize2fs` of a mounted ext4). `None` when
+/// `inode` is not ext4's.
+pub fn ext4_resize_fs(inode: &Arc<dyn INode>, new_blocks: u64) -> Option<LxResult<()>> {
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    let mut fs = match node.lock() {
+        Ok(fs) => fs,
+        Err(e) => return Some(Err(e.into())),
+    };
+    Some(fs.grow(new_blocks).map_err(|e| match e {
+        ext4::Error::Unsupported(m) => {
+            warn!("ext4: online resize: {}", m);
+            LxError::EOPNOTSUPP
+        }
+        e => err(e),
+    }))
+}
+
 /// The project of `inode` when it is ext4's (`fsx_projid` of
 /// `FS_IOC_FSGETXATTR`); `None` for any other filesystem's.
 pub fn ext4_projid(inode: &Arc<dyn INode>) -> Option<u32> {

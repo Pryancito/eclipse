@@ -146,7 +146,7 @@ pub struct Ext4 {
     pub(crate) desc_size: usize,
     pub(crate) groups: u32,
     pub(crate) gdt: Vec<u8>,
-    gdt_start: u64,
+    pub(crate) gdt_start: u64,
     dirty_groups: BTreeSet<u32>,
     pub(crate) csum: bool,
     pub(crate) seed: u32,
@@ -161,7 +161,7 @@ pub struct Ext4 {
     /// The flex group size, in groups.
     pub(crate) flex: u32,
     pub(crate) has_extents: bool,
-    overhead: u64,
+    pub(crate) overhead: u64,
     /// Inodes the caller holds open.
     pub(crate) open: BTreeSet<u32>,
     /// Inodes on the orphan list.
@@ -426,7 +426,7 @@ impl Ext4 {
         &self.gdt[o..o + self.desc_size]
     }
 
-    fn desc_mut(&mut self, g: u32) -> &mut [u8] {
+    pub(crate) fn desc_mut(&mut self, g: u32) -> &mut [u8] {
         self.dirty_groups.insert(g);
         let o = g as usize * self.desc_size;
         &mut self.gdt[o..o + self.desc_size]
@@ -441,7 +441,7 @@ impl Ext4 {
         v
     }
 
-    fn lohi16(&self, g: u32, lo: usize, hi: usize) -> u32 {
+    pub(crate) fn lohi16(&self, g: u32, lo: usize, hi: usize) -> u32 {
         let d = self.desc(g);
         let mut v = le::u16(d, lo) as u32;
         if self.desc_size >= hi + 2 {
@@ -450,7 +450,7 @@ impl Ext4 {
         v
     }
 
-    fn set_lohi16(&mut self, g: u32, lo: usize, hi: usize, v: u32) {
+    pub(crate) fn set_lohi16(&mut self, g: u32, lo: usize, hi: usize, v: u32) {
         let big = self.desc_size >= hi + 2;
         let d = self.desc_mut(g);
         le::put16(d, lo, v as u16);
@@ -471,7 +471,7 @@ impl Ext4 {
         self.lohi(g, BG_INODE_TABLE_LO, BG_INODE_TABLE_HI)
     }
 
-    fn group_free_blocks(&self, g: u32) -> u32 {
+    pub(crate) fn group_free_blocks(&self, g: u32) -> u32 {
         self.lohi16(g, BG_FREE_BLOCKS_LO, BG_FREE_BLOCKS_HI)
     }
 
@@ -487,17 +487,17 @@ impl Ext4 {
         self.lohi16(g, BG_ITABLE_UNUSED_LO, BG_ITABLE_UNUSED_HI)
     }
 
-    fn group_flags(&self, g: u32) -> u16 {
+    pub(crate) fn group_flags(&self, g: u32) -> u16 {
         le::u16(self.desc(g), BG_FLAGS)
     }
 
-    fn set_group_flags(&mut self, g: u32, f: u16) {
+    pub(crate) fn set_group_flags(&mut self, g: u32, f: u16) {
         le::put16(self.desc_mut(g), BG_FLAGS, f);
     }
 
     /// Whether the groups' lazy initialisation is in use (`uninit_bg`,
     /// `metadata_csum`).
-    fn lazy_groups(&self) -> bool {
+    pub(crate) fn lazy_groups(&self) -> bool {
         self.ro_compat() & (RO_COMPAT_GDT_CSUM | RO_COMPAT_METADATA_CSUM) != 0
     }
 
@@ -505,7 +505,7 @@ impl Ext4 {
         self.first_data_block + g as u64 * self.bpg as u64
     }
 
-    fn group_len(&self, g: u32) -> u32 {
+    pub(crate) fn group_len(&self, g: u32) -> u32 {
         let first = self.group_first(g);
         (self.blocks_count - first).min(self.bpg as u64) as u32
     }
@@ -514,7 +514,7 @@ impl Ext4 {
         ((b.saturating_sub(self.first_data_block)) / self.bpg as u64) as u32
     }
 
-    fn gdt_blocks(&self) -> u64 {
+    pub(crate) fn gdt_blocks(&self) -> u64 {
         (self.groups as u64 * self.desc_size as u64).div_ceil(self.bs as u64)
     }
 
@@ -613,7 +613,7 @@ impl Ext4 {
     /// The block bitmap of `g`, made in memory when the group was never
     /// used (`BLOCK_UNINIT`): what its own metadata and the metadata of
     /// the groups whose tables are in it take.
-    fn load_block_bitmap(&mut self, g: u32) -> Result<u64> {
+    pub(crate) fn load_block_bitmap(&mut self, g: u32) -> Result<u64> {
         let b = self.block_bitmap_of(g);
         if self.lazy_groups() && self.group_flags(g) & BG_BLOCK_UNINIT != 0 {
             let bits = self.uninit_block_bitmap(g);
@@ -1181,7 +1181,7 @@ impl Ext4 {
         }
     }
 
-    fn count_overhead(&mut self) -> Result<u64> {
+    pub(crate) fn count_overhead(&mut self) -> Result<u64> {
         let ov = le::u32(&self.sb, 0x248) as u64;
         if ov != 0 {
             return Ok(ov);
