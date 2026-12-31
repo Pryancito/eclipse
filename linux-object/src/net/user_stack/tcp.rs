@@ -92,6 +92,9 @@ struct Inner {
     written: u64,
     room: Option<own_opts::Room>,
     rooms: u64,
+    /// The stack was told that a write found no room, and has not said
+    /// writable since.
+    nospace: bool,
     /// The most credit it holds at once: to another program of this
     /// machine, what its `SO_SNDBUF` and the peer's receive window let
     /// wait unread.
@@ -210,6 +213,7 @@ impl Inner {
             written: 0,
             room: None,
             rooms: 0,
+            nospace: false,
             limit: CREDIT_MAX,
             say_at: usize::MAX,
             eof: false,
@@ -718,6 +722,9 @@ impl StackLink {
                 // notice joins it; each wakes whoever waits for errors.
                 (own_opts::EV_ROOM, Phase::Open) => {
                     inner.room = own_opts::Room::of(number, bytes);
+                    if inner.room.is_none_or(|r| r.writable) {
+                        inner.nospace = false;
+                    }
                     inner.rooms += 1;
                     stream.sync(&inner, Event::WRITABLE);
                 }
@@ -1526,6 +1533,14 @@ impl ServedTcpSocket {
         }
     }
 
+    /// `SOCK_NOSPACE`, to the stack (not of a joined connection).
+    fn tell_nospace(&self) {
+        if self.link.joined(self.sock).is_none() {
+            let m = sockopt_message(self.sock, SOL_TCP_LEVEL, own_opts::SOCKOPT_NOSPACE, 1);
+            let _ = self.link.tell(m, true);
+        }
+    }
+
     /// Tell the stack the options its TCP follows ([`OP_SOCKOPT`]).
     fn tell_opts(&self, said: Vec<(u32, u32, i32)>) {
         for (level, opt, value) in said {
@@ -1805,9 +1820,15 @@ impl Socket for ServedTcpSocket {
             inner.outq += n;
             inner.written += n as u64;
             self.stream.sync(&inner, Event::empty());
-            n
+            let cut = n < data.len() && !inner.nospace;
+            inner.nospace |= cut;
+            (n, cut)
         };
+        let (n, cut) = n;
         if n == 0 {
+            if cut {
+                self.tell_nospace();
+            }
             return Err(LxError::EAGAIN);
         }
         // All the room allows, as `tcp_sendmsg` takes it, in as many
@@ -1824,6 +1845,9 @@ impl Socket for ServedTcpSocket {
                 inner.written -= (n - done) as u64;
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
+        }
+        if cut {
+            self.tell_nospace();
         }
         Ok(n)
     }
@@ -2372,15 +2396,20 @@ impl Socket for ServedTcpSocket {
         // `TCP_NOTSENT_LOWAT` on a connection: the next write takes what
         // the stack says the mark lets it (`EV_ROOM`), which it says at
         // once.
-        if (level, opt) != (6, 25) || self.stream.inner.lock().phase != Phase::Open {
+        // So does `SO_SNDBUF`, which the stack counts the buffer with.
+        if !matches!((level, opt), (6, 25) | (1, 7))
+            || self.stream.inner.lock().phase != Phase::Open
+        {
             return;
         }
-        let mark = self.opts.lock().notsent_lowat;
-        let mark = mark.unwrap_or_else(|| {
-            super::sysctl::int("ipv4", "tcp_notsent_lowat").map_or(u32::MAX, |n| n as u32)
-        });
-        if mark == u32::MAX {
-            return;
+        if (level, opt) == (6, 25) {
+            let mark = self.opts.lock().notsent_lowat;
+            let mark = mark.unwrap_or_else(|| {
+                super::sysctl::int("ipv4", "tcp_notsent_lowat").map_or(u32::MAX, |n| n as u32)
+            });
+            if mark == u32::MAX {
+                return;
+            }
         }
         let before = self.stream.inner.lock().rooms;
         for _ in 0..200 {

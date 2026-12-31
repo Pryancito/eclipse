@@ -12,6 +12,10 @@ pub const SOCKOPT_MORE: u32 = 0x7e02;
 /// end the `MSG_ZEROCOPY` send whose number is the value, which the stack
 /// says (`EV_ZEROCOPY`) once the peer has them all.
 pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
+/// `SOCKOPT` of the stack's own, at `SOL_TCP`: a write found no room
+/// for all it had (`SOCK_NOSPACE`), which the stack answers with
+/// `EV_ROOM`s until a third of the send buffer is free.
+pub const SOCKOPT_NOSPACE: u32 = 0x7e04;
 
 /// The peer has every byte of the `MSG_ZEROCOPY` send `number`.
 pub const EV_ZEROCOPY: u16 = 12;

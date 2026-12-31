@@ -825,6 +825,7 @@ impl Conn {
     ) {
         let ack = seg.ack;
         let old = ack.before(prior_una);
+        self.space_check |= ack.after(prior_una);
         let prior_in_flight = self.book.in_flight();
         let prior_delivered = self.book.delivered;
         let prior_lost = self.book.lost;
@@ -1017,13 +1018,16 @@ impl Conn {
     }
 
     /// `tcp_cwnd_validate`, after a send: whether the window held it back.
-    pub(super) fn cwnd_validate(&mut self, limited: bool) {
+    pub(super) fn cwnd_validate(&mut self, limited: bool, now: Instant) {
         let b = &mut self.book;
         if !self.snd_una.before(b.cwnd_usage_seq) || limited || b.packets_out() > b.max_packets_out
         {
             b.is_cwnd_limited = limited;
             b.max_packets_out = b.packets_out();
             b.cwnd_usage_seq = self.snd_nxt;
+        }
+        if !self.cwnd_limited() {
+            self.sndbuf_starved(now);
         }
     }
 

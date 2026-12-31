@@ -133,6 +133,11 @@ pub fn set_knobs(text: &[u8]) {
                     cfg.rmem = [a, b, c];
                 }
             }
+            ("ipv4/tcp_wmem", _) => {
+                if let [a, b, c] = ints(value)[..] {
+                    cfg.wmem = [a, b, c];
+                }
+            }
             ("ipv4/tcp_fastopen", Some(n)) => {
                 FO_KNOBS.write().unwrap_or_else(|e| e.into_inner()).flags = n;
             }
@@ -212,9 +217,11 @@ impl Opts {
         into.sndbuf = self.sndbuf.or(into.sndbuf);
     }
 
-    /// What `link` may hold of the program's: its `SO_SNDBUF`.
+    /// What `link` may hold of the program's at most: its `SO_SNDBUF`,
+    /// if more than [`TX_BYTES`]. What a write takes within that is the
+    /// connection's (`Conn::write_room`).
     fn tx_max(&self) -> usize {
-        self.sndbuf.map_or(TX_BYTES, |b| b as usize)
+        self.sndbuf.map_or(TX_BYTES, |b| (b as usize).max(TX_BYTES))
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
@@ -244,6 +251,9 @@ impl Opts {
         }
         if let Some(ms) = self.user_timeout {
             conn.set_user_timeout((ms != 0).then(|| tcp::time::Duration::from_millis(ms as u64)));
+        }
+        if let Some(bytes) = self.sndbuf {
+            conn.set_sndbuf(Some(bytes));
         }
     }
 }
@@ -1188,11 +1198,16 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
         // `MSG_EOR`: the record written so far ends; `MSG_MORE` of the
         // sends that follow; `TCP_CORK`.
-        if matches!((level, opt), (6, 0x7e01) | (6, 0x7e02) | (6, 3)) {
+        if matches!(
+            (level, opt),
+            (6, 0x7e01) | (6, 0x7e02) | (6, 0x7e04) | (6, 3)
+        ) {
             if let Some(link) = own.conns.get_mut(&sock) {
                 match opt {
                     0x7e01 => link.conn.mark_eor(),
                     0x7e02 => link.conn.set_more(value != 0),
+                    // A write found no room (`SOCK_NOSPACE`).
+                    0x7e04 => link.conn.set_nospace(),
                     _ => link.conn.set_cork(value != 0),
                 }
             }
@@ -1235,6 +1250,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             // More room now is said at once (`sk_stream_write_space`).
             link.tx_max = opts.tx_max();
             link.acked = link.acked.max(1);
+            // What a write may take is said again at once: the kernel
+            // waits for it.
+            link.room_said = Some((u64::MAX, 0, false));
         }
         if opt == 25 {
             // Said again at once, even if the same: the kernel waits.
@@ -1697,14 +1715,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     link.acked = 0;
                 }
             }
-            // `TCP_NOTSENT_LOWAT`: what a write may take, once there is a
-            // mark (and once more when it is gone).
-            if link.conn.notsent_lowat() != u32::MAX || link.room_said.is_some() {
-                let now = if link.conn.notsent_lowat() == u32::MAX {
-                    (link.written, u32::MAX, true)
-                } else {
-                    let (room, writable) = link.conn.write_room(link.tx_max as u32);
+            // What a write may take, while the send buffer or
+            // `TCP_NOTSENT_LOWAT` bounds it (and once more when neither
+            // does).
+            if link.conn.may_send() || link.room_said.is_some() {
+                let (room, writable, bound) = link.conn.write_room_bound(link.tx_max as u32);
+                let now = if bound {
                     (link.written, room, writable)
+                } else {
+                    (link.written, u32::MAX, true)
                 };
                 let gone = now.1 == u32::MAX;
                 if link.room_said != Some(now) && !(gone && link.room_said.is_none()) {

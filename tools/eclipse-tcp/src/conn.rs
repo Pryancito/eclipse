@@ -42,6 +42,7 @@ mod pmtu;
 mod probe;
 mod rxsack;
 mod sender;
+mod sndbuf;
 pub use fastopen::SynAck;
 use sender::{Book, Flags, Timer};
 
@@ -76,6 +77,8 @@ pub struct Config {
     pub window_scaling: bool,
     /// `tcp_rmem`: least, default, most.
     pub rmem: [u32; 3],
+    /// `tcp_wmem`.
+    pub wmem: [u32; 3],
     pub syn_retries: u32,
     pub synack_retries: u32,
     /// `tcp_retries2`: retransmissions of data before giving up.
@@ -119,6 +122,7 @@ impl Default for Config {
             sack: true,
             window_scaling: true,
             rmem: [4096, 131072, 6291456],
+            wmem: [4096, 16384, 4194304],
             syn_retries: 6,
             synack_retries: 5,
             retries2: 15,
@@ -299,6 +303,8 @@ pub struct Conn {
     /// Where each write of the program ended: a segment that ends there
     /// says PSH (`tcp_mark_push`, kept by the second part of a split).
     push_at: VecDeque<Seq>,
+    /// `pushed_seq`: the end of the last write marked to push.
+    pushed_seq: Seq,
     /// Where a send with `MSG_EOR` ended: no segment goes past one
     /// (`TCP_SKB_CB(skb)->eor`, so nothing is added to its skb).
     eor_at: VecDeque<Seq>,
@@ -369,6 +375,13 @@ pub struct Conn {
     pace_at: Option<Instant>,
     /// The next segment may join the GSO packet being made.
     run_open: bool,
+    /// `sk_sndbuf`, and whether `SO_SNDBUF` set it (`SOCK_SNDBUF_LOCK`).
+    sndbuf: u32,
+    sndbuf_locked: bool,
+    /// `SOCK_NOSPACE`: a write found no room.
+    nospace: bool,
+    /// An ACK took bytes off the queues: [`check_space`] after sending.
+    space_check: bool,
     /// The segment timed for an RTT sample when there are no timestamps:
     /// its end, and when it was sent.
     timed: Option<(Seq, Instant)>,
@@ -438,6 +451,7 @@ impl Conn {
             snd_wscale: 0,
             tx: VecDeque::new(),
             push_at: VecDeque::new(),
+            pushed_seq: iss,
             eor_at: VecDeque::new(),
             cork: false,
             orphan: false,
@@ -477,6 +491,10 @@ impl Conn {
             wstamp: Instant::from_millis(0),
             pace_at: None,
             run_open: false,
+            sndbuf: cfg.wmem[1],
+            sndbuf_locked: false,
+            nospace: false,
+            space_check: false,
             timed: None,
             ack_now: false,
             by_ref: false,
@@ -578,6 +596,7 @@ impl Conn {
         if !bytes.is_empty() && !self.more {
             let end = self.data_start() + self.tx.len() as u32;
             self.push_at.push_back(end);
+            self.pushed_seq = end;
         }
         bytes.len()
     }
@@ -701,6 +720,9 @@ impl Conn {
                 self.book.mark_run(held.seq, run);
             }
             f(self, &held);
+        }
+        if core::mem::take(&mut self.space_check) {
+            self.check_space(now);
         }
     }
 
@@ -1164,6 +1186,7 @@ impl Conn {
                 self.sample_ts(ecr, now);
             }
             self.state = State::Established;
+            self.sndbuf_expand();
             self.snd_wl2 = seg.ack;
             // `tcp_finish_connect` takes the SYN-ACK as the last that
             // arrived. A writer that waited for the connection
@@ -1318,6 +1341,7 @@ impl Conn {
                 return;
             }
             self.state = State::Established;
+            self.sndbuf_expand();
             // `tcp_rcv_state_process`: the time of the last send starts
             // with the connection.
             self.lsndtime = now;
@@ -1937,7 +1961,7 @@ impl Conn {
         if !probe {
             self.schedule_loss_probe(now, false);
             let limited = self.book.in_flight() >= self.cwnd;
-            self.cwnd_validate(limited);
+            self.cwnd_validate(limited, now);
         }
         // `tcp_event_data_sent`: new data within the ACK timeout of the
         // last that arrived is an answer, and the connection interactive
