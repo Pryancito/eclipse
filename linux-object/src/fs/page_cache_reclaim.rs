@@ -86,7 +86,7 @@ fn committed_bytes(vmo: &Arc<VmObject>) -> usize {
 
 /// Whether this entry may be dropped at all -- the `MAP_SHARED`-without-a-file
 /// half of the rule. Asks the filesystem, so never under the registry lock.
-fn may_evict(inode_weak: &Weak<dyn INode>, ever_shared: bool) -> bool {
+fn may_evict(inode_weak: &Weak<dyn INode>, vmo: &Arc<VmObject>, ever_shared: bool) -> bool {
     if !ever_shared {
         // Never handed out shared: every page is a clean copy of the file's,
         // because `cache_overlay_write` only mirrors writes that already went
@@ -98,17 +98,17 @@ fn may_evict(inode_weak: &Weak<dyn INode>, ever_shared: bool) -> bool {
         // mapping. On Linux they went with the inode at its last `fput`.
         return true;
     }
-    match inode_weak.upgrade() {
+    match super::entry_inode(inode_weak, vmo) {
         // A live, still-linked file: `finish_eviction` writes the dirty pages
         // back to it before the frames go.
         Some(inode) => inode.metadata().map(|m| m.nlinks > 0).unwrap_or(false),
-        // Nowhere to write back to, so nothing here may be thrown away. This
-        // arm is all but unreachable and no test covers it: the registry's own
-        // entry holds the inode through the VMO's `FileFrameFiller`, which is
-        // the cycle `take_prunable` is written around, so a weak handle to a
-        // registered entry's inode upgrades for as long as the entry exists.
-        // It is here because `Weak::upgrade` is allowed to fail and a reclaim
-        // that guessed would be guessing about a filesystem write.
+        // Nowhere to write back to, so nothing here may be thrown away. The
+        // registry's own entry holds the inode through the VMO's
+        // `FileFrameFiller` (the cycle `take_prunable` is written around),
+        // and `entry_inode` falls back on that handle when the weak one, the
+        // latest opener's, is gone. It is here because a cache may have no
+        // such source, and a reclaim that guessed would be guessing about a
+        // filesystem write.
         None => false,
     }
 }
@@ -163,7 +163,7 @@ pub fn drop_unreachable() -> usize {
 pub fn count() -> usize {
     let mut total = 0usize;
     for (_, vmo, inode_weak, ever_shared) in candidates() {
-        if may_evict(&inode_weak, ever_shared) {
+        if may_evict(&inode_weak, &vmo, ever_shared) {
             total = total.saturating_add(committed_bytes(&vmo));
         }
     }
@@ -183,7 +183,7 @@ pub fn scan(want: usize) -> usize {
         let bytes = committed_bytes(&vmo);
         // One with no resident page frees nothing, but goes too: it holds
         // its file, and the file's blocks once it is removed (see `sweep`).
-        if !may_evict(&inode_weak, ever_shared) {
+        if !may_evict(&inode_weak, &vmo, ever_shared) {
             continue;
         }
         planned += bytes;
@@ -298,8 +298,8 @@ pub(super) fn sweep() {
 pub(crate) fn forget_where(which: &dyn Fn(&Arc<dyn INode>) -> bool) -> usize {
     let mut drop_these: EvictedVmos = Vec::new();
     for (key, vmo, inode_weak, ever_shared) in candidates() {
-        let picked = inode_weak.upgrade().is_some_and(|inode| which(&inode));
-        if picked && may_evict(&inode_weak, ever_shared) {
+        let picked = super::entry_inode(&inode_weak, &vmo).is_some_and(|inode| which(&inode));
+        if picked && may_evict(&inode_weak, &vmo, ever_shared) {
             drop_these.push((key, vmo));
         }
     }

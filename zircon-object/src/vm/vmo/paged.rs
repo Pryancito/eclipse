@@ -1876,6 +1876,10 @@ impl VMObjectTrait for VMObjectPaged {
         self.get_inner().source.is_some()
     }
 
+    fn frame_source(&self) -> Option<Arc<dyn FrameFiller>> {
+        self.get_inner().source.clone()
+    }
+
     fn prefill(&self, page_idx: usize, pages: usize) {
         // A borrower has no source of its own: the pages live in the cache it
         // borrows from, so the run is made resident THERE, at the borrowed
