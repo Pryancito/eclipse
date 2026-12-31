@@ -38,7 +38,11 @@ fn mkfs(name: &str, mib: u64, args: &[&str]) -> Img {
         .arg(&p)
         .output()
         .unwrap();
-    assert!(out.status.success(), "mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mkfs.ext4: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Img(p)
 }
 
@@ -54,7 +58,11 @@ fn root_may() -> bool {
 }
 
 fn mount(img: &Path) -> Ext4 {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     let mut fs = Ext4::mount(dev, false).unwrap();
     fs.set_clock(clock);
@@ -71,7 +79,8 @@ fn check(img: &Path) {
 }
 
 fn new_file(fs: &mut Ext4, dir: u64, name: &str, uid: u32, gid: u32) -> u64 {
-    fs.create_as(dir, name, FileKind::Regular, 0o644, 0, uid, gid).unwrap()
+    fs.create_as(dir, name, FileKind::Regular, 0o644, 0, uid, gid)
+        .unwrap()
 }
 
 #[test]
@@ -79,24 +88,42 @@ fn hidden_quota_counts_what_e2fsck_counts() {
     if !have_progs() {
         return;
     }
-    let img = mkfs("count", 64, &["-O", "quota,project", "-I", "256", "-E", "quotatype=usrquota:grpquota:prjquota"]);
+    let img = mkfs(
+        "count",
+        64,
+        &[
+            "-O",
+            "quota,project",
+            "-I",
+            "256",
+            "-E",
+            "quotatype=usrquota:grpquota:prjquota",
+        ],
+    );
     {
         let mut fs = mount(&img.0);
-        assert!(fs.quota_state(USRQUOTA).is_some_and(|s| s.sysfile && !s.limits));
+        assert!(fs
+            .quota_state(USRQUOTA)
+            .is_some_and(|s| s.sysfile && !s.limits));
         assert!(fs.quota_state(PRJQUOTA).is_some());
         let root = fs.root_ino();
-        let d = fs.create_as(root, "d", FileKind::Dir, 0o755, 0, 1000, 100).unwrap();
+        let d = fs
+            .create_as(root, "d", FileKind::Dir, 0o755, 0, 1000, 100)
+            .unwrap();
         for k in 0..300u32 {
             // Many ids: entries in several data blocks, tree blocks made.
             let f = new_file(&mut fs, d, &format!("f{k}"), 2000 + k * 7, 3000 + k);
-            fs.write(f, 0, &vec![7u8; (k as usize % 5) * 4096 + 1]).unwrap();
+            fs.write(f, 0, &vec![7u8; (k as usize % 5) * 4096 + 1])
+                .unwrap();
         }
         let a = new_file(&mut fs, root, "a", 1000, 100);
         fs.write(a, 0, &vec![1u8; 1 << 20]).unwrap();
         fs.fallocate(a, 4 << 20, 1 << 20, false).unwrap();
         fs.punch_hole(a, 0, 64 << 10).unwrap();
-        fs.xattr_set(a, 1, b"big", Some(&vec![9u8; 3000]), 0).unwrap();
-        fs.set_attr(a, None, Some(1001), Some(101), None, None).unwrap();
+        fs.xattr_set(a, 1, b"big", Some(&vec![9u8; 3000]), 0)
+            .unwrap();
+        fs.set_attr(a, None, Some(1001), Some(101), None, None)
+            .unwrap();
         fs.set_projid(a, 42).unwrap();
         let b = new_file(&mut fs, root, "b", 1001, 101);
         fs.write(b, 0, &vec![2u8; 70_000]).unwrap();
@@ -117,7 +144,10 @@ fn hidden_quota_counts_what_e2fsck_counts() {
         }
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
         assert!(ids.contains(&0) && ids.contains(&1001) && ids.contains(&(2000 + 7)));
-        assert!(!ids.contains(&2000), "an id with nothing left leaves the file");
+        assert!(
+            !ids.contains(&2000),
+            "an id with nothing left leaves the file"
+        );
     }
     check(&img.0);
     // Mounted again, the counts go on from what the files say.
@@ -148,19 +178,28 @@ fn limits_stop_writes_and_creates_where_linux_does() {
             ihardlimit: 3,
             ..Default::default()
         };
-        fs.quota_set(USRQUOTA, 500, QC_SPC_HARD | QC_INO_HARD, &lim).unwrap();
+        fs.quota_set(USRQUOTA, 500, QC_SPC_HARD | QC_INO_HARD, &lim)
+            .unwrap();
         let f = new_file(&mut fs, root, "f", 500, 500);
         // 25 blocks of 4 KiB fit in 100 KiB: a short write, then EDQUOT.
         assert_eq!(fs.write(f, 0, &vec![1u8; 200 << 10]).unwrap(), 100 << 10);
         assert_eq!(fs.write(f, 100 << 10, b"more"), Err(Error::QuotaExceeded));
         // Over blocks it has, a write takes nothing more.
         assert_eq!(fs.write(f, 0, b"rewrite").unwrap(), 7);
-        assert_eq!(fs.fallocate(f, 1 << 20, 4096, false), Err(Error::QuotaExceeded));
+        assert_eq!(
+            fs.fallocate(f, 1 << 20, 4096, false),
+            Err(Error::QuotaExceeded)
+        );
         // A symlink whose target needs a block it may not have fails whole,
         // as the kernel makes it (the inode, then the target, then the
         // unlink on failure): nothing of it is left for e2fsck.
-        let s = fs.create_as(root, "s", FileKind::Symlink, 0o777, 0, 500, 500).unwrap();
-        assert_eq!(fs.write_symlink(s, 0, &[b'z'; 300]), Err(Error::QuotaExceeded));
+        let s = fs
+            .create_as(root, "s", FileKind::Symlink, 0o777, 0, 500, 500)
+            .unwrap();
+        assert_eq!(
+            fs.write_symlink(s, 0, &[b'z'; 300]),
+            Err(Error::QuotaExceeded)
+        );
         fs.unlink(root, "s").unwrap();
         assert_eq!(fs.quota_get(USRQUOTA, 500).unwrap().curinodes, 1);
         new_file(&mut fs, root, "g", 500, 500);
@@ -208,7 +247,11 @@ fn soft_limits_start_the_grace_time() {
     assert_eq!(fs.quota_get(GRPQUOTA, 7).unwrap().btime, 0);
     fs.write(f, 9 << 10, &vec![1u8; 4 << 10]).unwrap();
     let g = fs.quota_get(GRPQUOTA, 7).unwrap();
-    assert!(g.btime > clock().0 as i64 + 3500, "grace started: {}", g.btime);
+    assert!(
+        g.btime > clock().0 as i64 + 3500,
+        "grace started: {}",
+        g.btime
+    );
     // Past the grace time, the soft limit is a hard one.
     let gone = Dqblk {
         btime: 1,
@@ -246,9 +289,17 @@ fn quota_files_of_the_volume_in_both_formats() {
         let mut fs = mount(&img.0);
         let root = fs.root_ino();
         let q = new_file(&mut fs, root, "aquota.user", 0, 0);
-        fs.write(q, 0, &empty_quota_file(USRQUOTA, version)).unwrap();
-        assert_eq!(fs.quota_on(USRQUOTA, q, QFMT_VFS_V0 + QFMT_VFS_V1 - fmt), Err(Error::Invalid));
-        assert_eq!(fs.quota_on(GRPQUOTA, q, fmt), Err(Error::Invalid), "a user file is not a group one");
+        fs.write(q, 0, &empty_quota_file(USRQUOTA, version))
+            .unwrap();
+        assert_eq!(
+            fs.quota_on(USRQUOTA, q, QFMT_VFS_V0 + QFMT_VFS_V1 - fmt),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            fs.quota_on(GRPQUOTA, q, fmt),
+            Err(Error::Invalid),
+            "a user file is not a group one"
+        );
         fs.quota_on(USRQUOTA, q, fmt).unwrap();
         assert_eq!(fs.quota_on(USRQUOTA, q, fmt), Err(Error::Busy));
         let st = fs.quota_state(USRQUOTA).unwrap();
@@ -260,7 +311,8 @@ fn quota_files_of_the_volume_in_both_formats() {
             ..Default::default()
         };
         for id in [1u32, 65_536, 70_000, 16_777_300] {
-            fs.quota_set(USRQUOTA, id, QC_SPC_HARD | QC_INO_HARD, &lim).unwrap();
+            fs.quota_set(USRQUOTA, id, QC_SPC_HARD | QC_INO_HARD, &lim)
+                .unwrap();
             let f = new_file(&mut fs, root, &format!("u{id}"), id, 0);
             fs.write(f, 0, &[5u8; 3000]).unwrap();
         }
@@ -269,7 +321,10 @@ fn quota_files_of_the_volume_in_both_formats() {
                 ihardlimit: 1 << 33,
                 ..Default::default()
             };
-            assert_eq!(fs.quota_set(USRQUOTA, 1, QC_INO_HARD, &big), Err(Error::Range));
+            assert_eq!(
+                fs.quota_set(USRQUOTA, 1, QC_INO_HARD, &big),
+                Err(Error::Range)
+            );
         }
         // The quota file itself is charged to nobody, though it grew.
         let before = fs.quota_get(USRQUOTA, 0).unwrap();
@@ -281,7 +336,11 @@ fn quota_files_of_the_volume_in_both_formats() {
         fs.quota_on(USRQUOTA, q, fmt).unwrap();
         for id in [1u32, 65_536, 70_000, 16_777_300] {
             let d = fs.quota_get(USRQUOTA, id).unwrap();
-            assert_eq!((d.curinodes, d.ihardlimit, d.bhardlimit), (1, 1000, 8 << 20), "id {id}");
+            assert_eq!(
+                (d.curinodes, d.ihardlimit, d.bhardlimit),
+                (1, 1000, 8 << 20),
+                "id {id}"
+            );
             assert_eq!(d.curspace, fs.block_size() as u64);
         }
         let mut at = 0;
@@ -294,7 +353,8 @@ fn quota_files_of_the_volume_in_both_formats() {
         // Limits taken away and nothing used: out of the file.
         for id in [1u32, 65_536, 70_000, 16_777_300] {
             fs.unlink(root, &format!("u{id}")).unwrap();
-            fs.quota_set(USRQUOTA, id, QC_SPC_HARD | QC_INO_HARD, &Dqblk::default()).unwrap();
+            fs.quota_set(USRQUOTA, id, QC_SPC_HARD | QC_INO_HARD, &Dqblk::default())
+                .unwrap();
         }
         assert_eq!(fs.quota_next_id(USRQUOTA, 0).unwrap(), None);
         fs.quota_off(USRQUOTA).unwrap();
@@ -313,12 +373,25 @@ fn random_changes_keep_the_counts_e2fsck_makes() {
         return;
     }
     for seed in [1u64, 7, 1234] {
-        let img = mkfs(&format!("rand{seed}"), 96, &["-O", "quota,project", "-I", "256", "-E", "quotatype=usrquota:grpquota:prjquota"]);
+        let img = mkfs(
+            &format!("rand{seed}"),
+            96,
+            &[
+                "-O",
+                "quota,project",
+                "-I",
+                "256",
+                "-E",
+                "quotatype=usrquota:grpquota:prjquota",
+            ],
+        );
         {
             let mut fs = mount(&img.0);
             let mut r = seed;
             let mut next = move |n: u64| {
-                r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                r = r
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (r >> 33) % n
             };
             let root = fs.root_ino();
@@ -330,13 +403,23 @@ fn random_changes_keep_the_counts_e2fsck_makes() {
                     0 | 1 => {
                         let d = dirs[next(dirs.len() as u64) as usize];
                         let name = format!("f{step}");
-                        if let Ok(f) = fs.create_as(d, name.as_str(), FileKind::Regular, 0o644, 0, u, g) {
+                        if let Ok(f) =
+                            fs.create_as(d, name.as_str(), FileKind::Regular, 0o644, 0, u, g)
+                        {
                             files.push((d, f, name));
                         }
                     }
                     2 => {
                         let d = dirs[next(dirs.len() as u64) as usize];
-                        if let Ok(n) = fs.create_as(d, format!("d{step}").as_str(), FileKind::Dir, 0o755, 0, u, g) {
+                        if let Ok(n) = fs.create_as(
+                            d,
+                            format!("d{step}").as_str(),
+                            FileKind::Dir,
+                            0o755,
+                            0,
+                            u,
+                            g,
+                        ) {
                             dirs.push(n);
                         }
                     }
@@ -374,7 +457,13 @@ fn random_changes_keep_the_counts_e2fsck_makes() {
                     10 if !files.is_empty() => {
                         let f = files[next(files.len() as u64) as usize].1;
                         let size = next(3) as usize * 1500 + 10;
-                        let _ = fs.xattr_set(f, 1, format!("x{}", next(4)).as_bytes(), Some(&vec![1u8; size]), 0);
+                        let _ = fs.xattr_set(
+                            f,
+                            1,
+                            format!("x{}", next(4)).as_bytes(),
+                            Some(&vec![1u8; size]),
+                            0,
+                        );
                     }
                     11 if !files.is_empty() => {
                         let (_, f, _) = files[next(files.len() as u64) as usize].clone();

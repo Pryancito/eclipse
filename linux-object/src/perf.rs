@@ -1103,6 +1103,13 @@ pub fn kernel_report() -> String {
             "sched weak:   {} created, peak live {}, soft-cap hits {}; stack-pool {}/overflow {}",
             created, peak, cap_hits, pool, overflow
         );
+        let (parked, refused_cap, refused_no_stack) = kernel_hal::kstats::sched_weak_parked();
+        let _ = writeln!(
+            out,
+            "sched parked: {} frames parked mid-poll now; parks refused: {} at the ceiling, \
+             {} for want of a stack",
+            parked, refused_cap, refused_no_stack
+        );
         let (installed, refused, reserved, spent, starved, hardened, leaked, trimmed) =
             kernel_hal::kstats::stack_guard_stats();
         let _ = writeln!(

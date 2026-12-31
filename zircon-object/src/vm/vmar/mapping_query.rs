@@ -21,7 +21,56 @@ impl VmMapping {
     }
 }
 
+impl VmMapping {
+    /// Whether this mapping touched page `vmo_page` of its object since this
+    /// was last asked, forgetting it ([`GenericPageTable::take_accessed`]):
+    /// `None` when it does not map that page or its table cannot tell.
+    ///
+    /// The address is read under the mapping's lock and the table asked
+    /// with it down: a mapping moved in between has its old address asked,
+    /// which only misjudges how recently one page was used.
+    pub(crate) fn take_accessed(&self, vmo_page: usize) -> Option<bool> {
+        let vaddr = {
+            let inner = self.inner.lock();
+            let first = inner.vmo_offset / PAGE_SIZE;
+            if vmo_page < first || vmo_page >= first + inner.size / PAGE_SIZE {
+                return None;
+            }
+            inner.addr + (vmo_page - first) * PAGE_SIZE
+        };
+        self.page_table.lock().take_accessed(vaddr)
+    }
+}
+
 impl VmAddressRegion {
+    /// The private anonymous objects (`VmObject::is_anon_private`) mapped
+    /// anywhere in this region tree, appended to `out`: what
+    /// reclaim may move out to swap. `NO_MEMORY` when `out` cannot grow.
+    pub fn anon_objects(&self, out: &mut Vec<Arc<VmObject>>) -> ZxResult {
+        let children: Vec<_> = {
+            let guard = self.inner.lock();
+            let Some(inner) = guard.as_ref() else {
+                return Ok(());
+            };
+            for map in inner.mappings.values() {
+                // The pieces of one object an `munmap` or `mprotect` cut
+                // apart lie next to each other: only the last is compared,
+                // and an object seen twice is only scanned twice.
+                if map.vmo.is_anon_private()
+                    && !out.last().is_some_and(|v| Arc::ptr_eq(v, &map.vmo))
+                {
+                    out.try_reserve(1).map_err(|_| ZxError::NO_MEMORY)?;
+                    out.push(map.vmo.clone());
+                }
+            }
+            inner.children.to_vec()
+        };
+        for child in children {
+            child.anon_objects(out)?;
+        }
+        Ok(())
+    }
+
     /// The mappings of THIS region that overlap `[begin, end)`, in address
     /// order, in O(log n + k): the one that may straddle `begin`, then the
     /// ones that start inside. `mprotect` and `madvise` used to filter every

@@ -11,12 +11,13 @@
 //! `SIGBUS`, its unlink is `EPERM`, and a disk that is swap does not mount
 //! (`EBUSY`), as a mounted one does not become swap.
 //!
-//! The memory manager does not write pages out to an area yet: an area is
-//! taken and kept, and nothing is in it. So `/proc/swaps` shows its size
-//! and 0 used, and `/proc/meminfo` and `sysinfo(2)` go on saying there is
-//! no swap ([`counted_kb`]): a program that read `SwapFree` as room it can
-//! fill (an OOM daemon, a JVM sizing its heap, `free -t`) would be counting
-//! memory that is not there.
+//! Pages go out only to a zram device (`super::zram`): an area on one is
+//! the swap store reclaim writes to, and counts. An area on a file or any
+//! other disk is taken and kept, and nothing is written to it yet: it
+//! shows in `/proc/swaps` with 0 used, and `/proc/meminfo` and `sysinfo(2)`
+//! leave it out ([`counted_kb`]), since a program that read `SwapFree` as
+//! room it can fill (an OOM daemon, a JVM sizing its heap, `free -t`) would
+//! be counting memory that is not there.
 //!
 //! What a file is made of is asked of the filesystem that keeps its
 //! extents: btrfs (a `NOCOW` file, `chattr +C`, nothing compressed, inline
@@ -106,6 +107,8 @@ struct Area {
     /// `false` while `swapon` is still checking it: a write is refused
     /// already, `/proc/swaps` does not show it yet.
     ready: bool,
+    /// Where pages of this area go: a zram device's.
+    store: Option<Arc<super::zram::ZramSwap>>,
 }
 
 struct Areas {
@@ -307,12 +310,13 @@ impl Claim {
             pages: 0,
             prio: 0,
             ready: false,
+            store: None,
         });
         CLAIMED.fetch_add(1, Ordering::AcqRel);
         Ok(Claim { key, done: false })
     }
 
-    fn commit(mut self, pages: usize, flags: usize) {
+    fn commit(mut self, pages: usize, flags: usize, store: Option<Arc<super::zram::ZramSwap>>) {
         let mut areas = AREAS.lock();
         let prio = if flags & SWAP_FLAG_PREFER != 0 {
             (flags & SWAP_FLAG_PRIO_MASK) as i32
@@ -324,6 +328,13 @@ impl Claim {
             a.pages = pages;
             a.prio = prio;
             a.ready = true;
+            // The first area that can take pages is where they go.
+            if let Some(store) = &store {
+                if zircon_object::vm::swap::store().is_none() {
+                    zircon_object::vm::swap::set_store(Some(store.clone()));
+                }
+            }
+            a.store = store;
         }
         self.done = true;
     }
@@ -400,15 +411,37 @@ pub fn activate(inode: Arc<dyn INode>, path: String, flags: usize) -> LxResult<(
     if !partition {
         file_can_swap(&inode, size as u64)?;
     }
-    claim.commit(pages, flags);
+    let store = match &claim.key {
+        Key::Disk(name) => match super::zram::by_name(name) {
+            Some(dev) => Some(Arc::new(super::zram::ZramSwap::new(
+                dev,
+                header.last_page,
+                &header.bad,
+            )?)),
+            None => None,
+        },
+        Key::File { .. } => None,
+    };
+    claim.commit(pages, flags, store);
     Ok(())
 }
 
 /// `swapoff(2)` of `inode`: `EINVAL` when it is no area (or one `swapon`
-/// is still checking). Nothing is in an area, so nothing has to come back
-/// from it.
+/// is still checking). The pages out in it come back first (`try_to_unuse`):
+/// `ENOMEM` when there is no room for them, and the area stays.
 pub fn deactivate(inode: &dyn INode) -> LxResult<()> {
     let key = Key::of(inode).ok_or(LxError::EINVAL)?;
+    let store = AREAS
+        .lock()
+        .list
+        .iter()
+        .find(|a| a.key == key && a.ready)
+        .ok_or(LxError::EINVAL)?
+        .store
+        .clone();
+    if let Some(store) = store {
+        bring_back(&store)?;
+    }
     let gone = {
         let mut areas = AREAS.lock();
         let i = areas
@@ -444,7 +477,7 @@ pub fn proc_swaps() -> String {
     for a in AREAS.lock().list.iter().filter(|a| a.ready) {
         let path = escape(&a.path);
         let kb = a.pages * (PAGE / 1024);
-        let used = 0usize;
+        let used = a.store.as_ref().map_or(0, |s| s.usage().1) * (PAGE / 1024);
         let pad = 40usize.saturating_sub(path.chars().count()).max(1);
         let _ = write!(s, "{}{:pad$}", path, "", pad = pad);
         let _ = writeln!(
@@ -476,10 +509,58 @@ fn escape(path: &str) -> String {
     out
 }
 
+/// Every page out in `store` back in memory, with no page going to it
+/// meanwhile; `ENOMEM` (and the store taking pages again) when some could
+/// not come back.
+fn bring_back(store: &Arc<super::zram::ZramSwap>) -> LxResult<()> {
+    use zircon_object::vm::swap;
+    let ours = |s: &Arc<dyn swap::SwapStore>| {
+        core::ptr::eq(Arc::as_ptr(s) as *const u8, Arc::as_ptr(store) as *const u8)
+    };
+    let installed = swap::store().is_some_and(|s| ours(&s));
+    if installed {
+        swap::set_store(None);
+    }
+    crate::swap_reclaim::bring_back_all();
+    if store.usage().1 != 0 {
+        if installed {
+            swap::set_store(Some(store.clone()));
+        }
+        return Err(LxError::ENOMEM);
+    }
+    // Another area that takes pages is where they go now.
+    if installed {
+        let next = AREAS
+            .lock()
+            .list
+            .iter()
+            .filter(|a| a.ready && a.key != Key::Disk(store.device().name()))
+            .find_map(|a| a.store.clone());
+        if let Some(next) = next {
+            swap::set_store(Some(next));
+        }
+    }
+    Ok(())
+}
+
+/// Pages of every area that takes them, and how many of those are taken.
+fn store_pages() -> (usize, usize) {
+    AREAS
+        .lock()
+        .list
+        .iter()
+        .filter(|a| a.ready)
+        .filter_map(|a| a.store.as_ref())
+        .map(|s| s.usage())
+        .fold((0, 0), |(t, u), (st, su)| (t + st, u + su))
+}
+
 /// Swap as `/proc/meminfo` and `sysinfo(2)` count it, `(total, free)` in
-/// KiB: none while nothing can be written out to an area (see the module).
+/// KiB: the areas pages can go to (see the module).
 pub fn counted_kb() -> (usize, usize) {
-    (0, 0)
+    let (total, used) = store_pages();
+    let kb = PAGE / 1024;
+    (total * kb, (total - used) * kb)
 }
 
 #[cfg(test)]

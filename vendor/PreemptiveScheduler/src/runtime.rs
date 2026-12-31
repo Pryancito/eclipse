@@ -994,6 +994,47 @@ static WEAK_CAP_HITS: AtomicU64 = AtomicU64::new(0);
 /// / wakeup-preempt before touching `STACK_SIZE`.
 const MAX_WEAK_PER_CPU: usize = 16;
 
+/// Hard ceiling on parked weak executors on one CPU. Past it a mid-poll
+/// preemption no longer freezes the poll in a new executor: the parked
+/// frames get a turn and the frozen poll goes on where it was, as a kernel
+/// path that does not yield. Each frame is a 2.6 MiB stack, and with no
+/// ceiling a desktop opening an Electron app parked thousands of them: the
+/// 2048 slots of the stack window and then 4.9 GiB of the heap, until the
+/// next stack could not be had and the kernel stopped (2026-12-31).
+pub(crate) const MAX_WEAK_HARD_PER_CPU: usize = 64;
+
+/// Hard ceiling on parked weak executors on all CPUs together: half the
+/// stack window (`VMAP_STACK_SLOTS`), so the strong executors, the pool and
+/// the stacks waiting out a grace period still find slots in it.
+pub(crate) const MAX_WEAK_TOTAL: usize = 1024;
+
+/// Mid-poll preemptions that let the poll go on because a ceiling was
+/// reached or no stack could be had: `(at a ceiling, no stack)`.
+static WEAK_REFUSED_CAP: AtomicU64 = AtomicU64::new(0);
+static WEAK_REFUSED_NO_STACK: AtomicU64 = AtomicU64::new(0);
+
+/// `(refused at a ceiling, refused for want of a stack)` since boot.
+pub fn sched_weak_refusals() -> (u64, u64) {
+    (
+        WEAK_REFUSED_CAP.load(Ordering::Relaxed),
+        WEAK_REFUSED_NO_STACK.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether one more weak executor may be parked, with `here` parked on this
+/// CPU and `total` on all of them.
+pub(crate) fn weak_park_allowed(here: usize, total: usize) -> bool {
+    here < MAX_WEAK_HARD_PER_CPU && total < MAX_WEAK_TOTAL
+}
+
+/// Parked weak executors on all CPUs, as each last published its count.
+pub fn weak_waiting_total() -> usize {
+    WEAK_WAITING
+        .iter()
+        .map(|w| w.0.load(Ordering::Relaxed) as usize)
+        .sum()
+}
+
 /// `(weak executors created, peak live weaks on any CPU, soft-cap hits)`.
 pub fn sched_weak_stats() -> (u64, u64, u64) {
     (
@@ -2626,17 +2667,33 @@ impl ExecutorRuntime {
         publish_weak_waiting(self.weak_executors.len());
     }
 
-    fn downgrade_strong_executor(&mut self) {
+    /// Park the strong executor, frozen mid-poll, as a weak one, and give
+    /// the CPU a new strong executor. `false` when it was not done: a
+    /// ceiling ([`weak_park_allowed`]) or no stack for the new one. The
+    /// frozen poll then stays the strong executor's and goes on when it is
+    /// resumed, which is what a kernel path that does not yield does, and
+    /// what keeps a machine out of stacks running instead of stopped.
+    fn downgrade_strong_executor(&mut self) -> bool {
+        self.reclaim_finished_weaks();
+        let here = self.weak_executors.len();
+        if !weak_park_allowed(here, weak_waiting_total()) {
+            WEAK_REFUSED_CAP.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let Some(fresh) = Executor::try_new(self.task_collection.clone()) else {
+            WEAK_REFUSED_NO_STACK.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
         let old = self.strong_executor.clone();
         old.mark_weak();
-        self.reclaim_finished_weaks();
-        if self.weak_executors.len() >= MAX_WEAK_PER_CPU {
+        if here >= MAX_WEAK_PER_CPU {
             WEAK_CAP_HITS.fetch_add(1, Ordering::Relaxed);
         }
         self.add_weak_executor(old);
         WEAK_CREATED.fetch_add(1, Ordering::Relaxed);
         note_weak_live(self.weak_executors.len());
-        self.strong_executor = Arc::new(Executor::new(self.task_collection.clone()));
+        self.strong_executor = Arc::new(fresh);
+        true
     }
 
     // 添加一个task，它的初始状态是 notified，也就是说它可以被执行.
@@ -3394,8 +3451,10 @@ pub fn run_until_idle() -> bool {
             return false;
         }
         // 只有 strong_executor 主动 yield 时, 才会执行运行 weak_executor;
-        if runtime.strong_executor.is_running_future() {
-            runtime.downgrade_strong_executor();
+        // A park refused (a ceiling, or no stack) falls through to the weak
+        // pass: the parked frames have a turn, which is what may free one,
+        // and the loop then resumes the strong executor's frozen poll.
+        if runtime.strong_executor.is_running_future() && runtime.downgrade_strong_executor() {
             continue;
         }
         // 遍历全部的 weak_executor
@@ -7825,5 +7884,55 @@ mod backlog_kick_tests {
     #[test]
     fn an_offline_bit_is_never_picked() {
         assert_eq!(pick_backlog_kick_target(1 << 5, 0, 4), None);
+    }
+}
+
+/// The ceilings on frames parked mid-poll (`weak_park_allowed`): each one
+/// is a 2.6 MiB stack, and an Electron app opening on a 20-CPU desktop
+/// parked thousands of them until the next stack could not be had and the
+/// kernel stopped (2026-12-31).
+#[cfg(test)]
+mod weak_ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn a_cpu_parks_up_to_its_ceiling_and_no_further() {
+        assert!(weak_park_allowed(0, 0));
+        assert!(weak_park_allowed(
+            MAX_WEAK_HARD_PER_CPU - 1,
+            MAX_WEAK_HARD_PER_CPU - 1
+        ));
+        assert!(!weak_park_allowed(
+            MAX_WEAK_HARD_PER_CPU,
+            MAX_WEAK_HARD_PER_CPU
+        ));
+    }
+
+    #[test]
+    fn the_machine_parks_up_to_its_ceiling_whatever_each_cpu_holds() {
+        assert!(weak_park_allowed(1, MAX_WEAK_TOTAL - 1));
+        assert!(!weak_park_allowed(0, MAX_WEAK_TOTAL));
+        assert!(!weak_park_allowed(1, MAX_WEAK_TOTAL + 5));
+    }
+
+    /// The parked stacks the ceilings allow fit in the stack window with
+    /// room left for the strong executors and the pool, and the soft
+    /// ceiling that only counts stays under the hard one.
+    #[test]
+    fn the_ceilings_leave_room_in_the_stack_window() {
+        const VMAP_STACK_SLOTS: usize = 2048;
+        assert!(MAX_WEAK_TOTAL * 2 <= VMAP_STACK_SLOTS);
+        assert!(MAX_WEAK_PER_CPU < MAX_WEAK_HARD_PER_CPU);
+        assert!(MAX_WEAK_HARD_PER_CPU <= MAX_WEAK_TOTAL);
+    }
+
+    /// The machine-wide count is the sum of what each CPU published.
+    #[test]
+    fn the_total_adds_up_every_cpus_count() {
+        let before = weak_waiting_total();
+        let last = MAX_CORE_NUM - 1;
+        WEAK_WAITING[last].0.fetch_add(7, Ordering::Relaxed);
+        assert_eq!(weak_waiting_total(), before + 7);
+        WEAK_WAITING[last].0.fetch_sub(7, Ordering::Relaxed);
     }
 }
