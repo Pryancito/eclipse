@@ -196,6 +196,7 @@ impl Ext4 {
             if le::u32(&blk, 0) != MAGIC {
                 return Err(Error::Corrupt("xattr block"));
             }
+            self.check_xattr_block(b, &blk)?;
             out.extend(parse_entries(&blk, HEADER, 0, self.bs)?);
         }
         Ok(out)
@@ -329,6 +330,23 @@ impl Ext4 {
         le::put32(&mut data, 12, h);
         self.seal_xattr_block(b, &mut data);
         self.block_new(b)?.copy_from_slice(&data);
+        Ok(())
+    }
+
+    /// `ext4_xattr_block_csum_verify`, once per block read from the disk:
+    /// a block that does not match is corrupt, and nothing is added to it
+    /// (ext4/018).
+    fn check_xattr_block(&mut self, b: u64, blk: &[u8]) -> Result<()> {
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let mut data = blk.to_vec();
+        let want = le::u32(&data, 16);
+        self.seal_xattr_block(b, &mut data);
+        if le::u32(&data, 16) != want {
+            return Err(Error::Corrupt("xattr block checksum"));
+        }
+        self.csum_ok.insert(b);
         Ok(())
     }
 

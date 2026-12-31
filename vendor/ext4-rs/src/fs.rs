@@ -168,6 +168,12 @@ pub struct Ext4 {
     pub(crate) orphans: BTreeSet<u32>,
     /// Disk quota, while some is on.
     pub(crate) quota: crate::quota::Quotas,
+    /// Metadata blocks whose checksum was checked when first read from the
+    /// disk (extent tree and xattr blocks); what this volume writes it seals.
+    pub(crate) csum_ok: BTreeSet<u64>,
+    /// Groups whose bitmap did not match its checksum: nothing is taken
+    /// from them (`EXT4_GROUP_INFO_*BITMAP_CORRUPT`, ext4/010).
+    pub(crate) bad_groups: BTreeSet<u32>,
 }
 
 fn no_clock() -> (u64, u32) {
@@ -283,6 +289,8 @@ impl Ext4 {
             open: BTreeSet::new(),
             orphans: BTreeSet::new(),
             quota: Default::default(),
+            csum_ok: BTreeSet::new(),
+            bad_groups: BTreeSet::new(),
         };
         let mut fs = fs;
         for g in 0..fs.groups.min(4) {
@@ -294,6 +302,7 @@ impl Ext4 {
                 return Err(Error::Corrupt("group descriptor checksum"));
             }
         }
+        fs.check_journal()?;
         fs.overhead = fs.count_overhead()?;
         // Quota before the orphans, whose blocks it counts.
         fs.load_hidden_quota()?;
@@ -301,6 +310,35 @@ impl Ext4 {
             fs.process_orphans()?;
         }
         Ok(fs)
+    }
+
+    /// `ext4_load_journal`: a volume that says it has a journal in an inode
+    /// mounts only if that journal's superblock is there (`jbd2_journal_load`
+    /// checks its magic), even though this crate does not write to it: a
+    /// zapped journal is for e2fsck to rebuild (ext4/012).
+    fn check_journal(&mut self) -> Result<()> {
+        let ino = le::u32(&self.sb, 0xE0);
+        if self.compat() & COMPAT_HAS_JOURNAL == 0 || ino == 0 {
+            return Ok(());
+        }
+        const JBD2_MAGIC: u32 = 0xC03B_3998;
+        let bad = Error::Corrupt("journal superblock");
+        let pblk = match self
+            .map(ino)
+            .map_err(|_| Error::Corrupt("journal inode"))?
+            .lookup(0)
+        {
+            crate::extent::Mapping::Mapped { pblk, .. } => pblk,
+            _ => return Err(bad),
+        };
+        if pblk >= self.blocks_count {
+            return Err(bad);
+        }
+        let b = self.block(pblk)?;
+        if u32::from_be_bytes([b[0], b[1], b[2], b[3]]) != JBD2_MAGIC {
+            return Err(bad);
+        }
+        Ok(())
     }
 
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
@@ -580,10 +618,38 @@ impl Ext4 {
             self.block_new(b)?.copy_from_slice(&bits);
             let f = self.group_flags(g) & !BG_BLOCK_UNINIT;
             self.set_group_flags(g, f);
+            // Made here: its checksum is written at the next seal.
+            self.csum_ok.insert(b);
         } else {
             self.block(b)?;
+            let n = self.bpg as usize / 8;
+            self.check_bitmap(g, b, n, BG_BLOCK_BITMAP_CSUM_LO, BG_BLOCK_BITMAP_CSUM_HI)?;
         }
         Ok(b)
+    }
+
+    /// `ext4_*_bitmap_csum_verify`, once, when the bitmap is first read: a
+    /// group whose bitmap does not match is left alone from then on.
+    fn check_bitmap(&mut self, g: u32, b: u64, n: usize, lo: usize, hi: usize) -> Result<()> {
+        if self.bad_groups.contains(&g) {
+            return Err(Error::Corrupt("group bitmap checksum"));
+        }
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let c = crc32c(self.seed, &self.block(b)?[..n]);
+        let mask = if self.desc_size >= hi + 2 {
+            u32::MAX
+        } else {
+            0xFFFF
+        };
+        if c & mask != self.lohi16(g, lo, hi) {
+            log::warn!("ext4: group {g} bitmap at block {b} does not match its checksum");
+            self.bad_groups.insert(g);
+            return Err(Error::Corrupt("group bitmap checksum"));
+        }
+        self.csum_ok.insert(b);
+        Ok(())
     }
 
     fn uninit_block_bitmap(&self, g: u32) -> Vec<u8> {
@@ -627,8 +693,11 @@ impl Ext4 {
             }
             let f = self.group_flags(g) & !BG_INODE_UNINIT;
             self.set_group_flags(g, f);
+            self.csum_ok.insert(b);
         } else {
             self.block(b)?;
+            let n = self.ipg as usize / 8;
+            self.check_bitmap(g, b, n, BG_INODE_BITMAP_CSUM_LO, BG_INODE_BITMAP_CSUM_HI)?;
         }
         Ok(b)
     }
@@ -683,7 +752,10 @@ impl Ext4 {
                 0
             };
             let len = self.group_len(g) as usize;
-            let bb = self.load_block_bitmap(g)?;
+            let bb = match self.load_block_bitmap(g) {
+                Err(Error::Corrupt(_)) => continue,
+                r => r?,
+            };
             let bits = self.block(bb)?;
             let found = find_zero(bits, start_bit, len).or_else(|| {
                 if start_bit > 0 {
@@ -715,12 +787,25 @@ impl Ext4 {
 
     pub(crate) fn free_blocks(&mut self, mut start: u64, mut len: u64) -> Result<()> {
         self.forget_blocks(start, len);
+        // What was checked there is not any more: the blocks go.
+        let mut tail = self.csum_ok.split_off(&start);
+        let mut after = tail.split_off(&start.saturating_add(len));
+        self.csum_ok.append(&mut after);
         while len > 0 {
             let g = self.group_of_block(start);
             let first = self.group_first(g);
             let i = (start - first) as usize;
             let n = len.min(self.group_len(g) as u64 - i as u64) as usize;
-            let bb = self.load_block_bitmap(g)?;
+            // A group whose bitmap is corrupt is not written to: what it
+            // would free stays taken until e2fsck (`ext4_free_blocks`).
+            let bb = match self.load_block_bitmap(g) {
+                Err(Error::Corrupt(_)) => {
+                    start += n as u64;
+                    len -= n as u64;
+                    continue;
+                }
+                r => r?,
+            };
             let bits = self.block_mut(bb)?;
             let mut freed = 0;
             for x in i..i + n {
@@ -886,7 +971,10 @@ impl Ext4 {
             if self.group_free_inodes(g) == 0 {
                 continue;
             }
-            let ib = self.load_inode_bitmap(g)?;
+            let ib = match self.load_inode_bitmap(g) {
+                Err(Error::Corrupt(_)) => continue,
+                r => r?,
+            };
             let low = if g == 0 { first_ino as usize - 1 } else { 0 };
             let ipg = self.ipg as usize;
             let bits = self.block(ib)?;
@@ -931,7 +1019,10 @@ impl Ext4 {
     pub(crate) fn free_inode_bit(&mut self, ino: u32, dir: bool) -> Result<()> {
         let g = (ino - 1) / self.ipg;
         let i = ((ino - 1) % self.ipg) as usize;
-        let ib = self.load_inode_bitmap(g)?;
+        let ib = match self.load_inode_bitmap(g) {
+            Err(Error::Corrupt(_)) => return Ok(()),
+            r => r?,
+        };
         let bits = self.block_mut(ib)?;
         if bits[i / 8] & (1 << (i % 8)) == 0 {
             log::warn!("ext4: inode {ino} freed twice");

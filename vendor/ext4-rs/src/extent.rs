@@ -260,6 +260,25 @@ impl ExtMap {
     }
 }
 
+impl Ext4 {
+    /// `ext4_extent_block_csum_verify`: a tree block read from the disk
+    /// carries, past its `eh_max` entries, the checksum of what precedes it
+    /// (seeded by its inode); one that does not match is corrupt, and the
+    /// file is not changed through it (ext4/015).
+    fn check_extent_block(&mut self, b: u64, blk: &[u8], seed: u32) -> Result<()> {
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let (_, max, _) = parse_header(blk)?;
+        let tail = 12 + max as usize * 12;
+        if tail + 4 > blk.len() || crc32c(seed, &blk[..tail]) != le::u32(blk, tail) {
+            return Err(Error::Corrupt("extent block checksum"));
+        }
+        self.csum_ok.insert(b);
+        Ok(())
+    }
+}
+
 fn parse_header(b: &[u8]) -> Result<(u16, u16, u16)> {
     if le::u16(b, 0) != EXT_MAGIC {
         return Err(Error::Corrupt("extent header"));
@@ -291,7 +310,9 @@ impl Ext4 {
             if depth > MAX_DEPTH {
                 return Err(Error::Corrupt("extent depth"));
             }
-            self.load_node(iblock, depth, &mut m)?;
+            let gen = le::u32(&raw, I_GENERATION);
+            let seed = self.inode_csum_seed(ino, gen);
+            self.load_node(iblock, depth, &mut m, seed)?;
         } else {
             let kind = mode & S_IFMT;
             let fast_symlink = kind == S_IFLNK && crate::ops::is_fast_symlink(&raw, self.bs);
@@ -308,7 +329,7 @@ impl Ext4 {
         Ok(m)
     }
 
-    fn load_node(&mut self, node: &[u8], depth: u16, m: &mut ExtMap) -> Result<()> {
+    fn load_node(&mut self, node: &[u8], depth: u16, m: &mut ExtMap, seed: u32) -> Result<()> {
         let (entries, _, d) = parse_header(node)?;
         if d != depth {
             return Err(Error::Corrupt("extent depth"));
@@ -338,9 +359,13 @@ impl Ext4 {
                 });
             } else {
                 let child = (le::u16(e, 8) as u64) << 32 | le::u32(e, 4) as u64;
+                if child < self.first_data_block || child >= self.blocks_count {
+                    return Err(Error::Corrupt("extent index"));
+                }
                 m.tree.push(child);
                 let blk = self.block(child)?.to_vec();
-                self.load_node(&blk, depth - 1, m)?;
+                self.check_extent_block(child, &blk, seed)?;
+                self.load_node(&blk, depth - 1, m, seed)?;
             }
         }
         Ok(())
