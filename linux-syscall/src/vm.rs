@@ -2684,24 +2684,47 @@ fn brk_plan(new_brk: usize, current_brk: usize, heap_base: usize) -> Option<BrkP
 /// owe their callers, and it was written out twice -- once each -- for a check
 /// neither of them varies. The walk stops at the first hole, so it never scans
 /// beyond the mapped span plus one page.
+///
+/// One lookup per mapping, not per page: Chromium's allocators `madvise`
+/// reservations of gigabytes, and a lookup per page (a tree search under the
+/// address-space lock each) kept a claude-desktop renderer in the kernel for
+/// minutes, four fifths of all kernel time, before its first paint.
 fn walk_mapped(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> SysResult {
-    let mut page = start;
-    while page < end {
-        if vmar.find_mapping(page).is_none() {
-            return Err(LxError::ENOMEM);
-        }
-        page += PAGE_SIZE;
+    walk_by(start, end, |at| span_at(vmar, at))
+}
+
+/// [`walk_mapped`] over any lookup (see [`prefix_by`]).
+fn walk_by(start: usize, end: usize, span: impl FnMut(usize) -> Option<usize>) -> SysResult {
+    match prefix_by(start, end, span) {
+        (_, true) => Err(LxError::ENOMEM),
+        (_, false) => Ok(0),
     }
-    Ok(0)
+}
+
+/// How many bytes of the mapping that holds `at` lie from `at` on.
+fn span_at(vmar: &Arc<VmAddressRegion>, at: usize) -> Option<usize> {
+    vmar.find_mapping(at)
+        .and_then(|m| m.vmo_span(at))
+        .map(|(_, _, rest, _)| rest)
 }
 
 /// How far from `start` the mappings run unbroken, up to `end`, and whether
 /// they stop short of it at a hole.
 fn mapped_prefix(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> (usize, bool) {
+    prefix_by(start, end, |at| span_at(vmar, at))
+}
+
+/// [`mapped_prefix`] over any lookup: `span(at)` is how far the mapping at
+/// `at` runs, `None` for a hole. Called once per mapping it crosses.
+fn prefix_by(
+    start: usize,
+    end: usize,
+    mut span: impl FnMut(usize) -> Option<usize>,
+) -> (usize, bool) {
     let mut at = start;
     while at < end {
-        match vmar.find_mapping(at).and_then(|m| m.vmo_span(at)) {
-            Some((_, _, rest, _)) if rest > 0 => at = at.saturating_add(rest).min(end),
+        match span(at) {
+            Some(rest) if rest > 0 => at = at.saturating_add(rest).min(end),
             _ => return (at, true),
         }
     }
@@ -2838,6 +2861,8 @@ mod stack_gap_hint_tests;
 
 #[cfg(test)]
 mod madvise_tests;
+#[cfg(test)]
+mod walk_span_tests;
 
 bitflags! {
     /// for the flag argument in mmap()
