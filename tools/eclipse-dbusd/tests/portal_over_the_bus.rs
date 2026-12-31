@@ -661,3 +661,78 @@ fn glib_reads_the_portal_settings() {
     .unwrap();
     assert!(ok && v.contains("<uint32 2>"), "{v}");
 }
+
+/// `OpenURI`: the sign-in page's `claude://` link reaches the program whose
+/// `.desktop` entry claims the scheme, as ONE argument however it is written,
+/// with the session's own variables; a scheme nobody claims is answered 2.
+#[test]
+fn a_link_opens_with_the_entry_that_claims_its_scheme() {
+    let home = format!("/tmp/{}", unique("eclipse-portal-home"));
+    let apps = format!("{home}/.local/share/applications");
+    std::fs::create_dir_all(&apps).expect("mkdir");
+    std::fs::create_dir_all(format!("{home}/.config/labwc")).expect("mkdir");
+    std::fs::write(
+        format!("{home}/.config/labwc/environment"),
+        "DISPLAY=:7\nXDG_CURRENT_DESKTOP=labwc:wlroots\n",
+    )
+    .expect("environment");
+    let handler = format!("{home}/handler");
+    std::fs::write(
+        &handler,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$#\" \"$1\" \"$DISPLAY\" > {home}/opened.tmp\nmv {home}/opened.tmp {home}/opened\n"),
+    )
+    .expect("handler");
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&handler)
+        .status()
+        .expect("chmod");
+    std::fs::write(
+        format!("{apps}/claude-desktop-unofficial.desktop"),
+        format!("[Desktop Entry]\nType=Application\nName=Claude\nExec={handler} %u\nMimeType=x-scheme-handler/claude;\n"),
+    )
+    .expect("desktop");
+    let w = start_with_env(
+        "exit 1",
+        &[
+            ("HOME".to_string(), home.clone()),
+            ("XDG_DATA_HOME".to_string(), String::new()),
+            ("XDG_CONFIG_HOME".to_string(), String::new()),
+            ("XDG_DATA_DIRS".to_string(), format!("{home}/none")),
+            ("XDG_CONFIG_DIRS".to_string(), format!("{home}/none")),
+        ],
+    );
+    let mut c = Client::connect(&w.sock).expect("connect");
+    let open = |c: &mut Client, uri: &str| -> String {
+        let r = c
+            .call(
+                PORTAL_NAME,
+                PORTAL_PATH,
+                "org.freedesktop.portal.OpenURI",
+                "OpenURI",
+                &[
+                    Arg::Str(String::new()),
+                    Arg::Str(uri.into()),
+                    Arg::DictSV(vec![("handle_token".into(), Arg::Str("t1".into()))]),
+                ],
+            )
+            .expect("OpenURI");
+        match r.args().first() {
+            Some(Arg::Path(h)) => h.clone(),
+            other => panic!("OpenURI no devolvio un handle: {other:?}"),
+        }
+    };
+    let link = "claude://login/google-auth?code=a b&x=$(touch /tmp/pwned);'";
+    let handle = open(&mut c, link);
+    assert_eq!(response(&mut c, &handle).0, RESPONSE_OK);
+    let opened = format!("{home}/opened");
+    until("el programa recibe el enlace", || {
+        std::path::Path::new(&opened).exists()
+    });
+    let got = std::fs::read_to_string(&opened).expect("opened");
+    assert_eq!(got, format!("1\n{link}\n:7\n"));
+
+    let handle = open(&mut c, "nadie-lo-abre://x");
+    assert_eq!(response(&mut c, &handle).0, 2);
+    let _ = std::fs::remove_dir_all(&home);
+}

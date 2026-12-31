@@ -446,7 +446,14 @@ pub fn introspection(path: &str) -> String {
              direction=\"out\"/></method>\n    \
              <signal name=\"SettingChanged\"><arg name=\"namespace\" type=\"s\"/>\
              <arg name=\"key\" type=\"s\"/><arg name=\"value\" type=\"v\"/></signal>\n    \
-             <property name=\"version\" type=\"u\" access=\"read\"/>\n  </interface>\n</node>\n"
+             <property name=\"version\" type=\"u\" access=\"read\"/>\n  </interface>\n  \
+             <interface name=\"{IFACE_OPEN_URI}\">\n    \
+             <method name=\"OpenURI\"><arg name=\"parent_window\" type=\"s\" direction=\"in\"/>\
+             <arg name=\"uri\" type=\"s\" direction=\"in\"/><arg name=\"options\" \
+             type=\"a{{sv}}\" direction=\"in\"/><arg name=\"handle\" type=\"o\" \
+             direction=\"out\"/></method>\n    \
+             <property name=\"version\" type=\"u\" access=\"read\"/>\n  </interface>\n</node>\n",
+            IFACE_OPEN_URI = crate::open_uri::IFACE_OPEN_URI
         )
     } else {
         format!(
@@ -469,6 +476,9 @@ pub enum Call {
     /// `Settings.ReadAll`, `Settings.Read` or `Settings.ReadOne`, by member
     /// name.
     Settings(String),
+    /// `OpenURI.OpenURI`: open a link with the program that handles its scheme
+    /// (`crate::open_uri`).
+    OpenUri,
     /// `Properties.GetAll`.
     AllProperties,
     /// `Introspectable.Introspect`, on whichever object was named.
@@ -521,6 +531,7 @@ pub fn classify(path: &str, iface: Option<&str>, member: Option<&str>) -> Call {
             | (None, m @ ("OpenFile" | "SaveFile")) => Call::Choose(m.to_string()),
             (Some(IFACE_SETTINGS), m @ ("ReadAll" | "Read" | "ReadOne"))
             | (None, m @ ("ReadAll" | "Read" | "ReadOne")) => Call::Settings(m.to_string()),
+            (Some(crate::open_uri::IFACE_OPEN_URI), "OpenURI") | (None, "OpenURI") => Call::OpenUri,
             _ => Call::NoSuchMethod,
         };
     }
