@@ -233,15 +233,18 @@ impl Zram {
         inner.stats.max_frames = inner.pool.frames();
     }
 
-    /// Page `idx` from `src` (a physical page), compressed. `false` when the
-    /// pool has no room for it; the page holds what it held.
+    /// Page `idx` from `src` (a physical page reclaim moves out),
+    /// compressed. `false` when the pool has no room for it, or the page
+    /// does not compress: kept whole it would take the frame it frees, out
+    /// of what the kernel keeps for itself, and gain nothing. The page
+    /// holds what it held.
     fn store_phys(&self, idx: usize, src: PhysAddr) -> bool {
         let mut inner = self.inner.lock();
         let Some(work) = inner.work.as_mut() else {
             return false;
         };
         kernel_hal::mem::pmem_read(src, &mut work.page);
-        inner.store_page(idx)
+        inner.store_page(idx, true)
     }
 
     /// Page `idx` to `dst` (a physical page).
@@ -297,8 +300,9 @@ impl Inner {
     }
 
     /// `work.page` into page `idx`. `false` (page `idx` unchanged) when
-    /// the pool cannot take it.
-    fn store_page(&mut self, idx: usize) -> bool {
+    /// the pool cannot take it. `reclaim`: a page reclaim moves out (see
+    /// [`Zram::store_phys`]).
+    fn store_page(&mut self, idx: usize, reclaim: bool) -> bool {
         if idx >= self.table.len() {
             return false;
         }
@@ -312,6 +316,9 @@ impl Inner {
                 Ok(n) if n <= pool::MAX_PACKED => Some(n),
                 _ => None,
             };
+        if reclaim && packed.is_none() {
+            return false;
+        }
         if self.mem_limit != 0 && (self.pool.frames() + 1) * PAGE > self.mem_limit {
             self.stats.failed_writes += 1;
             return false;
@@ -321,7 +328,7 @@ impl Inner {
             Some(n) => &work.out[..n],
             None => &work.page[..],
         };
-        let Some(h) = self.pool.put(data) else {
+        let Some(h) = self.pool.put(data, reclaim) else {
             self.stats.failed_writes += 1;
             return false;
         };
@@ -390,7 +397,7 @@ impl BlockScheme for Zram {
             }
             let work = inner.work.as_mut().ok_or(DeviceError::IoError)?;
             work.page[off..off + n].copy_from_slice(&buf[done..done + n]);
-            if !inner.store_page(idx) {
+            if !inner.store_page(idx, false) {
                 return Err(DeviceError::NoResources);
             }
             done += n;

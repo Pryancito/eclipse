@@ -118,8 +118,11 @@ impl Pool {
     }
 
     /// Keep `data` (at most a page). `None` when there is no frame for it,
-    /// or no heap for the pool's own lists.
-    pub(super) fn put(&mut self, data: &[u8]) -> Option<Handle> {
+    /// or no heap for the pool's own lists. `reclaim` for a page reclaim
+    /// moves out: its frame may come from what the allocator keeps for the
+    /// kernel, as the pages it frees are what refills that (Linux's
+    /// `PF_MEMALLOC`); a write to the disk takes a frame as userspace does.
+    pub(super) fn put(&mut self, data: &[u8], reclaim: bool) -> Option<Handle> {
         debug_assert!(data.len() <= PAGE);
         let class_idx = class_of(data.len());
         let size = size_of(class_idx);
@@ -133,7 +136,11 @@ impl Pool {
                 }
                 None => {
                     class.room.try_reserve(1).ok()?;
-                    let frame = PhysFrame::new_user()?;
+                    let frame = if reclaim {
+                        PhysFrame::new()?
+                    } else {
+                        PhysFrame::new_user()?
+                    };
                     let slab = Some(Slab { frame, used: 0 });
                     let at = match class.empty.pop() {
                         Some(at) => {
