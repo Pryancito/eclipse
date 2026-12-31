@@ -1729,21 +1729,18 @@ fn shutdown_closes_a_side_and_stops_a_listener() {
     assert!(status(&s).hangup);
 
     // SHUT_RD: what was queued is read, then the end; what arrives
-    // after is counted as read, so the peer is not held.
+    // after is queued and read as Linux does
+    // (`shutdown/shutdown-rd-wr-close.pkt`).
     let (s, sock) = connected(&stack, 100);
     events(&stack, &[(sock, EV_BYTES, 0, b"antes")]);
     assert_eq!(Socket::shutdown(&s, 0), Ok(0));
     assert_eq!(stack.told(), None);
     assert_eq!(read(&s, &mut buf), Ok(5));
     assert_eq!(read(&s, &mut buf), Ok(0));
-    let piece = vec![0u8; 32 * 1024];
-    for _ in 0..4 {
-        events(&stack, &[(sock, EV_BYTES, 0, &piece)]);
-    }
-    // The five that were read, and the four pieces that were not.
-    let counted = 5 + 4 * piece.len();
-    assert_eq!(stack.told(), Some(window_message(sock, counted as u32)));
-    assert_eq!(FileLike::readable_bytes(&s), Some(0));
+    events(&stack, &[(sock, EV_BYTES, 0, b"despues")]);
+    assert_eq!(FileLike::readable_bytes(&s), Some(7));
+    assert_eq!(read(&s, &mut buf), Ok(7));
+    assert_eq!(read(&s, &mut buf), Ok(0));
 
     // A listener: SHUT_WR leaves it, SHUT_RD stops it.
     let l = stream(&stack);

@@ -47,7 +47,7 @@ fn the_first_sendto_asks_for_a_cookie_and_the_next_carries_its_data() {
     let told = stack.told().unwrap();
     let (op, sock) = parse_header(&told).unwrap();
     assert_eq!(op, OP_FASTOPEN);
-    assert_eq!(told, fastopen_message(sock, Some((&[], false)), b""));
+    assert_eq!(told, fastopen_message(sock, Some((&[], false)), b"", false));
     assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
     // One under way, not waited for: EALREADY.
     assert_eq!(send_fastopen(&s, b"hola"), Some(Err(LxError::EALREADY)));
@@ -65,7 +65,12 @@ fn the_first_sendto_asks_for_a_cookie_and_the_next_carries_its_data() {
     let (_, sock) = parse_header(&told).unwrap();
     assert_eq!(
         told,
-        fastopen_message(sock, Some((&[1, 2, 3, 4, 5, 6, 7, 8], false)), b"hola")
+        fastopen_message(
+            sock,
+            Some((&[1, 2, 3, 4, 5, 6, 7, 8], false)),
+            b"hola",
+            false
+        )
     );
     assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
     reset_for_tests();
@@ -114,7 +119,7 @@ fn a_deferred_connect_sends_its_syn_with_the_first_write() {
     let (_, sock) = parse_header(&told).unwrap();
     assert_eq!(
         told,
-        fastopen_message(sock, Some((&[9; 8], false)), b"hola")
+        fastopen_message(sock, Some((&[9; 8], false)), b"hola", false)
     );
     assert_eq!(parse_header(&stack.told().unwrap()).unwrap().0, OP_CONNECT);
     reset_for_tests();

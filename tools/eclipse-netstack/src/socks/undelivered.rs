@@ -112,6 +112,10 @@ pub fn nowhere(quoted: &[u8; QUOTED]) -> [u8; NOWHERE_LEN] {
     packet
 }
 
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
 /// What an ICMP message says was not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Undelivered {
@@ -126,6 +130,11 @@ pub struct Undelivered {
     /// Where it was going.
     pub to: Ipv4Address,
     pub port: u16,
+    /// The sequence number a TCP segment quoted starts with, and the
+    /// MTU of the way that a "too long" says (`ICMP_FRAG_NEEDED`'s
+    /// next-hop MTU, 0 for every other message).
+    pub seq: u32,
+    pub mtu: u32,
 }
 
 impl Undelivered {
@@ -164,6 +173,12 @@ impl Undelivered {
             return None;
         }
         let ports = quoted.get(header..header + 4)?;
+        let seq = quoted.get(header + 4..header + 8).map_or(0, be32);
+        let mtu = if kind == UNREACHABLE && code == TOO_LONG {
+            u32::from(u16::from_be_bytes([message[6], message[7]]))
+        } else {
+            0
+        };
         Some(Undelivered {
             kind,
             code,
@@ -172,6 +187,8 @@ impl Undelivered {
             local: u16::from_be_bytes([ports[0], ports[1]]),
             to: Ipv4Address::from_bytes(&quoted[16..20]),
             port: u16::from_be_bytes([ports[2], ports[3]]),
+            seq,
+            mtu,
         })
     }
 
@@ -246,6 +263,10 @@ pub struct Undelivered6 {
     /// Where it was going.
     pub to: Ipv6Address,
     pub port: u16,
+    /// The sequence number of a TCP segment quoted, and the MTU a
+    /// "packet too big" says (0 for every other message).
+    pub seq: u32,
+    pub mtu: u32,
 }
 
 impl Undelivered6 {
@@ -277,6 +298,14 @@ impl Undelivered6 {
             return None;
         }
         let ports = quoted.get(QUOTED6_HEADER..QUOTED6_HEADER + 4)?;
+        let seq = quoted
+            .get(QUOTED6_HEADER + 4..QUOTED6_HEADER + 8)
+            .map_or(0, be32);
+        let mtu = if kind == TOO_BIG6 {
+            be32(&message[4..8])
+        } else {
+            0
+        };
         Some(Undelivered6 {
             kind,
             code,
@@ -285,6 +314,8 @@ impl Undelivered6 {
             local: u16::from_be_bytes([ports[0], ports[1]]),
             to: Ipv6Address::from_bytes(&quoted[24..40]),
             port: u16::from_be_bytes([ports[2], ports[3]]),
+            seq,
+            mtu,
         })
     }
 
@@ -323,6 +354,8 @@ mod tests {
                 local: 7000,
                 to: THEIR_IP,
                 port: 53,
+                seq: 0x0008_0000,
+                mtu: 0,
             })
         );
         let said = undelivered_frame(11, 0, IpProtocol::Tcp, 49152, Ipv4Address([1, 2, 3, 4]), 80);
@@ -352,6 +385,8 @@ mod tests {
                 local: 49152,
                 to: THEIR_IP,
                 port: 80,
+                seq: 0x0008_0000,
+                mtu: 0,
             })
         );
     }
@@ -447,6 +482,8 @@ mod tests {
             local: 5000,
             to: nobody,
             port: 9,
+            seq: be32(&quoted[44..48]),
+            mtu: 0,
         };
         assert_eq!(Undelivered6::of(&packet), Some(said));
         // The record: where it went, then what was said.

@@ -28,6 +28,7 @@ pub const BTRFS_IOC_FS_INFO: u32 = ioc(R, 31, 1024);
 pub const BTRFS_IOC_DEV_INFO: u32 = ioc(W | R, 30, 4096);
 pub const BTRFS_IOC_SPACE_INFO: u32 = ioc(W | R, 20, 16);
 pub const BTRFS_IOC_GET_FSLABEL: u32 = ioc(R, 49, 256);
+pub const BTRFS_IOC_SET_FSLABEL: u32 = ioc(W, 50, 256);
 pub const BTRFS_IOC_QUOTA_CTL: u32 = ioc(W | R, 40, 16);
 pub const BTRFS_IOC_QGROUP_ASSIGN: u32 = ioc(W, 41, 24);
 pub const BTRFS_IOC_QGROUP_CREATE: u32 = ioc(W, 42, 16);
@@ -48,6 +49,14 @@ pub const BTRFS_IOC_GET_SUBVOL_ROOTREF: u32 = ioc(W | R, 61, 4096);
 pub const BTRFS_IOC_INO_LOOKUP_USER: u32 = ioc(W | R, 62, 4096);
 pub const BTRFS_IOC_SNAP_DESTROY_V2: u32 = ioc(W, 63, 4096);
 pub const BTRFS_IOC_DEFAULT_SUBVOL: u32 = ioc(W, 19, 8);
+pub const BTRFS_IOC_BALANCE: u32 = ioc(W, 12, 4096);
+pub const BTRFS_IOC_SET_RECEIVED_SUBVOL: u32 = ioc(W | R, 37, 200);
+/// Answered by the mount itself (the stream goes to a descriptor of the
+/// caller's): see [`crate::Btrfs::send_begin`].
+pub const BTRFS_IOC_SEND: u32 = ioc(W, 38, 72);
+pub const BTRFS_IOC_BALANCE_V2: u32 = ioc(W | R, 32, 1024);
+pub const BTRFS_IOC_BALANCE_CTL: u32 = ioc(W, 33, 4);
+pub const BTRFS_IOC_BALANCE_PROGRESS: u32 = ioc(R, 34, 1024);
 
 /// `btrfs_ioctl_vol_args_v2` flags.
 pub const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
@@ -129,6 +138,7 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_DEV_INFO
             | BTRFS_IOC_SPACE_INFO
             | BTRFS_IOC_GET_FSLABEL
+            | BTRFS_IOC_SET_FSLABEL
             | BTRFS_IOC_QUOTA_CTL
             | BTRFS_IOC_QGROUP_ASSIGN
             | BTRFS_IOC_QGROUP_CREATE
@@ -148,6 +158,11 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_INO_LOOKUP_USER
             | BTRFS_IOC_SNAP_DESTROY_V2
             | BTRFS_IOC_DEFAULT_SUBVOL
+            | BTRFS_IOC_SET_RECEIVED_SUBVOL
+            | BTRFS_IOC_BALANCE
+            | BTRFS_IOC_BALANCE_V2
+            | BTRFS_IOC_BALANCE_CTL
+            | BTRFS_IOC_BALANCE_PROGRESS
     )
 }
 
@@ -170,7 +185,37 @@ pub fn changes_volume(cmd: u32) -> bool {
             | BTRFS_IOC_GET_SUBVOL_ROOTREF
             | BTRFS_IOC_QUOTA_RESCAN_STATUS
             | BTRFS_IOC_QUOTA_RESCAN_WAIT
+            | BTRFS_IOC_BALANCE_CTL
+            | BTRFS_IOC_BALANCE_PROGRESS
     )
+}
+
+/// `BALANCE_V2` (`btrfs_ioctl_balance_args`), or the old `BALANCE`, which
+/// moves everything.
+fn balance(fs: &mut Btrfs, cmd: u32, arg: &mut [u8]) -> Result<usize, i32> {
+    use crate::fs::balance::{Balance, BalanceArgs, BALANCE_ARGS_LEN};
+    const DATA: usize = 16;
+    const META: usize = DATA + BALANCE_ARGS_LEN;
+    const SYS: usize = META + BALANCE_ARGS_LEN;
+    const STAT: usize = SYS + BALANCE_ARGS_LEN;
+    let req = if cmd == BTRFS_IOC_BALANCE {
+        Balance::full()
+    } else {
+        Balance {
+            flags: get_u64(arg, 0),
+            data: BalanceArgs::parse(&arg[DATA..META]),
+            meta: BalanceArgs::parse(&arg[META..SYS]),
+            sys: BalanceArgs::parse(&arg[SYS..STAT]),
+        }
+    };
+    let stat = fs.balance(&req).map_err(errno)?;
+    if cmd == BTRFS_IOC_BALANCE_V2 {
+        put_u64(arg, 8, 0);
+        put_u64(arg, STAT, stat.expected);
+        put_u64(arg, STAT + 8, stat.considered);
+        put_u64(arg, STAT + 16, stat.completed);
+    }
+    Ok(0)
 }
 
 /// Whether `cmd` adds or removes a name in the directory it came on (the
@@ -279,6 +324,14 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
             arg[..n].copy_from_slice(&b[..n]);
             Ok(0)
         }
+        BTRFS_IOC_SET_FSLABEL => {
+            // Linux's `btrfs_ioctl_set_fslabel`: admin only, at most 255
+            // bytes and a NUL, written with the next superblock.
+            admin()?;
+            let n = arg[..256].iter().position(|&b| b == 0).ok_or(EINVAL)?;
+            fs.set_label(&arg[..n]).map_err(errno)?;
+            Ok(0)
+        }
         BTRFS_IOC_TREE_SEARCH => {
             admin()?;
             tree_search(fs, arg, who.root, false)
@@ -323,6 +376,35 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
                 .map_err(e)?;
             inherit(fs, id, flags, who)?;
             Ok(0)
+        }
+        BTRFS_IOC_SET_RECEIVED_SUBVOL => {
+            admin()?;
+            if ino_objectid(who.ino) != FIRST_FREE_OBJECTID {
+                return Err(EINVAL);
+            }
+            if get_u64(arg, 64) != 0 {
+                return Err(EINVAL);
+            }
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&arg[..16]);
+            let stime = (get_u64(arg, 32), get_u32(arg, 40));
+            let (rtransid, rtime) = fs
+                .set_received_subvol(ino_root(who.ino), uuid, get_u64(arg, 16), stime)
+                .map_err(e)?;
+            put_u64(arg, 24, rtransid);
+            put_u64(arg, 48, rtime.0);
+            put_u32(arg, 56, rtime.1);
+            Ok(0)
+        }
+        BTRFS_IOC_BALANCE | BTRFS_IOC_BALANCE_V2 => {
+            admin()?;
+            balance(fs, cmd, arg)
+        }
+        // A balance runs whole within one call: none is ever running or
+        // paused when another call comes.
+        BTRFS_IOC_BALANCE_CTL | BTRFS_IOC_BALANCE_PROGRESS => {
+            admin()?;
+            Err(ENOTCONN)
         }
         BTRFS_IOC_SNAP_DESTROY | BTRFS_IOC_SNAP_DESTROY_V2 => {
             let v2 = cmd == BTRFS_IOC_SNAP_DESTROY_V2;

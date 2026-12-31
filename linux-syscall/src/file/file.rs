@@ -176,6 +176,7 @@ fn sync_file_range_flags(register: usize) -> u32 {
 
 mod fs_ioctl_ctx;
 use fs_ioctl_ctx::FsIoctlCtx;
+mod btrfs_send;
 mod fs_flags;
 mod landlock_ioctl;
 mod verity;
@@ -254,6 +255,7 @@ impl Syscall<'_> {
         info!("read: fd={:?}, base={:?}, len={:#x}", fd, base, len);
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
+        crate::net::recv_buf_ok(&file_like, base.as_addr(), len, false).await?;
 
         let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, false));
         // `is_seekable` only changes the outcome for a multi-chunk request: it
@@ -2127,6 +2129,11 @@ impl Syscall<'_> {
         // another descriptor or a device path, which only the process resolves.
         if let Some(file) = file_like.downcast_ref::<File>() {
             let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
+            if cmd == btrfs_send::BTRFS_IOC_SEND {
+                if let Some(job) = linux_object::fs::btrfs_send_begin(file, arg1, &ctx) {
+                    return btrfs_send::write_out(proc, job?).await;
+                }
+            }
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
                 .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
                 .or_else(|| linux_object::fs::btrfs_ioctl(file, cmd, arg1, &ctx))
@@ -2526,6 +2533,10 @@ impl Syscall<'_> {
             // ("inappropriate ioctl for device"). Returning `ENOSYS` makes some
             // programs treat it as fatal or retry in a loop, so normalise it.
             Err(LxError::ENOSYS) => Err(LxError::ENOTTY),
+            // A btrfs ioctl (type 0x94) that no btrfs answered: what Linux
+            // says on any other filesystem. btrfs-progs tells "not btrfs"
+            // by it (`get_fsid` of a mount's `..`, btrfs/048).
+            Err(LxError::EINVAL) if (request >> 8) & 0xff == 0x94 => Err(LxError::ENOTTY),
             other => other,
         };
         // Surface a genuinely unhandled/failed ioctl on the console (and serial),

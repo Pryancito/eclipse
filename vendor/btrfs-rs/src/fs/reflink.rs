@@ -709,6 +709,18 @@ impl Btrfs {
         if src != dst && di.flags & INODE_NODATASUM == 0 {
             self.set_nodatasum(dst, &mut di)?;
         }
+        // One written with checksums (it compresses) keeps them: an empty
+        // destination takes them too, as a file made on a `compress` mount
+        // has them from the start on Linux; any other is `EINVAL`, as there
+        // (btrfs/109).
+        if src != dst && (si.flags ^ di.flags) & INODE_NODATASUM != 0 {
+            if si.flags & INODE_NODATASUM == 0 && di.nbytes == 0 {
+                di.flags &= !(INODE_NODATASUM | crate::structs::INODE_NODATACOW);
+                self.write_inode(dst, &di)?;
+            } else {
+                return Err(Error::Invalid);
+            }
+        }
         if src == dst {
             di = si.clone();
         }
