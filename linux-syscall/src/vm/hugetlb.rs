@@ -291,3 +291,74 @@ mod tests {
         assert_eq!(hugetlb_args_t(0x4000_1000, 4096, anon), Ok(HPAGE_SIZE));
     }
 }
+
+/// `MADV_DONTNEED_LOCKED`.
+const MADV_DONTNEED_LOCKED: usize = 24;
+
+/// What `madvise_dontneed_free_valid_vma` makes of a discard over a
+/// huge-page mapping (`huge`): only `MADV_DONTNEED` and
+/// `MADV_DONTNEED_LOCKED` (`MADV_FREE` is `EINVAL`), a start on a huge page
+/// (`EINVAL`), and the end rounded down to one, so that a length that ends
+/// inside a huge page leaves that page alone. The length to discard; other
+/// mappings and other advice pass through. Pure.
+///
+/// Accepting an unaligned start threw away the huge page it fell in, bytes
+/// before the start included (kselftest `hugetlb-madvise`).
+pub(super) fn discard_len(huge: bool, addr: usize, len: usize, advice: usize) -> LxResult<usize> {
+    if !huge || !matches!(advice, 4 | 8 | MADV_DONTNEED_LOCKED) {
+        return Ok(len);
+    }
+    if advice == 8 || !addr.is_multiple_of(HPAGE_SIZE) {
+        return Err(LxError::EINVAL);
+    }
+    Ok(len & !(HPAGE_SIZE - 1))
+}
+
+/// Whether the mapping at `addr` is made of huge pages.
+pub(super) fn is_huge_at(vmar: &VmAddressRegion, addr: usize) -> bool {
+    vmar.find_mapping(addr)
+        .and_then(|m| m.vmo_and_offset(addr))
+        .is_some_and(|(vmo, _)| hugetlb::is_huge(&vmo))
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+
+    const DONTNEED: usize = 4;
+    const FREE: usize = 8;
+
+    /// kselftest `hugetlb-madvise`: a discard that starts off a huge page
+    /// of a huge-page mapping is `EINVAL`, and one whose end falls inside a
+    /// huge page stops before it.
+    #[test]
+    fn a_discard_of_huge_pages_starts_on_one_and_ends_before_a_part() {
+        let at = 64 * HPAGE_SIZE;
+        assert_eq!(
+            discard_len(true, at + 4096, 4 * HPAGE_SIZE - 4096, DONTNEED),
+            Err(LxError::EINVAL),
+            "an unaligned start was accepted"
+        );
+        assert_eq!(
+            discard_len(true, at, 3 * HPAGE_SIZE + 4096, DONTNEED),
+            Ok(3 * HPAGE_SIZE)
+        );
+        assert_eq!(
+            discard_len(true, at, 2 * HPAGE_SIZE, MADV_DONTNEED_LOCKED),
+            Ok(2 * HPAGE_SIZE)
+        );
+        assert_eq!(
+            discard_len(true, at, HPAGE_SIZE, FREE),
+            Err(LxError::EINVAL),
+            "MADV_FREE has no huge-page form"
+        );
+    }
+
+    /// Small pages, and advice that discards nothing, are not touched.
+    #[test]
+    fn other_mappings_and_advice_pass_through() {
+        assert_eq!(discard_len(false, 4096, 8192 + 1, DONTNEED), Ok(8193));
+        assert_eq!(discard_len(false, 4096, 8192, FREE), Ok(8192));
+        assert_eq!(discard_len(true, 4096, 8192, 3), Ok(8192));
+    }
+}

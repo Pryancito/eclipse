@@ -1760,6 +1760,14 @@ impl Syscall<'_> {
         let Some(len) = madvise_args(addr, len, advice)? else {
             return Ok(0);
         };
+        // Of a huge-page mapping, whole huge pages from the start; the hole
+        // check below still walks all of `len`.
+        let discard = hugetlb::discard_len(
+            hugetlb::is_huge_at(&self.zircon_process().vmar(), addr),
+            addr,
+            len,
+            advice,
+        )?;
         // MADV_DONTNEED (4) / MADV_FREE (8) must actually DISCARD the pages:
         // Linux guarantees the range reads back as zero on next access. Memory
         // allocators rely on this — they decommit a region with MADV_DONTNEED
@@ -1796,7 +1804,9 @@ impl Syscall<'_> {
             // let mimalloc reuse a stale frame and abort). Done in place, leaving
             // the mapping and frames intact (an earlier unmap+decommit variant
             // turned the abort into a SIGSEGV).
-            vmar.madv_dontneed(addr, len);
+            if discard != 0 {
+                vmar.madv_dontneed(addr, discard);
+            }
         }
         // Private anonymous pages to swap now, or first in line for it
         // (`zircon_object::vm::VmAddressRegion::madv_pageout`).
