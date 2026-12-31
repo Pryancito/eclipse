@@ -868,6 +868,20 @@ pub fn sched_weak_stats() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+/// Coroutine stacks frozen mid-poll (parked weak executors) on all CPUs
+/// now, and the parks refused since boot: `(parked, refused at a ceiling,
+/// refused for want of a stack)`.
+#[cfg(target_os = "none")]
+pub fn sched_weak_parked() -> (usize, u64, u64) {
+    let (cap, no_stack) = executor::sched_weak_refusals();
+    (executor::weak_waiting_total(), cap, no_stack)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn sched_weak_parked() -> (usize, u64, u64) {
+    (0, 0, 0)
+}
+
 /// `(stack-pool occupied slots, overflow-list length)`.
 #[cfg(target_os = "none")]
 pub fn stack_pool_stats() -> (usize, usize) {

@@ -1142,25 +1142,37 @@ pub unsafe fn set_stack_alloc_hooks(alloc: StackBlockAlloc, free: StackBlockFree
 }
 
 /// A fresh stack block: from the registered allocator if it has one, from the
-/// heap otherwise. The kernel's OOM report runs if neither can.
-fn stack_block_alloc() -> usize {
+/// heap otherwise. `None` when neither has one: the caller decides, and only
+/// [`Executor::new`] turns that into the kernel's OOM report.
+fn stack_block_try_alloc() -> Option<usize> {
     // Copied out: an `if let` on `*lock()` would hold the lock through the
     // allocation.
     let hooks = *STACK_BLOCK_HOOKS.lock();
     if let Some((alloc, _)) = hooks {
         if let Some(base) = alloc(ALLOC_SIZE) {
-            return base;
+            return Some(base);
         }
     }
+    // Counted before the heap is asked (see [`heap_stacks_live`]), and
+    // taken back off if it says no.
     HEAP_STACK_BLOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // `handle_alloc_error`, not `expect`: the kernel's OOM report (heap
-    // figures, why growth was refused, the heaviest allocation sites) runs
-    // from the alloc error handler, and a bare panic here showed none of it
-    // on the photographed `Alloction Stack Failed` stops.
     match Global.allocate(ALLOC_LAYOUT) {
-        Ok(block) => block.cast::<u8>().as_ptr() as usize,
-        Err(_) => alloc::alloc::handle_alloc_error(ALLOC_LAYOUT),
+        Ok(block) => Some(block.cast::<u8>().as_ptr() as usize),
+        Err(_) => {
+            HEAP_STACK_BLOCKS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            STACK_ALLOC_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            None
+        }
     }
+}
+
+/// Stack blocks asked for and refused by both the block hooks and the heap,
+/// since boot.
+static STACK_ALLOC_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times [`stack_block_try_alloc`] found no block anywhere.
+pub fn stack_alloc_refusals() -> usize {
+    STACK_ALLOC_REFUSED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Give a stack block back to whichever allocator made it. Its guard bands
@@ -2456,7 +2468,24 @@ pub fn resume_claim_slips() -> usize {
 }
 
 impl Executor {
+    /// [`Executor::try_new`], or the kernel's OOM report when no stack
+    /// block can be had: for the executors a CPU cannot do without (its
+    /// first, and the one that replaces a dead frame).
     pub fn new(task_collection: Arc<TaskCollection>) -> Pin<Box<Self>> {
+        match Self::try_new(task_collection) {
+            Some(executor) => executor,
+            // `handle_alloc_error`, not `expect`: the kernel's OOM report
+            // (heap figures, why growth was refused, the heaviest allocation
+            // sites) runs from the alloc error handler.
+            None => alloc::alloc::handle_alloc_error(ALLOC_LAYOUT),
+        }
+    }
+
+    /// A new executor, or `None` when there is no stack block for it in the
+    /// pool, the block hooks or the heap. A mid-poll preemption asks this
+    /// way: with no stack it lets the frozen poll go on instead of stopping
+    /// the kernel (see `Runtime::downgrade_strong_executor`).
+    pub fn try_new(task_collection: Arc<TaskCollection>) -> Option<Pin<Box<Self>>> {
         // Reuse a pooled stack if one is available (its hard guards are already
         // installed); otherwise carve a fresh block from the heap and install
         // guards below. Pooling keeps freed executor stacks out of the general
@@ -2465,7 +2494,7 @@ impl Executor {
         let pooled = stack_pool_pop();
         let alloc_base = match pooled {
             Some(base) => base,
-            None => stack_block_alloc(),
+            None => stack_block_try_alloc()?,
         };
         debug_assert_eq!(alloc_base % PAGE_SIZE, 0);
         // Both registries, together, right here.
@@ -2610,7 +2639,7 @@ impl Executor {
             pin_executor.context.get_pc(),
             pin_executor.context.get_pgbr(),
         );
-        pin_executor
+        Some(pin_executor)
     }
 
     // stack layout: [executor_addr | context ]
