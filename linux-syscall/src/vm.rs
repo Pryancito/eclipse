@@ -2859,6 +2859,8 @@ mod stack_gap_hint_tests;
 
 #[cfg(test)]
 mod madvise_tests;
+#[cfg(test)]
+mod walk_span_tests;
 
 bitflags! {
     /// for the flag argument in mmap()
@@ -3334,8 +3336,7 @@ mod mm_walk_tests {
     //! walk can be asked rather than reasoned about.
 
     use super::{
-        distinct_vmos, mincore_residency, mlock_args, span_at, walk_by, walk_mapped,
-        walk_mapped_msync, PAGE_SIZE,
+        distinct_vmos, mincore_residency, mlock_args, walk_mapped, walk_mapped_msync, PAGE_SIZE,
     };
     use alloc::sync::Arc;
     use linux_object::error::LxError;
@@ -3397,55 +3398,6 @@ mod mm_walk_tests {
         // And a range that starts in the hole, not just one that ends there.
         assert_eq!(
             walk_mapped(&vmar, addr + 2 * PAGE_SIZE, addr + 3 * PAGE_SIZE),
-            Err(LxError::ENOMEM)
-        );
-    }
-
-    #[test]
-    fn a_walk_looks_each_mapping_up_once_not_each_page() {
-        // 1 GiB, never touched: what a V8 cage or a PartitionAlloc pool
-        // looks like when it is madvised. A page at a time this was 262144
-        // lookups; one per mapping it is one.
-        let pages = (1 << 30) / PAGE_SIZE;
-        let (vmar, addr) = mapped(0x1000_0000, pages);
-        let len = pages * PAGE_SIZE;
-        let mut n = 0;
-        let mut counted = |at| {
-            n += 1;
-            span_at(&vmar, at)
-        };
-        assert_eq!(walk_by(addr, addr + len, &mut counted), Ok(0));
-        // A range that runs past the end: one lookup for the mapping, one
-        // for the hole that ends the walk.
-        assert_eq!(
-            walk_by(addr, addr + len + 4 * PAGE_SIZE, &mut counted),
-            Err(LxError::ENOMEM)
-        );
-        assert_eq!(n, 3);
-    }
-
-    #[test]
-    fn a_walk_crosses_from_one_mapping_into_the_next() {
-        let (vmar, addr) = mapped(0x500_0000, 2);
-        vmar.map_ext_min(
-            Some(0x500_0000 + 2 * PAGE_SIZE),
-            VmObject::new_paged(3),
-            0,
-            3 * PAGE_SIZE,
-            MMUFlags::RXW,
-            MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
-            false,
-            false,
-            false,
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            walk_mapped(&vmar, addr + PAGE_SIZE, addr + 5 * PAGE_SIZE),
-            Ok(0)
-        );
-        assert_eq!(
-            walk_mapped(&vmar, addr + PAGE_SIZE, addr + 6 * PAGE_SIZE),
             Err(LxError::ENOMEM)
         );
     }
