@@ -26,6 +26,8 @@ const BLKPBSZGET: u32 = 0x0000_127b;
 
 /// Linux `BLKROSET` -- mark the disk read-only (`_IO(0x12,93)`), an `int`.
 const BLKROSET: u32 = 0x0000_125d;
+/// Linux `BLKZEROOUT` — zero a byte range `{start, len}` (`_IO(0x12,127)`).
+const BLKZEROOUT: u32 = 0x0000_127f;
 
 /// The disks `blockdev --setro` made read-only, by node name: the flag is
 /// the disk's (`set_disk_ro`), not the node's, so it outlives the open that
@@ -167,6 +169,32 @@ impl BlockDev {
             return Ok(());
         }
         dev.discard(start, len)
+    }
+
+    /// `BLKZEROOUT` of `len` bytes from byte `start`, on a disk of
+    /// `sectors` sectors.
+    fn zero_out(&self, start: u64, len: u64, sectors: u64) -> Result<()> {
+        if (start | len) & 511 != 0 {
+            return Err(FsError::InvalidParam);
+        }
+        let end = start.checked_add(len).ok_or(FsError::InvalidParam)?;
+        if end > sectors.saturating_mul(512) {
+            return Err(FsError::InvalidParam);
+        }
+        if self.is_read_only() {
+            return Err(FsError::NotPermitted);
+        }
+        const CHUNK: u64 = 64 * 1024;
+        let zeros = alloc::vec![0u8; CHUNK.min(len) as usize];
+        let mut at = start;
+        while at < end {
+            let n = (end - at).min(CHUNK) as usize;
+            self.block
+                .write_block((at / 512) as usize, &zeros[..n])
+                .map_err(convert_error)?;
+            at += n as u64;
+        }
+        Ok(())
     }
 
     /// The disk this node reads and writes.
@@ -558,6 +586,19 @@ impl INode for BlockDev {
             }
             // BLKRASET: taken and not kept, for the same reason.
             BLKRASET => Ok(0),
+            // BLKZEROOUT: `{start, len}` in bytes, both 512-aligned and
+            // inside the disk (`blk_ioctl_zeroout`), written as zeros. LVM
+            // zeroes the start of every new volume with it.
+            BLKZEROOUT => {
+                if data == 0 {
+                    return Err(FsError::BadAddress);
+                }
+                let range = kernel_hal::user::UserInPtr::<[u64; 2]>::from(data)
+                    .read()
+                    .map_err(|_| FsError::BadAddress)?;
+                self.zero_out(range[0], range[1], sectors)?;
+                Ok(0)
+            }
             _ => Err(FsError::NotSupported),
         }
     }

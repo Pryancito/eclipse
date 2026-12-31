@@ -251,7 +251,13 @@ impl Syscall<'_> {
             // `struct timeval`, eight bytes to this caller and sixteen here,
             // and almost everything else is an `int` and the same in both.
             // One table, both directions: [`crate::narrow::sockopt`].
-            14 => self.sys_setsockopt(a[0], a[1], a[2], a[3].into(), a[4]),
+            14 => {
+                let r = self.sys_setsockopt(a[0], a[1], a[2], a[3].into(), a[4]);
+                if r.is_ok() {
+                    self.tcp_settle(a[0], a[1], a[2]).await;
+                }
+                r
+            }
             15 => {
                 self.tcp_refresh(a[0], a[1], a[2]).await;
                 self.sys_getsockopt(

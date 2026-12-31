@@ -152,7 +152,37 @@ pub const EV_INFO: u16 = 10;
 /// `CONNECTED`: `number` the peer's MSS, `0 u8 bit 0 the old option, bit
 /// 1 the SYN with data was lost  1 u8 try_exp`, then the cookie.
 pub const OP_FASTOPEN: u32 = 46;
+/// `QUEUE` (the header's socket is the card): what the card's root
+/// queueing discipline does to the frames that leave, `16 u32 most
+/// packets (u32::MAX: no such limit)  20 u8 fq pacing`.
+pub const OP_QUEUE: u32 = 47;
+
+/// What a `QUEUE` says: of which card, the most packets its queue holds,
+/// and whether it paces.
+pub fn queue_of(m: &[u8]) -> Option<(u64, Option<u32>, bool)> {
+    let (op, card) = parse_header(m)?;
+    if op != OP_QUEUE || m.len() < HEADER_LEN + 5 {
+        return None;
+    }
+    let most = u32::from_le_bytes(m[HEADER_LEN..HEADER_LEN + 4].try_into().ok()?);
+    Some((
+        card,
+        (most != u32::MAX).then_some(most),
+        m[HEADER_LEN + 4] != 0,
+    ))
+}
 pub const EV_FASTOPEN: u16 = 11;
+/// `MSG_ZEROCOPY`: the peer has every byte of the send `number`, which the
+/// kernel marked with a `SOCKOPT` of [`SOCKOPT_ZEROCOPY`] after it.
+pub const EV_ZEROCOPY: u16 = 12;
+pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
+/// `TCP_NOTSENT_LOWAT`: `number` is what a write may take now, as of the
+/// byte written `0 u64`; `8 u8` whether `poll` says writable. A `number`
+/// of `u32::MAX` says there is no mark any more.
+pub const EV_ROOM: u16 = 13;
+/// The counters of `/proc/net/netstat` and `snmp` the stack keeps, of
+/// socket 0: each its name's length (`u8`), the name, its value (`u64`).
+pub const EV_MIB: u16 = 14;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -599,6 +629,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     }
 
     /// Whether no stream socket has anything here.
+    /// The card's queueing discipline holds at most `most` packets now
+    /// (`None`: it drops none on its own): with none at all, what TCP
+    /// sends fails as Linux's does on a full device queue.
+    pub fn set_queue(&mut self, most: Option<u32>, _paces: bool) {
+        if let Some(own) = self.own.as_mut() {
+            own.drops = most == Some(0);
+        }
+    }
+
     fn streams_empty(&self) -> bool {
         self.streams.is_empty() && self.own.as_ref().is_none_or(|own| own.is_empty())
     }
@@ -790,6 +829,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// Carry the card's frames through the stack, both ways. What arrived
     /// for a socket waits for [`arrived`](Self::arrived), which whoever
     /// polls calls next.
+    /// The time the requests that follow are done at, if later than the
+    /// last turn's: what a close resets with is stamped then
+    /// (`reset_tsval.pkt`), not at the turn before it.
+    pub fn clock(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
     pub fn poll(&mut self, now: Instant) {
         self.now = now;
         self.six_ask();

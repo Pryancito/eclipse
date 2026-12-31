@@ -2,11 +2,16 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_encoded;
 mod btrfs_fiemap;
+mod btrfs_inspect;
 mod btrfs_ioctl;
 mod btrfs_mount;
+mod btrfs_opts;
+mod btrfs_props;
 mod btrfs_remap;
 mod btrfs_subvol_mount;
+pub mod protected;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
@@ -114,6 +119,7 @@ mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
+pub mod node_device;
 pub mod overlayfs;
 mod perf;
 mod pidfd;
@@ -146,6 +152,7 @@ mod syncobj_eventfd;
 mod syncobj_file;
 mod sysfs;
 mod timerfd;
+pub mod tracefs;
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 pub mod vgic_v2;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
@@ -302,7 +309,10 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
-pub use btrfs_ioctl::btrfs_ioctl;
+pub use btrfs_encoded::btrfs_encoded_ioctl;
+pub use btrfs_inspect::btrfs_inspect_ioctl;
+pub use btrfs_ioctl::{btrfs_ioctl, btrfs_send_begin, BtrfsSend, BTRFS_IOC_SEND};
+pub use btrfs_props::{btrfs_prop, PropRequest};
 pub use btrfs_remap::{
     btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
 };
@@ -1060,10 +1070,42 @@ fn has_locked_below(mounts: &[MountEntry], path: &str) -> bool {
 
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
     let ns = mnt_ns::current();
+    // A btrfs's own options are read on top of what the mount has, and a
+    // bad one changes nothing (btrfs/220).
+    let btrfs_data = btrfs_remount_words(&ns, target, flags, data)?;
+    let data = btrfs_data.as_deref().unwrap_or(data);
     mount_ops::reopen_writable(&ns, target, flags, data)?;
     let table = ns.table();
     let mut mounts = table.lock();
     remount_entry(&mut mounts, target, flags, data)
+}
+
+/// For a remount of a btrfs (not of a bind): the options the line will
+/// say, its `data` read on top of the line's; the volume takes the new
+/// compression. `None` for any other mount.
+fn btrfs_remount_words(
+    ns: &Arc<mnt_ns::MountNamespace>,
+    target: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<Option<String>> {
+    if flags & mount_state::MS_BIND != 0 {
+        return Ok(None);
+    }
+    let norm = normalize_mount_target(target);
+    let line = {
+        let table = ns.table();
+        let mounts = table.lock();
+        match mounts.iter().rev().find(|m| m.target == norm) {
+            Some(m) if m.fstype == "btrfs" => m.options.clone(),
+            _ => return Ok(None),
+        }
+    };
+    let mut o = btrfs_opts::from_line(&line);
+    let rest = o.apply(data, mount_state::flags_read_only(flags, data))?;
+    let node = mount_ops::resolve_in(ns, &norm)?;
+    let fs = node.mounted_inner_fs().unwrap_or_else(|| node.backing_fs());
+    Ok(Some(btrfs_opts::line_words(&fs, &o, &rest)))
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -1171,6 +1213,18 @@ pub fn path_is_nosuid(path: &str) -> bool {
 /// filesystem answer `EROFS` for.
 pub fn path_is_read_only(path: &str) -> bool {
     mount_flag_at(path, |s| s.is_read_only())
+}
+
+/// The option string of the mount `path` is on, as `/proc/mounts` shows it.
+pub fn mount_options_at(path: &str) -> Option<String> {
+    let ns = mnt_ns::current();
+    let mounts = ns.table().lock();
+    mount_at(
+        path,
+        mounts
+            .iter()
+            .map(|m| (m.target.as_str(), m.options.clone())),
+    )
 }
 
 /// Whether `execve` must refuse an image at `path`: `path_noexec()`, which

@@ -6,6 +6,7 @@ use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::any::Any;
 use rcore_fs::vfs::*;
@@ -18,8 +19,10 @@ pub mod special;
 /// The filesystem for all device files.
 /// It should be mounted at /dev.
 ///
-/// The file system is readonly from the root INode.
-/// You can add or remove devices through `add()` and `remove()`.
+/// Devices are added and removed through `add()` and `remove()`. From the
+/// root INode, as on Linux's devtmpfs, directories and symbolic links can
+/// be made and removed too (LVM without udev makes `/dev/<vg>/<lv>`
+/// links to `/dev/mapper`); nothing else can.
 pub struct DevFS {
     root: Arc<DevINode>,
 }
@@ -77,6 +80,11 @@ pub struct DevINode {
     fs: RwLock<Weak<DevFS>>,
     children: RwLock<BTreeMap<String, Arc<dyn INode>>>,
     inode_id: usize,
+    /// Mode, uid and gid. Only a directory made through `create` takes a
+    /// `chmod` or `chown` (its creator's ids and mode); the kernel's own
+    /// keep 0755 root.
+    owner: RwLock<(u16, usize, usize)>,
+    made: core::sync::atomic::AtomicBool,
 }
 
 impl DevINode {
@@ -87,6 +95,8 @@ impl DevINode {
             fs: RwLock::new(Weak::default()),
             children: RwLock::new(BTreeMap::new()),
             inode_id: DevFS::new_inode_id(),
+            owner: RwLock::new((0o755, 0, 0)),
+            made: core::sync::atomic::AtomicBool::new(false),
         }
         .wrap()
     }
@@ -160,16 +170,20 @@ impl INode for DevINode {
             mtime: Timespec { sec: 0, nsec: 0 },
             ctime: Timespec { sec: 0, nsec: 0 },
             type_: FileType::Dir,
-            mode: 0o755,
+            mode: self.owner.read().0,
             nlinks: 2,
-            uid: 0,
-            gid: 0,
+            uid: self.owner.read().1,
+            gid: self.owner.read().2,
             rdev: 0,
         })
     }
 
-    fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
-        Err(FsError::NotSupported)
+    fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
+        if !self.made.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(FsError::NotSupported);
+        }
+        *self.owner.write() = (metadata.mode & 0o7777, metadata.uid, metadata.gid);
+        Ok(())
     }
 
     fn sync_all(&self) -> Result<()> {
@@ -184,16 +198,38 @@ impl INode for DevINode {
         Err(FsError::IsDir)
     }
 
-    fn create(&self, _name: &str, _type_: FileType, _mode: u32) -> Result<Arc<dyn INode>> {
-        Err(FsError::NotSupported)
+    fn create(&self, name: &str, type_: FileType, mode: u32) -> Result<Arc<dyn INode>> {
+        let node: Arc<dyn INode> = match type_ {
+            FileType::Dir => {
+                let dir = self.add_dir(name)?;
+                *dir.owner.write() = ((mode & 0o7777) as u16, 0, 0);
+                dir.made.store(true, core::sync::atomic::Ordering::Release);
+                return Ok(dir);
+            }
+            FileType::SymLink => Arc::new(DevSymlink::new()),
+            _ => return Err(FsError::NotSupported),
+        };
+        self.add(name, node.clone())?;
+        Ok(node)
     }
 
     fn link(&self, _name: &str, _other: &Arc<dyn INode>) -> Result<()> {
         Err(FsError::NotSupported)
     }
 
-    fn unlink(&self, _name: &str) -> Result<()> {
-        Err(FsError::NotSupported)
+    /// Only what `create` can make goes: an empty directory or a link.
+    fn unlink(&self, name: &str) -> Result<()> {
+        let mut children = self.children.write();
+        let node = children.get(name).ok_or(FsError::EntryNotFound)?;
+        if let Some(dir) = node.as_any_ref().downcast_ref::<DevINode>() {
+            if !dir.children.read().is_empty() {
+                return Err(FsError::DirNotEmpty);
+            }
+        } else if node.as_any_ref().downcast_ref::<DevSymlink>().is_none() {
+            return Err(FsError::NotSupported);
+        }
+        children.remove(name);
+        Ok(())
     }
 
     fn move_(&self, _old_name: &str, _target: &Arc<dyn INode>, _new_name: &str) -> Result<()> {
@@ -237,6 +273,80 @@ impl INode for DevINode {
 
     fn fs(&self) -> Arc<dyn FileSystem> {
         self.fs.read().upgrade().unwrap()
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A symbolic link made in `/dev`.
+pub struct DevSymlink {
+    target: RwLock<Vec<u8>>,
+    inode_id: usize,
+    owner: RwLock<(usize, usize)>,
+}
+
+impl DevSymlink {
+    fn new() -> Self {
+        Self {
+            target: RwLock::new(Vec::new()),
+            inode_id: DevFS::new_inode_id(),
+            owner: RwLock::new((0, 0)),
+        }
+    }
+}
+
+impl INode for DevSymlink {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        let t = self.target.read();
+        let start = offset.min(t.len());
+        let n = (t.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&t[start..start + n]);
+        Ok(n)
+    }
+
+    /// The target, written once by `symlink`.
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        let mut t = self.target.write();
+        if t.len() < offset + buf.len() {
+            t.resize(offset + buf.len(), 0);
+        }
+        t[offset..offset + buf.len()].copy_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(Metadata {
+            dev: DEVFS_DEV,
+            inode: self.inode_id,
+            size: self.target.read().len(),
+            blk_size: 0,
+            blocks: 0,
+            atime: Timespec { sec: 0, nsec: 0 },
+            mtime: Timespec { sec: 0, nsec: 0 },
+            ctime: Timespec { sec: 0, nsec: 0 },
+            type_: FileType::SymLink,
+            mode: 0o777,
+            nlinks: 1,
+            uid: self.owner.read().0,
+            gid: self.owner.read().1,
+            rdev: 0,
+        })
+    }
+
+    fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
+        *self.owner.write() = (metadata.uid, metadata.gid);
+        Ok(())
     }
 
     fn as_any_ref(&self) -> &dyn Any {
@@ -382,6 +492,35 @@ mod tests {
             Some(FsError::NotSupported)
         );
         assert!(root.find("null").is_ok());
+    }
+
+    #[test]
+    fn a_directory_and_a_link_can_be_made_and_removed_as_lvm_does() {
+        let fs = dev();
+        let root = fs.root_inode();
+        let vg = root.create("vg", FileType::Dir, 0o700).unwrap();
+        assert_eq!(vg.metadata().unwrap().mode, 0o700);
+        let mut md = vg.metadata().unwrap();
+        md.mode = 0o755;
+        vg.set_metadata(&md).unwrap();
+        assert_eq!(vg.metadata().unwrap().mode, 0o755);
+        let lv = vg.create("lv", FileType::SymLink, 0o777).unwrap();
+        lv.write_at(0, b"../mapper/vg-lv").unwrap();
+        let mut buf = [0u8; 64];
+        let n = vg.find("lv").unwrap().read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"../mapper/vg-lv");
+        assert_eq!(
+            vg.find("lv").unwrap().metadata().unwrap().type_,
+            FileType::SymLink
+        );
+        assert_eq!(root.unlink("vg").err(), Some(FsError::DirNotEmpty));
+        vg.unlink("lv").unwrap();
+        root.unlink("vg").unwrap();
+        assert!(root.find("vg").is_err());
+        assert_eq!(
+            root.create("vg", FileType::File, 0o644).err(),
+            Some(FsError::NotSupported)
+        );
     }
 
     #[test]

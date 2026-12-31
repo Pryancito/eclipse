@@ -564,3 +564,28 @@ fn growing_a_file_zeroes_what_its_mapping_stored_past_the_end() {
     vmo.read(200, &mut back).unwrap();
     assert_eq!(back, [0; 4], "the bytes stored past the end came back");
 }
+
+/// A clone past the end grows the file under the cache (generic/363): what
+/// a shared mapping stored past the old end reads as zeros afterwards.
+#[test]
+fn a_file_grown_under_its_cache_zeroes_what_its_mapping_stored_past_the_end() {
+    use rcore_fs::vfs::{FileSystem, FileType};
+    use rcore_fs_ramfs::RamFS;
+
+    let fs = RamFS::new();
+    let file = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+    file.resize(100).unwrap();
+    let (vmo, _lock) = super::store_through_mapping(&file, 200, b"junk");
+    // As btrfs's remap does: the inode grows, not through the cache.
+    file.resize(0x3000).unwrap();
+    crate::fs::file::cache_grew(&file, 100);
+    let mut back = [1u8; 4];
+    vmo.read(200, &mut back).unwrap();
+    assert_eq!(back, [0; 4], "the bytes stored past the end came back");
+    // Not grown since: nothing more is touched.
+    vmo.write(300, b"ok").unwrap();
+    crate::fs::file::cache_grew(&file, 0x3000);
+    let mut kept = [0u8; 2];
+    vmo.read(300, &mut kept).unwrap();
+    assert_eq!(&kept, b"ok");
+}

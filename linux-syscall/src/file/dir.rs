@@ -355,6 +355,7 @@ impl Syscall<'_> {
             )
         })?;
         buf.write_array(writer.as_slice())?;
+        file.dir_accessed();
         Ok(writer.written_size)
     }
 
@@ -963,7 +964,10 @@ impl Syscall<'_> {
             linux_object::fs::dcache_invalidate_name(&inode, file_name);
             return Ok(0);
         }
-        let mode = proc.apply_umask(0o777);
+        // A symlink's mode is always 0777: `vfs_symlink` asks for
+        // `S_IALLUGO` and no umask is applied (btrfs/007: a received symlink
+        // came out 0755 under `umask 022`, unlike its source).
+        let mode = 0o777;
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)
             .map_err(no_such_dir_op)?;

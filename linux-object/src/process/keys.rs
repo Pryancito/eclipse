@@ -893,13 +893,13 @@ pub fn charge_quota(uid: u32, bytes: usize) -> LxResult<QuotaCharge> {
     Ok(QuotaCharge { owner, bytes })
 }
 
-/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0)
-/// and the collector's delay, as written there.
+/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0),
+/// `(keys, bytes)`.
 pub fn quota_limits(uid: u32) -> (usize, usize) {
     crate::sysctl::keys_quota(uid)
 }
 
-/// `key_gc_delay`, seconds.
+/// `key_gc_delay`, seconds (`kernel.keys.gc_delay`).
 pub fn gc_delay() -> u64 {
     crate::sysctl::keys_gc_delay_secs()
 }

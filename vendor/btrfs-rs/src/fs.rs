@@ -11,15 +11,22 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod backref;
+pub mod balance;
+pub mod compress;
 mod defrag;
+pub mod encoded;
 mod flags;
 mod inline;
 mod prealloc;
+pub mod props;
 mod reflink;
+pub mod send;
 mod shift;
 mod subvol;
 mod times;
 mod trim;
+pub mod uuid;
 mod writable;
 mod zero;
 pub use reflink::hash_extent_data_ref;
@@ -123,6 +130,11 @@ pub struct Btrfs {
     open_check: Option<alloc::boxed::Box<dyn Fn(u64) -> bool + Send + Sync>>,
     /// Next free inode number of each subvolume tree, found on first use.
     next_ino: alloc::collections::BTreeMap<u64, u64>,
+    /// The mount's `compress=` (`compress::Compression`): off unless asked.
+    pub(crate) compression: Option<compress::Compression>,
+    /// The algorithm and level a `defrag -c` in progress writes with
+    /// (`inode->defrag_compress`): above the file's and the mount's.
+    pub(crate) defrag_compress: Option<(u8, u8)>,
     pub(crate) generation: u64,
     pub(crate) read_only: bool,
     /// Quota groups, when quotas are on (`crate::qgroup`).
@@ -185,30 +197,11 @@ const MAX_SYMLINK_LEN: u64 = 4096;
 /// `ram_bytes` is what the extent item claims the result is, and doubles as
 /// the output ceiling: a stream that wants to produce more than its own item
 /// admits to is not something we should be allocating for.
-fn inflate(compression: u8, src: &[u8], ram_bytes: u64) -> Result<Vec<u8>> {
+fn inflate(compression: u8, src: &[u8], ram_bytes: u64, sectorsize: usize) -> Result<Vec<u8>> {
     if ram_bytes > MAX_COMPRESSED_EXTENT {
         return Err(Error::Corrupt("compressed extent too large"));
     }
-    match compression {
-        COMPRESS_ZLIB => {
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, ram_bytes as usize)
-                .map_err(|e| {
-                    warn!(
-                        "btrfs: zlib inflate failed: {:?} ({} compressed bytes, {} expected)",
-                        e.status,
-                        src.len(),
-                        ram_bytes,
-                    );
-                    Error::Corrupt("zlib inflate failed")
-                })
-        }
-        // Both carry an incompat flag, so `Volume::open` already refused the
-        // mount; this arm only exists so that a hand-built item cannot reach
-        // the `_` arm and be reported as corruption.
-        COMPRESS_LZO => Err(Error::Unsupported("lzo-compressed extent")),
-        COMPRESS_ZSTD => Err(Error::Unsupported("zstd-compressed extent")),
-        _ => Err(Error::Corrupt("unknown extent compression")),
-    }
+    crate::codec::unpack(compression, src, ram_bytes as usize, sectorsize)
 }
 
 struct ReadCacheEntry {
@@ -256,6 +249,8 @@ impl Btrfs {
             alloc: FreeSpace::default(),
             next_ino: Default::default(),
             generation,
+            compression: None,
+            defrag_compress: None,
             read_only,
             quota: None,
             fst_enabled: false,
@@ -318,6 +313,19 @@ impl Btrfs {
         self.clock.map(|f| f()).unwrap_or((0, 0))
     }
 
+    /// Give the volume `label` (at most 255 bytes), on disk at once.
+    pub fn set_label(&mut self, label: &[u8]) -> Result<()> {
+        if label.len() > 255 {
+            return Err(Error::Invalid);
+        }
+        self.prepare_mutation()?;
+        let raw = &mut self.vol.sb.raw[sb::OFF_LABEL..sb::OFF_LABEL + 256];
+        raw.fill(0);
+        raw[..label.len()].copy_from_slice(label);
+        self.sb_dirty = true;
+        self.commit(true)
+    }
+
     pub fn label(&self) -> String {
         self.vol.sb.label()
     }
@@ -343,7 +351,7 @@ impl Btrfs {
         if self
             .vol
             .dev
-            .read_at(SUPERBLOCK_OFFSETS[0], &mut raw)
+            .read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)
             .is_err()
         {
             return false;
@@ -440,11 +448,32 @@ impl Btrfs {
         // the first allocation reaching disk and the next commit would leave a
         // volume whose extent tree moved while `VALID` still claimed the free
         // space tree described it. This runs once per mount.
+        self.still_on_device()?;
         self.vol.flush_dirty()?;
         self.vol.write_superblock()?;
         self.sb_dirty = false;
         self.deferred_sb_commits = 0;
         Ok(())
+    }
+
+    /// `Io` once the device holds another filesystem (a `mkfs` over it while
+    /// this one was still alive, unmounted with files open): its trees and
+    /// superblock would go over the new one's (btrfs/004 then 024). What
+    /// was not written is dropped.
+    fn still_on_device(&mut self) -> Result<()> {
+        let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
+        let ours = self
+            .vol
+            .dev
+            .read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)
+            .is_ok()
+            && Superblock { raw }.fsid() == self.vol.sb.fsid();
+        if ours {
+            return Ok(());
+        }
+        warn!("btrfs: the device holds another filesystem now; nothing more is written");
+        self.vol.drop_dirty();
+        Err(Error::Io)
     }
 
     pub(crate) fn tree(&mut self) -> Tree<'_> {
@@ -781,6 +810,7 @@ impl Btrfs {
             self.sb_dirty = true;
         }
         if force_sb || (self.sb_dirty && self.deferred_sb_commits >= self.commit_interval) {
+            self.still_on_device()?;
             // Write-back invariant: every dirty tree block must reach the device
             // before the superblock that references it, otherwise a crash would
             // leave the SB pointing at unwritten blocks.
@@ -813,6 +843,23 @@ impl Btrfs {
             Ok(()) | Err(Error::NoSpace) => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Make room for `bytes` of new tree blocks in one go (a snapshot copies
+    /// a whole tree): new metadata chunks until they fit or the device is
+    /// full. Running short then is `NoSpace` before anything changed.
+    pub(crate) fn ensure_metadata_for(&mut self, bytes: u64) -> Result<()> {
+        let nodesize = self.vol.nodesize as u64;
+        let want = bytes + META_RESERVE_BLOCKS * nodesize;
+        while self.alloc.meta_free() < want {
+            let before = self.alloc.meta_free();
+            match self.create_chunk(BLOCK_GROUP_METADATA, META_CHUNK_SIZE) {
+                Ok(()) if self.alloc.meta_free() > before => {}
+                Ok(()) | Err(Error::NoSpace) => return Err(Error::NoSpace),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     fn ensure_data_space(&mut self, want: u64) -> Result<()> {
@@ -853,7 +900,14 @@ impl Btrfs {
     /// Create a new chunk/block group of `flags`, sized `want` (shrunk to the
     /// largest free device range when needed).
     fn create_chunk(&mut self, flags: u64, want: u64) -> Result<()> {
+        self.new_chunk(flags, want).map(|_| ())
+    }
+
+    /// A new chunk and its block group, `flags` saying its type and profile
+    /// (single, or DUP: two copies on the one device): its logical start.
+    pub(crate) fn new_chunk(&mut self, flags: u64, want: u64) -> Result<u64> {
         const ALIGN: u64 = 0x10_0000;
+        let copies = if flags & BLOCK_GROUP_DUP != 0 { 2 } else { 1 };
         let (_, largest) = self
             .alloc
             .dev_free
@@ -863,11 +917,18 @@ impl Btrfs {
         if size < MIN_CHUNK_SIZE {
             return Err(Error::NoSpace);
         }
-        let phys = self
-            .alloc
-            .dev_free
-            .alloc_in(0, u64::MAX, size, ALIGN)
-            .ok_or(Error::NoSpace)?;
+        let mut phys = Vec::new();
+        for _ in 0..copies {
+            match self.alloc.dev_free.alloc_in(0, u64::MAX, size, ALIGN) {
+                Some(p) => phys.push(p),
+                None => {
+                    for &p in &phys {
+                        self.alloc.dev_free.insert(p, size);
+                    }
+                    return Err(Error::NoSpace);
+                }
+            }
+        }
         let logical = self.alloc.logical_end().max(
             self.vol
                 .chunks()
@@ -886,13 +947,16 @@ impl Btrfs {
             io_width: 65536,
             sector_size: self.vol.sectorsize as u32,
             sub_stripes: 1,
-            stripes: alloc::vec![Stripe {
-                devid: dev_item.devid,
-                offset: phys,
-            }],
+            stripes: phys
+                .iter()
+                .map(|&offset| Stripe {
+                    devid: dev_item.devid,
+                    offset,
+                })
+                .collect(),
         };
         warn!(
-            "btrfs: new chunk flags={:#x} logical={:#x} phys={:#x} size={:#x}",
+            "btrfs: new chunk flags={:#x} logical={:#x} phys={:x?} size={:#x}",
             flags, logical, phys, size
         );
         // Make the new space usable before editing trees, so those edits can
@@ -909,8 +973,13 @@ impl Btrfs {
             },
         );
         self.alloc.free.insert(logical, size);
+        for (s, l) in self.super_stripes() {
+            if s >= logical && s < logical + size {
+                self.alloc.free.remove_overlap(s, l);
+            }
+        }
         self.alloc.fst_touched.insert(logical, size);
-        self.alloc.dev_used_delta += size as i64;
+        self.alloc.dev_used_delta += (size * copies) as i64;
 
         let chunk_key = Key::new(FIRST_CHUNK_TREE_OBJECTID, CHUNK_ITEM_KEY, logical);
         let chunk_data = chunk.encode(&dev_item.uuid);
@@ -922,11 +991,13 @@ impl Btrfs {
         {
             let mut t = self.tree();
             t.insert(CHUNK_TREE, chunk_key, &chunk_data)?;
-            t.insert(
-                DEV_TREE,
-                Key::new(dev_item.devid, DEV_EXTENT_KEY, phys),
-                &dev_ext.encode(&chunk_tree_uuid),
-            )?;
+            for &p in &phys {
+                t.insert(
+                    DEV_TREE,
+                    Key::new(dev_item.devid, DEV_EXTENT_KEY, p),
+                    &dev_ext.encode(&chunk_tree_uuid),
+                )?;
+            }
             t.insert(
                 EXTENT_TREE,
                 Key::new(logical, BLOCK_GROUP_ITEM_KEY, size),
@@ -938,7 +1009,7 @@ impl Btrfs {
         }
         self.sb_dirty = true;
         self.apply_pending()?;
-        Ok(())
+        Ok(logical)
     }
 
     fn append_sys_chunk(&mut self, key: &Key, chunk_data: &[u8]) -> Result<()> {
@@ -1181,6 +1252,7 @@ impl Btrfs {
             let ref_key = Key::new(ob(ino), INODE_REF_KEY, ob(dir));
             let index_key = Key::new(ob(dir), DIR_INDEX_KEY, index);
             let ref_entry = encode_inode_ref(index, name);
+            let extref = self.vol.sb.incompat_flags() & INCOMPAT_EXTENDED_IREF != 0;
 
             let mut t = self.tree();
             // DIR_ITEM (append on hash collision).
@@ -1207,7 +1279,25 @@ impl Btrfs {
                     return Err(e);
                 }
             };
+            let room = t.leaf_capacity() - ITEM_SIZE;
             let wrote_ref = match &inode_ref_was {
+                // A name that no longer fits the item of its directory goes
+                // in an extended ref of its own, as Linux does on volumes
+                // with `extended-iref` (btrfs/272: thousands of links).
+                Some(existing) if existing.len() + ref_entry.len() > room && extref => {
+                    let key = Key::new(ob(ino), INODE_EXTREF_KEY, extref_hash(ob(dir), name));
+                    let entry = encode_inode_extref(ob(dir), index, name);
+                    match t.get(tr, key) {
+                        Ok(Some(mut v)) if v.len() + entry.len() <= room => {
+                            v.extend_from_slice(&entry);
+                            t.set_item(tr, key, &v)
+                        }
+                        Ok(Some(_)) => Err(Error::Invalid),
+                        Ok(None) => t.insert(tr, key, &entry),
+                        Err(e) => Err(e),
+                    }
+                }
+                Some(existing) if existing.len() + ref_entry.len() > room => Err(Error::Invalid),
                 Some(existing) => {
                     let mut grown = existing.clone();
                     grown.extend_from_slice(&ref_entry);
@@ -1271,6 +1361,26 @@ impl Btrfs {
                         rest.extend_from_slice(&item[..range.start]);
                         rest.extend_from_slice(&item[range.end..]);
                         t.set_item(tr, ref_key, &rest)?;
+                    }
+                }
+            }
+            if index.is_none() {
+                // An extended ref (a name that did not fit the ref item).
+                let key = Key::new(ob(ino), INODE_EXTREF_KEY, extref_hash(ob(dir), name));
+                if let Some(item) = t.get(tr, key)? {
+                    let refs = parse_inode_extrefs(&item);
+                    if let Some((range, _, idx, _)) =
+                        refs.iter().find(|(_, p, _, n)| *p == ob(dir) && n == name)
+                    {
+                        index = Some(*idx);
+                        if refs.len() == 1 {
+                            t.delete(tr, key)?;
+                        } else {
+                            let mut rest = Vec::with_capacity(item.len() - range.len());
+                            rest.extend_from_slice(&item[..range.start]);
+                            rest.extend_from_slice(&item[range.end..]);
+                            t.set_item(tr, key, &rest)?;
+                        }
                     }
                 }
             }
@@ -1343,10 +1453,27 @@ impl Btrfs {
         self.next_ino.insert(tr, obj + 1);
         let ino = ino_handle(tr, obj);
         let now = self.now();
+        // Without checksums (this driver writes in place), but not
+        // NODATACOW: that one is `chattr +C`, the user's to set, and what
+        // `lsattr` shows as `C` (btrfs/264).
         let flags = if kind == FileKind::Regular {
-            INODE_NODATASUM | INODE_NODATACOW
+            INODE_NODATASUM
         } else {
             0
+        };
+        // What the directory says of compression and of copy-on-write, its
+        // files and directories say too (Linux's `btrfs_inherit_iflags`).
+        let flags = flags | parent.flags & (flags::INODE_COMPRESS | flags::INODE_NOCOMPRESS);
+        let flags = if parent.flags & INODE_NODATACOW != 0 {
+            flags
+                | INODE_NODATACOW
+                | if kind == FileKind::Regular {
+                    INODE_NODATASUM
+                } else {
+                    0
+                }
+        } else {
+            flags
         };
         let inode = InodeItem {
             generation: self.generation,
@@ -1382,6 +1509,9 @@ impl Btrfs {
             }
             self.next_ino.insert(tr, obj);
             return Err(e);
+        }
+        if matches!(kind, FileKind::Regular | FileKind::Dir) {
+            self.inherit_props(dir, ino)?;
         }
         self.commit(false)?;
         Ok(ino)
@@ -1632,8 +1762,7 @@ impl Btrfs {
     }
 
     /// Remove every item belonging to `ino`, freeing its data extents.
-    fn purge_inode(&mut self, ino: u64, inode: &InodeItem) -> Result<()> {
-        let had_csums = inode.flags & INODE_NODATASUM == 0;
+    fn purge_inode(&mut self, ino: u64, _inode: &InodeItem) -> Result<()> {
         // Collect all keys of this object plus the extents to free.
         let mut keys = Vec::new();
         let mut extents = Vec::new();
@@ -1669,7 +1798,7 @@ impl Btrfs {
             t.delete(rt(ino), key)?;
         }
         for (bytenr, len, backref) in extents {
-            self.drop_data_ref(bytenr, len, ino, backref, had_csums)?;
+            self.drop_data_ref(bytenr, len, ino, backref)?;
         }
         self.apply_pending()
     }
@@ -1870,6 +1999,12 @@ impl Btrfs {
             } else {
                 len.min(eof - file_off)
             };
+            // Cut at the end, it may no longer reach the range asked for: a
+            // one-block query past the end got the block before it
+            // (generic/225, fiemap-tester).
+            if file_off + len <= start {
+                continue;
+            }
             match out.last_mut() {
                 Some(MappedExtent {
                     logical,
@@ -2199,7 +2334,12 @@ impl Btrfs {
                 // offset 0, so the decompressed buffer is indexed by file
                 // offset directly. They are at most one sector, so there is
                 // nothing worth caching.
-                let plain = inflate(compression, &raw[data_off..], ram_bytes)?;
+                let plain = inflate(
+                    compression,
+                    &raw[data_off..],
+                    ram_bytes,
+                    self.vol.sectorsize,
+                )?;
                 let lo = offset.max(file_off) as usize;
                 let hi = (end as usize).min(plain.len());
                 if lo < hi {
@@ -2239,7 +2379,7 @@ impl Btrfs {
                     }
                     let mut raw_extent = alloc::vec![0u8; disk_num_bytes as usize];
                     self.vol.read_logical(disk_bytenr, &mut raw_extent)?;
-                    let data = inflate(compression, &raw_extent, ram_bytes)?;
+                    let data = inflate(compression, &raw_extent, ram_bytes, self.vol.sectorsize)?;
                     self.decompressed = Some(DecompressedExtent {
                         epoch,
                         disk_bytenr,
@@ -2513,12 +2653,25 @@ impl Btrfs {
         Ok(pos)
     }
 
-    /// Set NODATASUM/NODATACOW on the inode, dropping any stale checksums.
+    /// Set NODATASUM on the inode, dropping any stale checksums.
     fn set_nodatasum(&mut self, ino: u64, inode: &mut InodeItem) -> Result<()> {
+        // A file written with checksums (it compresses, or has compressed
+        // extents) keeps them: its writes go through `csummed_write`, and a
+        // preallocation, a shift or a shared extent needs none dropped
+        // (btrfs/037).
+        if inode.flags & INODE_NODATASUM != 0 || self.writes_csummed(ino, inode)? {
+            return Ok(());
+        }
+        self.drop_datasum(ino, inode)
+    }
+
+    /// [`Btrfs::set_nodatasum`] even for a file written with checksums: the
+    /// data is about to be written in place.
+    fn drop_datasum(&mut self, ino: u64, inode: &mut InodeItem) -> Result<()> {
         if inode.flags & INODE_NODATASUM != 0 {
             return Ok(());
         }
-        inode.flags |= INODE_NODATASUM | INODE_NODATACOW;
+        inode.flags |= INODE_NODATASUM;
         let extents = self.extents_in_range(ino, 0, u64::MAX)?;
         for (_, ext, _) in extents {
             if let FileExtent::Regular {
@@ -2614,10 +2767,17 @@ impl Btrfs {
             _ => return Err(Error::Invalid),
         }
         let end = offset + data.len() as u64;
-        // Any write through this driver invalidates pre-existing data
-        // checksums (we do not maintain the csum tree), so make the inode
+        // A file that compresses is written as new extents with checksums
+        // (`csummed_write`); it has them from its first write on.
+        let csummed = self.writes_csummed(ino, &inode)?;
+        if csummed && inode.flags & INODE_NODATASUM != 0 {
+            inode.flags &= !(INODE_NODATASUM | INODE_NODATACOW);
+            self.write_inode(ino, &inode)?;
+        }
+        // Any other write through this driver invalidates pre-existing data
+        // checksums (in place, we do not keep them up), so make the inode
         // NODATASUM up front.
-        if inode.flags & INODE_NODATASUM == 0 {
+        if !csummed && inode.flags & INODE_NODATASUM == 0 {
             self.set_nodatasum(ino, &mut inode)?;
             self.write_inode(ino, &inode)?;
         }
@@ -2632,6 +2792,23 @@ impl Btrfs {
         );
         if skip_to > eof {
             self.trim_room(ino, &mut inode, eof, skip_to)?;
+        }
+        // Compressed when asked for (`compress=`, `chattr +c`, the
+        // `btrfs.compression` property): new extents, never in place.
+        if csummed && self.csummed_write(ino, &mut inode, offset, data)? {
+            if end > inode.size {
+                inode.size = end;
+            }
+            let now = self.now();
+            inode.mtime = now;
+            inode.ctime = now;
+            self.write_inode(ino, &inode)?;
+            self.commit(false)?;
+            return Ok(data.len());
+        }
+        if csummed {
+            // No room in one piece: written in place after all.
+            self.drop_datasum(ino, &mut inode)?;
         }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,
@@ -2669,8 +2846,11 @@ impl Btrfs {
             // what is still not writable there (a shared extent, a hole, a
             // compressed extent) gets new extents (see `reflink`).
             Ok(false) => self
-                .convert_prealloc(ino, &mut inode, offset, write_end)
-                .and_then(|()| self.write_extents(ino, offset, part))
+                .convert_prealloc(ino, &mut inode, offset, part)
+                .and_then(|all| match all {
+                    true => Ok(true),
+                    false => self.write_extents(ino, offset, part),
+                })
                 .and_then(|done| match done {
                     true => Ok(()),
                     false => self.cow_write(ino, &mut inode, offset, part),
@@ -2766,7 +2946,11 @@ impl Btrfs {
                 }
             }
         } else {
-            self.set_nodatasum(ino, &mut inode)?;
+            // Shrinking keeps what stays as it was: a file written with
+            // checksums keeps them (and its compressed extents).
+            if !self.writes_csummed(ino, &inode)? {
+                self.set_nodatasum(ino, &mut inode)?;
+            }
             let sector = self.vol.sectorsize as u64;
             let keep = new_size.div_ceil(sector) * sector;
             let extents = self.extents_in_range(ino, 0, u64::MAX)?;
@@ -2791,7 +2975,6 @@ impl Btrfs {
                         disk_num_bytes,
                         offset: ext_off,
                         num_bytes,
-                        compression,
                         ..
                     } => {
                         if file_off >= keep {
@@ -2806,7 +2989,6 @@ impl Btrfs {
                                     disk_num_bytes,
                                     ino,
                                     file_off.wrapping_sub(ext_off),
-                                    false,
                                 )?;
                             }
                             // A hole maps no bytes: `nbytes` never counted it.
@@ -2815,17 +2997,10 @@ impl Btrfs {
                             }
                         } else if file_off + num_bytes > keep {
                             // Straddling: shrink the mapping (the disk extent
-                            // stays allocated in full). Only sound when the
-                            // extent is stored plain -- `num_bytes` then
-                            // matches the bytes on disk. On a compressed
-                            // extent, rewriting ram_bytes would tell the next
-                            // reader (us or Linux) to inflate to the wrong
-                            // size.
-                            if compression != COMPRESS_NONE {
-                                return Err(Error::Unsupported(
-                                    "truncate inside a compressed extent",
-                                ));
-                            }
+                            // stays allocated in full). A compressed one too,
+                            // as Linux does: `ram_bytes` keeps telling how far
+                            // the extent inflates, `num_bytes` how much of it
+                            // the file maps.
                             let new_len = keep - file_off;
                             let mut t = self.tree();
                             t.update_in_place(
@@ -2858,7 +3033,7 @@ impl Btrfs {
     // ------------------------------------------------------------------
 
     /// Remove EXTENT_CSUM coverage for the logical byte range `[start, end)`.
-    fn remove_csum_range(&mut self, start: u64, end: u64) -> Result<()> {
+    pub(crate) fn remove_csum_range(&mut self, start: u64, end: u64) -> Result<()> {
         let sector = self.vol.sectorsize as u64;
         loop {
             // Find a csum item overlapping the range.

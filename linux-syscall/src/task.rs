@@ -901,6 +901,7 @@ impl Syscall<'_> {
 
     /// `sys_fork` creates a child process.
     pub fn sys_fork(&self, newsp: usize, newtls: usize) -> SysResult {
+        linux_object::kprobe::KERNEL_CLONE.hit();
         self.fork_impl(
             newsp,
             newtls,
@@ -913,6 +914,7 @@ impl Syscall<'_> {
 
     /// `sys_vfork` creates a child process and blocks the parent until the child terminates or execs.
     pub async fn sys_vfork(&self, newsp: usize, newtls: usize) -> SysResult {
+        linux_object::kprobe::KERNEL_CLONE.hit();
         self.vfork_impl(
             newsp,
             newtls,
@@ -974,6 +976,7 @@ impl Syscall<'_> {
         child_tid: UserOutPtr<i32>,
         mut set_tid: Vec<u32>,
     ) -> SysResult {
+        linux_object::kprobe::KERNEL_CLONE.hit();
         let clone_flags = clone_flags_from_word(flags)?;
         info!(
             "clone: flags={:#x}, newsp={:#x}, parent_tid={:?}, child_tid={:?}, newtls={:#x}",

@@ -31,9 +31,14 @@ use alloc::vec::Vec;
 use crate::seq::Seq;
 use crate::time::{Duration, Instant};
 use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
+use chrono::{Chrono, Chronos};
 
+mod chrono;
 mod ecn;
 mod fastopen;
+mod lowat;
+mod pmtu;
+mod probe;
 mod rxsack;
 mod sender;
 pub use fastopen::SynAck;
@@ -95,9 +100,14 @@ pub struct Config {
     pub reordering: u32,
     /// `tcp_min_tso_segs`.
     pub min_tso_segs: u32,
+    /// `tcp_slow_start_after_idle`: a window idle for longer than an RTO
+    /// starts again from the initial one, halved for each RTO idle.
+    pub slow_start_after_idle: bool,
     /// `tcp_ecn`: 1 asks for ECN and agrees to it, 2 only agrees, 0
     /// neither.
     pub ecn: u8,
+    /// `tcp_notsent_lowat`: `u32::MAX` for none.
+    pub notsent_lowat: u32,
 }
 
 impl Default for Config {
@@ -121,6 +131,8 @@ impl Default for Config {
             dsack: true,
             reordering: 3,
             min_tso_segs: 2,
+            notsent_lowat: u32::MAX,
+            slow_start_after_idle: true,
             ecn: 2,
         }
     }
@@ -270,6 +282,13 @@ pub struct Conn {
     /// The furthest sent, which a timeout sends again up to.
     snd_max: Seq,
     snd_wnd: u32,
+    /// The largest window the peer offered (`max_window`).
+    max_window: u32,
+    /// Where the last skb of what was written begins (the write queue's
+    /// tail, `tcp_write_queue_tail`).
+    tail_at: Seq,
+    /// `TCP_NOTSENT_LOWAT`, when the socket has its own.
+    lowat: Option<u32>,
     snd_wl1: Seq,
     snd_wl2: Seq,
     snd_wscale: u8,
@@ -279,9 +298,28 @@ pub struct Conn {
     /// Where each write of the program ended: a segment that ends there
     /// says PSH (`tcp_mark_push`, kept by the second part of a split).
     push_at: VecDeque<Seq>,
+    /// Where a send with `MSG_EOR` ended: no segment goes past one
+    /// (`TCP_SKB_CB(skb)->eor`, so nothing is added to its skb).
+    eor_at: VecDeque<Seq>,
+    /// `TCP_CORK`: a segment shorter than the MSS waits for more.
+    cork: bool,
+    /// The program closed the socket (`RCV_SHUTDOWN` of `tcp_close`):
+    /// new data is answered with a reset.
+    orphan: bool,
+    /// `MSG_MORE` of the sends under way: as the cork, and no PSH.
+    more: bool,
+    /// What a push takes out whatever the cork (`TCP_NAGLE_PUSH`): the
+    /// bytes written before it.
+    push_through: Option<Seq>,
     /// The program will write no more: a FIN goes after `tx`.
     fin_queued: bool,
+    /// The program wrote since the last output.
+    entailed: bool,
+    /// `tcp_info`'s chronographs.
+    chronos: Chronos,
     peer_mss: u16,
+    /// The MSS the way carries, as ICMP said ([`Conn::path_mss`]).
+    pmtu_mss: u16,
     cwnd: u32,
     ssthresh: u32,
     /// The end of the last short segment sent (Minshall's Nagle, as
@@ -314,6 +352,14 @@ pub struct Conn {
     rto_at: Option<Instant>,
     backoff: u32,
     retries: u32,
+    /// `TCP_USER_TIMEOUT`.
+    user_timeout: Option<Duration>,
+    /// Probes sent (or tried) with nothing answered, and since when
+    /// (`icsk_probes_out`, `icsk_probes_tstamp`).
+    probes_out: u32,
+    probes_stamp: Option<Instant>,
+    /// The device drops all it is given ([`set_device_drops`]).
+    dev_drops: bool,
     /// The segment timed for an RTT sample when there are no timestamps:
     /// its end, and when it was sent.
     timed: Option<(Seq, Instant)>,
@@ -375,13 +421,24 @@ impl Conn {
             snd_nxt: iss,
             snd_max: iss,
             snd_wnd: 0,
+            max_window: 0,
+            tail_at: iss,
+            lowat: None,
             snd_wl1: Seq(0),
             snd_wl2: Seq(0),
             snd_wscale: 0,
             tx: VecDeque::new(),
             push_at: VecDeque::new(),
+            eor_at: VecDeque::new(),
+            cork: false,
+            orphan: false,
+            more: false,
+            push_through: None,
             fin_queued: false,
+            entailed: false,
+            chronos: Chronos::default(),
             peer_mss: MSS_DEFAULT,
+            pmtu_mss: u16::MAX,
             cwnd: cfg.init_cwnd,
             ssthresh: u32::MAX,
             snd_sml: iss,
@@ -403,6 +460,10 @@ impl Conn {
             rto_at: None,
             backoff: 0,
             retries: 0,
+            user_timeout: None,
+            probes_out: 0,
+            probes_stamp: None,
+            dev_drops: false,
             timed: None,
             ack_now: false,
             by_ref: false,
@@ -474,7 +535,7 @@ impl Conn {
     /// The MSS segments go out with: the peer's and ours, less the
     /// timestamps when they go in every segment (`tcp_current_mss`).
     pub fn send_mss(&self) -> u32 {
-        let mss = self.peer_mss.min(self.cfg.mss);
+        let mss = self.peer_mss.min(self.cfg.mss).min(self.pmtu_mss);
         let opts = if self.ts_ok { TS_LEN } else { 0 };
         mss.saturating_sub(opts).max(1) as u32
     }
@@ -495,8 +556,13 @@ impl Conn {
         if self.fin_queued || !self.may_send() {
             return 0;
         }
+        self.note_written(bytes.len() as u32);
         self.tx.extend(bytes);
-        if !bytes.is_empty() {
+        // `tcp_skb_entail` asks whether the window was idle: at the next
+        // output, which has the time.
+        self.entailed |= !bytes.is_empty();
+        // `tcp_push`: a send with `MSG_MORE` is not marked to push.
+        if !bytes.is_empty() && !self.more {
             let end = self.data_start() + self.tx.len() as u32;
             self.push_at.push_back(end);
         }
@@ -506,6 +572,27 @@ impl Conn {
     /// Where the first byte of `tx` goes: after the SYN.
     fn data_start(&self) -> Seq {
         self.snd_una + (self.snd_una == self.iss) as u32
+    }
+
+    /// `MSG_EOR`: what was written so far ends a record, which no later
+    /// write joins in a segment.
+    pub fn mark_eor(&mut self) {
+        if self.tx.is_empty() {
+            return;
+        }
+        let end = self.data_start() + self.tx.len() as u32;
+        if self.eor_at.back() != Some(&end) {
+            self.eor_at.push_back(end);
+        }
+    }
+
+    /// How much of the unsent may go in a segment that starts at
+    /// `snd_nxt` before the end of a record.
+    fn to_eor(&self) -> usize {
+        self.eor_at
+            .iter()
+            .find(|&&b| b.after(self.snd_nxt))
+            .map_or(usize::MAX, |&b| (b - self.snd_nxt) as usize)
     }
 
     /// Whether a segment of data that ends at `end` says PSH.
@@ -564,6 +651,7 @@ impl Conn {
                     } else {
                         if run > 1 {
                             held.flags |= PSH;
+                            self.book.mark_run(held.seq, run);
                         }
                         run = 1;
                         bytes = out.len();
@@ -586,6 +674,7 @@ impl Conn {
         if let Some(mut held) = pending {
             if run > 1 {
                 held.flags |= PSH;
+                self.book.mark_run(held.seq, run);
             }
             f(self, &held);
         }
@@ -681,7 +770,9 @@ impl Conn {
         } else {
             self.rcv_adv - self.rcv_nxt
         };
-        let now = self.window_now();
+        // `__tcp_select_window`: no more than the field can say.
+        let most = 65535u32 << self.rcv_wscale;
+        let now = self.window_now().min(most);
         let mss = self.rcv_mss as u32;
         if now >= 2 * mss && now >= 2 * told {
             self.ack_now = true;
@@ -691,9 +782,10 @@ impl Conn {
     /// How much more the program can take, which the window says. A
     /// window that opens by a lot is said at once (`tcp_cleanup_rbuf`).
     pub fn set_rcv_space(&mut self, space: u32) {
-        let before = self.window_now();
+        let most = 65535u32 << self.rcv_wscale;
+        let before = self.window_now().min(most);
         self.rcv_space = space;
-        let after = self.window_now();
+        let after = self.window_now().min(most);
         let mss = self.rcv_mss as u32;
         if self.state == State::Established && after >= 2 * mss && after >= 2 * before.max(1) {
             self.ack_now = true;
@@ -703,6 +795,43 @@ impl Conn {
     /// `TCP_NODELAY`: short segments go at once, Nagle or not.
     pub fn set_nodelay(&mut self, on: bool) {
         self.cfg.nodelay = on;
+        // `TCP_NAGLE_PUSH`: what waits goes now, corked or not.
+        if on {
+            self.push_now();
+        }
+    }
+
+    /// `TCP_SYNCNT`: how often the SYN goes again.
+    pub fn set_syn_retries(&mut self, n: u32) {
+        self.cfg.syn_retries = n;
+    }
+
+    /// `TCP_CORK`: on, a segment shorter than the MSS waits for more;
+    /// off, what waited goes (`tcp_push_pending_frames`).
+    pub fn set_cork(&mut self, on: bool) {
+        self.cork = on;
+        if !on && self.cfg.nodelay {
+            self.push_now();
+        }
+    }
+
+    /// `MSG_MORE` of the sends that follow, until one without it.
+    pub fn set_more(&mut self, on: bool) {
+        self.more = on;
+    }
+
+    /// Everything written so far goes, short segments too.
+    fn push_now(&mut self) {
+        if !self.tx.is_empty() {
+            self.push_through = Some(self.data_start() + self.tx.len() as u32);
+        }
+    }
+
+    /// The program closed the socket, not only its sending side
+    /// (`tcp_close`): the FIN goes, and data that still arrives resets.
+    pub fn close_orphan(&mut self) {
+        self.orphan = true;
+        self.close();
     }
 
     /// The program closed its end: a FIN goes once what it wrote has.
@@ -724,6 +853,15 @@ impl Conn {
         }
     }
 
+    /// Give up on the connection without a word to the peer (`tcp_done`):
+    /// what an ICMP error does to a Fast Open child not yet acknowledged.
+    pub fn done(&mut self) {
+        if self.state != State::Closed {
+            self.state = State::Closed;
+            self.events.push(Event::Closed);
+        }
+    }
+
     /// Reset the connection (`SO_LINGER` 0, or a close with unread bytes
     /// as `tcp_close` has it).
     pub fn abort(&mut self, now: Instant) {
@@ -735,18 +873,23 @@ impl Conn {
                 | State::FinWait2
                 | State::CloseWait
         ) {
+            // `tcp_send_active_reset` goes through `tcp_transmit_skb`: with
+            // the connection's timestamps (`reset_tsval.pkt`).
+            let mut options = Options::default();
+            if self.ts_ok {
+                options.timestamp = Some((self.tsval(now), self.ts_recent));
+            }
             self.rst = Some(Out {
                 seq: self.snd_nxt,
                 ack: self.rcv_nxt,
                 flags: RST | ACK,
                 window: 0,
-                options: Options::default(),
+                options,
                 payload: Vec::new(),
                 data: None,
                 ecn: 0,
             });
         }
-        let _ = now;
         self.state = State::Closed;
         self.events.push(Event::Closed);
     }
@@ -796,6 +939,7 @@ impl Conn {
         }
         // The window of a SYN is never scaled.
         self.snd_wnd = syn.window as u32;
+        self.saw_window();
         self.snd_wl1 = syn.seq;
     }
 
@@ -838,6 +982,16 @@ impl Conn {
     }
 
     fn on_timeout(&mut self, now: Instant) {
+        let open = matches!(
+            self.state,
+            State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck
+        );
+        if open && self.book.skbs.is_empty() && (self.send_queue() > 0 || self.fin_queued) {
+            // Nothing in flight: the window is shut, or the device took
+            // nothing; a probe asks (`tcp_probe_timer`).
+            self.probe_timer(now);
+            return;
+        }
         let limit = match self.state {
             State::SynSent => self.cfg.syn_retries,
             State::SynReceived => self.cfg.synack_retries,
@@ -859,13 +1013,6 @@ impl Conn {
             return;
         }
         if self.book.skbs.is_empty() {
-            // Nothing in flight: the window is shut, and a probe asks
-            // whether it opened (`tcp_probe_timer`).
-            if self.send_queue() > 0 || self.fin_queued {
-                self.probe0_due = true;
-                self.backoff += 1;
-                self.arm_rto(now);
-            }
             return;
         }
         // `tcp_retransmit_timer`.
@@ -892,6 +1039,7 @@ impl Conn {
         if seg.has(ACK) {
             self.stats.last_ack_recv = now;
         }
+        let opening = self.state == State::SynSent;
         self.input_state(seg, now);
         if self.rcv_nxt.after(nxt) && self.state != State::SynReceived && nxt != Seq(0) {
             self.stats.bytes_received += (self.rcv_nxt - nxt) as u64;
@@ -899,7 +1047,17 @@ impl Conn {
         if self.snd_una.after(una) {
             let acked = (self.snd_una - una) as u64;
             self.stats.bytes_acked += acked;
-            self.stats.delivered += acked.div_ceil(self.send_mss() as u64).max(1) as u32;
+            // `tcp_clean_rtx_queue`: nothing left in flight.
+            if self.book.skbs.is_empty() {
+                self.chrono_stop(Chrono::Busy, now);
+            }
+            // The SYN is one, with its data or not: `tcp_rcv_fastopen_synack`
+            // takes back the second that SYN-data counts as.
+            self.stats.delivered += if opening {
+                1
+            } else {
+                acked.div_ceil(self.send_mss() as u64).max(1) as u32
+            };
         }
     }
 
@@ -945,6 +1103,9 @@ impl Conn {
         }
         self.take_syn(seg);
         if seg.has(ACK) {
+            // `tcp_rcv_synsent_state_process`: `lrcvtime` starts with the
+            // SYN-ACK, which `tcpi_last_data_recv` counts from.
+            self.stats.last_data_recv = now;
             self.ecn_synack_in(seg);
             // What the SYN carried and the peer took.
             let took = ((seg.ack - self.iss) as usize)
@@ -958,6 +1119,11 @@ impl Conn {
                 self.events.push(Event::Acked(took as u32));
             }
             self.snd_una = seg.ack;
+            // The data of a SYN sent again without it (`synack-data.pkt`)
+            // can be taken all the same: it was sent.
+            if self.snd_una.after(self.snd_nxt) {
+                self.snd_nxt = self.snd_una;
+            }
             self.rto_at = None;
             self.backoff = 0;
             self.retries = 0;
@@ -968,11 +1134,33 @@ impl Conn {
             }
             self.state = State::Established;
             self.snd_wl2 = seg.ack;
+            // `tcp_finish_connect` takes the SYN-ACK as the last that
+            // arrived. A writer that waited for the connection
+            // (`sk_write_pending`: data queued past what the SYN took)
+            // puts the connection in quick-ACK mode, which starts the ACK
+            // timeout: the data that then goes at once is an answer, and
+            // the connection interactive. Without one the timeout is not
+            // started until data arrives, and nothing is an answer yet.
+            let ever_sent = ((self.snd_max - self.iss) as usize).saturating_sub(1);
+            let pending = core::mem::take(&mut self.fo.write_pending);
+            let unsent = self.tx.len() > ever_sent.saturating_sub(took);
+            if pending || unsent {
+                self.lrcvtime = Some(now);
+            }
+            self.lsndtime = now;
             self.fastopen_synack(seg, retried);
             self.events.push(Event::Connected);
             // `tcp_rcv_synsent_state_process`: the third packet of the
-            // handshake goes at once.
-            self.ack_now = true;
+            // handshake goes at once, but for a writer that waits: its
+            // data takes the ACK, which waits for it as long as the
+            // longest delayed ACK. One whose data all went in the SYN has
+            // none to take it (`blocking-sendto.pkt`), and the kernel says
+            // it waits only when it has more (`cookie-less-sendto.pkt`).
+            if pending || unsent {
+                self.delack_at = Some(now + DELACK_MAX);
+            } else {
+                self.ack_now = true;
+            }
             self.after_data(seg, now);
         } else {
             // A simultaneous open.
@@ -1017,6 +1205,26 @@ impl Conn {
                     return;
                 }
             }
+        }
+        // `tcp_validate_incoming`: of a simultaneous open, the peer's
+        // SYN-ACK of all we sent is taken as the ACK that ends the
+        // handshake, its SYN D-SACKed as a duplicate.
+        if self.state == State::SynReceived
+            && seg.has(SYN)
+            && seg.has(ACK)
+            && !seg.has(RST)
+            && seg.seq + 1 == self.rcv_nxt
+            && seg.ack == self.snd_max
+            && seg.ack.after(self.snd_una)
+        {
+            self.dsack_set(seg.seq, seg.seq + 1);
+            let mut ack_only = seg.clone();
+            ack_only.flags &= !SYN;
+            ack_only.seq = self.rcv_nxt;
+            ack_only.payload = &[];
+            self.input_synchronized(&ack_only, now);
+            self.ack_now = true;
+            return;
         }
         if !self.acceptable(seg) {
             if !seg.has(RST) {
@@ -1063,6 +1271,11 @@ impl Conn {
         if !seg.has(ACK) {
             return;
         }
+        // `tcp_ack`: an ACK of what was never sent drops the segment, its
+        // timestamp, data and FIN with it (`TCP_ACK_UNSENT_DATA`).
+        if self.state != State::SynReceived && seg.ack.after(self.snd_max) {
+            return;
+        }
         if let Some((v, _)) = seg.options.timestamp.filter(|_| self.ts_ok) {
             if !seg.seq.after(self.rcv_nxt) {
                 self.ts_recent = v;
@@ -1074,7 +1287,11 @@ impl Conn {
                 return;
             }
             self.state = State::Established;
+            // `tcp_rcv_state_process`: the time of the last send starts
+            // with the connection.
+            self.lsndtime = now;
             self.snd_wnd = (seg.window as u32) << self.snd_wscale;
+            self.saw_window();
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = seg.ack;
             self.events.push(Event::Connected);
@@ -1111,7 +1328,12 @@ impl Conn {
             || (seg.seq == self.snd_wl1 && (wnd > self.snd_wnd || wnd == 0))
         {
             flag.win_update = true;
-            self.snd_wnd = wnd;
+            if wnd != self.snd_wnd {
+                self.snd_wnd = wnd;
+                self.saw_window();
+                // A window that opens after a long wait is a window idle.
+                self.idle_restart_check(now);
+            }
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = ack;
         }
@@ -1133,6 +1355,9 @@ impl Conn {
             let data = (acked as usize).min(self.tx.len());
             self.tx.drain(..data);
             self.snd_una = ack;
+            while self.eor_at.front().is_some_and(|&p| !p.after(ack)) {
+                self.eor_at.pop_front();
+            }
             while self.push_at.front().is_some_and(|&p| !p.after(ack)) {
                 self.push_at.pop_front();
             }
@@ -1141,6 +1366,7 @@ impl Conn {
             }
             self.retries = 0;
             self.probe0_due = false;
+            self.probes_answered();
             if data > 0 {
                 self.events.push(Event::Acked(data as u32));
             }
@@ -1180,6 +1406,19 @@ impl Conn {
 
     /// The bytes and the FIN of `seg`, once its ACK was taken.
     fn after_data(&mut self, seg: &Segment, now: Instant) {
+        // `tcp_rcv_state_process`, FIN-WAIT: new data for a socket the
+        // program closed is aborted on (`TCPAbortOnData`) with a reset.
+        if self.orphan
+            && matches!(self.state, State::FinWait1 | State::FinWait2)
+            && !seg.payload.is_empty()
+            && (seg.seq + seg.payload.len() as u32).after(self.rcv_nxt)
+        {
+            self.send_rst_for(seg);
+            self.state = State::Closed;
+            self.events.push(Event::Reset);
+            self.events.push(Event::Closed);
+            return;
+        }
         if !matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2
@@ -1367,6 +1606,9 @@ impl Conn {
     /// The next segment to send at `now`, if any. Call until `None`.
     pub fn output(&mut self, now: Instant) -> Option<Out> {
         let max = self.snd_max;
+        if core::mem::take(&mut self.entailed) {
+            self.idle_restart_check(now);
+        }
         let out = self.output_inner(now)?;
         let st = &mut self.stats;
         st.segs_out += 1;
@@ -1497,6 +1739,12 @@ impl Conn {
         {
             return None;
         }
+        if self.dev_drops {
+            // Nothing the device takes: what would go waits for the
+            // probe timer.
+            self.check_probe_timer(now);
+            return None;
+        }
         if let Some(out) = self.retransmit_out(now) {
             return Some(out);
         }
@@ -1536,23 +1784,43 @@ impl Conn {
         let unsent = self.tx.len().saturating_sub(off);
         let fin_due = self.fin_queued && self.snd_nxt == self.fin_seq();
         if unsent == 0 && !fin_due {
+            self.chrono_stop(Chrono::RwndLimited, now);
             return None;
         }
+        // `tcp_add_write_queue_tail`: data to send keeps it busy.
+        self.chrono_start(Chrono::Busy, now);
         if !probe && self.book.in_flight() >= self.cwnd {
             self.book.is_cwnd_limited = true;
+            self.chrono_stop(Chrono::RwndLimited, now);
             return None;
         }
-        let wnd_end = self.snd_una + self.snd_wnd;
+        let wnd_end = self.wnd_end();
         let room = if wnd_end.after(self.snd_nxt) {
             (wnd_end - self.snd_nxt) as usize
         } else {
             0
         };
         let mut len = unsent.min(mss as usize);
+        if !self.eor_at.is_empty() {
+            len = len.min(self.to_eor());
+        }
+        // The data of a SYN the peer did not take goes again as it was.
+        let resent_syn_data = match self.fo.resend_to {
+            Some(end) if self.snd_nxt.before(end) => {
+                len = len.min((end - self.snd_nxt) as usize);
+                true
+            }
+            Some(_) => {
+                self.fo.resend_to = None;
+                false
+            }
+            None => false,
+        };
         if len > room {
             // `tcp_snd_wnd_test`: a segment goes whole into the window or
             // waits; a probe takes what fits.
             if !partial || room == 0 {
+                self.chrono_start(Chrono::RwndLimited, now);
                 if self.book.skbs.is_empty() && self.rto_at.is_none() {
                     // Nothing in flight to bring an ACK: the persist
                     // timer (`tcp_check_probe_timer`).
@@ -1562,17 +1830,27 @@ impl Conn {
             }
             len = room;
         }
+        self.chrono_stop(Chrono::RwndLimited, now);
         let in_flight = self.snd_nxt - self.snd_una;
+        // `TCP_NAGLE_CORK` (`TCP_CORK`, `MSG_MORE`): a short segment
+        // waits for more, unless pushed or the FIN follows it.
+        // (Only a short segment asks: a full one goes whatever.)
+        let short = !probe && len < mss as usize && len == unsent && !self.fin_queued;
+        let pushed = short
+            && self
+                .push_through
+                .is_some_and(|p| !p.before(self.snd_nxt + len as u32));
+        if short && (self.cork || self.more) && !pushed {
+            return None;
+        }
         // Nagle (`tcp_nagle_check` with Minshall's rule): a short
         // segment waits while another short one is unacknowledged, unless
         // it is the last before the FIN or NODELAY.
-        if !probe
-            && len < mss as usize
-            && len == unsent
+        if short
             && !self.cfg.nodelay
+            && !pushed
             && in_flight > 0
             && self.snd_sml.after(self.snd_una)
-            && !self.fin_queued
         {
             return None;
         }
@@ -1580,7 +1858,9 @@ impl Conn {
         let seq = self.snd_nxt;
         let last = len == unsent;
         let mut flags = 0;
-        if len > 0 && self.pushes(seq + len as u32) {
+        // Its skb's PSH, on the segment that ends it.
+        let syn_data_end = resent_syn_data && self.fo.resend_to == Some(seq + len as u32);
+        if len > 0 && (syn_data_end || self.pushes(seq + len as u32)) {
             flags |= PSH;
         }
         let with_fin = self.fin_queued && last && (seq + len as u32) == self.fin_seq();
@@ -1588,7 +1868,8 @@ impl Conn {
             flags |= FIN;
         }
         let end = seq + len as u32 + with_fin as u32;
-        if len < mss as usize {
+        // `tcp_minshall_update` is of new data: not of a retransmission.
+        if len < mss as usize && !resent_syn_data {
             self.snd_sml = end;
         }
         let was_empty = self.book.skbs.is_empty();
@@ -1597,6 +1878,12 @@ impl Conn {
             self.cc.tx_start(idle, now);
         }
         self.record_sent(seq, end, with_fin, flags & PSH != 0, now);
+        if seq.before(self.snd_max) {
+            // What a SYN carried and the SYN-ACK did not take, sent again:
+            // in Linux's queue it was lost and this is its retransmission
+            // (`tcp_rcv_fastopen_synack`, `tcp_non_congestion_loss_retransmit`).
+            self.resent_last();
+        }
         self.lsndtime = now;
         self.snd_nxt = end;
         if self.snd_max.before(end) {
@@ -1656,6 +1943,8 @@ pub struct Info {
     pub state: u8,
     pub ca_state: u8,
     pub retransmits: u8,
+    /// `tcpi_probes`.
+    pub probes: u8,
     pub backoff: u8,
     /// `TCPI_OPT_TIMESTAMPS` 1, `SACK` 2, `WSCALE` 4.
     pub options: u8,
@@ -1692,6 +1981,10 @@ pub struct Info {
     pub data_segs_in: u32,
     pub data_segs_out: u32,
     pub delivered: u32,
+    /// `tcpi_busy_time`, `tcpi_rwnd_limited`, `tcpi_sndbuf_limited`, µs.
+    pub busy_time: u64,
+    pub rwnd_limited: u64,
+    pub sndbuf_limited: u64,
     pub bytes_sent: u64,
     pub bytes_retrans: u64,
     pub snd_wnd: u32,
@@ -1703,6 +1996,7 @@ impl Conn {
     /// `TCP_INFO` at `now`.
     pub fn info(&self, now: Instant) -> Info {
         let since = |t: Instant| (now - t).millis().min(u32::MAX as u64) as u32;
+        let chrono = self.chronos.stats(now);
         let state = match self.state {
             State::Established => 1,
             State::SynSent => 2,
@@ -1736,6 +2030,7 @@ impl Conn {
             state,
             ca_state: self.book.ca as u8,
             retransmits: self.retries.min(255) as u8,
+            probes: self.probes().min(255) as u8,
             backoff: self.backoff.min(255) as u8,
             options,
             snd_wscale: if self.ws_ok { self.snd_wscale } else { 0 },
@@ -1760,7 +2055,7 @@ impl Conn {
             last_data_sent: since(st.last_data_sent),
             last_data_recv: since(st.last_data_recv),
             last_ack_recv: since(st.last_ack_recv),
-            pmtu: self.cfg.mss as u32 + 40,
+            pmtu: self.cfg.mss.min(self.pmtu_mss) as u32 + 40,
             rcv_ssthresh: self.rcv_ssthresh,
             rtt: (self.rtt.srtt8 >> 3) as u32,
             rttvar: (self.rtt.mdev4 >> 2) as u32,
@@ -1783,6 +2078,9 @@ impl Conn {
             data_segs_in: st.data_segs_in,
             data_segs_out: st.data_segs_out,
             delivered: st.delivered,
+            busy_time: chrono[0],
+            rwnd_limited: chrono[1],
+            sndbuf_limited: chrono[2],
             bytes_sent: st.bytes_sent,
             bytes_retrans: st.bytes_retrans,
             snd_wnd: self.snd_wnd,
@@ -1805,7 +2103,7 @@ impl Info {
             self.state,
             self.ca_state,
             self.retransmits,
-            0,
+            self.probes,
             self.backoff,
             self.options,
             (self.snd_wscale & 15) | (self.rcv_wscale & 15) << 4,
@@ -1866,8 +2164,11 @@ impl Info {
                 self.data_segs_out,
             ],
         );
-        // delivery_rate, busy_time, rwnd_limited, sndbuf_limited.
-        u64s(&mut b, &[0, 0, 0, 0]);
+        // delivery_rate: none yet.
+        u64s(
+            &mut b,
+            &[0, self.busy_time, self.rwnd_limited, self.sndbuf_limited],
+        );
         u32s(&mut b, &[self.delivered, 0]);
         u64s(&mut b, &[self.bytes_sent, self.bytes_retrans]);
         // dsack_dups, reord_seen, rcv_ooopack.

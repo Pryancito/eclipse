@@ -752,6 +752,13 @@ fn start(index: usize) -> Result<(Link, Port), String> {
     }
 }
 
+/// A close, which may reset its connection there and then: stamped with
+/// the time it is done at, not the last turn's (one clock read for it, and
+/// none for the writes).
+fn closes(said: &[u8]) -> bool {
+    matches!(parse_header(said), Some((netstack::socks::OP_CLOSE, _)))
+}
+
 fn now() -> Instant {
     Instant::from_micros((udrivers::now_ns() / 1000) as i64)
 }
@@ -1421,9 +1428,38 @@ fn serve_sockets(kernel: Arc<Kernel>) {
             // The kernel's watch asking whether this thread still reads:
             // the same back at once, from the thread it asks of.
             let header = parse_header(said);
+            if let Some((card, most, paces)) = netstack::socks::queue_of(said) {
+                // The card's queueing discipline, for its stack.
+                if let Some(slot) = hosts.iter().position(|h| h.card() == card) {
+                    locked(&hosts[slot].shared).stack.set_queue(most, paces);
+                    // What waits may go, or the probe timer is armed.
+                    sends |= 1 << slot;
+                }
+                if done == BURST {
+                    break;
+                }
+                match kernel.channel.try_read(&mut message) {
+                    Ok(Some(next)) => {
+                        len = next;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
             if matches!(header, Some((OP_PING | OP_CARDS | OP_KNOBS, _))) {
                 if matches!(header, Some((OP_PING, _))) {
-                    let _ = kernel.channel.write(said, &[]);
+                    // A fence (a number) comes back after what a turn
+                    // under way says: a card's turn says it holding its
+                    // host and then the channel's turn to send.
+                    if !matches!(header, Some((_, 0))) {
+                        for host in hosts {
+                            drop(locked(&host.shared));
+                        }
+                        let _sending = locked(&kernel.sending);
+                        let _ = kernel.channel.write(said, &[]);
+                    } else {
+                        let _ = kernel.channel.write(said, &[]);
+                    }
                 } else if matches!(header, Some((OP_KNOBS, _))) {
                     // The TCP's knobs of `/proc/sys/net`, one changed.
                     netstack::socks::own::set_knobs(&said[16.min(said.len())..]);
@@ -1453,12 +1489,22 @@ fn serve_sockets(kernel: Arc<Kernel>) {
                 // For a card's addresses and routes, not for a socket:
                 // the card's turn says what came of it.
                 (Some(done), _) => done,
-                (None, [host]) => locked(&host.shared).stack.request(said).map(u32::from),
+                (None, [host]) => {
+                    let mut held = locked(&host.shared);
+                    if closes(said) {
+                        held.stack.clock(now());
+                    }
+                    held.stack.request(said).map(u32::from)
+                }
                 // Each card's stack, all held while the message finds
                 // the ones it is for.
                 (None, hosts) => {
                     let mut held: Vec<_> = hosts.iter().map(|host| locked(&host.shared)).collect();
                     let mut stacks: Vec<_> = held.iter_mut().map(|held| &mut held.stack).collect();
+                    if closes(said) {
+                        let at = now();
+                        stacks.iter_mut().for_each(|stack| stack.clock(at));
+                    }
                     cards::request(&mut stacks, shown, said)
                 }
             };

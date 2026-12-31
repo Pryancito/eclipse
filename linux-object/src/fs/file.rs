@@ -25,7 +25,7 @@ pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{
-    flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
+    cache_grew, flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
     sync_shared_file_vmo,
 };
 
@@ -460,7 +460,9 @@ fn made_when_read(inode: &Arc<dyn INode>) -> bool {
             !rcore_fs::vfs::is_no_fs(&fs)
                 && matches!(
                     fs.info().ftype,
-                    rcore_fs::vfs::PROC_SUPER_MAGIC | rcore_fs::vfs::SYSFS_MAGIC
+                    rcore_fs::vfs::PROC_SUPER_MAGIC
+                        | rcore_fs::vfs::SYSFS_MAGIC
+                        | super::tracefs::TRACEFS_MAGIC
                 )
         }
         _ => false,
@@ -1386,6 +1388,11 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
         Some(size.saturating_sub(self.file_offset))
     }
 
+    fn may_write(&self, offset: usize) -> bool {
+        self.inode
+            .may_write_page(self.file_offset.saturating_add(offset))
+    }
+
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
         self.fill_range_checked(offset, buf);
     }
@@ -1508,10 +1515,29 @@ fn write_to_inode(
         inode.write_at_dense(offset as usize, buf)
     })
     .map_err(|e| fs_grow_error(inode, e));
-    match inode.downcast_ref::<super::devfs::BlockDev>() {
+    let written = match inode.downcast_ref::<super::devfs::BlockDev>() {
         Some(_) => deferred_disk_error(inode, flags, buf.len(), written),
         None => written,
+    }?;
+    // `O_DSYNC` / `O_SYNC` (`generic_write_sync`): the write returns once
+    // it is on the disk, the file's metadata too for `O_SYNC` (generic/737
+    // shuts the filesystem down right after one).
+    // An inode with `FS_SYNC_FL` (`chattr +S`, `IS_SYNC`) is written as
+    // with `O_SYNC` (generic/629).
+    // `O_DIRECT`: past any buffer of the filesystem's, onto the disk.
+    if written > 0 && flags.contains(OpenFlags::DIRECT) {
+        inode.write_out()?;
     }
+    let sync_inode = || inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
+    if written > 0 && (flags.contains(OpenFlags::DSYNC) || sync_inode()) {
+        writeback::flush_inode(inode)?;
+        if flags.contains(OpenFlags::SYNC) || !flags.contains(OpenFlags::DSYNC) {
+            inode.sync_all()?;
+        } else {
+            inode.sync_data()?;
+        }
+    }
+    Ok(written)
 }
 
 /// A buffered write to a disk's node goes to the page cache on Linux and
@@ -1604,6 +1630,18 @@ fn report_enospc(path: &str, offset: u64, len: usize, size: Option<u64>) {
             path,
             size.map_or_else(|| String::from("?"), |s| alloc::format!("{s}")),
         );
+    }
+}
+
+impl File {
+    /// After a listing of this directory: its access time, as `iterate_dir`
+    /// moves it.
+    pub fn dir_accessed(&self) {
+        let (inode, flags) = {
+            let inner = self.inner.read();
+            (inner.inode.clone(), inner.flags)
+        };
+        atime::dir_accessed(&inode, &self.path, flags);
     }
 }
 

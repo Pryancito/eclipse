@@ -225,6 +225,15 @@ impl btrfs::BlockDevice for DevAdapter {
     fn size(&self) -> u64 {
         self.size
     }
+
+    /// Past the buffer cache: a `mkfs` through the device node wrote the
+    /// disk, not this mount's cache, and the old superblock kept there made
+    /// a mount after it take the old volume back (btrfs/004 then 024).
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {
+        let start = self.check_span(offset, buf.len(), "read_fresh")?;
+        self.inner.forget(start, buf.len());
+        btrfs::BlockDevice::read_at(self, offset, buf)
+    }
 }
 
 impl eclipsefs::BlockDevice for DevAdapter {
@@ -327,6 +336,10 @@ pub struct BtrfsMountFs {
     /// any, read with their ACLs: what immutable and append-only forbid
     /// is checked here without a lookup.
     chattr: Mutex<BTreeMap<u64, u64>>,
+    /// Inodes known to have neither `security.capability` nor a set-id
+    /// bit (Linux's `S_NOSEC`): a write to one has nothing to take off,
+    /// and asks no lookup. A new attribute or mode forgets the inode.
+    nosec: Mutex<alloc::collections::BTreeSet<u64>>,
     /// `FS_IOC_SHUTDOWN` took it down: every operation is `EIO`.
     down: AtomicBool,
     /// Inode numbers whose last object went, for `reap` to tell the code:
@@ -419,6 +432,9 @@ fn apply_sb_csum_option() {
     }
 }
 
+/// The extents of a range, and the part of it a buffered write still holds.
+type MappedRange = (Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>);
+
 /// The device number of the volume `fsid`, the same each time it is
 /// mounted: a file handle (`name_to_handle_at`) names the device, and one
 /// made before an unmount still opens the file after the next mount
@@ -490,6 +506,7 @@ impl BtrfsMountFs {
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
             chattr: Mutex::new(BTreeMap::new()),
+            nosec: Mutex::new(alloc::collections::BTreeSet::new()),
             let_go: Mutex::new(Vec::new()),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
@@ -685,6 +702,14 @@ impl BtrfsMountFs {
         Ok(())
     }
 
+    /// Where the write buffered for `ino` starts.
+    fn buffered_start(&self, ino: u64) -> Option<u64> {
+        match &*self.write_buf.lock() {
+            Some(pw) if pw.ino == ino => Some(pw.start),
+            _ => None,
+        }
+    }
+
     /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
     /// not-yet-flushed writes without forcing a flush).
     /// The end and time of `ino`'s buffered tail, if it has one.
@@ -769,14 +794,53 @@ impl BtrfsMountFs {
         .map_err(map_err)
     }
 
-    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
-    /// its buffered writes down first.
-    pub(super) fn defrag(&self, ino: u64, start: u64, len: u64, thresh: u64) -> Result<()> {
+    /// `BTRFS_IOC_ENCODED_READ` of file `ino` at `pos` (see
+    /// `Btrfs::encoded_read`), its buffered writes down first.
+    pub(super) fn encoded_read(&self, ino: u64, pos: u64) -> Result<btrfs::fs::encoded::Encoded> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.flush_inode(&mut fs, ino)?;
+        fs.encoded_read(ino, pos).map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_ENCODED_WRITE` (see `Btrfs::encoded_write`), the file's
+    /// buffered writes down first.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encoded_write(
+        &self,
+        ino: u64,
+        pos: u64,
+        len: u64,
+        unencoded_len: u64,
+        unencoded_offset: u64,
+        kind: u8,
+        data: &[u8],
+    ) -> Result<usize> {
         let mut fs = self.inner.lock();
         self.reap(&mut fs);
         self.up()?;
         self.flush_inode(&mut fs, ino)?;
-        fs.defrag_range(ino, start, len, thresh).map_err(map_err)
+        fs.encoded_write(ino, pos, len, unencoded_len, unencoded_offset, kind, data)
+            .map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
+    /// its buffered writes down first.
+    /// `compress`: the algorithm and level of a `defrag -c`.
+    pub(super) fn defrag(
+        &self,
+        ino: u64,
+        start: u64,
+        len: u64,
+        thresh: u64,
+        compress: Option<(u8, u8)>,
+    ) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.defrag_range_compress(ino, start, len, thresh, compress)
+            .map_err(map_err)
     }
 
     /// `FALLOC_FL_ZERO_RANGE` on file `ino` (see `Btrfs::zero_range`), its
@@ -883,12 +947,7 @@ impl BtrfsMountINode {
     /// still only in memory (`[from, to)`, delayed allocation), unless
     /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     #[allow(clippy::type_complexity)]
-    pub(super) fn mapped_extents(
-        &self,
-        start: u64,
-        end: u64,
-        sync: bool,
-    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
+    pub(super) fn mapped_extents(&self, start: u64, end: u64, sync: bool) -> Result<MappedRange> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
@@ -1057,6 +1116,15 @@ fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
 }
 
 impl INode for BtrfsMountINode {
+    /// Which inode this is, subvolume included: every subvolume's top
+    /// directory says inode 256, as Linux's do, but they are not the
+    /// volume's top directory (`sv1/..` is the directory holding `sv1`, not
+    /// what the volume is mounted on: btrfs/048).
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let fs = self.fs();
+        Some((Arc::as_ptr(&fs) as *const () as usize, self.ino as usize))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
@@ -1095,7 +1163,34 @@ impl INode for BtrfsMountINode {
     }
 
     /// Extended attributes, in the volume's own `XATTR_ITEM`s.
+    fn privs_to_kill(&self) -> bool {
+        if self.fs.nosec.lock().contains(&self.ino) {
+            return false;
+        }
+        let mut fs = self.fs.inner.lock();
+        let setid = fs.stat(self.ino).map_or(true, |st| {
+            st.mode & 0o6000 != 0 || st.mode & 0o170000 != 0o100000
+        });
+        if setid {
+            return true;
+        }
+        match fs.get_xattr(self.ino, b"security.capability") {
+            Ok(None) => {}
+            _ => return true,
+        }
+        drop(fs);
+        let mut nosec = self.fs.nosec.lock();
+        if nosec.len() >= 4096 {
+            nosec.clear();
+        }
+        nosec.insert(self.ino);
+        false
+    }
+
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
+        if matches!(call, XattrCall::Set { .. }) {
+            self.fs.nosec.lock().remove(&self.ino);
+        }
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         if let Err(e) = self.fs.up() {
@@ -1129,6 +1224,18 @@ impl INode for BtrfsMountINode {
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
         })
+    }
+
+    /// `page_mkwrite`: a store through a shared mapping into a reflinked
+    /// range needs new room, and on a full volume there is none: `SIGBUS`
+    /// (generic/173). Answered `true` when it cannot be asked, and when the
+    /// volume is busy: the fault may come from a copy made with it held.
+    fn may_write_page(&self, offset: usize) -> bool {
+        let Some(mut fs) = self.fs.inner.try_lock() else {
+            return true;
+        };
+        self.fs.reap(&mut fs);
+        fs.can_store(self.ino, offset as u64, 4096).unwrap_or(true)
     }
 
     /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);
@@ -1409,8 +1516,12 @@ impl INode for BtrfsMountINode {
         // forcing a flush (keeps buffering effective when callers `fstat`).
         if let Some((end, at)) = self.fs.buffered(self.ino) {
             if end > st.size {
+                // What the write adds past the old end, not the whole file:
+                // a write far past it leaves a hole (`du`,
+                // `_require_sparse_files`).
+                let start = self.fs.buffered_start(self.ino).unwrap_or(st.size);
+                st.nbytes += (end - start.max(st.size)).next_multiple_of(4096);
                 st.size = end;
-                st.nbytes = st.nbytes.max(end);
             }
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);
@@ -1420,6 +1531,9 @@ impl INode for BtrfsMountINode {
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
+        if metadata.mode & 0o6000 != 0 {
+            self.fs.nosec.lock().remove(&self.ino);
+        }
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
@@ -1640,6 +1754,11 @@ impl INode for BtrfsMountINode {
             return Err(FsError::NotPermitted);
         }
         fs.truncate(self.ino, len as u64).map_err(map_err)
+    }
+
+    fn write_out(&self) -> Result<()> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.flush_inode(&mut fs, self.ino)
     }
 
     fn sync_all(&self) -> Result<()> {

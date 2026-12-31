@@ -27,3 +27,32 @@ pub(super) fn read_atime(inode: &Arc<dyn INode>, path: &str, flags: OpenFlags) -
     }
     crate::fs::atime_mode_at(path)
 }
+
+/// `iterate_dir` ends with `file_accessed()`: a directory listed through a
+/// descriptor has its access time moved by the rule of the read.
+pub(super) fn dir_accessed(inode: &Arc<dyn INode>, path: &str, flags: OpenFlags) {
+    if !inode.fs().updates_atime() {
+        return;
+    }
+    let mode = read_atime(inode, path, flags);
+    let Ok(mut m) = inode.metadata() else {
+        return;
+    };
+    let now: rcore_fs::vfs::Timespec = crate::time::TimeSpec::now().into();
+    let later =
+        |a: rcore_fs::vfs::Timespec, b: rcore_fs::vfs::Timespec| (a.sec, a.nsec) > (b.sec, b.nsec);
+    let moves = match mode {
+        AtimeMode::Never => false,
+        AtimeMode::Strict => m.atime != now,
+        // `relatime_need_update()`
+        AtimeMode::Relatime => {
+            !later(m.atime, m.mtime)
+                || !later(m.atime, m.ctime)
+                || now.sec - m.atime.sec >= 24 * 3600
+        }
+    };
+    if moves {
+        m.atime = now;
+        let _ = inode.set_metadata(&m);
+    }
+}

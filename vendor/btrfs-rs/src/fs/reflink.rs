@@ -191,15 +191,14 @@ impl Btrfs {
     }
 
     /// Take away one reference from inode `ino`, backref offset `off`, to
-    /// data extent `[bytenr, bytenr + len)`; the last one frees it (and its
-    /// checksums, when the file had them: `had_csums`).
+    /// data extent `[bytenr, bytenr + len)`; the last one frees it and its
+    /// checksums.
     pub(crate) fn drop_data_ref(
         &mut self,
         bytenr: u64,
         len: u64,
         ino: u64,
         off: u64,
-        had_csums: bool,
     ) -> Result<()> {
         self.note_extent_touched(bytenr)?;
         self.apply_pending()?;
@@ -226,9 +225,11 @@ impl Btrfs {
             self.drop_keyed_data_ref(bytenr, ino, off)?;
             self.shared.remove(&bytenr);
             self.alloc.unreserve_data(bytenr, len)?;
-            if had_csums {
-                self.remove_csum_range(bytenr, bytenr + len)?;
-            }
+            // Whoever drops the last reference, the extent's checksums go
+            // with it, as on Linux: a file without them may have shared it
+            // with one that had them, and stale ones left for the next
+            // owner of the room are "odd csum item" (btrfs/004).
+            self.remove_csum_range(bytenr, bytenr + len)?;
             return self.apply_pending();
         }
         match find_inline_data_ref(&item, super::rt(ino), super::ob(ino), off) {
@@ -303,7 +304,6 @@ impl Btrfs {
         start: u64,
         end: u64,
     ) -> Result<()> {
-        let had_csums = inode.flags & INODE_NODATASUM == 0;
         let generation = self.generation;
         for (fo, ext, raw) in self.extents_in_range(ino, start, end)? {
             let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
@@ -351,13 +351,9 @@ impl Btrfs {
                     inode.nbytes = inode.nbytes.saturating_sub(gone);
                     let backref = fo.wrapping_sub(eo);
                     match (head, tail) {
-                        (false, false) => self.drop_data_ref(
-                            disk_bytenr,
-                            disk_num_bytes,
-                            ino,
-                            backref,
-                            had_csums,
-                        )?,
+                        (false, false) => {
+                            self.drop_data_ref(disk_bytenr, disk_num_bytes, ino, backref)?
+                        }
                         (true, true) => {
                             self.add_data_ref(disk_bytenr, disk_num_bytes, ino, backref)?
                         }
@@ -367,6 +363,28 @@ impl Btrfs {
             }
         }
         self.apply_pending()
+    }
+
+    /// Whether a store into `[offset, offset + len)` of file `ino` will find
+    /// room when it is written: in place where the range is this file's
+    /// own written or preallocated room, otherwise only while the volume
+    /// has the space for new data (`page_mkwrite` on a full volume: a store
+    /// to a reflinked range then has nowhere to go, generic/173).
+    pub fn can_store(&mut self, ino: u64, offset: u64, len: u64) -> Result<bool> {
+        let sector = self.vol.sectorsize as u64;
+        let a = offset / sector * sector;
+        let b = offset.saturating_add(len.max(1)).div_ceil(sector) * sector;
+        let extents = self.extents_in_range(ino, a, b)?;
+        let own_room = extents.iter().all(|(_, ext, raw)| match ext {
+            FileExtent::Regular { disk_bytenr, .. } => {
+                prealloc::is_prealloc(raw) && !self.is_shared(*disk_bytenr)
+            }
+            FileExtent::Inline { .. } => false,
+        });
+        if (!extents.is_empty() && own_room) || self.writable_in_place(&extents, a, b) {
+            return Ok(true);
+        }
+        Ok(self.data_room() >= b - a)
     }
 
     /// Whether `[offset, end)` of file `ino` is mapped by extents this
@@ -457,12 +475,22 @@ impl Btrfs {
                 }
             }
         }
+        // The data goes to the device before the file's mapping changes: a
+        // write the device refuses leaves the file as it was, its old
+        // (shared) extents still mapped (xfstests generic/329).
+        let mut at = 0usize;
+        for &(bytenr, got) in &got_all {
+            if let Err(err) = self.vol.write_logical(bytenr, &buf[at..at + got as usize]) {
+                for (bytenr, got) in got_all {
+                    self.alloc.unreserve_data(bytenr, got)?;
+                }
+                return Err(err);
+            }
+            at += got as usize;
+        }
         self.unmap_range(ino, inode, s, e)?;
         let mut pos = s;
         for (bytenr, got) in got_all {
-            let at = (pos - s) as usize;
-            self.vol
-                .write_logical(bytenr, &buf[at..at + got as usize])?;
             self.alloc
                 .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), pos);
             let ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
@@ -677,6 +705,18 @@ impl Btrfs {
         if src != dst && di.flags & INODE_NODATASUM == 0 {
             self.set_nodatasum(dst, &mut di)?;
         }
+        // One written with checksums (it compresses) keeps them: an empty
+        // destination takes them too, as a file made on a `compress` mount
+        // has them from the start on Linux; any other is `EINVAL`, as there
+        // (btrfs/109).
+        if src != dst && (si.flags ^ di.flags) & INODE_NODATASUM != 0 {
+            if si.flags & INODE_NODATASUM == 0 && di.nbytes == 0 {
+                di.flags &= !(INODE_NODATASUM | crate::structs::INODE_NODATACOW);
+                self.write_inode(dst, &di)?;
+            } else {
+                return Err(Error::Invalid);
+            }
+        }
         if src == dst {
             di = si.clone();
         }
@@ -686,8 +726,20 @@ impl Btrfs {
             if let Some((0, FileExtent::Inline { .. }, _)) =
                 self.extents_in_range(dst, 0, 1)?.first()
             {
-                let size = di.size;
-                self.ensure_coverage(dst, &mut di, size, 0, 0)?;
+                // One with checksums gets them on its new extent too
+                // (btrfs/149: "some csum missing" otherwise).
+                let done = if di.flags & INODE_NODATASUM == 0 && self.writes_csummed(dst, &di)? {
+                    let mut head =
+                        alloc::vec![0u8; di.size.min(self.vol.sectorsize as u64) as usize];
+                    self.read(dst, 0, &mut head)?;
+                    self.csummed_write(dst, &mut di, 0, &head)?
+                } else {
+                    false
+                };
+                if !done {
+                    let size = di.size;
+                    self.ensure_coverage(dst, &mut di, size, 0, 0)?;
+                }
                 self.write_inode(dst, &di)?;
             }
         }

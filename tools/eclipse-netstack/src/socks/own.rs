@@ -11,7 +11,7 @@
 //! smoltcp's TCP is the one otherwise.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use smoltcp::iface::Interface;
 use smoltcp::phy::Device;
@@ -26,11 +26,18 @@ use tcp::seq::Seq;
 use tcp::time::Instant as When;
 use tcp::wire::{Pseudo, Segment};
 
+use super::tcp::WHY_UNREACHABLE6;
 use super::tcp::{push_event, start_events};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
 use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
-use super::{Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
+use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
+use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
+use super::{
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_ZEROCOPY, HEADER_LEN,
+    MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
+};
+use std::collections::VecDeque;
 
 /// What a connection holds that the program wrote and the peer has not
 /// acknowledged: the credit the kernel starts with.
@@ -103,7 +110,9 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_early_retrans", Some(n)) => cfg.tlp = n == 3 || n == 4,
             ("ipv4/tcp_dsack", Some(n)) => cfg.dsack = n != 0,
             ("ipv4/tcp_ecn", Some(n)) => cfg.ecn = n.min(2) as u8,
+            ("ipv4/tcp_notsent_lowat", Some(n)) => cfg.notsent_lowat = n,
             ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
+            ("ipv4/tcp_slow_start_after_idle", Some(n)) => cfg.slow_start_after_idle = n != 0,
             ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
             ("tcp_cubic/bic_scale", Some(n)) => cfg.cubic.bic_scale = n.max(1),
             ("tcp_cubic/fast_convergence", Some(n)) => cfg.cubic.fast_convergence = n != 0,
@@ -181,6 +190,14 @@ struct Opts {
     /// `TCP_MAXSEG` (`user_mss`): what the SYN offers and what is sent,
     /// at most.
     maxseg: Option<u16>,
+    /// `TCP_SYNCNT`: how often the SYN goes again.
+    syn_retries: Option<u32>,
+    /// `TCP_NOTSENT_LOWAT`: 0 is the machine's.
+    lowat: Option<u32>,
+    /// `TCP_USER_TIMEOUT`, in milliseconds: 0 is none.
+    user_timeout: Option<u32>,
+    /// `SO_SNDBUF`, doubled.
+    sndbuf: Option<u32>,
 }
 
 impl Opts {
@@ -189,12 +206,24 @@ impl Opts {
         into.nodelay = self.nodelay.or(into.nodelay);
         into.rcvbuf = self.rcvbuf.or(into.rcvbuf);
         into.maxseg = self.maxseg.or(into.maxseg);
+        into.syn_retries = self.syn_retries.or(into.syn_retries);
+        into.lowat = self.lowat.or(into.lowat);
+        into.user_timeout = self.user_timeout.or(into.user_timeout);
+        into.sndbuf = self.sndbuf.or(into.sndbuf);
+    }
+
+    /// What `link` may hold of the program's: its `SO_SNDBUF`.
+    fn tx_max(&self) -> usize {
+        self.sndbuf.map_or(TX_BYTES, |b| b as usize)
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
     fn config(&self, mut cfg: Config) -> Config {
         if let Some(mss) = self.maxseg {
             cfg.mss = cfg.mss.min(mss.max(88));
+        }
+        if let Some(n) = self.syn_retries {
+            cfg.syn_retries = n;
         }
         cfg
     }
@@ -207,10 +236,80 @@ impl Opts {
             // `tcp_full_space`: half of it is the window (adv_win_scale 1).
             conn.set_rcv_space(buf / 2);
         }
+        if let Some(n) = self.syn_retries {
+            conn.set_syn_retries(n);
+        }
+        if let Some(mark) = self.lowat {
+            conn.set_notsent_lowat((mark != 0).then_some(mark));
+        }
+        if let Some(ms) = self.user_timeout {
+            conn.set_user_timeout((ms != 0).then(|| tcp::time::Duration::from_millis(ms as u64)));
+        }
     }
 }
 
 /// A connection and what the kernel knows of it.
+/// What an ICMP message says to the own TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icmp {
+    /// Nothing it acts on.
+    Nothing,
+    /// The way carries segments of this MSS at most.
+    TooBig(u16),
+    /// No way there: a connect under way ends, and says `why` and the
+    /// message's type and code; and a connection half made on a listener
+    /// is forgotten if `drops`.
+    Error {
+        why: u32,
+        bytes: [u8; 2],
+        drops: bool,
+    },
+}
+
+impl Icmp {
+    /// Of a message of ICMP (`tcp_v4_err`): a "too long" lowers the MSS
+    /// to the MTU it says less the headers, at least to Linux's least
+    /// MTU (`ip_rt_min_pmtu`, 552); a code that means nothing is
+    /// nothing; no way to the net or to the host, a time exceeded and a
+    /// parameter problem forget a half made connection (`tcp_req_err`).
+    pub fn of(said: &Undelivered) -> Icmp {
+        if said.kind == UNREACHABLE && said.code == TOO_LONG {
+            if said.mtu == 0 {
+                return Icmp::Nothing;
+            }
+            return Icmp::TooBig((said.mtu.clamp(552, 65535) - 40) as u16);
+        }
+        if said.kind == UNREACHABLE && said.code > LAST_CODE {
+            return Icmp::Nothing;
+        }
+        let drops = said.kind != UNREACHABLE || said.code <= 1;
+        let bytes = [said.kind, said.code];
+        Icmp::Error {
+            why: WHY_UNREACHABLE,
+            bytes,
+            drops,
+        }
+    }
+
+    /// Of a message of ICMPv6 (`tcp_v6_err`): a "packet too big" lowers
+    /// the MSS to what IPv6 carries at least (1280) less the headers;
+    /// the errors that do not mend (`icmpv6_err_convert`'s `fatal`:
+    /// prohibited, no port, a parameter problem) forget a half made
+    /// connection.
+    pub fn of6(said: &Undelivered6) -> Icmp {
+        if said.kind == TOO_BIG6 {
+            return Icmp::TooBig((said.mtu.clamp(1280, 65535) - 60) as u16);
+        }
+        let drops =
+            said.kind == PARAMETER6 || (said.kind == UNREACHABLE6 && matches!(said.code, 1 | 4));
+        Icmp::Error {
+            why: WHY_UNREACHABLE6,
+            bytes: [said.kind, said.code],
+            drops,
+        }
+    }
+}
+
 struct Link {
     conn: Conn,
     local: IpEndpoint,
@@ -224,6 +323,9 @@ struct Link {
     /// What to say of it yet: that it connected, that it failed and why.
     connected: bool,
     failed: Option<u32>,
+    /// What the ICMP message that ended it said (type, code), for the
+    /// kernel to tell its errno.
+    failed_said: Option<[u8; 2]>,
     /// The peer's FIN arrived; `EOF` goes once every byte before it.
     fin: bool,
     eof_said: bool,
@@ -239,6 +341,17 @@ struct Link {
     /// Its close resets it (`SO_LINGER` of no time, or bytes the program
     /// left unread in the kernel).
     resets: bool,
+    /// Every byte the kernel wrote and every byte the peer took, and the
+    /// `MSG_ZEROCOPY` sends to tell of: where each ends, and its number.
+    written: u64,
+    taken: u64,
+    zerocopy: VecDeque<(u64, u32)>,
+    /// The last [`EV_ROOM`] said: as of which byte written, what a write
+    /// may take, whether it is writable.
+    room_said: Option<(u64, u32, bool)>,
+    /// What the program may have written and not acknowledged at most:
+    /// `SO_SNDBUF` as Linux keeps it (doubled), or [`TX_BYTES`].
+    tx_max: usize,
 }
 
 impl Link {
@@ -252,9 +365,11 @@ impl Link {
             remote,
             window,
             credit: 0,
+            tx_max: TX_BYTES,
             connecting: false,
             connected: false,
             failed: None,
+            failed_said: None,
             fin: false,
             eof_said: false,
             acked: 0,
@@ -262,6 +377,10 @@ impl Link {
             until: None,
             fo_of: None,
             resets: false,
+            written: 0,
+            taken: 0,
+            zerocopy: VecDeque::new(),
+            room_said: None,
         }
     }
 
@@ -280,7 +399,10 @@ impl Link {
                     })
                 }
                 Event::Readable => {}
-                Event::Acked(n) => self.acked += n as usize,
+                Event::Acked(n) => {
+                    self.acked += n as usize;
+                    self.taken += n as u64;
+                }
                 Event::Eof => self.fin = true,
                 Event::Closed => self.over = true,
             }
@@ -362,6 +484,12 @@ fn addr_bytes(addr: &IpAddress) -> &[u8] {
 
 /// The own TCP of one stack.
 pub(super) struct Own {
+    /// Whether the kernel has heard the counters ([`MIB`]) as this
+    /// stack last changed them.
+    mib_said: bool,
+    /// The card's queueing discipline takes no frame (`pfifo limit 0`):
+    /// what TCP sends fails ([`Conn::set_device_drops`]).
+    pub(super) drops: bool,
     v4: SocketHandle,
     v6: SocketHandle,
     cfg: Config,
@@ -411,7 +539,21 @@ fn raw(version: IpVersion, room: usize) -> RawSocket<'static> {
     socket
 }
 
+/// The counters of the machine's TCP (`/proc/net/netstat`): of every
+/// card's stack, as Linux keeps them for every interface of a namespace.
+static MIB: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Own {
+    /// One more of the counter `name` (`NET_INC_STATS`).
+    fn mib_inc(&mut self, name: &'static str) {
+        *locked(&MIB).entry(name).or_default() += 1;
+        self.mib_said = false;
+    }
+
     /// A TCP segment that arrived: to its connection, its listener, or a RST.
     fn segment(&mut self, p: &[u8], now: When, has: impl Fn(IpAddress) -> bool) -> Touched {
         let Some((src, dst, bytes)) = split(p) else {
@@ -504,6 +646,7 @@ impl Own {
                 conn.take_syn_data(&seg);
             }
             let mut link = Link::new(conn, local, remote, listener.window);
+            link.tx_max = listener.opts.tx_max();
             link.fo_of = child.then_some(lsock);
             listener.pending.push(link);
             return Touched::Pending(lsock, listener.pending.len() - 1);
@@ -557,11 +700,14 @@ impl Own {
         now: When,
     ) {
         let (v4, v6) = (self.v4, self.v6);
+        let drops = self.drops;
         for (local, remote, out) in self.rsts.drain(..) {
-            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            if !drops {
+                put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            }
         }
         for link in self.open_links() {
-            put_link(iface, set, at, (v4, v6), link, now);
+            put_link(iface, set, at, (v4, v6), link, now, drops);
         }
         if self.closing_dirty || self.closing_next.is_some_and(|t| t <= now) {
             let late = instant(now);
@@ -572,7 +718,7 @@ impl Own {
                 if lingering && link.until.is_some_and(|u| late >= u) {
                     link.conn.abort(now);
                 }
-                put_link(iface, set, at, (v4, v6), link, now);
+                put_link(iface, set, at, (v4, v6), link, now, drops);
                 link.take_events();
             }
             // What closed has said its last (a RST included).
@@ -612,11 +758,14 @@ impl Own {
         touched: Touched,
     ) {
         let (v4, v6) = (self.v4, self.v6);
+        let drops = self.drops;
         for (local, remote, out) in self.rsts.drain(..) {
-            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            if !drops {
+                put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            }
         }
         if let Some(link) = self.link(touched) {
-            put_link(iface, set, at, (v4, v6), link, now);
+            put_link(iface, set, at, (v4, v6), link, now, drops);
         }
         if let Touched::Closing(_) = touched {
             self.closing_dirty = true;
@@ -628,6 +777,8 @@ impl Own {
             ..Config::default()
         };
         Own {
+            mib_said: true,
+            drops: false,
             v4: set.add(raw(IpVersion::Ipv4, mtu)),
             v6: set.add(raw(IpVersion::Ipv6, mtu)),
             cfg,
@@ -728,10 +879,17 @@ fn put_link<D: for<'d> Device<'d>>(
     raws: (SocketHandle, SocketHandle),
     link: &mut Link,
     now: When,
+    drops: bool,
 ) {
     let (local, remote, window) = (link.local, link.remote, link.window);
     let trace = trace();
+    link.conn.set_device_drops(drops);
     link.conn.output_each(now, |conn, out| {
+        if drops {
+            // The card's queue holds nothing: a pure ACK or a RST is
+            // lost there too.
+            return;
+        }
         if trace {
             println!(
                 "tcp-trace out {} seq={} ack={} flags={:x} len={} wnd={} rxq={} kwin={}",
@@ -941,11 +1099,17 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let fo = own_fastopen(&mut self.streams.fastopen, sock);
         let own = self.own();
         let conn = match fo {
-            Some(fo) => Conn::connect_fastopen(cfg, iss, now, fo.option, &fo.data),
+            Some(fo) => {
+                let mut conn = Conn::connect_fastopen(cfg, iss, now, fo.option, &fo.data);
+                conn.set_write_pending(fo.waits);
+                conn
+            }
             None => Conn::connect(cfg, iss, now),
         };
         let mut link = Link::new(conn, local, remote, window);
+        link.written = link.conn.send_queue() as u64;
         early.apply(&mut link.conn);
+        link.tx_max = early.tx_max();
         link.connecting = true;
         own.conns.insert(sock, link);
         Ok(true)
@@ -1011,6 +1175,24 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 _ => {}
             }
         }
+        if (level, opt) == (6, SOCKOPT_ZEROCOPY) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                link.zerocopy.push_back((link.written, value as u32));
+            }
+            return Ok(true);
+        }
+        // `MSG_EOR`: the record written so far ends; `MSG_MORE` of the
+        // sends that follow; `TCP_CORK`.
+        if matches!((level, opt), (6, 0x7e01) | (6, 0x7e02) | (6, 3)) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                match opt {
+                    0x7e01 => link.conn.mark_eor(),
+                    0x7e02 => link.conn.set_more(value != 0),
+                    _ => link.conn.set_cork(value != 0),
+                }
+            }
+            return Ok(true);
+        }
         // `SO_LINGER` of no time: the close that comes resets.
         if (level, opt) == (1, 13) {
             if let Some(link) = own.conns.get_mut(&sock) {
@@ -1023,6 +1205,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             (6, 1) => opts.nodelay = Some(value != 0),
             (1, 8) => opts.rcvbuf = Some(value.max(0) as u32),
             (6, 2) => opts.maxseg = (value > 0).then(|| value.min(u16::MAX as i32) as u16),
+            (6, 7) => opts.syn_retries = Some(value.clamp(1, 127) as u32),
+            (6, 25) => opts.lowat = Some(value as u32),
+            (6, 18) => opts.user_timeout = Some(value.max(0) as u32),
+            (1, 7) => opts.sndbuf = Some(value.max(0) as u32),
             // What it does not follow yet.
             _ => return Ok(false),
         }
@@ -1040,6 +1226,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return Ok(false);
         };
         opts.apply(&mut link.conn);
+        if (level, opt) == (1, 7) {
+            // More room now is said at once (`sk_stream_write_space`).
+            link.tx_max = opts.tx_max();
+            link.acked = link.acked.max(1);
+        }
+        if opt == 25 {
+            // Said again at once, even if the same: the kernel waits.
+            link.room_said = Some((u64::MAX, 0, false));
+        }
         // Something may go now that waited for Nagle.
         Ok(true)
     }
@@ -1060,6 +1255,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return Err(Refused::Full);
         }
         link.credit -= bytes.len();
+        link.written += bytes.len() as u64;
         Ok(link.conn.send(bytes) > 0)
     }
 
@@ -1103,11 +1299,92 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         if link.conn.recv_queue() > 0 || link.resets {
             link.conn.abort(when(now));
         } else {
-            link.conn.close();
+            link.conn.close_orphan();
         }
         link.until = Some(now + LINGER);
         own.push_closing(link);
         Some(true)
+    }
+
+    /// What an ICMP message said of a segment of the own TCP's, from the
+    /// port `local` to `to`, that started at `seq` (`tcp_v4_err`,
+    /// `tcp_v6_err`).
+    pub(super) fn own_icmp(&mut self, local: u16, to: IpEndpoint, seq: u32, says: Icmp) {
+        let now = when(self.now);
+        let Some(own) = self.own.as_mut() else {
+            return;
+        };
+        let ours = |l: &Link| l.local.port == local && l.remote == to;
+        // A message of a connection that is not about what it has in
+        // flight is no news of it, only counted (`tcp_v4_err`).
+        let (mut found, mut fits) = (false, false);
+        let links = own
+            .conns
+            .values()
+            .chain(own.listeners.values().flat_map(|l| l.pending.iter()));
+        for link in links.filter(|l| ours(l)) {
+            found = true;
+            fits |= link.conn.icmp_in_window(seq);
+        }
+        if found && !fits && says != Icmp::Nothing {
+            own.mib_inc("OutOfWindowIcmps");
+        }
+        let (why, bytes, drops) = match says {
+            Icmp::Nothing => return,
+            Icmp::TooBig(mss) => {
+                // The way is narrower than thought: what goes on it is
+                // cut to it, half made or not.
+                let links = own.conns.values_mut().chain(
+                    own.listeners
+                        .values_mut()
+                        .flat_map(|l| l.pending.iter_mut()),
+                );
+                for link in links.filter(|l| ours(l)) {
+                    if link.conn.icmp_in_window(seq) {
+                        link.conn.path_mss(mss, now);
+                    }
+                }
+                // What goes again goes now, not at the next timer.
+                self.own_send(now);
+                return;
+            }
+            Icmp::Error { why, bytes, drops } => (why, bytes, drops),
+        };
+        // A connection half made on a listener, not yet a socket of its
+        // own (no Fast Open child), is forgotten when the message is of
+        // no way there (`tcp_req_err`); it was never said to anybody.
+        for listener in own.listeners.values_mut() {
+            listener.pending.retain(|l| {
+                !(drops
+                    && ours(l)
+                    && l.fo_of.is_none()
+                    && l.conn.state() == State::SynReceived
+                    && l.conn.icmp_in_window(seq))
+            });
+        }
+        // A Fast Open child the peer has not acknowledged yet is done
+        // with, with the error the message means, though it waits to be
+        // accepted (`tcp_v4_err` on `TCP_SYN_RECV`): what it read is read
+        // first, then the error.
+        for link in own.conns.values_mut() {
+            if drops
+                && ours(link)
+                && link.fo_of.is_some()
+                && link.conn.state() == State::SynReceived
+                && link.conn.icmp_in_window(seq)
+            {
+                link.conn.done();
+                link.failed = Some(why);
+                link.failed_said = Some(bytes);
+            }
+        }
+        let in_window = own
+            .conns
+            .values()
+            .any(|l| ours(l) && l.conn.icmp_in_window(seq));
+        if in_window {
+            self.own_unreachable(local, to, why, bytes);
+        }
     }
 
     /// End the connect under way from `local` to `to` with `why`.
@@ -1210,6 +1487,21 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     fn own_fill(&mut self, m: &mut Vec<u8>, drained: &mut bool) -> bool {
         let own = self.own.as_mut().expect("on");
+        // The counters, once changed: before the news of the sockets, as
+        // what changed them came first.
+        if !own.mib_said {
+            let mut said = Vec::new();
+            for (name, value) in locked(&MIB).iter() {
+                said.push(name.len() as u8);
+                said.extend_from_slice(name.as_bytes());
+                said.extend_from_slice(&value.to_le_bytes());
+            }
+            if !fits(m, said.len()) {
+                return true;
+            }
+            push_event(m, 0, EV_MIB, 0, &said);
+            own.mib_said = true;
+        }
         // What the connect said before it got here (no way, no room).
         own.owed.append(&mut self.streams.owed);
         if !own.info_asked.is_empty() {
@@ -1268,10 +1560,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     }
                 };
                 own.accepted += 1;
-                push_event(m, sock, what, TX_BYTES as u32, &bytes[..len]);
+                let tx_max = listener.pending[i].tx_max as u32;
+                push_event(m, sock, what, tx_max, &bytes[..len]);
                 let mut link = listener.pending.swap_remove(i);
                 link.connected = false;
-                link.credit = TX_BYTES;
+                link.credit = link.tx_max;
                 link.acked = 0;
                 own.conns.insert(new, link);
             }
@@ -1311,7 +1604,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 link.connected = false;
                 // What the SYN carried and is not acknowledged yet is
                 // still held.
-                link.credit = TX_BYTES - link.conn.send_queue().min(TX_BYTES);
+                link.credit = link.tx_max - link.conn.send_queue().min(link.tx_max);
                 link.acked = 0;
                 let from = match link.local.addr {
                     IpAddress::Ipv6(from) => from.0.to_vec(),
@@ -1348,21 +1641,48 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 push_event(m, sock, EV_EOF, 0, &[]);
                 link.eof_said = true;
             }
-            if let Some(why) = link.failed.take() {
+            // The `MSG_ZEROCOPY` sends the peer has whole.
+            while let Some(&(end, id)) = link.zerocopy.front() {
+                if link.taken < end {
+                    break;
+                }
                 if !fits(m, 0) {
+                    more = true;
+                    break;
+                }
+                push_event(m, sock, EV_ZEROCOPY, id, &[]);
+                link.zerocopy.pop_front();
+            }
+            if more {
+                break;
+            }
+            if let Some(why) = link.failed.take() {
+                let info = link.conn.info(when(self.now)).bytes();
+                // Two records: the `INFO` and the failure.
+                if !fits(m, info.len() + RECORD_LEN + 2) {
                     link.failed = Some(why);
                     more = true;
                     break;
                 }
-                push_event(m, sock, EV_FAILED, why, &[]);
+                // What `TCP_INFO` says of the socket from now on: the
+                // connection's last, as Linux keeps it in the socket.
+                push_event(m, sock, EV_INFO, 0, &info);
+                let said = link.failed_said.take();
+                push_event(
+                    m,
+                    sock,
+                    EV_FAILED,
+                    why,
+                    said.as_ref().map_or(&[][..], |s| &s[..]),
+                );
                 gone.push(sock);
                 continue;
             }
             // Acknowledged bytes are room again, a quarter at a time.
             if link.conn.may_send() || link.acked > 0 {
-                let free = TX_BYTES - link.conn.send_queue().min(TX_BYTES);
+                let free = link.tx_max - link.conn.send_queue().min(link.tx_max);
                 let grant = free.saturating_sub(link.credit);
-                if grant >= TX_BYTES / 4 {
+                if grant >= link.tx_max / 4 {
                     if !fits(m, 0) {
                         more = true;
                         break;
@@ -1370,6 +1690,28 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     push_event(m, sock, EV_CREDIT, grant as u32, &[]);
                     link.credit += grant;
                     link.acked = 0;
+                }
+            }
+            // `TCP_NOTSENT_LOWAT`: what a write may take, once there is a
+            // mark (and once more when it is gone).
+            if link.conn.notsent_lowat() != u32::MAX || link.room_said.is_some() {
+                let now = if link.conn.notsent_lowat() == u32::MAX {
+                    (link.written, u32::MAX, true)
+                } else {
+                    let (room, writable) = link.conn.write_room(link.tx_max as u32);
+                    (link.written, room, writable)
+                };
+                let gone = now.1 == u32::MAX;
+                if link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
+                    if !fits(m, 9) {
+                        more = true;
+                        break;
+                    }
+                    let mut said = [0u8; 9];
+                    said[..8].copy_from_slice(&now.0.to_le_bytes());
+                    said[8] = now.2 as u8;
+                    push_event(m, sock, EV_ROOM, now.1, &said);
+                    link.room_said = (!gone).then_some(now);
                 }
             }
         }

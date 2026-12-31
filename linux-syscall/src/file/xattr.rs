@@ -283,6 +283,9 @@ impl Syscall<'_> {
                 return xattr_copy_out(&out, buf, size);
             }
         };
+        if name.starts_with("btrfs.") {
+            return self.btrfs_prop_xattr(inode, path, name, request, buf, size);
+        }
         if stored_namespace(name).is_none() {
             // `xattr_resolve_name()`: a known prefix with nothing after it
             // is `EINVAL`, an unknown one `EOPNOTSUPP`.
@@ -407,6 +410,41 @@ impl Syscall<'_> {
                 XattrOut::Done => Ok(0),
             },
             XattrRequest::List => Ok(0),
+        }
+    }
+
+    /// A `btrfs.` name: a property of a file on a btrfs mount
+    /// (`btrfs_xattr_handler_{get,set}_prop`), `EOPNOTSUPP` anywhere else.
+    /// Changing one is the owner's (or `CAP_FOWNER`'s), on a writable mount.
+    fn btrfs_prop_xattr(
+        &self,
+        inode: &Arc<dyn INode>,
+        path: &str,
+        name: &str,
+        request: XattrRequest<'_>,
+        buf: usize,
+        size: usize,
+    ) -> SysResult {
+        use linux_object::fs::PropRequest;
+        let req = match request {
+            XattrRequest::Get(_) => PropRequest::Get,
+            XattrRequest::Set { value, .. } => PropRequest::Set(value),
+            XattrRequest::Remove(_) => PropRequest::Remove,
+            XattrRequest::List => return Err(LxError::EINVAL),
+        };
+        if !matches!(req, PropRequest::Get) {
+            if linux_object::fs::path_is_read_only(path) {
+                return Err(LxError::EROFS);
+            }
+            let proc = self.linux_process();
+            let meta = inode.metadata()?;
+            if proc.credentials().fsuid != meta.uid as u32 && !proc.capable(CAP_FOWNER) {
+                return Err(LxError::EPERM);
+            }
+        }
+        match linux_object::fs::btrfs_prop(inode, name, req)? {
+            Some(v) => xattr_copy_out(&v, buf, size),
+            None => Ok(0),
         }
     }
 

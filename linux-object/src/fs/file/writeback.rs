@@ -246,6 +246,22 @@ pub(super) fn zero_past_eof(vmo: &VmObject, eof: usize) {
     let _ = vmo.write(eof, &zeros[..end - eof]);
 }
 
+/// The file grew from `old` bytes by a path that does not go through the
+/// cache (a reflink clone or copy past its end): zero what a `MAP_SHARED`
+/// store left in the cache past `old`, as [`zero_past_eof`] does for a
+/// write (fsx clone past EOF, xfstests generic/363).
+pub fn cache_grew(inode: &Arc<dyn INode>, old: usize) {
+    let md = inode.metadata().ok();
+    if md.as_ref().is_some_and(|m| m.size <= old) {
+        return;
+    }
+    let key = cache_key_from(&**inode, md.as_ref());
+    if let Some(vmo) = lookup(key) {
+        let _held = lock(key);
+        zero_past_eof(&vmo, old);
+    }
+}
+
 /// Copy `buf`, just written to the file at `offset`, into every page of
 /// `vmo` that is committed, so mappings that faulted those pages see it.
 /// Pages not yet committed fill from the inode on their first fault.

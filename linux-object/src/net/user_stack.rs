@@ -351,6 +351,7 @@ pub use icmp::ServedIcmpSocket;
 pub use raw::ServedRawSocket;
 pub use raw6::{packet6_message, raw6_message, OP_PACKET6, OP_RAW6};
 pub use tcp::ServedTcpSocket;
+pub use tcp::{fastopen_kept, forget_fastopen_cookie};
 pub use tcp::{fastopen_key_bytes, fastopen_key_text, forget_fastopen_cookies};
 
 /// The operations of a message.
@@ -407,10 +408,20 @@ pub const OP_FASTOPEN: u32 = 46;
 /// `FASTOPEN`: the next connect of `sock` says `option` (a cookie, empty
 /// to ask for one, `true` for the old option; none for data without a
 /// cookie) and carries `data` in its SYN.
-pub fn fastopen_message(sock: u64, option: Option<(&[u8], bool)>, data: &[u8]) -> Vec<u8> {
+pub fn fastopen_message(
+    sock: u64,
+    option: Option<(&[u8], bool)>,
+    data: &[u8],
+    waits: bool,
+) -> Vec<u8> {
     let (cookie, exp) = option.unwrap_or((&[], false));
     let mut m = header(OP_FASTOPEN, sock, 4 + cookie.len() + data.len());
-    m.extend_from_slice(&[option.is_some() as u8, exp as u8, cookie.len() as u8, 0]);
+    m.extend_from_slice(&[
+        option.is_some() as u8,
+        exp as u8,
+        cookie.len() as u8,
+        waits as u8,
+    ]);
     m.extend_from_slice(cookie);
     m.extend_from_slice(data);
     m
@@ -426,6 +437,11 @@ pub fn sockopt_bytes_message(sock: u64, level: u32, opt: u32, bytes: &[u8]) -> V
     m.extend_from_slice(bytes);
     m
 }
+
+mod own_opts;
+pub use own_opts::*;
+/// `SOL_TCP`.
+pub const SOL_TCP_LEVEL: u32 = 6;
 
 /// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
 pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
@@ -2019,6 +2035,10 @@ impl zcore_drivers::net::stack_card::Wire for StackLink {
 
     fn configure(&self, card: u64, change: zcore_drivers::net::stack_card::Change) -> bool {
         StackLink::configure(self, card, change)
+    }
+
+    fn queue(&self, card: u64, queue: zcore_drivers::scheme::Queue) -> bool {
+        self.tell(queue_message(card, queue), true).is_ok()
     }
 }
 

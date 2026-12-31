@@ -467,18 +467,24 @@ impl Inner {
 
 /// Whether a walk went through a cgroup filesystem, or ends on one: its
 /// files are made per lookup, and come and go with the controllers.
+///
+/// tracefs's too, when it is mounted somewhere a walk caches: its files come
+/// and go with the probes.
 fn on_cgroupfs(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
     use super::cgroupfs::{any_mounted, is_cgroup_dev};
-    if !any_mounted() {
+    use super::tracefs::{is_tracefs_dev, mounted_elsewhere};
+    let (cg, tr) = (any_mounted(), mounted_elsewhere());
+    if !cg && !tr {
         return false;
     }
+    let made_per_lookup = |dev: usize| (cg && is_cgroup_dev(dev)) || (tr && is_tracefs_dev(dev));
     walked
         .deps
         .as_ref()
-        .is_some_and(|d| d.iter().any(|(dev, _, _)| is_cgroup_dev(dev)))
+        .is_some_and(|d| d.iter().any(|(dev, _, _)| made_per_lookup(dev)))
         || inode
             .and_then(|i| i.metadata().ok())
-            .is_some_and(|m| is_cgroup_dev(m.dev))
+            .is_some_and(|m| made_per_lookup(m.dev))
 }
 
 /// Whether a walk went through a FUSE mount, or ends on one: only its

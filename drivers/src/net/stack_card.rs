@@ -277,6 +277,12 @@ pub trait Wire: Send + Sync {
     fn configure(&self, _card: u64, _change: Change) -> bool {
         false
     }
+
+    /// Tell the stack what the queueing discipline of its card `card`
+    /// does now. False when there is no stack to tell.
+    fn queue(&self, _card: u64, _queue: crate::scheme::Queue) -> bool {
+        false
+    }
 }
 
 /// What can be asked of a stack about a card of its.
@@ -578,6 +584,15 @@ impl NetScheme for StackCard {
     /// network on the card's link, whose machines are asked for as
     /// neighbours: not to everything, and not to a network the card is
     /// on already, which an address gave.
+    fn set_queue(&self, queue: crate::scheme::Queue) -> DeviceResult {
+        let wire = self.wire.as_ref().ok_or(DeviceError::NotSupported)?;
+        if wire.queue(self.card, queue) {
+            Ok(())
+        } else {
+            Err(DeviceError::NotReady)
+        }
+    }
+
     fn add_route(&self, cidr: IpCidr, gateway: Option<IpAddress>) -> DeviceResult {
         let Some(gateway) = gateway else {
             let to = network(cidr);

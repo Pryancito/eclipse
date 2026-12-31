@@ -84,7 +84,29 @@ impl INode for UvmMigrateFile {
 }
 
 /// The modules this tree has a directory for.
-const MODULES: &[&str] = &["nvidia", "tcp_cubic"];
+const MODULES: &[&str] = &["nvidia", "tcp_cubic", "overlay"];
+
+/// `overlay`'s parameters: the defaults of its mount options, as a kernel
+/// built without the `OVERLAY_FS_*` defaults turned on has them
+/// (`fs/overlayfs/params.c`). They are what a mount without the option
+/// gets, which is how a test tells what an overlay will do.
+const OVERLAY_PARAMS: &[(&str, bool)] = &[
+    ("index", false),
+    ("metacopy", false),
+    ("nfs_export", false),
+    ("redirect_always_follow", true),
+    ("redirect_dir", false),
+    ("xino_auto", false),
+];
+
+const OVERLAY_NAMES: &[&str] = &[
+    "index",
+    "metacopy",
+    "nfs_export",
+    "redirect_always_follow",
+    "redirect_dir",
+    "xino_auto",
+];
 
 /// `tcp_cubic`'s parameters: the network's knobs of that name
 /// ([`crate::net::sysctl`]), which the stack's TCP reads.
@@ -248,6 +270,7 @@ impl ModuleDir {
             Self::Root => MODULES,
             Self::Module(_) => &["parameters"],
             Self::Parameters(1) => CUBIC_PARAMS,
+            Self::Parameters(2) => OVERLAY_NAMES,
             Self::Parameters(_) => NVIDIA_PARAMS,
         }
     }
@@ -298,6 +321,11 @@ impl INode for ModuleDirINode {
                 .flatten()
                 .map(|at| Arc::new(CubicParamFile(at)) as Arc<dyn INode>)
                 .ok_or(FsError::EntryNotFound),
+            (ModuleDir::Parameters(2), p) => OVERLAY_PARAMS
+                .iter()
+                .find(|(n, _)| *n == p)
+                .map(|&(_, v)| Arc::new(Pseudo::new(&yn(v), FileType::File)) as Arc<dyn INode>)
+                .ok_or(FsError::EntryNotFound),
             (ModuleDir::Parameters(_), "uvm_migrate") => Ok(Arc::new(UvmMigrateFile)),
             (ModuleDir::Parameters(_), p) => read_nvidia_param(p)
                 .map(|v| Arc::new(Pseudo::new(&v, FileType::File)) as Arc<dyn INode>)
@@ -320,6 +348,21 @@ mod tests {
             nouveau_uapi: false,
             hwcursor: asked.hwcursor,
         }
+    }
+
+    #[test]
+    fn overlays_defaults_are_its_parameters() {
+        let p = ModuleDirINode(ModuleDir::Parameters(2));
+        let read = |n: &str| {
+            let f = p.find(n).unwrap();
+            let mut b = [0u8; 4];
+            let k = f.read_at(0, &mut b).unwrap();
+            String::from_utf8_lossy(&b[..k]).into_owned()
+        };
+        assert_eq!(read("xino_auto"), "N\n");
+        assert_eq!(read("redirect_always_follow"), "Y\n");
+        assert_eq!(OVERLAY_NAMES.len(), OVERLAY_PARAMS.len());
+        assert!(p.find("nope").is_err());
     }
 
     #[test]

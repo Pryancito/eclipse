@@ -139,6 +139,16 @@ pub fn iface_by_name(ifname: &str) -> LxResult<Arc<dyn zcore_drivers::scheme::Ne
 }
 
 /// Map Linux `ifindex` (1-based, see `SIOCGIFINDEX`) to our netdev list order.
+/// `iface`'s root queueing discipline is `q` now: its card's stack is
+/// told what it does to the frames that leave (a FIFO that holds none
+/// drops them all, as a full device queue does).
+pub fn set_queue(iface: &Arc<dyn zcore_drivers::scheme::NetScheme>, q: &netlink::qdisc::Qdisc) {
+    let _ = iface.set_queue(zcore_drivers::scheme::Queue {
+        limit: q.limit(),
+        fair: q.kind == "fq",
+    });
+}
+
 pub fn iface_by_linux_ifindex(idx: u32) -> LxResult<Arc<dyn zcore_drivers::scheme::NetScheme>> {
     if idx == 0 {
         return Err(LxError::ENODEV);
@@ -270,6 +280,8 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
+/// `/proc/net/netstat` and `/proc/net/snmp`.
+pub mod mib;
 /// Network namespaces.
 pub mod netns;
 /// Sockets served by a network stack that runs as a process.
@@ -1995,6 +2007,18 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// what it is given until a send without it (`UDP_CORK` for one
     /// send).
     fn send_more(&self, _more: bool) {}
+    /// `MSG_EOR` of the send that just queued all it was given: a stream
+    /// adds nothing more to the segment that ends it (`tcp_eor_send`).
+    fn send_eor(&self) {}
+    /// `MSG_ZEROCOPY` of a send that queued something, on a socket with
+    /// `SO_ZEROCOPY`: it is told of on the error queue once sent.
+    fn send_zerocopy(&self) {}
+    /// The oldest of the error queue, for `MSG_ERRQUEUE`: the level, the
+    /// type and the bytes of its control message (a `sock_extended_err`
+    /// and the offender's address). `None` when it is empty.
+    fn recv_err(&self) -> Option<(i32, i32, alloc::vec::Vec<u8>)> {
+        None
+    }
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
     /// of its own, and `POLLOUT` is the answer.
@@ -2122,6 +2146,10 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// connection be fresh: a socket whose connection is somewhere else
     /// asks for it, and waits a little for the answer.
     async fn tcp_refresh(&self) {}
+    /// After a `setsockopt` of TCP at `level` and `opt`: wait a little
+    /// for a socket whose connection is somewhere else to hear what the
+    /// option makes of it (`TCP_NOTSENT_LOWAT`: what a write may take).
+    async fn tcp_settle(&self, _level: usize, _opt: usize) {}
     /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
     /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
     /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how

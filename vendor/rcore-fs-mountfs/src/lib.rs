@@ -586,6 +586,14 @@ impl MNode {
     /// cannot be shown to be the root, and answering `false` sends the caller
     /// down `self.inode.find("..")`, which reports the read error properly.
     fn is_mountpoint_root(&self) -> bool {
+        // An inode number need not tell inodes apart (a btrfs's subvolumes
+        // each have a top directory 256): what the inode says it is does.
+        if let (Some(root), Some(here)) = (
+            self.inode.fs().root_inode().node_identity(),
+            self.inode.node_identity(),
+        ) {
+            return root == here;
+        }
         match (
             self.inode.fs().root_inode().metadata(),
             self.inode.metadata(),
@@ -847,6 +855,14 @@ impl INode for MNode {
         self.inode.sync_data()
     }
 
+    fn write_out(&self) -> Result<()> {
+        self.inode.write_out()
+    }
+
+    fn privs_to_kill(&self) -> bool {
+        self.inode.privs_to_kill()
+    }
+
     fn resize(&self, len: usize) -> Result<()> {
         self.inode.resize(len)
     }
@@ -957,6 +973,10 @@ impl INode for MNode {
 
     fn punch_hole(&self, offset: usize, len: usize) -> Option<rcore_fs::vfs::Result<()>> {
         self.inode.punch_hole(offset, len)
+    }
+
+    fn may_write_page(&self, offset: usize) -> bool {
+        self.inode.may_write_page(offset)
     }
 
     fn xattr(

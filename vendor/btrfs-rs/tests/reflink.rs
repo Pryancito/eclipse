@@ -662,3 +662,57 @@ fn an_interrupted_clone_keeps_what_it_did_and_the_volume_checks() {
         assert_eq!(whole(fs, b), wa);
     });
 }
+
+#[test]
+fn a_store_to_a_shared_range_on_a_full_volume_has_no_room() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("canstore", 128 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(a, 0, &vec![1u8; 1 << 20]).unwrap();
+    fs.clone_range(a, 0, b, 0, 0).unwrap();
+    let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+    assert!(fs.can_store(a, 0, 4096).unwrap());
+    // Fill the volume.
+    let mut sz = 64u64 << 20;
+    let mut at = 0;
+    while sz >= 4096 {
+        match fs.fallocate(c, at, sz, false) {
+            Ok(()) => at += sz,
+            Err(_) => sz /= 2,
+        }
+    }
+    assert!(!fs.can_store(a, 0, 4096).unwrap(), "shared, volume full");
+    // Unshared data is written in place: room enough.
+    fs.unlink(root, "b").unwrap();
+    assert!(fs.can_store(a, 0, 4096).unwrap());
+    // Preallocated room is the file's own too.
+    assert!(fs.can_store(c, 4096, 4096).unwrap());
+}
+
+#[test]
+fn a_clone_past_the_end_zeroes_the_old_last_sector() {
+    // xfstests generic/363: the bytes after the old end of file, up to the
+    // end of its sector, read back as zeros once a clone grows the file.
+    each_layout("eoftail", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &pattern(3, 0x40000)).unwrap();
+        fs.truncate(a, 0x6b74).unwrap();
+        let _ = fs.dedupe_range(a, 0x4000, a, 0, 0x1000).unwrap();
+        let w = pattern(9, 0x2de6c - 0x269e9);
+        fs.write(a, 0x269e9, &w).unwrap();
+        fs.sync().unwrap();
+        assert_eq!(
+            fs.clone_range(a, 0x5000, a, 0x31000, 0x9000).unwrap(),
+            0x9000
+        );
+        let mut buf = vec![0xffu8; 0x31000 - 0x2de6c];
+        assert_eq!(fs.read(a, 0x2de6c, &mut buf).unwrap(), buf.len());
+        assert!(buf.iter().all(|&b| b == 0), "stale bytes past the old end");
+    });
+}

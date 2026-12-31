@@ -52,6 +52,25 @@ pub fn forget_all() {
     CACHE.lock().clear();
 }
 
+/// What is kept of each server, oldest first: its address, the MSS its
+/// SYN-ACK said and its cookie (`tcp_metrics_fill_info`).
+pub fn kept() -> Vec<(IpAddress, u16, Vec<u8>)> {
+    let cache = CACHE.lock();
+    cache
+        .iter()
+        .map(|(at, k)| (*at, k.mss, k.cookie.clone()))
+        .collect()
+}
+
+/// Forget what is kept of `server`: whether there was anything
+/// (`tcp_metrics_nl_cmd_del` of an address).
+pub fn forget(server: IpAddress) -> bool {
+    let mut cache = CACHE.lock();
+    let before = cache.len();
+    cache.retain(|(at, _)| *at != server);
+    cache.len() != before
+}
+
 /// `net.ipv4.tcp_fastopen` now.
 pub(super) fn flags() -> i64 {
     crate::net::sysctl::int("ipv4", "tcp_fastopen").unwrap_or(CLIENT_ENABLE)
@@ -159,7 +178,8 @@ pub(super) fn plan(server: IpAddress, len: usize, no_cookie: bool, user_mss: Opt
         IpAddress::Ipv6(_) => 1440,
         _ => 1460,
     };
-    let mut clamp = mss.map_or(ours, |m| m as u32);
+    // `tcp_send_syn_data`: the cached MSS, but no more than the path's.
+    let mut clamp = mss.map_or(ours, |m| (m as u32).min(ours));
     if let Some(user) = user_mss {
         clamp = clamp.min(user);
     }
@@ -333,13 +353,18 @@ impl ServedTcpSocket {
         let (Some(connect), Some(remote)) = (connect, remote) else {
             return Err(LxError::EAGAIN);
         };
-        let (no_cookie, user_mss) = {
+        let (no_cookie, user_mss, waits) = {
             let opts = self.opts.lock();
-            (opts.fo_no_cookie, opts.maxseg)
+            (opts.fo_no_cookie, opts.maxseg, opts.fo_waits)
         };
         let plan = plan(remote.addr, data.len(), no_cookie, user_mss);
         let option = plan.option.as_ref().map(|(c, exp)| (&c[..], *exp));
-        let m = fastopen_message(self.sock, option, &data[..plan.take]);
+        let m = fastopen_message(
+            self.sock,
+            option,
+            &data[..plan.take],
+            waits && plan.take < data.len(),
+        );
         self.send_connect(Some(m), connect)?;
         Ok(plan.take)
     }
@@ -359,6 +384,8 @@ impl ServedTcpSocket {
         if !fastopen && !deferred {
             return None;
         }
+        // A send that blocks waits for the connection it opens.
+        self.opts.lock().fo_waits = !nonblock;
         // `tcp_sendmsg_fastopen`.
         if flags() & CLIENT_ENABLE == 0 {
             return Some(Err(LxError::EOPNOTSUPP));

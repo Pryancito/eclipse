@@ -3845,6 +3845,15 @@ impl LinuxProcess {
     /// [`link_verdict`](Self::link_verdict) for this process on the file
     /// `metadata` describes, the one `linkat(2)` was asked to link.
     pub fn check_link(&self, metadata: &Metadata) -> LxResult {
+        // `may_linkat`: with `fs.protected_hardlinks` at 0 any file may be
+        // linked (`vfs_link` still refuses a directory).
+        if !crate::fs::protected::hardlinks_protected() {
+            return if metadata.type_ == FileType::Dir {
+                Err(LxError::EPERM)
+            } else {
+                Ok(())
+            };
+        }
         Self::link_verdict(
             &self.credentials(),
             metadata.uid as u32,

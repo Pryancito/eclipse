@@ -22,6 +22,10 @@ mod peer_pidfd;
 /// permission to reach it.
 mod unix_path;
 
+/// `MSG_ZEROCOPY`, `MSG_ERRQUEUE`, reads into buffers that cannot be written.
+mod errqueue;
+pub(crate) use errqueue::recv_buf_ok;
+
 /// `socketpair` of an inet family: `inet_create`'s refusal, or `EOPNOTSUPP`.
 mod inet_pair;
 
@@ -58,6 +62,7 @@ const MSG_WAITFORONE: usize = 0x1_0000;
 const MSG_PEEK: usize = 0x2;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MSG_MORE: usize = 0x8000;
+const MSG_EOR: usize = 0x80;
 /// Close-on-exec for fds installed from `SCM_RIGHTS` (`linux/socket.h`).
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 
@@ -85,6 +90,8 @@ struct SendMode {
     sigpipe: bool,
     /// `MSG_MORE`: more of the same datagram follows.
     more: bool,
+    /// `MSG_EOR`: what this send queues ends a record.
+    eor: bool,
 }
 
 /// `sock_sendmsg` flag handling. Waiting is for a socket whose `write`
@@ -100,6 +107,7 @@ fn send_mode(flags: usize, fd_non_block: bool, bounded_queue: bool) -> SendMode 
         wait: bounded_queue && !fd_non_block && flags & MSG_DONTWAIT == 0,
         sigpipe: flags & MSG_NOSIGNAL == 0,
         more: flags & MSG_MORE != 0,
+        eor: flags & MSG_EOR != 0,
     }
 }
 
@@ -1055,11 +1063,11 @@ impl Syscall<'_> {
             {
                 Arc::new(linux_object::net::audit::AuditSocket::new(socket_type))
             }
-            // Generic netlink: the controller and `TASKSTATS`.
             (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
                 if protocol_num == NETLINK_GENERIC =>
             {
-                Arc::new(NetlinkSocketState::new_generic(socket_type))
+                let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
+                Arc::new(NetlinkSocketState::new_generic(socket_type, admin))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
@@ -1719,6 +1727,9 @@ impl Syscall<'_> {
             match socket.send_msg_as(&data[sent..], endpoint.clone(), fds, creds) {
                 Ok(n) => {
                     sent += n;
+                    if mode.eor && n > 0 && sent >= data.len() {
+                        socket.send_eor();
+                    }
                     if !mode.wait || n == 0 || sent >= data.len() {
                         return Ok(sent);
                     }
@@ -1766,7 +1777,7 @@ impl Syscall<'_> {
     /// connection does first ([`Socket::fastopen_send`]): a blocking one
     /// sends what its SYN did not carry as any send.
     #[allow(clippy::too_many_arguments)]
-    async fn send_opening(
+    async fn send_opening_now(
         &self,
         file_like: &Arc<dyn FileLike>,
         data: &[u8],
@@ -1976,6 +1987,8 @@ impl Syscall<'_> {
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
+        let dontwait = flags & MSG_DONTWAIT != 0;
+        recv_buf_ok(&file_like, buf.as_addr(), len, dontwait).await?;
         // The same cap as `recvmsg`: a datagram or seqpacket message up to
         // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
         // got its first 64 KiB and the rest came out as a second message.
@@ -2349,6 +2362,9 @@ impl Syscall<'_> {
         let mut data = crate::RecvBuf::new(total_len)?;
 
         let socket = file_like.as_socket()?;
+        if let Some(done) = self.recv_errqueue(socket, msg_addr, &mut hdr, cmsg, flags, rec) {
+            return done;
+        }
         // The descriptors come with the bytes, from the same lock hold of
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.

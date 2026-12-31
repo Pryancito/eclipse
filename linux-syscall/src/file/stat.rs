@@ -208,8 +208,9 @@ impl Syscall<'_> {
         // `STATX_ATTR_VERITY` too, on a filesystem that has verity.
         if let Some(fl) = inode.as_ref().and_then(|i| i.fs_flags()) {
             let verity = linux_object::fs::FS_VERITY_FL;
-            x.stx_attributes |= (fl & (0x70 | verity)) as u64;
-            x.stx_attributes_mask |= 0x70;
+            // And compressed (`FS_COMPR_FL`, 0x4, `chattr +c`; generic/424).
+            x.stx_attributes |= (fl & (0x74 | verity)) as u64;
+            x.stx_attributes_mask |= 0x74;
             if inode
                 .as_ref()
                 .is_some_and(|i| linux_object::fs::btrfs_verity_target(i).is_some())

@@ -45,6 +45,9 @@ pub(super) struct Skb {
     pub retrans: bool,
     /// Ever sent again (`TCPCB_EVER_RETRANS`).
     pub ever_retrans: bool,
+    /// The GSO packet it went in, when that had more than it (0 for
+    /// none): Linux's skb, which goes again whole.
+    pub chunk: u32,
 }
 
 /// `tp->rack`.
@@ -93,6 +96,8 @@ const TIMEOUT_MIN: Duration = Duration::from_millis(2);
 #[derive(Clone, Debug)]
 pub(super) struct Book {
     pub skbs: VecDeque<Skb>,
+    /// The last number given a GSO packet ([`Skb::chunk`]).
+    pub chunks: u32,
     pub sacked_out: u32,
     pub lost_out: u32,
     pub retrans_out: u32,
@@ -126,6 +131,7 @@ pub(super) struct Book {
 impl Book {
     pub fn new(iss: Seq) -> Book {
         Book {
+            chunks: 0,
             skbs: VecDeque::new(),
             sacked_out: 0,
             lost_out: 0,
@@ -166,7 +172,39 @@ impl Book {
         matches!(self.ca, Ca::Cwr | Ca::Recovery)
     }
 
-    fn mark_lost(&mut self, i: usize) {
+    /// The `run` segments up to the one at `seq` went in one GSO packet.
+    pub(super) fn mark_run(&mut self, seq: Seq, run: usize) {
+        let Some(end) = self.skbs.iter().rposition(|s| s.seq == seq) else {
+            return;
+        };
+        self.chunks = self.chunks.wrapping_add(1).max(1);
+        let chunk = self.chunks;
+        for s in self.skbs.range_mut(end + 1 - run.min(end + 1)..=end) {
+            s.chunk = chunk;
+        }
+    }
+
+    /// Whether the segment `i`, sent again at `now`, ends a GSO packet of
+    /// more than it: what went with it at first and goes again with it
+    /// (`tcp_retransmit_skb` of a whole skb, which `__tcp_transmit_skb`
+    /// sends with PSH).
+    fn ends_resent_chunk(&self, i: usize, now: Instant) -> bool {
+        let s = &self.skbs[i];
+        if s.chunk == 0 || i == 0 {
+            return false;
+        }
+        let p = &self.skbs[i - 1];
+        if p.chunk != s.chunk || p.sent != now || !p.retrans {
+            return false;
+        }
+        let next_goes = self
+            .skbs
+            .get(i + 1)
+            .is_some_and(|n| n.chunk == s.chunk && n.lost && !n.retrans && !n.sacked);
+        !next_goes
+    }
+
+    pub(super) fn mark_lost(&mut self, i: usize) {
         let s = &mut self.skbs[i];
         if s.sacked {
             return;
@@ -933,7 +971,47 @@ impl Conn {
         }
         let bytes = bytes.min(GSO_MAX);
         let tso = ((bytes / self.send_mss() as u64) as u32).max(self.cfg.min_tso_segs.max(1));
-        quota.min(tso) as usize
+        // An skb holds no more than the size goal (half the largest
+        // window): no GSO packet is longer.
+        let goal = self.size_goal() / self.send_mss();
+        quota.min(tso).min(goal.max(1)) as usize
+    }
+
+    /// `tcp_slow_start_after_idle_check` with `tcp_cwnd_restart`, for
+    /// new data about to go with nothing in flight: a window that was
+    /// idle for longer than an RTO is not trusted any more.
+    pub(super) fn idle_restart_check(&mut self, now: Instant) {
+        if !self.cfg.slow_start_after_idle || self.book.packets_out() > 0 {
+            return;
+        }
+        if !matches!(self.state, State::Established | State::CloseWait) {
+            return;
+        }
+        let unsent_end = self.data_start() + self.tx.len() as u32;
+        if !self.snd_nxt.before(unsent_end) {
+            return;
+        }
+        let mut delta = now - self.lsndtime;
+        if delta <= self.rto {
+            return;
+        }
+        // `tcp_current_ssthresh`.
+        if !matches!(self.book.ca, Ca::Cwr | Ca::Recovery) {
+            self.ssthresh = self.ssthresh.max((self.cwnd >> 1) + (self.cwnd >> 2));
+        }
+        let restart = self.cfg.init_cwnd.max(1).min(self.cwnd);
+        let mut cwnd = self.cwnd;
+        loop {
+            if delta <= self.rto {
+                break;
+            }
+            delta = delta - self.rto;
+            if delta == Duration::ZERO || cwnd <= restart {
+                break;
+            }
+            cwnd >>= 1;
+        }
+        self.cwnd = cwnd.max(restart);
     }
 
     /// `tcp_cwnd_validate`, after a send: whether the window held it back.
@@ -1156,7 +1234,7 @@ impl Conn {
         let len = len.min(self.tx.len().saturating_sub(off));
         let (payload, data) = self.payload(off, len);
         let mut flags = 0;
-        if s.psh {
+        if s.psh || self.book.ends_resent_chunk(i, now) {
             flags |= PSH;
         }
         if s.fin {
@@ -1190,7 +1268,7 @@ impl Conn {
             self.book.rexmit = false;
             return None;
         }
-        let wnd_end = self.snd_una + self.snd_wnd;
+        let wnd_end = self.wnd_end();
         let i = b
             .skbs
             .iter()
@@ -1217,6 +1295,21 @@ impl Conn {
         out
     }
 
+    /// The segment just recorded went before: lost, and this copy its
+    /// retransmission.
+    pub(super) fn resent_last(&mut self) {
+        let b = &mut self.book;
+        let Some(s) = b.skbs.back_mut() else {
+            return;
+        };
+        s.lost = true;
+        s.retrans = true;
+        s.ever_retrans = true;
+        b.lost_out += 1;
+        b.lost += 1;
+        b.retrans_out += 1;
+    }
+
     /// A segment of new data went: it goes in the book.
     pub(super) fn record_sent(&mut self, seq: Seq, end: Seq, fin: bool, psh: bool, now: Instant) {
         self.book.skbs.push_back(Skb {
@@ -1229,6 +1322,7 @@ impl Conn {
             lost: false,
             retrans: false,
             ever_retrans: false,
+            chunk: 0,
         });
         if self.book.in_reduction() {
             self.book.prr_out += 1;

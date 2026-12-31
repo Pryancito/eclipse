@@ -10,6 +10,11 @@ pub trait BlockDevice: Send + Sync {
     fn sync(&self) -> Result<()>;
     /// Device size in bytes.
     fn size(&self) -> u64;
+    /// [`BlockDevice::read_at`] from the device itself, past any cache
+    /// above it: what is there now, whoever wrote it.
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.read_at(offset, buf)
+    }
 }
 
 impl BlockDevice for Arc<dyn BlockDevice> {
@@ -24,6 +29,9 @@ impl BlockDevice for Arc<dyn BlockDevice> {
     }
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_fresh(offset, buf)
     }
 }
 

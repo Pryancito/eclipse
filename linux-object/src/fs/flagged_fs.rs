@@ -212,6 +212,8 @@ impl INode for FlaggedINode {
             fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize>;
             fn sync_all(&self) -> Result<()>;
             fn sync_data(&self) -> Result<()>;
+            fn write_out(&self) -> Result<()>;
+            fn privs_to_kill(&self) -> bool;
             fn get_entry(&self, id: usize) -> Result<alloc::string::String>;
             fn entries(&self) -> Option<Result<alloc::sync::Arc<dyn rcore_fs::vfs::ListedEntries>>>;
             fn io_control(&self, cmd: u32, data: usize) -> Result<usize>;
@@ -219,6 +221,7 @@ impl INode for FlaggedINode {
             fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
             fn device_number(&self) -> Option<usize>;
             fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
+            fn may_write_page(&self, offset: usize) -> bool;
             fn xattr(&self, call: rcore_fs::vfs::XattrCall<'_>) -> Option<Result<rcore_fs::vfs::XattrOut>>;
         }
     }

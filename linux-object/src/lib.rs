@@ -41,6 +41,7 @@ pub mod ipc;
 pub mod kconfig;
 pub mod kmem;
 mod kmem_zircon;
+pub mod kprobe;
 pub mod landlock;
 pub mod loadavg;
 pub mod loader;
