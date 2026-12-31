@@ -538,6 +538,10 @@ impl NetScheme for TunCard {
             for route in self.routes.lock().iter() {
                 let _ = card.add_route(route.dst, route.gateway);
             }
+            let mtu = self.get_mtu();
+            if mtu != DEFAULT_MTU {
+                let _ = card.set_mtu(mtu);
+            }
         }
         *self.said.lock() = said;
     }
@@ -697,6 +701,10 @@ impl NetScheme for TunCard {
             return Err(DeviceError::InvalidParam);
         }
         self.mtu.store(mtu, Ordering::Relaxed);
+        // The stack that has the card sends and takes packets that long.
+        if let Some(card) = self.said() {
+            let _ = card.set_mtu(mtu);
+        }
         Ok(())
     }
 
@@ -1403,6 +1411,19 @@ mod tests {
         let tun = TunCard::new("tun8".into(), false);
         assert!(tun.set_mtu(65535).is_ok());
         assert!(tun.set_mtu(65536).is_err());
+    }
+
+    /// The stack that has the card is told its MTU: what was set before
+    /// it took it, and each change after.
+    #[test]
+    fn the_stack_that_has_the_card_is_told_its_mtu() {
+        let tun = TunCard::new("tun7".into(), false);
+        assert!(tun.set_mtu(1520).is_ok());
+        let stack = Arc::new(crate::net::test_card::Card::ether("s0", [2; 6]));
+        tun.adopt(Some(stack.clone()));
+        assert!(tun.set_mtu(9000).is_ok());
+        assert!(tun.set_mtu(65536).is_err());
+        assert_eq!(stack.told.lock().mtus, [1520, 9000]);
     }
 }
 
