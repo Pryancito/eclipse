@@ -607,8 +607,8 @@ impl Ext4 {
                 for level in (1..=top).rev() {
                     let first = base + (l - base) / span(level) * span(level);
                     let key = (level, first);
-                    if !index.contains_key(&key) {
-                        index.insert(key, ptrs.len());
+                    if let alloc::collections::btree_map::Entry::Vacant(v) = index.entry(key) {
+                        v.insert(ptrs.len());
                         ptrs.push((key, vec![0u32; per as usize]));
                     }
                     base = first;

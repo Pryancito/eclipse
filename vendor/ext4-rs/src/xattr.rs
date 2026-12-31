@@ -354,12 +354,12 @@ impl Ext4 {
         if le::u16(raw, I_LINKS) == 0 || le::u16(raw, I_MODE) == 0 {
             return Ok(());
         }
-        if cur >= want || want > room || want % 4 != 0 {
+        if cur >= want || want > room || !want.is_multiple_of(4) {
             return Ok(());
         }
         let list = self.xattr_list(ino as u64)?;
         for target in [want, min] {
-            if target <= cur || target > room || target % 4 != 0 {
+            if target <= cur || target > room || !target.is_multiple_of(4) {
                 continue;
             }
             let saved = self.node(ino)?.raw.clone();
