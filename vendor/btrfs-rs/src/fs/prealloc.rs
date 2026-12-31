@@ -49,6 +49,11 @@ impl Btrfs {
         if b > eof {
             self.trim_room(ino, &mut inode, a.max(eof), b)?;
         }
+        // What was trimmed is gone from the tree whatever comes next: the
+        // inode's nbytes goes with it now, not only when the fallocate
+        // succeeds (an ENOSPC below left nbytes counting the room it no
+        // longer had: "nbytes wrong", generic/083).
+        self.write_inode(ino, &inode)?;
         let mut gaps: Vec<(u64, u64)> = Vec::new();
         let mut pos = a;
         for (fo, ext, _) in self.extents_in_range(ino, a, b)? {
@@ -126,23 +131,30 @@ impl Btrfs {
         self.commit(false)
     }
 
-    /// Before a write of `[offset, end)`: the sectors of it that an
+    /// Before a write of `data` at `offset`: the sectors of it that an
     /// unshared preallocated extent maps become regular, the bytes of those
     /// sectors outside the write zeroed, so the write goes there in place.
     /// A shared one is left for the write to copy.
+    ///
+    /// The sectors get their bytes (`data`, zeros around it) before the
+    /// extent is marked written: a write the device refuses leaves the
+    /// room preallocated, reading zeros, as it was (generic/250). True
+    /// when that was the whole write.
     pub(crate) fn convert_prealloc(
         &mut self,
         ino: u64,
         inode: &mut InodeItem,
         offset: u64,
-        end: u64,
-    ) -> Result<()> {
+        data: &[u8],
+    ) -> Result<bool> {
+        let end = offset + data.len() as u64;
         let sector = self.vol.sectorsize as u64;
         let a = offset / sector * sector;
         let b = end.div_ceil(sector) * sector;
         let generation = self.vol.transid;
         let _ = inode;
         let mut changed = false;
+        let mut done = 0;
         for (fo, ext, raw) in self.extents_in_range(ino, a, b)? {
             if !is_prealloc(&raw) {
                 continue;
@@ -167,14 +179,14 @@ impl Btrfs {
                 continue;
             }
             let at = |f: u64| disk_bytenr + eo + (f - fo);
-            if lo < offset {
-                self.vol
-                    .write_logical(at(lo), &alloc::vec![0u8; (offset - lo) as usize])?;
+            let mut bytes = alloc::vec![0u8; (hi - lo) as usize];
+            let (s, e) = (lo.max(offset), hi.min(end));
+            if s < e {
+                bytes[(s - lo) as usize..(e - lo) as usize]
+                    .copy_from_slice(&data[(s - offset) as usize..(e - offset) as usize]);
             }
-            if end < hi {
-                self.vol
-                    .write_logical(at(end), &alloc::vec![0u8; (hi - end) as usize])?;
-            }
+            self.vol.write_logical(at(lo), &bytes)?;
+            done += hi - lo;
             let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
             let mut pieces = 1;
             {
@@ -214,7 +226,8 @@ impl Btrfs {
         if changed {
             self.apply_pending()?;
         }
-        Ok(())
+        // Every sector of the write had its bytes written here.
+        Ok(done == b - a)
     }
 }
 

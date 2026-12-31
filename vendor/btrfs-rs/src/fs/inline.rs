@@ -3,6 +3,11 @@
 //! than a sector has them in its one file extent item, in the tree,
 //! instead of a data extent of its own. A write that makes it bigger turns
 //! the item into a regular extent (`ensure_coverage`).
+//!
+//! A file that compresses keeps its bytes inline compressed when they come
+//! to at most a sector and squeeze into `max_inline` and into less than
+//! they are (`can_cow_file_range_inline`, btrfs/246, btrfs/354); bytes that
+//! do not shrink are kept inline as they are, if they fit.
 
 use super::*;
 
@@ -22,27 +27,49 @@ impl Btrfs {
     ) -> Result<Option<usize>> {
         let end = offset + data.len() as u64;
         let new_size = inode.size.max(end);
-        if new_size > MAX_INLINE || new_size >= self.vol.sectorsize as u64 {
+        let how = match self.compresses(inode) {
+            true => self.compress_for(ino, inode)?,
+            false => None,
+        };
+        // Compressed, a whole sector may go inline (btrfs/310); as it is,
+        // less than one.
+        let sector = self.vol.sectorsize as u64;
+        if (how.is_none() && (new_size > MAX_INLINE || new_size >= sector)) || new_size > sector {
             return Ok(None);
         }
-        let mut buf = match self.extents_in_range(ino, 0, u64::MAX)?.as_slice() {
-            [] => Vec::new(),
+        let (mut buf, had_inline) = match self.extents_in_range(ino, 0, u64::MAX)?.as_slice() {
+            [] => (Vec::new(), false),
             [(0, FileExtent::Inline { .. }, _)] => {
                 let mut b = alloc::vec![0u8; inode.size as usize];
                 self.read(ino, 0, &mut b)?;
-                let mut t = self.tree();
-                t.delete(super::rt(ino), Key::new(super::ob(ino), EXTENT_DATA_KEY, 0))?;
-                b
+                (b, true)
             }
             _ => return Ok(None),
         };
-        // The old item's bytes leave nbytes with it.
-        inode.nbytes = 0;
         buf.resize(new_size as usize, 0);
         buf[offset as usize..end as usize].copy_from_slice(data);
-        let item = FileExtent::encode_inline(self.vol.transid, &buf);
+        let sec = self.vol.sectorsize;
+        let packed = how
+            .and_then(|(k, l)| Some((k, crate::codec::pack(k, l, &buf, sec)?)))
+            .filter(|(_, z)| z.len() < buf.len() && z.len() as u64 <= MAX_INLINE);
+        let item = match &packed {
+            Some((kind, z)) => {
+                let mut item = FileExtent::encode_inline(self.vol.transid, z);
+                put_u64(&mut item, 8, buf.len() as u64); // ram_bytes
+                item[16] = *kind;
+                item
+            }
+            None if new_size > MAX_INLINE => return Ok(None),
+            None => FileExtent::encode_inline(self.vol.transid, &buf),
+        };
+        if let Some((kind, _)) = &packed {
+            self.note_compress_kind(*kind);
+        }
         {
             let mut t = self.tree();
+            if had_inline {
+                t.delete(super::rt(ino), Key::new(super::ob(ino), EXTENT_DATA_KEY, 0))?;
+            }
             t.insert(
                 super::rt(ino),
                 Key::new(super::ob(ino), EXTENT_DATA_KEY, 0),

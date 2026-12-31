@@ -18,6 +18,17 @@ pub struct NetStats {
     pub tx_dropped: u64,
 }
 
+/// What a root queueing discipline does to the frames that leave a card
+/// (`net/sched`): of interest to the TCP that sends there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Queue {
+    /// A FIFO's most packets (`pfifo limit N`): 0 drops every frame, and
+    /// the sender is told, as of a full device queue (`NET_XMIT_DROP`).
+    pub limit: Option<u32>,
+    /// `fq`: each flow paced at its rate.
+    pub fair: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteInfo {
     pub dst: IpCidr,
@@ -120,6 +131,11 @@ pub trait NetScheme: Scheme {
     /// (a TUN device is `ARPHRD_NONE`).
     fn hw_type(&self) -> u16 {
         1
+    }
+    /// What the card's root queueing discipline does to the frames that
+    /// leave (`tc qdisc`): for the stack that sends on it.
+    fn set_queue(&self, _queue: Queue) -> DeviceResult {
+        Err(DeviceError::NotSupported)
     }
     /// Set the MTU (`SIOCSIFMTU`, `IFLA_MTU`).
     fn set_mtu(&self, _mtu: usize) -> DeviceResult {

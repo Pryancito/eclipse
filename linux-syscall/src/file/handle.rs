@@ -81,7 +81,9 @@ impl Syscall<'_> {
             return Err(LxError::EOVERFLOW);
         }
         UserOutPtr::<i32>::from(handle + 4).write(HANDLE_TYPE)?;
-        UserOutPtr::<u8>::from(handle + 8).write_array(&encode(meta.inode, meta.dev))?;
+        linux_object::fs::overlayfs::before_handle(&inode)?;
+        let dev = linux_object::fs::overlayfs::handle_dev(&inode).map_or(meta.dev, |d| d as usize);
+        UserOutPtr::<u8>::from(handle + 8).write_array(&encode(meta.inode, dev))?;
         // The number `statx` gives as `stx_mnt_id`.
         let id = (meta.dev as u64).wrapping_add(1);
         if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
@@ -111,8 +113,11 @@ impl Syscall<'_> {
         }
         let bytes = UserInPtr::<u8>::from(handle + 8).read_array(size as usize)?;
         let (ino, dev) = decode(&bytes).ok_or(LxError::ESTALE)?;
-        let mount_meta = mount.metadata()?;
-        if mount_meta.dev as u32 != dev {
+        let mount_dev = match linux_object::fs::overlayfs::handle_dev(&mount) {
+            Some(d) => d,
+            None => mount.metadata()?.dev as u32,
+        };
+        if mount_dev != dev {
             return Err(LxError::ESTALE);
         }
         let inode = match mount.find_by_ino(ino) {

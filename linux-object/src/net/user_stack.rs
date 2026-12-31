@@ -351,6 +351,7 @@ pub use icmp::ServedIcmpSocket;
 pub use raw::ServedRawSocket;
 pub use raw6::{packet6_message, raw6_message, OP_PACKET6, OP_RAW6};
 pub use tcp::ServedTcpSocket;
+pub use tcp::{fastopen_kept, forget_fastopen_cookie};
 pub use tcp::{fastopen_key_bytes, fastopen_key_text, forget_fastopen_cookies};
 
 /// The operations of a message.
@@ -2034,6 +2035,10 @@ impl zcore_drivers::net::stack_card::Wire for StackLink {
 
     fn configure(&self, card: u64, change: zcore_drivers::net::stack_card::Change) -> bool {
         StackLink::configure(self, card, change)
+    }
+
+    fn queue(&self, card: u64, queue: zcore_drivers::scheme::Queue) -> bool {
+        self.tell(queue_message(card, queue), true).is_ok()
     }
 }
 

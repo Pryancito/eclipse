@@ -212,3 +212,100 @@ impl Btrfs {
         Ok(())
     }
 }
+
+impl Btrfs {
+    /// The free space tree as a mount's options ask (`open_ctree`):
+    /// `space_cache=v2` makes one where there is none, `clear_cache` builds
+    /// it again from nothing, `clear_cache,nospace_cache` takes it away,
+    /// and `nospace_cache` alone on a volume that has one is refused
+    /// (`Invalid`: Linux's "cannot disable free space tree"). A read-only
+    /// mount changes nothing.
+    pub fn set_space_cache(&mut self, v2: bool, off: bool, clear: bool) -> Result<()> {
+        let has = self.vol.sb.compat_ro_flags() & COMPAT_RO_FREE_SPACE_TREE != 0;
+        if has && off && !clear {
+            return Err(Error::Invalid);
+        }
+        if self.read_only {
+            return Ok(());
+        }
+        let drop = has && clear;
+        let make = (has && clear && !off) || (!has && v2 && !off);
+        if !drop && !make {
+            return Ok(());
+        }
+        self.prepare_mutation()?;
+        if drop {
+            self.remove_free_space_tree()?;
+        }
+        if make {
+            self.create_free_space_tree()?;
+        }
+        self.commit(true)
+    }
+
+    fn remove_free_space_tree(&mut self) -> Result<()> {
+        self.fst_enabled = false;
+        self.alloc.fst_touched = Default::default();
+        if self.tree().root(FREE_SPACE_TREE).is_ok() {
+            loop {
+                let first = self
+                    .tree()
+                    .find_first_in_range(FREE_SPACE_TREE, Key::MIN, Key::MAX)?;
+                let Some((k, _)) = first else { break };
+                self.tree().delete(FREE_SPACE_TREE, k)?;
+                self.apply_pending()?;
+            }
+            let (bytenr, level) = self.tree().root(FREE_SPACE_TREE)?;
+            self.alloc
+                .free_tree_block(bytenr, FREE_SPACE_TREE, level, BLOCK_GROUP_METADATA)?;
+            self.vol.forget_block(bytenr);
+            self.tree()
+                .delete(ROOT_TREE, Key::new(FREE_SPACE_TREE, ROOT_ITEM_KEY, 0))?;
+            self.roots.remove(&FREE_SPACE_TREE);
+            self.apply_pending()?;
+            // What freeing those blocks touched is no tree's business now.
+            self.alloc.fst_touched = Default::default();
+        }
+        let flags = self.vol.sb.compat_ro_flags();
+        self.vol.sb.set_compat_ro_flags(
+            flags & !(COMPAT_RO_FREE_SPACE_TREE | COMPAT_RO_FREE_SPACE_TREE_VALID),
+        );
+        self.sb_dirty = true;
+        Ok(())
+    }
+
+    fn create_free_space_tree(&mut self) -> Result<()> {
+        let generation = self.vol.transid;
+        let bytenr = self.tree().new_empty_tree(FREE_SPACE_TREE, generation)?;
+        let mut item = alloc::vec![0u8; ROOT_ITEM_LEN];
+        put_u64(&mut item, 160, generation);
+        put_u64(&mut item, 176, bytenr);
+        put_u32(&mut item, 216, 1); // refs
+        item[238] = 0; // level
+        put_u64(&mut item, 239, generation); // generation_v2
+        self.tree().insert(
+            ROOT_TREE,
+            Key::new(FREE_SPACE_TREE, ROOT_ITEM_KEY, 0),
+            &item,
+        )?;
+        self.apply_pending()?;
+        let flags = self.vol.sb.compat_ro_flags();
+        self.vol.sb.set_compat_ro_flags(
+            flags | COMPAT_RO_FREE_SPACE_TREE | COMPAT_RO_FREE_SPACE_TREE_VALID,
+        );
+        self.sb_dirty = true;
+        self.fst_enabled = true;
+        // Every group is written whole by the commit (`fst_fix`: no info item
+        // yet).
+        let groups: Vec<(u64, u64)> = self
+            .alloc
+            .bgs
+            .values()
+            .map(|bg| (bg.start, bg.len))
+            .collect();
+        for (s, l) in groups {
+            self.alloc.fst_touched.insert(s, l);
+        }
+        Ok(())
+    }
+}

@@ -804,6 +804,17 @@ impl Syscall<'_> {
                             if flags.contains(OpenFlags::EXCLUSIVE) {
                                 return Err(LxError::EEXIST);
                             }
+                            // `may_create_in_sticky`: another user's file or
+                            // FIFO in a sticky directory others may write to
+                            // (`fs.protected_regular`, `fs.protected_fifos`).
+                            let found = file_inode.metadata()?;
+                            if found.type_ != FileType::SymLink {
+                                linux_object::fs::protected::may_open_in_sticky(
+                                    &dir_metadata,
+                                    &found,
+                                    proc.credentials().fsuid,
+                                )?;
+                            }
                             // `O_CREAT` over a name that is already a symbolic
                             // link still opens what the link points AT:
                             // `open_last_lookups` resolves the final component
@@ -1078,6 +1089,10 @@ impl Syscall<'_> {
                     }
                 }
             }
+            // `fscrypt_file_open`: an encrypted file opens only with its key.
+            if !flags.is_path() {
+                linux_object::fs::fscrypt_file_open(&inode)?;
+            }
             // `ovl_open`: an overlay's file opened to be changed is
             // copied up first.
             if !flags.is_path()
@@ -1193,7 +1208,10 @@ impl Syscall<'_> {
             // A node that only names a device (`mknod` on a tmpfs) opens
             // that device (`chrdev_open`), or `ENXIO` when there is none.
             let inode = match inode.device_number().filter(|_| !flags.is_path()) {
-                Some(rdev) => linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                Some(rdev) => linux_object::fs::node_device::wrap(
+                    inode.clone(),
+                    linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                ),
                 None => inode,
             };
             let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);

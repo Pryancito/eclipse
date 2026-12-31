@@ -872,7 +872,13 @@ impl Syscall<'_> {
 
             Sys::GETSOCKNAME => self.sys_getsockname(a0, a1.into(), a2.into()),
             Sys::GETPEERNAME => self.sys_getpeername(a0, a1.into(), a2.into()),
-            Sys::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3.into(), a4),
+            Sys::SETSOCKOPT => {
+                let r = self.sys_setsockopt(a0, a1, a2, a3.into(), a4);
+                if r.is_ok() {
+                    self.tcp_settle(a0, a1, a2).await;
+                }
+                r
+            }
             Sys::GETSOCKOPT => {
                 self.tcp_refresh(a0, a1, a2).await;
                 self.sys_getsockopt(a0, a1, a2, a3.into(), UserInOutPtr::<u32>::from(a4))

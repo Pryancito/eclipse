@@ -102,7 +102,9 @@ pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_MIXED_BACKREF
     | INCOMPAT_EXTENDED_IREF
     | INCOMPAT_SKINNY_METADATA
     | INCOMPAT_NO_HOLES
-    | INCOMPAT_SIMPLE_QUOTA;
+    | INCOMPAT_SIMPLE_QUOTA
+    | INCOMPAT_COMPRESS_LZO
+    | INCOMPAT_COMPRESS_ZSTD;
 
 // Compat-RO flags (must not write if unknown ones are set).
 pub const COMPAT_RO_FREE_SPACE_TREE: u64 = 1 << 0;
@@ -1456,6 +1458,8 @@ mod tests {
             (INCOMPAT_SKINNY_METADATA, "skinny-metadata"),
             (INCOMPAT_NO_HOLES, "no-holes"),
             (INCOMPAT_SIMPLE_QUOTA, "simple-quota"),
+            (INCOMPAT_COMPRESS_LZO, "compress-lzo"),
+            (INCOMPAT_COMPRESS_ZSTD, "compress-zstd"),
         ] {
             assert_ne!(
                 INCOMPAT_SUPPORTED & flag,
@@ -1464,18 +1468,11 @@ mod tests {
                 name
             );
         }
-        for (flag, name) in [
-            (INCOMPAT_COMPRESS_LZO, "compress-lzo"),
-            (INCOMPAT_COMPRESS_ZSTD, "compress-zstd"),
-            (INCOMPAT_RAID56, "raid56"),
-        ] {
-            assert_eq!(
-                INCOMPAT_SUPPORTED & flag,
-                0,
-                "{} is claimed and this crate has no code for it",
-                name
-            );
-        }
+        assert_eq!(
+            INCOMPAT_SUPPORTED & INCOMPAT_RAID56,
+            0,
+            "raid56 is claimed and this crate has no code for it"
+        );
         // Nothing outside the flags the format defines.
         let defined = INCOMPAT_MIXED_BACKREF
             | INCOMPAT_DEFAULT_SUBVOL

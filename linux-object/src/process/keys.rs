@@ -870,6 +870,29 @@ pub(crate) fn key_users() -> Vec<(u32, usize, i32, i32, usize, usize)> {
         .collect()
 }
 
+/// Bytes charged to a user's key quota for something that is not a key
+/// of the store but counts as one, as an fscrypt master key's user claim
+/// does (`key_type_fscrypt_user`): given back when dropped.
+pub struct QuotaCharge {
+    owner: Arc<KeyUser>,
+    bytes: usize,
+}
+
+impl Drop for QuotaCharge {
+    fn drop(&mut self) {
+        self.owner.uncharge(self.bytes);
+        self.owner.nkeys.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Charge `uid` one key of `bytes`: `EDQUOT` past its quota.
+pub fn charge_quota(uid: u32, bytes: usize) -> LxResult<QuotaCharge> {
+    let owner = key_user(uid);
+    owner.charge(bytes, false)?;
+    owner.nkeys.fetch_add(1, Ordering::Relaxed);
+    Ok(QuotaCharge { owner, bytes })
+}
+
 /// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0),
 /// `(keys, bytes)`.
 pub fn quota_limits(uid: u32) -> (usize, usize) {

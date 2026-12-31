@@ -1447,9 +1447,17 @@ mod tests {
             [told(5, EV_FAILED, WHY_UNREACHABLE, &[11, 0])]
         );
 
-        // A connection that is made is told nothing, and goes on.
+        // A connection that is made is told nothing, and goes on: the
+        // message is not of what it has in flight, only counted.
         let mut peer = connected(&mut wire, 6, 1000);
-        assert_eq!(says(&mut wire, 3, 1, 50000, 80, iss), (vec![], vec![]));
+        let (sent, heard) = says(&mut wire, 3, 1, 50000, 80, iss);
+        assert_eq!(sent, vec![]);
+        assert!(
+            heard
+                .iter()
+                .all(|t| (t.0, t.1) == (0, super::super::EV_MIB)),
+            "{heard:?}"
+        );
         let (_, events) = wire.hears(&peer.segment(TcpControl::Psh, b"still here"));
         assert_eq!(events, [told(6, EV_BYTES, 0, b"still here")]);
     }

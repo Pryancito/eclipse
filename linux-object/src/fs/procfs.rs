@@ -81,6 +81,7 @@ mod locks;
 mod maps;
 mod mqueue_sysctl;
 mod ns_last_pid;
+mod protected_sysctl;
 mod user_sysctl;
 mod verity_sysctl;
 mod vm_dirty_sysctl;
@@ -1995,9 +1996,10 @@ impl ProcNetDirINode {
     /// path -- got a directory shaped like nothing else in the tree. `find`
     /// answered them from `find()`, which is why a lookup by name worked and
     /// only the listing was short.
-    fn entries() -> [&'static str; 11] {
+    fn entries() -> [&'static str; 13] {
         [
             ".", "..", "dev", "route", "arp", "if_inet6", "tcp", "udp", "unix", "tcp6", "udp6",
+            "netstat", "snmp",
         ]
     }
 }
@@ -2045,6 +2047,14 @@ impl INode for ProcNetDirINode {
             "unix" => Ok(PROC_NET_UNIX.clone()),
             "tcp6" => Ok(PROC_NET_TCP6.clone()),
             "udp6" => Ok(PROC_NET_UDP6.clone()),
+            "netstat" => Ok(Arc::new(ProcSeqINode {
+                inode: 194,
+                generate: crate::net::mib::netstat,
+            })),
+            "snmp" => Ok(Arc::new(ProcSeqINode {
+                inode: 195,
+                generate: crate::net::mib::snmp,
+            })),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2382,7 +2392,9 @@ impl INode for ProcSysFsDirINode {
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
             "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
             "fanotify" => Ok(Arc::new(fanotify_sysctl::ProcSysFsFanotifyDirINode)),
-            _ => tunables::pipe_user_pages(name).ok_or(FsError::EntryNotFound),
+            _ => tunables::pipe_user_pages(name)
+                .or_else(|| protected_sysctl::find(name))
+                .ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2399,7 +2411,9 @@ impl INode for ProcSysFsDirINode {
             9 => Ok("fanotify".into()),
             10 => Ok("pipe-user-pages-hard".into()),
             11 => Ok("pipe-user-pages-soft".into()),
-            _ => Err(FsError::EntryNotFound),
+            n => protected_sysctl::name(n - 12)
+                .map(Into::into)
+                .ok_or(FsError::EntryNotFound),
         }
     }
 }
@@ -2879,6 +2893,8 @@ fn store_drop_caches(value: &str) -> Result<()> {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
         // The inodes reclaim lets go take their evictable fanotify marks.
         crate::fs::fanotify::marks::drop_evictable();
+        // The nodes overlays keep found, as Linux drops their dentries.
+        crate::fs::overlayfs::drop_kept();
     }
     use core::sync::atomic::Ordering;
     if value.trim() == "4" {

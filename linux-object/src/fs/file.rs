@@ -25,7 +25,7 @@ pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{
-    flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
+    cache_grew, flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
     sync_shared_file_vmo,
 };
 
@@ -957,7 +957,7 @@ static ECLIPSEFS_READ_GATES: [TurnGate; 8] = [const { TurnGate::new() }; 8];
 pub(super) fn disk_read_gate(inode: &Arc<dyn INode>) -> Option<&'static TurnGate> {
     let gates = if super::eclipsefs_mount::owns(&**inode) {
         &ECLIPSEFS_READ_GATES
-    } else if super::btrfs_mount::owns(&**inode) {
+    } else if super::btrfs_mount::owns(&**inode) || super::ext4_mount::owns(&**inode) {
         &DISK_READ_GATES
     } else {
         return None;
@@ -1522,9 +1522,16 @@ fn write_to_inode(
     // `O_DSYNC` / `O_SYNC` (`generic_write_sync`): the write returns once
     // it is on the disk, the file's metadata too for `O_SYNC` (generic/737
     // shuts the filesystem down right after one).
-    if flags.contains(OpenFlags::DSYNC) && written > 0 {
+    // An inode with `FS_SYNC_FL` (`chattr +S`, `IS_SYNC`) is written as
+    // with `O_SYNC` (generic/629).
+    // `O_DIRECT`: past any buffer of the filesystem's, onto the disk.
+    if written > 0 && flags.contains(OpenFlags::DIRECT) {
+        inode.write_out()?;
+    }
+    let sync_inode = || inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
+    if written > 0 && (flags.contains(OpenFlags::DSYNC) || sync_inode()) {
         writeback::flush_inode(inode)?;
-        if flags.contains(OpenFlags::SYNC) {
+        if flags.contains(OpenFlags::SYNC) || !flags.contains(OpenFlags::DSYNC) {
             inode.sync_all()?;
         } else {
             inode.sync_data()?;
@@ -1623,6 +1630,18 @@ fn report_enospc(path: &str, offset: u64, len: usize, size: Option<u64>) {
             path,
             size.map_or_else(|| String::from("?"), |s| alloc::format!("{s}")),
         );
+    }
+}
+
+impl File {
+    /// After a listing of this directory: its access time, as `iterate_dir`
+    /// moves it.
+    pub fn dir_accessed(&self) {
+        let (inode, flags) = {
+            let inner = self.inner.read();
+            (inner.inode.clone(), inner.flags)
+        };
+        atime::dir_accessed(&inode, &self.path, flags);
     }
 }
 

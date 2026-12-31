@@ -855,6 +855,14 @@ impl INode for MNode {
         self.inode.sync_data()
     }
 
+    fn write_out(&self) -> Result<()> {
+        self.inode.write_out()
+    }
+
+    fn privs_to_kill(&self) -> bool {
+        self.inode.privs_to_kill()
+    }
+
     fn resize(&self, len: usize) -> Result<()> {
         self.inode.resize(len)
     }

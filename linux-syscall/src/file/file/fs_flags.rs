@@ -27,15 +27,30 @@ pub(super) fn fs_flags_ioctl(
     const FS_APPEND_FL: u32 = 0x20;
     const FS_NODUMP_FL: u32 = 0x40;
     const FS_NOATIME_FL: u32 = 0x80;
-    // `struct fsxattr` flags, in the same order of meaning.
-    const XFLAGS: [(u32, u32); 4] = [
+    const FS_SYNC_FL: u32 = 0x8;
+    // `struct fsxattr` flags and the `FS_*_FL` each stands for.
+    const XFLAGS: [(u32, u32); 5] = [
         (0x8, FS_IMMUTABLE_FL),
+        // `FS_XFLAG_SYNC` (`xfs_io -c "chattr +s"`, generic/629).
+        (0x20, FS_SYNC_FL),
         (0x10, FS_APPEND_FL),
         (0x40, FS_NOATIME_FL),
         (0x80, FS_NODUMP_FL),
     ];
     if let Some(r) = linux_object::fs::btrfs_fiemap_ioctl(file, cmd, arg) {
         return Some(r);
+    }
+    // fscrypt's policy and key ioctls, on ext4.
+    if linux_object::fs::fscrypt::is_fscrypt_ioctl(cmd) {
+        let who = linux_object::fs::FscryptCaller {
+            fsuid: proc.credentials().fsuid,
+            sys_admin: proc.capable(linux_object::process::CAP_SYS_ADMIN),
+            fowner: proc.capable(linux_object::process::CAP_FOWNER),
+            read_only: linux_object::fs::path_is_read_only(file.path()),
+        };
+        if let Some(r) = linux_object::fs::ext4_fscrypt_ioctl(file, cmd, arg, &who) {
+            return Some(r);
+        }
     }
     // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
     if cmd == 0x8004_587d {
@@ -102,7 +117,7 @@ pub(super) fn fs_flags_ioctl(
             }
             // The flags of the other interface that this one does not
             // name stay as they are.
-            let named = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL;
+            let named = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
             XFLAGS
                 .iter()
                 .filter(|(xf, _)| x & xf != 0)

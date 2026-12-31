@@ -128,12 +128,12 @@ fn mount_overlay(
     }
     let creds = proc.credentials();
     let owner = (creds.fsuid as usize, creds.fsgid as usize);
-    let writable = upper.is_some();
     let fs = OvlFs::new(
         Layers {
             upper,
             work,
             lowers,
+            data: data_layers,
         },
         &opts,
         owner,
@@ -141,6 +141,9 @@ fn mount_overlay(
     .map_err(|e| match e {
         LayerError::NotDir => LxError::ENOTDIR,
         LayerError::Invalid => LxError::EINVAL,
+        LayerError::Stale => LxError::ESTALE,
+        LayerError::Busy => LxError::EBUSY,
+        LayerError::Loop => LxError::ELOOP,
     })?;
     // `xattr_permission` for the mounter, who writes the overlay's
     // `user.overlay.*` marks: a sticky directory of somebody else takes
@@ -161,8 +164,8 @@ fn mount_overlay(
                         .is_some())
         },
     ));
-    // `ovl_fill_super`: no upper layer, no changes.
-    let flags = match writable {
+    // `ovl_fill_super`: no upper layer (or no work directory), no changes.
+    let flags = match fs.writable() {
         true => flags,
         false => flags | super::super::mount_state::MS_RDONLY,
     };

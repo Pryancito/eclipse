@@ -41,8 +41,16 @@ impl LinuxProcess {
             Walker::RealIds => false,
             Walker::Kernel => return Walked::default(),
         };
+        let creds = self.credentials();
+        // `access(2)` walks as the real user (`access_override_creds`).
+        let fsuid = if use_effective {
+            creds.fsuid
+        } else {
+            creds.ruid
+        };
         Walked {
             search: self.search_as(use_effective),
+            follow: super::protected::follow_check(fsuid),
             ..Walked::default()
         }
     }

@@ -32,6 +32,7 @@ fn mount(r: &Rig) -> Arc<OvlFs> {
             upper: Some(r.upper.clone()),
             work: Some(r.work.clone()),
             lowers: alloc::vec![r.lower.clone()],
+            data: alloc::vec::Vec::new(),
         },
         &OvlOptions::default(),
         (0, 0),
@@ -248,7 +249,7 @@ fn type_clashes_are_refused_before_anything_moves() {
 }
 
 #[test]
-fn the_overlays_own_attributes_are_neither_shown_nor_set_through_it() {
+fn the_overlays_own_attributes_are_hidden_and_the_users_escaped() {
     let r = rig();
     let ovl = mount(&r);
     let root = ovl.root_inode();
@@ -274,9 +275,36 @@ fn the_overlays_own_attributes_are_neither_shown_nor_set_through_it() {
         f.xattr(XattrCall::List).unwrap().unwrap(),
         XattrOut::Names(b"user.a\0".to_vec())
     );
+    // `trusted.overlay.x` through the overlay is the user's own, kept
+    // escaped as `trusted.overlay.overlay.x` (Linux 6.7 on).
     assert_eq!(
         f.xattr(XattrCall::Get("trusted.overlay.x")).unwrap().err(),
-        Some(FsError::OpNotSupported)
+        Some(FsError::EntryNotFound)
+    );
+    f.xattr(XattrCall::Set {
+        name: "trusted.overlay.x",
+        value: b"mine",
+        flags: 0,
+    })
+    .unwrap()
+    .unwrap();
+    let u = r.upper.find("f").unwrap();
+    assert_eq!(
+        u.xattr(XattrCall::Get("trusted.overlay.overlay.x"))
+            .unwrap(),
+        Ok(XattrOut::Value(b"mine".to_vec()))
+    );
+    assert_eq!(
+        u.xattr(XattrCall::Get("trusted.overlay.x")).unwrap(),
+        Ok(XattrOut::Value(b"y".to_vec()))
+    );
+    assert_eq!(
+        f.xattr(XattrCall::Get("trusted.overlay.x")).unwrap(),
+        Ok(XattrOut::Value(b"mine".to_vec()))
+    );
+    assert_eq!(
+        f.xattr(XattrCall::List).unwrap().unwrap(),
+        XattrOut::Names(b"trusted.overlay.x\0user.a\0".to_vec())
     );
 }
 
@@ -303,6 +331,7 @@ fn without_an_upper_layer_nothing_changes() {
             upper: None,
             work: None,
             lowers: alloc::vec![r.lower.clone(), other],
+            data: alloc::vec::Vec::new(),
         },
         &OvlOptions::default(),
         (0, 0),
@@ -323,6 +352,7 @@ fn layers_that_cannot_make_an_overlay_are_refused() {
                 upper,
                 work,
                 lowers,
+                data: alloc::vec::Vec::new(),
             },
             &OvlOptions::default(),
             (0, 0),
@@ -372,6 +402,7 @@ fn overlays_stack_two_deep_and_no_deeper_and_never_as_upper() {
                 upper: None,
                 work: None,
                 lowers,
+                data: alloc::vec::Vec::new(),
             },
             &OvlOptions::default(),
             (0, 0),
@@ -387,6 +418,7 @@ fn overlays_stack_two_deep_and_no_deeper_and_never_as_upper() {
             upper: Some(inner.root_inode()),
             work: Some(l3),
             lowers: alloc::vec![l2],
+            data: alloc::vec::Vec::new(),
         },
         &OvlOptions::default(),
         (0, 0),
@@ -418,6 +450,19 @@ fn options_are_read_as_overlayfs_reads_them() {
         (2, &["/d1".into()][..])
     );
     assert!(parse("lowerdir=/l,nooverride_creds").is_some());
+    // overlay/086: the appending forms do not mix with `lowerdir=`, data
+    // layers come last, and `lowerdir+=` takes its path as it is.
+    for bad in [
+        "lowerdir=/l,lowerdir+=/m",
+        "lowerdir+=/m,lowerdir=/l",
+        "lowerdir=/l,datadir+=/d",
+        "datadir+=/d,lowerdir+=/l",
+        "lowerdir+=/l,datadir+=/d,lowerdir+=/m",
+    ] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+    assert_eq!(parse("lowerdir+=/a:b\\:c").unwrap().lowers, ["/a:b\\:c"]);
+    assert_eq!(parse("lowerdir+=/a\\,b").unwrap().lowers, ["/a,b"]);
     assert_eq!(
         parse("lowerdir=/l,override_creds=8000000")
             .unwrap()
@@ -442,7 +487,7 @@ fn options_are_read_as_overlayfs_reads_them() {
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
-    let mut many = String::from("lowerdir=/l");
+    let mut many = String::from("lowerdir+=/l");
     for _ in 0..500 {
         many.push_str(",datadir+=/d");
     }
@@ -507,4 +552,117 @@ fn device_nodes_need_the_overlays_own_mknod_right() {
     );
     assert!(r.upper.find("zero").is_err());
     root.create("file", FileType::File, 0o644).unwrap();
+}
+
+/// Layers of two filesystems: the lower one apart from the upper one.
+fn two_fs_mount(r: &Rig, xino: options::Xino) -> (Arc<OvlFs>, Arc<dyn INode>, Arc<dyn FileSystem>) {
+    let other = RamFS::new();
+    let lower = other
+        .root_inode()
+        .create("lower", FileType::Dir, 0o755)
+        .unwrap();
+    let opts = OvlOptions {
+        xino,
+        ..OvlOptions::default()
+    };
+    let ovl = OvlFs::new(
+        Layers {
+            upper: Some(r.upper.clone()),
+            work: Some(r.work.clone()),
+            lowers: alloc::vec![lower.clone()],
+            data: alloc::vec::Vec::new(),
+        },
+        &opts,
+        (0, 0),
+    )
+    .unwrap();
+    (ovl, lower, other)
+}
+
+#[test]
+fn files_of_layers_on_other_filesystems_show_neither_real_device() {
+    let r = rig();
+    file(&r.upper, "up", b"");
+    let (ovl, lower, _other) = two_fs_mount(&r, options::Xino::Off);
+    file(&lower, "low", b"");
+    let root = ovl.root_inode();
+    let up = root.find("up").unwrap().metadata().unwrap();
+    let low = root.find("low").unwrap().metadata().unwrap();
+    let real_up = r.upper.find("up").unwrap().metadata().unwrap();
+    let real_low = lower.find("low").unwrap().metadata().unwrap();
+    assert_ne!(up.dev, real_up.dev);
+    assert_ne!(low.dev, real_low.dev);
+    assert_ne!(low.dev, up.dev, "one device for each filesystem");
+    assert_eq!((up.inode, low.inode), (real_up.inode, real_low.inode));
+    assert_ne!(low.dev, root.metadata().unwrap().dev);
+}
+
+#[test]
+fn with_xino_every_file_is_on_the_overlays_device_with_its_own_number() {
+    let r = rig();
+    let (ovl, lower, _other) = two_fs_mount(&r, options::Xino::On);
+    file(&r.upper, "up", b"");
+    file(&lower, "low", b"");
+    let root = ovl.root_inode();
+    let dev = root.metadata().unwrap().dev;
+    let up = root.find("up").unwrap().metadata().unwrap();
+    let low = root.find("low").unwrap().metadata().unwrap();
+    assert_eq!((up.dev, low.dev), (dev, dev));
+    let real_low = lower.find("low").unwrap().metadata().unwrap();
+    assert_eq!(low.inode & 0xffff_ffff, real_low.inode);
+    assert_ne!(low.inode, real_low.inode, "the layer is in the high bits");
+    // A copy up keeps the number.
+    root.find("low").unwrap().write_at(0, b"x").unwrap();
+    assert_eq!(
+        root.find("low").unwrap().metadata().unwrap().inode,
+        low.inode
+    );
+}
+
+#[test]
+fn a_name_whose_upper_file_went_behind_the_overlay_is_stale() {
+    let r = rig();
+    r.lower.create("test", FileType::Dir, 0o755).unwrap();
+    let ovl = mount(&r);
+    let root = ovl.root_inode();
+    root.unlink("test").unwrap();
+    root.create("test", FileType::File, 0o644).unwrap();
+    r.upper.unlink("test").unwrap();
+    assert_eq!(
+        root.find("test").unwrap().metadata().unwrap().type_,
+        FileType::File
+    );
+    assert_eq!(root.unlink("test"), Err(FsError::StaleHandle));
+    drop_kept();
+}
+
+#[test]
+fn a_new_directory_in_a_lower_one_moves_in_a_stack_of_layers() {
+    let base = RamFS::new();
+    let root = base.root_inode();
+    let l1 = root.create("l1", FileType::Dir, 0o755).unwrap();
+    let l2 = root.create("l2", FileType::Dir, 0o755).unwrap();
+    let upper = root.create("u", FileType::Dir, 0o755).unwrap();
+    let work = root.create("w", FileType::Dir, 0o755).unwrap();
+    let a2 = l2.create("a", FileType::Dir, 0o755).unwrap();
+    a2.create("empty107", FileType::Dir, 0o755).unwrap();
+    let a1 = l1.create("a", FileType::Dir, 0o755).unwrap();
+    file(&a1, "f", b"");
+    upper.create("a", FileType::Dir, 0o755).unwrap();
+    let ovl = OvlFs::new(
+        Layers {
+            upper: Some(upper.clone()),
+            work: Some(work),
+            lowers: alloc::vec![l1, l2],
+            data: alloc::vec::Vec::new(),
+        },
+        &OvlOptions::default(),
+        (0, 0),
+    )
+    .unwrap();
+    let a = ovl.root_inode().find("a").unwrap();
+    let e = a.find("empty107").unwrap();
+    e.create("new", FileType::Dir, 0o755).unwrap();
+    e.move_("new", &a, "no_dir107").unwrap();
+    assert!(a.find("no_dir107").is_ok());
 }

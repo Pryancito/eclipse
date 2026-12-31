@@ -2,13 +2,16 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_encoded;
 mod btrfs_fiemap;
+mod btrfs_inspect;
 mod btrfs_ioctl;
 mod btrfs_mount;
 mod btrfs_opts;
 mod btrfs_props;
 mod btrfs_remap;
 mod btrfs_subvol_mount;
+pub mod protected;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
@@ -32,6 +35,9 @@ pub use seek_hole::seek_data_hole_of;
 mod device_number;
 pub use device_number::device_of_number;
 mod eclipsefs_mount;
+mod ext4_mount;
+pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
+pub mod fscrypt;
 mod eclipsefs_pending;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
@@ -113,6 +119,7 @@ mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
+pub mod node_device;
 pub mod overlayfs;
 mod perf;
 mod pidfd;
@@ -302,6 +309,8 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_encoded::btrfs_encoded_ioctl;
+pub use btrfs_inspect::btrfs_inspect_ioctl;
 pub use btrfs_ioctl::{btrfs_ioctl, btrfs_send_begin, BtrfsSend, BTRFS_IOC_SEND};
 pub use btrfs_props::{btrfs_prop, PropRequest};
 pub use btrfs_remap::{

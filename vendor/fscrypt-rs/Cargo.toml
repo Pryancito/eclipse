@@ -1,0 +1,23 @@
+[package]
+name = "fscrypt"
+version = "0.1.0"
+edition = "2021"
+description = "Linux fscrypt (v1 and v2 policies): contexts, key derivation, contents and filename encryption, no-key names"
+license = "MIT OR Apache-2.0"
+
+# Every algorithm comes from a known crate; this crate only puts them
+# together the way Linux's fs/crypto does, and its tests check the result
+# against xfstests' `fscrypt-crypt-util`.
+[dependencies]
+aes = { path = "../aes" }
+cipher = { version = "0.4", default-features = false }
+xts-mode = { version = "0.5", default-features = false }
+cts = { version = "0.6", default-features = false }
+cbc = { version = "0.1", default-features = false }
+chacha20 = { version = "0.9", default-features = false }
+adiantum = { version = "0.1.3", default-features = false }
+hctr2 = { version = "0.2", default-features = false }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+hkdf = { version = "0.12", default-features = false }
+siphasher = { version = "1", default-features = false }
+zeroize = { version = "1", default-features = false }

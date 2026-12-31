@@ -308,3 +308,42 @@ fn crossed_syns_with_data() {
     assert_eq!(ack[0].ack, Seq(1235));
     assert_eq!(ack[0].options.sack.first(), Some(&(Seq(1234), Seq(1235))));
 }
+
+#[test]
+fn syn_data_not_taken_goes_again_once_and_the_rest_follows() {
+    // client/syn-data-only-syn-acked.pkt, the last test: sendto(6000).
+    let data = [5u8; 6000];
+    let cookie = vec![0x12, 0x34, 0xab, 0xcd];
+    let mut c = Conn::connect_fastopen(
+        cfg(),
+        Seq(ISS),
+        t(0),
+        Some((cookie.clone(), false)),
+        &data[..1420],
+    );
+    c.send(&data[1420..]);
+    let o = outs(&mut c, t(0));
+    assert_eq!(o.len(), 1);
+    let mut synack = seg(9999, SYN | ACK, ISS + 1, synack_opts(1460, None), &[]);
+    synack.window = 65535;
+    c.input(&synack, t(20));
+    let mut got = Vec::new();
+    c.output_each(t(20), |_, o| {
+        got.push((o.seq - Seq(ISS), o.len(), o.flags & PSH != 0))
+    });
+    assert_eq!(
+        got,
+        [
+            (1, 1420, true),
+            (1421, 1460, false),
+            (2881, 1460, true),
+            (4341, 1460, false),
+            (5801, 200, true)
+        ]
+    );
+    let info = c.info(t(20));
+    assert_eq!((info.retrans, info.unacked), (1, 5));
+    let mut got = Vec::new();
+    c.output_each(t(25), |_, o| got.push((o.seq - Seq(ISS), o.len())));
+    assert_eq!(got, []);
+}

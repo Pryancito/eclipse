@@ -525,7 +525,7 @@ impl Btrfs {
         self.walk_tree_blocks(root, level, &mut blocks, &mut data)?;
         for (bytenr, len, obj, back) in data {
             // The last reference takes its checksums too, if it had any.
-            self.drop_data_ref(bytenr, len, ino_handle(id, obj), back, true)?;
+            self.drop_data_ref(bytenr, len, ino_handle(id, obj), back)?;
         }
         for (bytenr, level) in blocks {
             self.alloc

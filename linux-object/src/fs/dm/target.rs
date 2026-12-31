@@ -40,7 +40,7 @@ impl Under {
             super::rdev_minor(self.rdev)
         )
     }
-    fn sectors(&self) -> u64 {
+    pub(super) fn sectors(&self) -> u64 {
         self.block.block_count() as u64
     }
 }
@@ -84,11 +84,34 @@ pub trait Target: Send + Sync {
     fn preresume(&self, _this: usize) -> LxResult {
         Ok(())
     }
+    /// The stretches of disks it maps onto, for a target `len` sectors
+    /// long: each must be on its disk when the table goes live.
+    fn areas(&self, _len: u64) -> Vec<(&Under, u64, u64)> {
+        Vec::new()
+    }
+}
+
+/// `dm_calculate_queue_limits` at resume: every stretch a table maps onto
+/// lies on its disk. A mapped disk under it may have had no live table
+/// when this one was loaded (LVM loads `-real` and its origin, then
+/// resumes them), so this is where its size counts.
+pub(super) fn check_table_areas(slots: &[super::Slot]) -> LxResult {
+    for s in slots {
+        for (under, start, len) in s.target.areas(s.len) {
+            match start.checked_add(len) {
+                Some(end) if end <= under.sectors() => {}
+                _ => return Err(LxError::EINVAL),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The types `dmsetup targets` lists, with their versions (those of Linux
 /// 6.12, which is what a test compares against if it compares at all).
 pub const TYPES: &[(&str, [u32; 3])] = &[
+    ("snapshot-origin", [1, 9, 0]),
+    ("snapshot", [1, 16, 0]),
     ("thin", [1, 23, 0]),
     ("thin-pool", [1, 23, 0]),
     ("log-writes", [1, 1, 0]),
@@ -96,6 +119,7 @@ pub const TYPES: &[(&str, [u32; 3])] = &[
     ("zero", [1, 2, 0]),
     ("error", [1, 7, 0]),
     ("linear", [1, 5, 0]),
+    ("striped", [1, 6, 0]),
 ];
 
 /// The target `type_name` makes of `args`, `len` sectors long.
@@ -107,6 +131,7 @@ pub fn make(
 ) -> LxResult<Box<dyn Target>> {
     Ok(match type_name {
         "linear" => Box::new(Linear::new(args, len, open)?),
+        "striped" => Box::new(Striped::new(args, len, open)?),
         "error" => Box::new(ErrorTarget),
         "zero" => {
             if !args.is_empty() {
@@ -118,6 +143,8 @@ pub fn make(
         "log-writes" => Box::new(LogWrites::new(args, open)?),
         "thin-pool" => Box::new(super::thin::ThinPool::new(args, len, open)?),
         "thin" => Box::new(super::thin::ThinDev::new(args, open)?),
+        "snapshot" => Box::new(super::snap::Snapshot::new(args, open)?),
+        "snapshot-origin" => Box::new(super::snap::Origin::new(args, len, open)?),
         _ => return Err(LxError::EINVAL),
     })
 }
@@ -130,8 +157,12 @@ fn parse_u32(s: &str) -> LxResult<u32> {
 }
 
 /// `device_area_is_invalid`: the stretch `start..start+len` must be on the
-/// disk.
-fn check_area(under: &Under, start: u64, len: u64) -> LxResult {
+/// disk. A mapped disk is checked only at resume ([`check_table_areas`]):
+/// its own table may not be live yet.
+pub(super) fn check_area(under: &Under, start: u64, len: u64) -> LxResult {
+    if super::rdev_major(under.rdev) == super::DM_MAJOR {
+        return start.checked_add(len).map(|_| ()).ok_or(LxError::EINVAL);
+    }
     match start.checked_add(len) {
         Some(end) if end <= under.sectors() => Ok(()),
         _ => Err(LxError::EINVAL),
@@ -158,6 +189,9 @@ impl Linear {
 }
 
 impl Target for Linear {
+    fn areas(&self, len: u64) -> Vec<(&Under, u64, u64)> {
+        vec![(&self.under, self.start, len)]
+    }
     fn type_name(&self) -> &'static str {
         "linear"
     }
@@ -185,6 +219,112 @@ impl Target for Linear {
     }
     fn logical_block_size(&self) -> usize {
         self.under.block.logical_block_size()
+    }
+}
+
+/// `striped <#stripes> <chunk size> [<dev> <offset>]+`: chunks taken in
+/// turn from each disk, as `dm-stripe.c` lays them. LVM asks for it to be
+/// there before it makes any volume.
+pub struct Striped {
+    stripes: Vec<(Under, u64)>,
+    chunk: u64,
+}
+
+impl Striped {
+    fn new(args: &[&str], len: u64, open: &dyn Opener) -> LxResult<Self> {
+        if args.len() < 2 {
+            return Err(LxError::EINVAL);
+        }
+        let n = parse_u32(args[0])? as usize;
+        let chunk = parse_u64(args[1])?;
+        if n == 0 || chunk == 0 || args.len() != 2 + 2 * n {
+            return Err(LxError::EINVAL);
+        }
+        // "Target length not divisible by number of stripes / chunk size".
+        let width = len / n as u64;
+        if !len.is_multiple_of(n as u64) || !width.is_multiple_of(chunk) {
+            return Err(LxError::EINVAL);
+        }
+        let mut stripes = Vec::with_capacity(n);
+        for pair in args[2..].chunks(2) {
+            let under = open.open(pair[0])?;
+            let start = parse_u64(pair[1])?;
+            check_area(&under, start, width)?;
+            stripes.push((under, start));
+        }
+        Ok(Self { stripes, chunk })
+    }
+
+    /// `f(stripe, sector on it, offset in buf, length)` for each piece of
+    /// a request that lies in one chunk.
+    fn pieces<F>(&self, sector: u64, len: usize, mut f: F) -> DeviceResult
+    where
+        F: FnMut(&(Under, u64), u64, usize, usize) -> DeviceResult,
+    {
+        let n = self.stripes.len() as u64;
+        let mut done = 0;
+        while done < len {
+            let s = sector + (done / SECTOR) as u64;
+            let (c, off) = (s / self.chunk, s % self.chunk);
+            let k = ((self.chunk - off) as usize * SECTOR).min(len - done);
+            let stripe = &self.stripes[(c % n) as usize];
+            f(stripe, stripe.1 + (c / n) * self.chunk + off, done, k)?;
+            done += k;
+        }
+        Ok(())
+    }
+}
+
+impl Target for Striped {
+    fn areas(&self, len: u64) -> Vec<(&Under, u64, u64)> {
+        let width = len / self.stripes.len() as u64;
+        self.stripes.iter().map(|(u, at)| (u, *at, width)).collect()
+    }
+    fn type_name(&self) -> &'static str {
+        "striped"
+    }
+    fn read(&self, sector: u64, buf: &mut [u8]) -> DeviceResult {
+        self.pieces(sector, buf.len(), |(u, _), at, i, k| {
+            u.block.read_block(at as usize, &mut buf[i..i + k])
+        })
+    }
+    fn write(&self, sector: u64, buf: &[u8]) -> DeviceResult {
+        self.pieces(sector, buf.len(), |(u, _), at, i, k| {
+            u.block.write_block(at as usize, &buf[i..i + k])
+        })
+    }
+    fn flush(&self) -> DeviceResult {
+        for (u, _) in &self.stripes {
+            u.block.flush()?;
+        }
+        Ok(())
+    }
+    fn status(&self, table: bool) -> String {
+        let mut s = String::new();
+        if table {
+            s.push_str(&format!("{} {}", self.stripes.len(), self.chunk));
+            for (u, start) in &self.stripes {
+                s.push_str(&format!(" {} {}", u.name(), start));
+            }
+        } else {
+            s.push_str(&format!("{} ", self.stripes.len()));
+            for (u, _) in &self.stripes {
+                s.push_str(&format!("{} ", u.name()));
+            }
+            s.push_str("1 ");
+            s.extend(self.stripes.iter().map(|_| 'A'));
+        }
+        s
+    }
+    fn devices(&self) -> Vec<usize> {
+        self.stripes.iter().map(|(u, _)| u.rdev).collect()
+    }
+    fn logical_block_size(&self) -> usize {
+        self.stripes
+            .iter()
+            .map(|(u, _)| u.block.logical_block_size())
+            .max()
+            .unwrap_or(SECTOR)
     }
 }
 
@@ -411,6 +551,9 @@ impl Flakey {
 }
 
 impl Target for Flakey {
+    fn areas(&self, len: u64) -> Vec<(&Under, u64, u64)> {
+        vec![(&self.under, self.start, len)]
+    }
     fn type_name(&self) -> &'static str {
         "flakey"
     }
