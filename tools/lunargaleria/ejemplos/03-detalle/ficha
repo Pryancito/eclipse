@@ -1,0 +1,14 @@
+# La ficha de Detalle en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Detalle
+grupo       = pagina
+fuente      = src/pagina/controles.rs
+descripcion = Un título y un texto que se parte en líneas. Va debajo de una
+descripcion = tabla para contar la fila elegida, o suelto, para explicar algo de
+descripcion = la página. Los dos enlazan a los datos.
+descripcion.en = A title and a text that wraps. It goes under a table to tell about
+descripcion.en = the chosen row, or alone, to explain something on the page. Both
+descripcion.en = bind to the data.
+propiedad   = Titulo | texto | la línea de arriba, en negrita
+propiedad   = Texto | texto | lo que se cuenta; se parte en líneas
+propiedad.en = Titulo | text | the top line, in bold
+propiedad.en = Texto | text | what it says; it wraps

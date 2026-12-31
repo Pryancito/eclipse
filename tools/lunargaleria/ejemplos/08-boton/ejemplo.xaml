@@ -1,0 +1,7 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Pie>
+    <Boton Texto="Deshacer" Orden="deshacer"/>
+    <Boton Texto="Copiar ids" Orden="copiar-ids"/>
+    <Boton Texto="Aplicar" Orden="aplicar" Principal="si"/>
+  </Pie>
+</Pagina>

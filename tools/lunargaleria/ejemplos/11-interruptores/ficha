@@ -1,0 +1,16 @@
+# La ficha de Interruptores en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Interruptores
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Una rejilla de sí-no, para muchos ajustes del mismo tipo: los que
+descripcion = nombra Claves, con patrones como lectura.*. Las columnas se
+descripcion = reparten solas según lo que mide el nombre más largo.
+descripcion.en = A grid of yes/no switches, for many settings of the same kind:
+descripcion.en = those named in Claves, with patterns such as lectura.*. The
+descripcion.en = columns share themselves out by the longest name.
+propiedad   = Titulo | texto | la línea de encima
+propiedad   = Claves | texto | ids y patrones con *, separados por espacios
+propiedad.en = Titulo | text | the line above
+propiedad.en = Claves | text | ids and patterns with *, space separated
+tecla       = clic | cambia uno
+tecla.en    = click | toggles one

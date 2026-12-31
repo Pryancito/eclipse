@@ -1,0 +1,9 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Pie>
+    <Cuenta Valor="{Binding Total}" Texto="en total"/>
+    <Cuenta Valor="{Binding ConDriver}" Texto="bien" Tono="bien"/>
+    <Cuenta Valor="{Binding SinDriver}" Texto="aviso" Tono="aviso"/>
+    <Cuenta Valor="{Binding Rotos}" Texto="peligro" Tono="peligro"/>
+    <Cuenta Valor="{Binding Total}" Texto="tenue" Tono="tenue"/>
+  </Pie>
+</Pagina>

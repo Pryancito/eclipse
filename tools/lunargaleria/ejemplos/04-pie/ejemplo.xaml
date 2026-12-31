@@ -1,0 +1,8 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Pie>
+    <Cuenta Valor="{Binding Total}" Texto="dispositivos"/>
+    <Cuenta Valor="{Binding SinDriver}" Texto="sin driver" Tono="aviso"/>
+    <Boton Texto="Informe" Orden="informe"/>
+    <Boton Texto="Instalar driver…" Orden="instalar" Principal="si"/>
+  </Pie>
+</Pagina>

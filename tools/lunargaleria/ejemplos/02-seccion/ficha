@@ -1,0 +1,15 @@
+# La ficha de Seccion en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Seccion
+grupo       = pagina
+fuente      = src/pagina/ajustes.rs
+descripcion = La cabecera de un grupo de ajustes: el nombre del grupo en
+descripcion = mayúsculas, una regla y cuántos ajustes tiene. Si la búsqueda deja
+descripcion = fuera todas sus filas, la sección entera desaparece. Prueba a
+descripcion = escribir en el campo de arriba.
+descripcion.en = The header of a group of settings: the group name in capitals, a
+descripcion.en = rule and how many settings it holds. If the search leaves all its
+descripcion.en = rows out, the whole section goes. Try typing in the field above.
+propiedad   = Grupo | texto | el grupo de claves.d que encabeza
+propiedad   = Titulo | texto | otro nombre, si no se quiere el del grupo
+propiedad.en = Grupo | text | the claves.d group it heads
+propiedad.en = Titulo | text | another name, instead of the group's

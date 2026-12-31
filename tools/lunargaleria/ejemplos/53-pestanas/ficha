@@ -1,0 +1,7 @@
+# La ficha de Pestañas en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Pestañas
+grupo       = por-hacer
+descripcion = Varias páginas en una ventana, una a la vista. Hoy cada página
+descripcion = abre su propia ventana.
+descripcion.en = Several pages in one window, one in sight. Today each page opens
+descripcion.en = its own window.

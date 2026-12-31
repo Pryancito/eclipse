@@ -1,0 +1,10 @@
+<!-- Una pagina: titulo, lo de en medio y el pie. -->
+<Pagina xmlns="https://github.com/ferroui"
+        Titulo="Dispositivos" Datos="muestra">
+  <Detalle Titulo="4 dispositivos"
+           Texto="Lo de en medio se desplaza; el titulo y el pie se quedan."/>
+  <Pie>
+    <Cuenta Valor="{Binding Total}" Texto="dispositivos"/>
+    <Boton Texto="Aceptar" Orden="aceptar" Principal="si"/>
+  </Pie>
+</Pagina>

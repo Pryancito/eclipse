@@ -1,0 +1,8 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Campo Texto="{Binding Filtro}" Pista="buscar ajuste"/>
+  <Seccion Grupo="ejemplo">
+    <Interruptor Clave="ej.fondo"/>
+    <Interruptor Clave="ej.reloj"/>
+    <Interruptor Clave="ej.barra"/>
+  </Seccion>
+</Pagina>

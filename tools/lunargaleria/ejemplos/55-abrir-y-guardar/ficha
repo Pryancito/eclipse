@@ -1,0 +1,7 @@
+# La ficha de Abrir y guardar en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Abrir y guardar
+grupo       = por-hacer
+descripcion = El diálogo de elegir un fichero, el mismo en todos los programas
+descripcion = de Eclipse. Es de la tanda 3 del plan de LunUI.
+descripcion.en = The dialog to choose a file, the same in every Eclipse program. It
+descripcion.en = belongs to stage 3 of the LunUI plan.

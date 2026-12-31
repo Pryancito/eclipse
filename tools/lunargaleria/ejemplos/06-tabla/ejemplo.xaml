@@ -1,0 +1,13 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Tabla Filas="{Binding Funciones}"
+         Elegida="{Binding Elegida}">
+    <Columna Titulo="Dispositivo" Texto="{Binding Nombre}"
+             Debajo="{Binding Ids}"/>
+    <Columna Titulo="Dónde" Texto="{Binding Ranura}"/>
+    <Columna Titulo="Driver" Texto="{Binding Driver}"/>
+    <Columna Titulo="Estado" Texto="{Binding Estado}"
+             Color="{Binding Tono}"/>
+  </Tabla>
+  <Detalle Titulo="{Binding Elegida.Ids}"
+           Texto="{Binding Elegida.Ayuda}"/>
+</Pagina>

@@ -1,0 +1,7 @@
+# La ficha de Grafica en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Grafica
+grupo       = por-hacer
+descripcion = Una línea que se mueve con el tiempo, con datos de verdad: lo que
+descripcion = pinta el monitor del sistema, hecho control para cualquier página.
+descripcion.en = A line that moves over time, with real data: what the system
+descripcion.en = monitor draws, made into a control for any page.

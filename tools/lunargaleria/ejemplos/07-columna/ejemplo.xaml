@@ -1,0 +1,9 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Tabla Filas="{Binding Funciones}">
+    <Columna Titulo="Solo texto" Texto="{Binding Nombre}"/>
+    <Columna Titulo="Con debajo" Texto="{Binding Driver}"
+             Debajo="{Binding Ranura}"/>
+    <Columna Titulo="Con color" Texto="{Binding Estado}"
+             Color="{Binding Tono}"/>
+  </Tabla>
+</Pagina>
