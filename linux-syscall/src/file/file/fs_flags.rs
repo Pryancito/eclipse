@@ -40,6 +40,18 @@ pub(super) fn fs_flags_ioctl(
     if let Some(r) = linux_object::fs::btrfs_fiemap_ioctl(file, cmd, arg) {
         return Some(r);
     }
+    // fscrypt's policy and key ioctls, on ext4.
+    if linux_object::fs::fscrypt::is_fscrypt_ioctl(cmd) {
+        let who = linux_object::fs::FscryptCaller {
+            fsuid: proc.credentials().fsuid,
+            sys_admin: proc.capable(linux_object::process::CAP_SYS_ADMIN),
+            fowner: proc.capable(linux_object::process::CAP_FOWNER),
+            read_only: linux_object::fs::path_is_read_only(file.path()),
+        };
+        if let Some(r) = linux_object::fs::ext4_fscrypt_ioctl(file, cmd, arg, &who) {
+            return Some(r);
+        }
+    }
     // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
     if cmd == 0x8004_587d {
         return Some(shutdown(proc, file, arg));

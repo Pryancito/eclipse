@@ -23,6 +23,7 @@
 extern crate alloc;
 
 pub mod dev;
+pub mod ext4tree;
 pub mod log;
 /// A name's bytes carried in a `str`, as the kernel's VFS carries them: the
 /// one map, the kernel's own file (`rcore_fs::path_bytes`), so the server

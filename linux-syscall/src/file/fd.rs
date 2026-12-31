@@ -1089,6 +1089,10 @@ impl Syscall<'_> {
                     }
                 }
             }
+            // `fscrypt_file_open`: an encrypted file opens only with its key.
+            if !flags.is_path() {
+                linux_object::fs::fscrypt_file_open(&inode)?;
+            }
             // `ovl_open`: an overlay's file opened to be changed is
             // copied up first.
             if !flags.is_path()

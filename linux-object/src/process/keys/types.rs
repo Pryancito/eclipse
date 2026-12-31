@@ -4,6 +4,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::convert::TryInto;
 
 use super::{Caller, KeyType, Payload, Prepared};
 use crate::error::{LxError, LxResult};
@@ -179,8 +180,9 @@ impl KeyType for DnsResolver {
 }
 
 /// The types every kernel has, in the order `add_key` meets them.
-pub fn builtin() -> [&'static dyn KeyType; 7] {
+pub fn builtin() -> [&'static dyn KeyType; 8] {
     [
+        &FSCRYPT_PROVISIONING,
         &KEYRING,
         &USER,
         &LOGON,
@@ -189,4 +191,41 @@ pub fn builtin() -> [&'static dyn KeyType; 7] {
         &super::encrypted::ENCRYPTED,
         &super::asymmetric::ASYMMETRIC,
     ]
+}
+
+/// `key_type_fscrypt_provisioning`: a raw fscrypt key that
+/// `FS_IOC_ADD_ENCRYPTION_KEY` takes by its serial (`key_id`), so the key
+/// need not pass through the caller's memory again. The payload is
+/// `struct fscrypt_provisioning_key_payload`: the key specifier type
+/// (1 descriptor, 2 identifier), flags (only `HW_WRAPPED`, 1) and 16 to
+/// 64 raw bytes. Never read back.
+pub struct FscryptProvisioning;
+pub static FSCRYPT_PROVISIONING: FscryptProvisioning = FscryptProvisioning;
+
+impl KeyType for FscryptProvisioning {
+    fn name(&self) -> &'static str {
+        "fscrypt-provisioning"
+    }
+    fn preparse(&self, data: &[u8], _caller: &Caller) -> LxResult<Prepared> {
+        if data.len() < 8 {
+            return Err(LxError::EINVAL);
+        }
+        let kind = u32::from_le_bytes(data[..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        // A hardware-wrapped key can be longer, but there is no inline
+        // encryption hardware to unwrap one.
+        let raw = data.len() - 8;
+        if !(16..=64).contains(&raw) || !(kind == 1 || kind == 2) || flags & !1 != 0 {
+            return Err(LxError::EINVAL);
+        }
+        Ok(Prepared::bytes(data))
+    }
+    fn describe(&self, payload: &Payload) -> String {
+        match payload {
+            Payload::Bytes(b) if b.len() >= 4 => {
+                alloc::format!(": {} [{}]", b.len(), u32::from_le_bytes(b[..4].try_into().unwrap()))
+            }
+            _ => String::new(),
+        }
+    }
 }

@@ -395,7 +395,7 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
     if path.is_empty() || walked.jumped || walked.top() == Some("proc") {
         return;
     }
-    if on_cgroupfs(walked, None) || on_fuse(walked, None) {
+    if on_cgroupfs(walked, None) || on_fuse(walked, None) || through_fscrypt(walked) {
         return;
     }
     // A miss keeps no gates to ask each walker again, as a found entry does,
@@ -499,6 +499,16 @@ fn on_fuse(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
     }) || inode.is_some_and(super::fuse::is_fuse_inode)
 }
 
+/// A walk through an ext4 that encrypts: a name there means something
+/// else once a key comes or goes, by an ioctl or by a keyring the key
+/// service changes (`fscrypt_d_revalidate`), so it is not kept.
+fn through_fscrypt(walked: &Walked) -> bool {
+    walked
+        .deps
+        .as_ref()
+        .is_some_and(|d| d.iter().any(|(dev, _, _)| super::ext4_mount::encrypts(dev)))
+}
+
 fn store_found(
     seen: Option<u64>,
     root: &Arc<dyn INode>,
@@ -509,7 +519,7 @@ fn store_found(
     if walked.jumped || walked.top() == Some("proc") {
         return;
     }
-    if on_fuse(walked, Some(inode)) || on_cgroupfs(walked, Some(inode)) {
+    if on_fuse(walked, Some(inode)) || on_cgroupfs(walked, Some(inode)) || through_fscrypt(walked) {
         return;
     }
     // A walk that did not say what it looked up could never be dropped;

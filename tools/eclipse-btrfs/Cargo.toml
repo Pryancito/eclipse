@@ -19,6 +19,10 @@ name = "eclipse-btrfs"
 path = "src/main.rs"
 
 [[bin]]
+name = "eclipse-ext4"
+path = "src/bin/eclipse-ext4.rs"
+
+[[bin]]
 name = "eclipse-eclipsefs"
 path = "src/bin/eclipse-eclipsefs.rs"
 
@@ -33,6 +37,8 @@ fatserve = { package = "eclipse-fatfs", path = "../eclipse-fatfs" }
 btrfs = { path = "../../vendor/btrfs-rs", features = ["std"] }
 # The same EclipseFS code the kernel links (`vendor/eclipsefs-rs`).
 eclipsefs = { path = "../../vendor/eclipsefs-rs", features = ["std"] }
+# ext4 as Linux lays it out (`vendor/ext4-rs`).
+ext4 = { path = "../../vendor/ext4-rs", features = ["std"] }
 
 [profile.release]
 opt-level = 2

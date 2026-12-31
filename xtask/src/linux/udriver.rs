@@ -185,17 +185,19 @@ const XHCI_CONTROLLERS: usize = 8;
 /// wrote: removed now that a manifest drives every controller.
 const HDA_CONTROLLERS: usize = 4;
 
-/// The btrfs and EclipseFS filesystems that run as processes:
-/// `eclipse-btrfs DEVICE DIR` and `eclipse-eclipsefs DEVICE DIR` mount a
-/// volume they serve. They are built from the FAT server's library (the
-/// wire and the kept disk) and the tree's btrfs and EclipseFS code.
+/// The btrfs, EclipseFS and ext4 filesystems that run as processes:
+/// `eclipse-btrfs DEVICE DIR`, `eclipse-eclipsefs DEVICE DIR` and
+/// `eclipse-ext4 DEVICE DIR` mount a volume they serve. They are built from
+/// the FAT server's library (the wire and the kept disk) and the tree's
+/// btrfs, EclipseFS and ext4 code.
 const BTRFS_PACKAGE: &str = "eclipse-btrfs";
-const BTRFS: [&str; 2] = ["eclipse-btrfs", "eclipse-eclipsefs"];
-const BTRFS_USES: [&str; 5] = [
+const BTRFS: [&str; 3] = ["eclipse-btrfs", "eclipse-eclipsefs", "eclipse-ext4"];
+const BTRFS_USES: [&str; 6] = [
     "tools/eclipse-udrivers/src",
     "tools/eclipse-fatfs/src",
     "vendor/btrfs-rs/src",
     "vendor/eclipsefs-rs/src",
+    "vendor/ext4-rs/src",
     "vendor/aes/src",
 ];
 

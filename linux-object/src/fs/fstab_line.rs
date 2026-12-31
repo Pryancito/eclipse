@@ -77,7 +77,7 @@ pub(super) const FS_MOUNTS_SERVICE: &str = "etc/eclipse/services/fs-mounts.servi
 /// Whether a line is left to its server, mounted by [`FS_MOUNTS_SERVICE`].
 ///
 /// Every FAT and NFS line is, as the kernel has no FAT and no NFS client
-/// of its own. A btrfs or EclipseFS line is when the root filesystem has
+/// of its own. A btrfs, EclipseFS or ext4 line is when the root filesystem has
 /// the service that mounts it, the boot does not keep those for the kernel
 /// (`ufs=kernel`), and the line asks nothing a served mount would drop
 /// ([`mount_ops::served_by_default`], the rule of `mount(2)`). A root

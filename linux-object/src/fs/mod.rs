@@ -35,6 +35,9 @@ pub use seek_hole::seek_data_hole_of;
 mod device_number;
 pub use device_number::device_of_number;
 mod eclipsefs_mount;
+mod ext4_mount;
+pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
+pub mod fscrypt;
 mod eclipsefs_pending;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
