@@ -32,6 +32,9 @@
 //! [`copy_up`] and [`options`].
 
 mod copy_up;
+mod marks;
+#[cfg(test)]
+mod marks_tests;
 mod node;
 mod options;
 #[cfg(test)]
@@ -41,6 +44,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::convert::TryInto;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use lock::Mutex;
 use rcore_fs::vfs::{
@@ -48,7 +52,7 @@ use rcore_fs::vfs::{
 };
 
 pub use node::OvlNode;
-pub use options::{parse, OvlOptions};
+pub use options::{parse, OvlOptions, Redirect};
 
 /// `OVERLAYFS_SUPER_MAGIC`.
 pub const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
@@ -63,6 +67,9 @@ pub struct Layers {
     /// The `workdir` the caller named (the overlay works in `work` below it).
     pub work: Option<Arc<dyn INode>>,
     pub lowers: Vec<Arc<dyn INode>>,
+    /// The data-only layers (`datadir+=`, `::`), below the lower ones:
+    /// only a metacopy file's data is looked up in them.
+    pub data: Vec<Arc<dyn INode>>,
 }
 
 /// An overlay filesystem.
@@ -70,6 +77,9 @@ pub struct OvlFs {
     upper: Option<Arc<dyn INode>>,
     /// `<workdir>/work`.
     work: Option<Arc<dyn INode>>,
+    /// `<workdir>/index` (`index=on`): the upper copies of lower hard
+    /// links, by the hex of their origin, and the shared whiteout.
+    index: Option<Arc<dyn INode>>,
     /// How deep it stacks: 1 over ordinary filesystems.
     depth: usize,
     /// The device every directory of it (and, over one filesystem,
@@ -77,6 +87,21 @@ pub struct OvlFs {
     dev: usize,
     /// Every layer is on one filesystem.
     samefs: bool,
+    /// The filesystems of the layers, upper first (`ofs->fs`), each with
+    /// the device number its files show when their numbers cannot be put
+    /// in the overlay's own space (`pseudo_dev`).
+    fsids: Vec<(usize, usize)>,
+    /// `xino=`: the numbers of every layer are put in the overlay's space,
+    /// the layer's place in [`Self::fsids`] in the high bits.
+    xino: bool,
+    /// The nodes found last, kept while nothing else holds them, as
+    /// dentries stay cached until memory is wanted or `drop_caches` asks:
+    /// a name whose real file was removed behind the overlay's back is
+    /// still what it was until then (`ESTALE` when it is removed).
+    kept: Mutex<alloc::collections::VecDeque<Arc<OvlNode>>>,
+    /// With `nfs_export=on`, the upper directories it copied up, by their
+    /// identity: the ones the index knows (`OVL_INDEX` of a directory).
+    indexed_dirs: Mutex<alloc::collections::BTreeSet<(usize, usize)>>,
     /// `trusted.overlay.` or, with `userxattr`, `user.overlay.`.
     prefix: &'static str,
     /// Who the mounter was: whiteouts are theirs.
@@ -98,6 +123,34 @@ pub struct OvlFs {
     /// is looked up again.
     origins: Mutex<BTreeMap<(usize, usize), (usize, usize)>>,
     next_id: AtomicUsize,
+    /// What each (dev, ino) it showed in a `stat` is in its top layer, so
+    /// that an ACL (kept by the real object's numbers) is found by the
+    /// numbers the overlay shows (`ovl_get_acl` asks the real inode).
+    shown: Mutex<BTreeMap<(usize, usize), (usize, usize)>>,
+    /// The uuid origin handles carry for the lower layers' filesystem.
+    lower_uuid: [u8; 16],
+    /// Its own identity (`uuid=`), if it has one: `f_fsid` comes from it.
+    uuid: Option<[u8; 16]>,
+    /// `redirect_dir=`.
+    redirect: options::Redirect,
+    /// `metacopy=on`: a change of metadata alone copies up no data.
+    metacopy: bool,
+    /// [`Layers::data`].
+    data: Vec<Arc<dyn INode>>,
+    /// The nodes of lower hard links (`index=on`), by their `(dev, ino)`:
+    /// one copy-up gives every name of it the index entry, as one inode
+    /// shared by the names does on Linux.
+    aliases: Mutex<BTreeMap<(usize, usize), Vec<Weak<OvlNode>>>>,
+    /// The directories in use, by the `(dev, ino)` of their origin.
+    dir_origins: Mutex<BTreeMap<(usize, usize), Weak<OvlNode>>>,
+    /// The roots of its layers, which no lookup in it may lead to
+    /// (`ovl_setup_trap`).
+    traps: Vec<(usize, usize)>,
+    /// `nfs_export=on`.
+    nfs_export: bool,
+    /// With `nfs_export=on`, the objects shown so far, by the number they
+    /// were shown with: what a file handle finds while they are in use.
+    exported: Mutex<BTreeMap<usize, Weak<OvlNode>>>,
     /// Names of scratch files in `work`.
     tmp_seq: AtomicUsize,
     /// A `sync` of it is under way. The upper layer's mount holds this
@@ -113,6 +166,14 @@ pub struct OvlFs {
 pub enum LayerError {
     Invalid,
     NotDir,
+    /// `ESTALE`: with `index=on`, the layers are not the ones the upper
+    /// layer and the index were made with (`ovl_verify_origin`).
+    Stale,
+    /// `EBUSY`: with `index=on`, its upper or work directory is another
+    /// overlay's (`ovl_inuse_trylock`), or one of its layers is in one.
+    Busy,
+    /// `ELOOP`: a layer is another one, or in it (`ovl_check_layer`).
+    Loop,
 }
 
 fn is_dir(inode: &Arc<dyn INode>) -> bool {
@@ -199,30 +260,97 @@ impl OvlFs {
                 if is_under(work, upper) || is_under(upper, work) {
                     return Err(LayerError::Invalid);
                 }
-                Some(work_dir(work).map_err(|_| LayerError::Invalid)?)
+                // `ovl_make_workdir`: a work directory that takes nothing
+                // (immutable, say) leaves the overlay read-only.
+                work_dir(work).ok()
             }
             (Some(_), None) => return Err(LayerError::Invalid),
             // `workdir` without `upperdir` is ignored.
             (None, _) => None,
         };
+        // `ovl_check_layer`: no layer is another, or in it or above it.
+        // (The upper and work directories have been checked already.)
+        {
+            let named: Vec<&Arc<dyn INode>> = layers
+                .upper
+                .iter()
+                .chain(layers.work.iter())
+                .chain(layers.lowers.iter())
+                .chain(layers.data.iter())
+                .collect();
+            let upper_and_work = layers.upper.is_some() && layers.work.is_some();
+            for (i, a) in named.iter().enumerate() {
+                for (j, b) in named.iter().enumerate().skip(i + 1) {
+                    if upper_and_work && (i, j) == (0, 1) {
+                        continue;
+                    }
+                    if is_under(a, b) || is_under(b, a) {
+                        return Err(LayerError::Loop);
+                    }
+                }
+            }
+            // With `index=on`, none is in the upper or work directory of
+            // another overlay.
+            if opts.index && named.iter().any(|l| in_use_above(l)) {
+                return Err(LayerError::Busy);
+            }
+        }
         let devs: Vec<usize> = all
             .clone()
             .filter_map(|l| l.metadata().ok().map(|m| m.dev))
             .collect();
         let samefs = devs.windows(2).all(|w| w[0] == w[1]);
+        let mut fsids: Vec<(usize, usize)> = Vec::new();
+        for d in layers
+            .upper
+            .iter()
+            .chain(layers.lowers.iter())
+            .chain(layers.data.iter())
+            .filter_map(|l| l.metadata().ok().map(|m| m.dev))
+        {
+            if !fsids.iter().any(|&(f, _)| f == d) {
+                fsids.push((d, rcore_fs::vfs::anon_dev()));
+            }
+        }
+        let xino = !samefs && opts.xino != options::Xino::Off;
         let prefix = if opts.userxattr {
             "user.overlay."
         } else {
             "trusted.overlay."
         };
+        let index = match (&layers.upper, &layers.work, opts.index) {
+            (Some(u), Some(w), true) if work.is_some() => {
+                Some(index_dir(u, w, &layers.lowers[0], prefix)?)
+            }
+            _ => None,
+        };
+        let uuid = match (&layers.upper, opts.uuid) {
+            (Some(u), options::Uuid::Auto | options::Uuid::On) => {
+                own_uuid(u, prefix, opts.uuid == options::Uuid::On)
+            }
+            _ => None,
+        };
+        let traps: Vec<(usize, usize)> = layers
+            .upper
+            .iter()
+            .chain(layers.work.iter())
+            .chain(layers.lowers.iter())
+            .chain(layers.data.iter())
+            .filter_map(|l| l.node_identity())
+            .collect();
         let fs = Arc::new_cyclic(|me: &Weak<OvlFs>| {
             let root = OvlNode::root(me.clone(), layers.upper.clone(), layers.lowers.clone());
             OvlFs {
                 upper: layers.upper.clone(),
                 work,
+                index,
                 depth,
                 dev: rcore_fs::vfs::anon_dev(),
                 samefs,
+                fsids,
+                xino,
+                kept: Mutex::new(alloc::collections::VecDeque::new()),
+                indexed_dirs: Mutex::new(alloc::collections::BTreeSet::new()),
                 prefix,
                 owner,
                 may_mark: spin::Once::new(),
@@ -231,17 +359,83 @@ impl OvlFs {
                 ids: Mutex::new(BTreeMap::new()),
                 origins: Mutex::new(BTreeMap::new()),
                 next_id: AtomicUsize::new(2),
+                shown: Mutex::new(BTreeMap::new()),
+                lower_uuid: [0; 16],
+                uuid,
+                // `metacopy=on` makes redirects too.
+                redirect: match opts.redirect {
+                    options::Redirect::Off if opts.metacopy => options::Redirect::On,
+                    r => r,
+                },
+                metacopy: opts.metacopy,
+                data: layers.data.clone(),
+                aliases: Mutex::new(BTreeMap::new()),
+                dir_origins: Mutex::new(BTreeMap::new()),
+                traps: traps.clone(),
+                nfs_export: opts.nfs_export,
+                exported: Mutex::new(BTreeMap::new()),
                 tmp_seq: AtomicUsize::new(0),
                 syncing: AtomicBool::new(false),
             }
         });
         // The root's lower directories are what they are, opaque or not.
+        // Every overlay takes its upper and work directories; only one of
+        // the index kind refuses ones already taken.
+        {
+            let mut busy = IN_USE.lock();
+            for d in [fs.upper.as_ref(), layers.work.as_ref()].iter().flatten() {
+                if let Ok(m) = d.metadata() {
+                    busy.push(((m.dev, m.inode), Arc::downgrade(&fs)));
+                }
+            }
+        }
+        fs.clean_index();
+        let mut all = OVERLAYS.write();
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(&fs));
         Ok(fs)
+    }
+
+    /// `ovl_is_trap`: whether `dir`, found by a lookup, is the root of one
+    /// of its layers (moved into another one after the mount): `ELOOP`.
+    fn check_trap(&self, dir: &Arc<dyn INode>) -> Result<()> {
+        match dir.node_identity() {
+            Some(id) if self.traps.contains(&id) => Err(FsError::SymLoop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a metacopy file's data is looked for: with `metacopy=on`,
+    /// or data-only layers to find it in.
+    fn follows_metacopy(&self) -> bool {
+        self.metacopy || !self.data.is_empty()
     }
 
     /// Whether the overlay takes changes at all.
     pub fn writable(&self) -> bool {
-        self.upper.is_some()
+        self.upper.is_some() && self.work.is_some()
+    }
+
+    /// What a real `(dev, ino)` is shown as, when the layers are not on one
+    /// filesystem (`ovl_map_dev_ino`): with `xino`, the overlay's device
+    /// and the number with the layer's place in its high bits; else, or
+    /// when the number is too big for that, `None`.
+    pub(super) fn xino_numbers(&self, dev: usize, ino: usize) -> Option<(usize, usize)> {
+        const SHIFT: u32 = 32;
+        let fsid = self.fsids.iter().position(|&(f, _)| f == dev)?;
+        if !self.xino || (ino as u64) >> SHIFT != 0 {
+            return None;
+        }
+        Some((self.dev, ino | (fsid << (SHIFT + 1))))
+    }
+
+    /// The device number shown by a file of the filesystem `dev` whose
+    /// number is not in the overlay's space (`pseudo_dev`).
+    pub(super) fn pseudo_dev(&self, dev: usize) -> usize {
+        self.fsids
+            .iter()
+            .find(|&&(f, _)| f == dev)
+            .map_or(dev, |&(_, p)| p)
     }
 
     /// The number of the object `identity` names in its layer, made when
@@ -289,9 +483,29 @@ impl OvlFs {
         s
     }
 
-    /// Is `name` one of the overlay's own attributes (any spelling of it)?
+    /// Is `name`, of an object of a layer, one of the overlay's own marks
+    /// (`ovl_is_private_xattr`)? An escaped one is the user's.
     fn own_xattr(&self, name: &str) -> bool {
-        name.starts_with("trusted.overlay.") || name.starts_with(self.prefix)
+        name.strip_prefix(self.prefix)
+            .is_some_and(|rest| !rest.starts_with("overlay."))
+    }
+
+    /// `ovl_xattr_escape`: what attribute `name`, asked of the overlay, is
+    /// kept as in its layers (one of the overlay's names is escaped).
+    fn escape_xattr(&self, name: &str) -> Option<String> {
+        name.strip_prefix(self.prefix)
+            .map(|rest| alloc::format!("{}overlay.{}", self.prefix, rest))
+    }
+
+    /// How attribute `real` of an object of a layer is listed through the
+    /// overlay: an escaped one by its name, a mark of the overlay not.
+    fn shown_xattr<'a>(&self, real: &'a str) -> Option<alloc::borrow::Cow<'a, str>> {
+        match real.strip_prefix(self.prefix) {
+            None => Some(alloc::borrow::Cow::Borrowed(real)),
+            Some(rest) => rest
+                .strip_prefix("overlay.")
+                .map(|r| alloc::borrow::Cow::Owned(alloc::format!("{}{}", self.prefix, r))),
+        }
     }
 
     /// Is `dir` (a directory of a layer) marked opaque?
@@ -300,6 +514,26 @@ impl OvlFs {
             dir.xattr(XattrCall::Get(&self.xattr_name("opaque"))),
             Some(Ok(XattrOut::Value(v))) if v.as_slice() == b"y"
         )
+    }
+
+    /// `ovl_dentry_has_xwhiteouts`: `<prefix>opaque` of `dir` is `x`, so
+    /// some of its empty files are whiteouts (`ovl_path_check_xwhiteout`).
+    fn has_xwhiteouts(&self, dir: &Arc<dyn INode>) -> bool {
+        matches!(
+            dir.xattr(XattrCall::Get(&self.xattr_name("opaque"))),
+            Some(Ok(XattrOut::Value(v))) if v.as_slice() == b"x"
+        )
+    }
+
+    /// Is `file` (with metadata `m`) a whiteout of the other kind: an empty
+    /// file with `<prefix>whiteout`? (Only in a directory that says it has
+    /// some.)
+    fn is_xwhiteout(&self, file: &Arc<dyn INode>, m: &Metadata) -> bool {
+        m.type_ == FileType::File
+            && m.size == 0
+            && file
+                .xattr(XattrCall::Get(&self.xattr_name("whiteout")))
+                .is_some_and(|r| r.is_ok())
     }
 
     /// Mark `dir` (of the upper layer) opaque. A layer without attributes
@@ -345,6 +579,260 @@ impl OvlFs {
 
 /// See [`OvlFs::set_mark_guard`].
 pub type MarkGuard = alloc::boxed::Box<dyn Fn(&Metadata) -> bool + Send + Sync>;
+
+/// `ovl_get_indexdir`: `<workdir>/index`, made if new. The upper root
+/// says which lower root it goes with (its `origin`) and the index which
+/// upper root (its `upper`): another one is `ESTALE`. A directory another
+/// overlay of the index kind already uses is `EBUSY`.
+fn index_dir(
+    upper: &Arc<dyn INode>,
+    workdir: &Arc<dyn INode>,
+    lower: &Arc<dyn INode>,
+    prefix: &str,
+) -> core::result::Result<Arc<dyn INode>, LayerError> {
+    let ident = |i: &Arc<dyn INode>| i.metadata().map(|m| (m.dev, m.inode)).ok();
+    {
+        let mut busy = IN_USE.lock();
+        busy.retain(|(_, w)| w.strong_count() > 0);
+        let taken = [ident(upper), ident(workdir)];
+        if busy.iter().any(|(id, _)| taken.contains(&Some(*id))) {
+            return Err(LayerError::Busy);
+        }
+    }
+    let mark = |i: &Arc<dyn INode>, what: &str, of: &Arc<dyn INode>| {
+        let name = alloc::format!("{prefix}{what}");
+        let (dev, ino) = ident(of).ok_or(LayerError::Invalid)?;
+        let want = marks::encode_origin(dev, ino, &[0; 16]);
+        match i.xattr(XattrCall::Get(&name)) {
+            Some(Ok(XattrOut::Value(v))) if v != want => Err(LayerError::Stale),
+            Some(Ok(XattrOut::Value(_))) => Ok(()),
+            _ => {
+                let _ = i.xattr(XattrCall::Set {
+                    name: &name,
+                    value: &want,
+                    flags: 0,
+                });
+                Ok(())
+            }
+        }
+    };
+    mark(upper, "origin", lower)?;
+    let index = match workdir.find("index") {
+        Ok(d) => d,
+        Err(FsError::EntryNotFound) => workdir
+            .create("index", FileType::Dir, 0)
+            .map_err(|_| LayerError::Invalid)?,
+        Err(_) => return Err(LayerError::Invalid),
+    };
+    mark(&index, "upper", upper)?;
+    Ok(index)
+}
+
+/// Whether `layer` is, or is in, the upper or work directory of an overlay.
+fn in_use_above(layer: &Arc<dyn INode>) -> bool {
+    let busy: Vec<(usize, usize)> = {
+        let mut b = IN_USE.lock();
+        b.retain(|(_, w)| w.strong_count() > 0);
+        b.iter().map(|(id, _)| *id).collect()
+    };
+    if busy.is_empty() {
+        return false;
+    }
+    let mut at = layer.clone();
+    for _ in 0..4096 {
+        let Ok(m) = at.metadata() else {
+            return false;
+        };
+        if busy.contains(&(m.dev, m.inode)) {
+            return true;
+        }
+        let Ok(up) = at.find("..") else {
+            return false;
+        };
+        if up.node_identity() == at.node_identity() {
+            return false;
+        }
+        at = up;
+    }
+    false
+}
+
+/// The upper and work directories of the overlays there are
+/// (`ovl_inuse_trylock`), by `(dev, ino)`.
+static IN_USE: Mutex<Vec<((usize, usize), Weak<OvlFs>)>> = Mutex::new(Vec::new());
+
+/// `ovl_init_uuid_xattr`: the overlay's own uuid, kept in the upper root
+/// as `<prefix>uuid`. With `uuid=auto` a new overlay is given one; one whose
+/// upper root is already impure (it was used without) stays without.
+fn own_uuid(upper: &Arc<dyn INode>, prefix: &str, on: bool) -> Option<[u8; 16]> {
+    let name = alloc::format!("{prefix}uuid");
+    if let Some(Ok(XattrOut::Value(v))) = upper.xattr(XattrCall::Get(&name)) {
+        return v.as_slice().try_into().ok();
+    }
+    let impure = alloc::format!("{prefix}impure");
+    if !on && matches!(upper.xattr(XattrCall::Get(&impure)), Some(Ok(_))) {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    kernel_hal::rand::fill_random(&mut uuid);
+    let _ = upper.xattr(XattrCall::Set {
+        name: &name,
+        value: &uuid,
+        flags: 0,
+    });
+    Some(uuid)
+}
+
+/// The `f_fsid` of a file of an overlay, if `inode` is one: from its own
+/// uuid (`uuid_to_fsid`), or else its upper (or top lower) filesystem's,
+/// as `ovl_statfs` takes it.
+pub fn fsid_of(inode: &Arc<dyn INode>) -> Option<(i32, i32)> {
+    // Asked of the node: the mount wrappers around it answer for it.
+    let ovl = inode.downcast_ref::<OvlNode>()?.ovl()?;
+    if let Some(u) = &ovl.uuid {
+        let w = |i: usize| u32::from_le_bytes(u[i..i + 4].try_into().unwrap());
+        return Some(((w(0) ^ w(4)) as i32, (w(8) ^ w(12)) as i32));
+    }
+    let real = ovl.root.top().metadata().ok()?;
+    Some(crate::fs::fanotify::fsid_of(real.dev))
+}
+
+/// Every overlay there is (see [`real_identity`]).
+static OVERLAYS: spin::RwLock<Vec<Weak<OvlFs>>> = spin::RwLock::new(Vec::new());
+
+/// How many nodes an overlay keeps found ([`OvlFs::kept`]).
+const KEPT_NODES: usize = 256;
+
+impl OvlFs {
+    /// Note that upper directory `d` was copied up (see
+    /// [`OvlFs::indexed_dirs`]).
+    pub(super) fn note_indexed_dir(&self, d: &Arc<dyn INode>) {
+        if let Some(id) = d.node_identity() {
+            self.indexed_dirs.lock().insert(id);
+        }
+    }
+
+    pub(super) fn is_indexed_dir(&self, d: &Arc<dyn INode>) -> bool {
+        d.node_identity()
+            .is_some_and(|id| self.indexed_dirs.lock().contains(&id))
+    }
+
+    /// Forget `node` as kept: it was removed, and only what holds it
+    /// (an open file) keeps it now, as a dentry is dropped at unlink.
+    pub(super) fn unkeep(&self, node: &OvlNode) {
+        let mut kept = self.kept.lock();
+        let gone: Vec<Arc<OvlNode>> = {
+            let mut out = Vec::new();
+            kept.retain(|n| {
+                let same = core::ptr::eq(&**n, node);
+                if same {
+                    out.push(n.clone());
+                }
+                !same
+            });
+            out
+        };
+        drop(kept);
+        drop(gone);
+    }
+
+    /// Keep `node` found for a while (see [`OvlFs::kept`]).
+    pub(super) fn keep(&self, node: &Arc<OvlNode>) {
+        let mut kept = self.kept.lock();
+        if kept.len() >= KEPT_NODES {
+            // Dropped outside the lock: the node's last reference may let
+            // go of a real file.
+            let old = kept.pop_front();
+            kept.push_back(node.clone());
+            drop(kept);
+            drop(old);
+        } else {
+            kept.push_back(node.clone());
+        }
+    }
+}
+
+/// `drop_caches` 2: every overlay forgets the nodes it kept found.
+pub fn drop_kept() {
+    let all: Vec<Arc<OvlFs>> = OVERLAYS.read().iter().filter_map(Weak::upgrade).collect();
+    for fs in all {
+        let kept = core::mem::take(&mut *fs.kept.lock());
+        drop(kept);
+    }
+}
+
+/// What `(dev, ino)`, as an overlay showed it, is in that overlay's top
+/// layer, if an overlay showed it as something else.
+pub fn real_identity(dev: usize, ino: usize) -> Option<(usize, usize)> {
+    let all = OVERLAYS.read();
+    if all.is_empty() {
+        return None;
+    }
+    all.iter()
+        .filter_map(Weak::upgrade)
+        .find_map(|fs| fs.shown.lock().get(&(dev, ino)).copied())
+}
+
+impl OvlFs {
+    /// With `nfs_export=on`: note `node` as the object numbered `ino`.
+    pub(super) fn note_exported(&self, ino: usize, node: &Arc<OvlNode>) {
+        let mut map = self.exported.lock();
+        let known = map
+            .get(&ino)
+            .and_then(Weak::upgrade)
+            .is_some_and(|n| Arc::ptr_eq(&n, node));
+        if !known {
+            map.retain(|_, w| w.strong_count() > 0);
+            map.insert(ino, Arc::downgrade(node));
+        }
+    }
+
+    /// `ovl_fh_to_dentry`: the object a file handle numbered `ino` was
+    /// made for. One still in use is found at once (even if it has no name
+    /// left: an open file); otherwise the tree is searched for it.
+    /// `EntryNotFound` (`ESTALE`) when it is gone.
+    pub(super) fn exported(&self, ino: usize) -> Result<Arc<dyn INode>> {
+        // An object still in use is found, removed or not (an open file
+        // whose names are all gone): `ovl_obtain_alias` of a cached inode.
+        if let Some(n) = self.exported.lock().get(&ino).and_then(Weak::upgrade) {
+            return Ok(n);
+        }
+        let root = self.root.clone();
+        if root.metadata()?.inode == ino {
+            return Ok(root);
+        }
+        let mut dirs = alloc::vec![root];
+        let mut budget = 1usize << 20;
+        while let Some(dir) = dirs.pop() {
+            for (name, type_, _) in dir.merged()? {
+                if budget == 0 {
+                    return Err(FsError::EntryNotFound);
+                }
+                budget -= 1;
+                let Ok(c) = dir.child(&name) else {
+                    continue;
+                };
+                if c.metadata()?.inode == ino {
+                    return Ok(c);
+                }
+                if type_ == FileType::Dir {
+                    dirs.push(c);
+                }
+            }
+        }
+        Err(FsError::EntryNotFound)
+    }
+
+    /// Note that `shown` stands for `real` (see [`OvlFs::shown`]).
+    pub(super) fn note_shown(&self, shown: (usize, usize), real: (usize, usize)) {
+        if shown != real {
+            let mut map = self.shown.lock();
+            if map.get(&shown) != Some(&real) {
+                map.insert(shown, real);
+            }
+        }
+    }
+}
 
 /// `ovl_workdir_create`: `<workdir>/work`, made empty.
 fn work_dir(workdir: &Arc<dyn INode>) -> Result<Arc<dyn INode>> {
@@ -449,9 +937,28 @@ impl FileSystem for OvlFs {
 
 /// `ovl_open`: a regular file of an overlay opened for writing (or to be
 /// truncated) is copied up now, even if nothing is ever written to it.
+/// What a file handle of `inode` names its overlay by, when it is an
+/// overlay object: the device of the overlay's top layer, which another
+/// mount of the same layers has too (Linux puts the upper layer's
+/// identity in its handles), where the overlay's own device is new each
+/// mount and its files may show another one. `None` for any other inode.
+pub fn handle_dev(inode: &Arc<dyn INode>) -> Option<u32> {
+    let ovl = inode.downcast_ref::<OvlNode>()?.ovl()?;
+    let dev = ovl.root.top().metadata().ok()?.dev;
+    Some((dev as u32) ^ 0x794c_7630)
+}
+
+/// What must be done before a handle of `inode` is made (`ovl_encode_fh`).
+pub fn before_handle(inode: &Arc<dyn INode>) -> Result<()> {
+    match inode.downcast_ref::<OvlNode>() {
+        Some(n) => n.connect_for_handle(),
+        None => Ok(()),
+    }
+}
+
 pub fn copy_up_for_write(inode: &Arc<dyn INode>) -> Result<()> {
     match inode.downcast_ref::<OvlNode>() {
-        Some(n) => n.copy_up(),
+        Some(n) => n.copy_up_data(),
         None => Ok(()),
     }
 }

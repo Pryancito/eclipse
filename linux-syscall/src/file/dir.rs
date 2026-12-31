@@ -355,6 +355,7 @@ impl Syscall<'_> {
             )
         })?;
         buf.write_array(writer.as_slice())?;
+        file.dir_accessed();
         Ok(writer.written_size)
     }
 

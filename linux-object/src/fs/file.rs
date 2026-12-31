@@ -1608,6 +1608,18 @@ fn report_enospc(path: &str, offset: u64, len: usize, size: Option<u64>) {
 }
 
 impl File {
+    /// After a listing of this directory: its access time, as `iterate_dir`
+    /// moves it.
+    pub fn dir_accessed(&self) {
+        let (inode, flags) = {
+            let inner = self.inner.read();
+            (inner.inode.clone(), inner.flags)
+        };
+        atime::dir_accessed(&inode, &self.path, flags);
+    }
+}
+
+impl File {
     /// `FIONREAD` of a regular file as Linux writes it: `i_size - f_pos`,
     /// which is negative once the position is past the end. `None` for
     /// anything else.
