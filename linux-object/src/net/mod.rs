@@ -270,6 +270,8 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
+/// `/proc/net/netstat` and `/proc/net/snmp`.
+pub mod mib;
 /// Network namespaces.
 pub mod netns;
 /// Sockets served by a network stack that runs as a process.

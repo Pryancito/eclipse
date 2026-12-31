@@ -11,7 +11,7 @@
 //! smoltcp's TCP is the one otherwise.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use smoltcp::iface::Interface;
 use smoltcp::phy::Device;
@@ -34,8 +34,8 @@ use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACH
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
 use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
-    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_ROOM, EV_ZEROCOPY, HEADER_LEN, MESSAGE_MAX,
-    RECORD_LEN, SOCKOPT_ZEROCOPY,
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_ZEROCOPY, HEADER_LEN,
+    MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
 };
 use std::collections::VecDeque;
 
@@ -309,6 +309,9 @@ struct Link {
     /// What to say of it yet: that it connected, that it failed and why.
     connected: bool,
     failed: Option<u32>,
+    /// What the ICMP message that ended it said (type, code), for the
+    /// kernel to tell its errno.
+    failed_said: Option<[u8; 2]>,
     /// The peer's FIN arrived; `EOF` goes once every byte before it.
     fin: bool,
     eof_said: bool,
@@ -348,6 +351,7 @@ impl Link {
             connecting: false,
             connected: false,
             failed: None,
+            failed_said: None,
             fin: false,
             eof_said: false,
             acked: 0,
@@ -462,6 +466,9 @@ fn addr_bytes(addr: &IpAddress) -> &[u8] {
 
 /// The own TCP of one stack.
 pub(super) struct Own {
+    /// Whether the kernel has heard the counters ([`MIB`]) as this
+    /// stack last changed them.
+    mib_said: bool,
     v4: SocketHandle,
     v6: SocketHandle,
     cfg: Config,
@@ -511,7 +518,21 @@ fn raw(version: IpVersion, room: usize) -> RawSocket<'static> {
     socket
 }
 
+/// The counters of the machine's TCP (`/proc/net/netstat`): of every
+/// card's stack, as Linux keeps them for every interface of a namespace.
+static MIB: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Own {
+    /// One more of the counter `name` (`NET_INC_STATS`).
+    fn mib_inc(&mut self, name: &'static str) {
+        *locked(&MIB).entry(name).or_default() += 1;
+        self.mib_said = false;
+    }
+
     /// A TCP segment that arrived: to its connection, its listener, or a RST.
     fn segment(&mut self, p: &[u8], now: When, has: impl Fn(IpAddress) -> bool) -> Touched {
         let Some((src, dst, bytes)) = split(p) else {
@@ -728,6 +749,7 @@ impl Own {
             ..Config::default()
         };
         Own {
+            mib_said: true,
             v4: set.add(raw(IpVersion::Ipv4, mtu)),
             v6: set.add(raw(IpVersion::Ipv6, mtu)),
             cfg,
@@ -1249,6 +1271,20 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return;
         };
         let ours = |l: &Link| l.local.port == local && l.remote == to;
+        // A message of a connection that is not about what it has in
+        // flight is no news of it, only counted (`tcp_v4_err`).
+        let (mut found, mut fits) = (false, false);
+        let links = own
+            .conns
+            .values()
+            .chain(own.listeners.values().flat_map(|l| l.pending.iter()));
+        for link in links.filter(|l| ours(l)) {
+            found = true;
+            fits |= link.conn.icmp_in_window(seq);
+        }
+        if found && !fits && says != Icmp::Nothing {
+            own.mib_inc("OutOfWindowIcmps");
+        }
         let (why, bytes, drops) = match says {
             Icmp::Nothing => return,
             Icmp::TooBig(mss) => {
@@ -1281,6 +1317,22 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     && l.conn.state() == State::SynReceived
                     && l.conn.icmp_in_window(seq))
             });
+        }
+        // A Fast Open child the peer has not acknowledged yet is done
+        // with, with the error the message means, though it waits to be
+        // accepted (`tcp_v4_err` on `TCP_SYN_RECV`): what it read is read
+        // first, then the error.
+        for link in own.conns.values_mut() {
+            if drops
+                && ours(link)
+                && link.fo_of.is_some()
+                && link.conn.state() == State::SynReceived
+                && link.conn.icmp_in_window(seq)
+            {
+                link.conn.done();
+                link.failed = Some(why);
+                link.failed_said = Some(bytes);
+            }
         }
         let in_window = own
             .conns
@@ -1391,6 +1443,21 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     fn own_fill(&mut self, m: &mut Vec<u8>, drained: &mut bool) -> bool {
         let own = self.own.as_mut().expect("on");
+        // The counters, once changed: before the news of the sockets, as
+        // what changed them came first.
+        if !own.mib_said {
+            let mut said = Vec::new();
+            for (name, value) in locked(&MIB).iter() {
+                said.push(name.len() as u8);
+                said.extend_from_slice(name.as_bytes());
+                said.extend_from_slice(&value.to_le_bytes());
+            }
+            if !fits(m, said.len()) {
+                return true;
+            }
+            push_event(m, 0, EV_MIB, 0, &said);
+            own.mib_said = true;
+        }
         // What the connect said before it got here (no way, no room).
         own.owed.append(&mut self.streams.owed);
         if !own.info_asked.is_empty() {
@@ -1547,7 +1614,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             if let Some(why) = link.failed.take() {
                 let info = link.conn.info(when(self.now)).bytes();
                 // Two records: the `INFO` and the failure.
-                if !fits(m, info.len() + RECORD_LEN) {
+                if !fits(m, info.len() + RECORD_LEN + 2) {
                     link.failed = Some(why);
                     more = true;
                     break;
@@ -1555,7 +1622,14 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 // What `TCP_INFO` says of the socket from now on: the
                 // connection's last, as Linux keeps it in the socket.
                 push_event(m, sock, EV_INFO, 0, &info);
-                push_event(m, sock, EV_FAILED, why, &[]);
+                let said = link.failed_said.take();
+                push_event(
+                    m,
+                    sock,
+                    EV_FAILED,
+                    why,
+                    said.as_ref().map_or(&[][..], |s| &s[..]),
+                );
                 gone.push(sock);
                 continue;
             }

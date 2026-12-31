@@ -1430,7 +1430,18 @@ fn serve_sockets(kernel: Arc<Kernel>) {
             let header = parse_header(said);
             if matches!(header, Some((OP_PING | OP_CARDS | OP_KNOBS, _))) {
                 if matches!(header, Some((OP_PING, _))) {
-                    let _ = kernel.channel.write(said, &[]);
+                    // A fence (a number) comes back after what a turn
+                    // under way says: a card's turn says it holding its
+                    // host and then the channel's turn to send.
+                    if !matches!(header, Some((_, 0))) {
+                        for host in hosts {
+                            drop(locked(&host.shared));
+                        }
+                        let _sending = locked(&kernel.sending);
+                        let _ = kernel.channel.write(said, &[]);
+                    } else {
+                        let _ = kernel.channel.write(said, &[]);
+                    }
                 } else if matches!(header, Some((OP_KNOBS, _))) {
                     // The TCP's knobs of `/proc/sys/net`, one changed.
                     netstack::socks::own::set_knobs(&said[16.min(said.len())..]);

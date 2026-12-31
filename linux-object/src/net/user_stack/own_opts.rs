@@ -21,6 +21,10 @@ pub const EV_ZEROCOPY: u16 = 12;
 /// `number` of `u32::MAX` says there is no mark any more.
 pub const EV_ROOM: u16 = 13;
 
+/// The stack's counters of `/proc/net/netstat` and `/proc/net/snmp`
+/// (socket 0): see [`crate::net::mib::heard`].
+pub const EV_MIB: u16 = 14;
+
 /// What the stack last said of a mark ([`EV_ROOM`]): as of which byte
 /// written, what a write may take, whether it is writable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

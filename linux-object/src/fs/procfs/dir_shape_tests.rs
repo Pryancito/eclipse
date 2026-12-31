@@ -23,11 +23,11 @@ fn proc_net_lists_dot_and_dotdot_like_every_other_directory() {
     assert_eq!(names.get(1).map(|s| s.as_str()), Some(".."));
     // And the tables are still all there, after the two.
     for table in [
-        "dev", "route", "arp", "if_inet6", "tcp", "udp", "unix", "tcp6", "udp6",
+        "dev", "route", "arp", "if_inet6", "tcp", "udp", "unix", "tcp6", "udp6", "netstat", "snmp",
     ] {
         assert!(names.iter().any(|n| n == table), "{} is listed", table);
     }
-    assert_eq!(names.len(), 11);
+    assert_eq!(names.len(), 13);
 }
 
 /// Every listed name resolves, which is the property that makes a listing

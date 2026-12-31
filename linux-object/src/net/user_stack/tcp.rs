@@ -587,6 +587,10 @@ impl StackLink {
 
     /// One record of an `EVENTS`.
     pub(super) fn event(&self, sock: u64, what: u16, number: u32, bytes: &[u8]) {
+        if (sock, what) == (0, own_opts::EV_MIB) {
+            crate::net::mib::heard(bytes);
+            return;
+        }
         let stream = self.table.lock().streams.get(&sock).and_then(Weak::upgrade);
         let Some(stream) = stream else {
             // A connection for a listener that closed meanwhile is

@@ -840,6 +840,15 @@ impl Conn {
         }
     }
 
+    /// Give up on the connection without a word to the peer (`tcp_done`):
+    /// what an ICMP error does to a Fast Open child not yet acknowledged.
+    pub fn done(&mut self) {
+        if self.state != State::Closed {
+            self.state = State::Closed;
+            self.events.push(Event::Closed);
+        }
+    }
+
     /// Reset the connection (`SO_LINGER` 0, or a close with unread bytes
     /// as `tcp_close` has it).
     pub fn abort(&mut self, now: Instant) {

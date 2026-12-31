@@ -161,6 +161,9 @@ pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
 /// byte written `0 u64`; `8 u8` whether `poll` says writable. A `number`
 /// of `u32::MAX` says there is no mark any more.
 pub const EV_ROOM: u16 = 13;
+/// The counters of `/proc/net/netstat` and `snmp` the stack keeps, of
+/// socket 0: each its name's length (`u8`), the name, its value (`u64`).
+pub const EV_MIB: u16 = 14;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
