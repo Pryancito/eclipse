@@ -196,6 +196,8 @@ struct Opts {
     lowat: Option<u32>,
     /// `TCP_USER_TIMEOUT`, in milliseconds: 0 is none.
     user_timeout: Option<u32>,
+    /// `SO_SNDBUF`, doubled.
+    sndbuf: Option<u32>,
 }
 
 impl Opts {
@@ -207,6 +209,12 @@ impl Opts {
         into.syn_retries = self.syn_retries.or(into.syn_retries);
         into.lowat = self.lowat.or(into.lowat);
         into.user_timeout = self.user_timeout.or(into.user_timeout);
+        into.sndbuf = self.sndbuf.or(into.sndbuf);
+    }
+
+    /// What `link` may hold of the program's: its `SO_SNDBUF`.
+    fn tx_max(&self) -> usize {
+        self.sndbuf.map_or(TX_BYTES, |b| b as usize)
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
@@ -341,6 +349,9 @@ struct Link {
     /// The last [`EV_ROOM`] said: as of which byte written, what a write
     /// may take, whether it is writable.
     room_said: Option<(u64, u32, bool)>,
+    /// What the program may have written and not acknowledged at most:
+    /// `SO_SNDBUF` as Linux keeps it (doubled), or [`TX_BYTES`].
+    tx_max: usize,
 }
 
 impl Link {
@@ -354,6 +365,7 @@ impl Link {
             remote,
             window,
             credit: 0,
+            tx_max: TX_BYTES,
             connecting: false,
             connected: false,
             failed: None,
@@ -634,6 +646,7 @@ impl Own {
                 conn.take_syn_data(&seg);
             }
             let mut link = Link::new(conn, local, remote, listener.window);
+            link.tx_max = listener.opts.tx_max();
             link.fo_of = child.then_some(lsock);
             listener.pending.push(link);
             return Touched::Pending(lsock, listener.pending.len() - 1);
@@ -1096,6 +1109,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let mut link = Link::new(conn, local, remote, window);
         link.written = link.conn.send_queue() as u64;
         early.apply(&mut link.conn);
+        link.tx_max = early.tx_max();
         link.connecting = true;
         own.conns.insert(sock, link);
         Ok(true)
@@ -1194,6 +1208,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             (6, 7) => opts.syn_retries = Some(value.clamp(1, 127) as u32),
             (6, 25) => opts.lowat = Some(value as u32),
             (6, 18) => opts.user_timeout = Some(value.max(0) as u32),
+            (1, 7) => opts.sndbuf = Some(value.max(0) as u32),
             // What it does not follow yet.
             _ => return Ok(false),
         }
@@ -1211,6 +1226,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return Ok(false);
         };
         opts.apply(&mut link.conn);
+        if (level, opt) == (1, 7) {
+            // More room now is said at once (`sk_stream_write_space`).
+            link.tx_max = opts.tx_max();
+            link.acked = link.acked.max(1);
+        }
         if opt == 25 {
             // Said again at once, even if the same: the kernel waits.
             link.room_said = Some((u64::MAX, 0, false));
@@ -1540,10 +1560,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     }
                 };
                 own.accepted += 1;
-                push_event(m, sock, what, TX_BYTES as u32, &bytes[..len]);
+                let tx_max = listener.pending[i].tx_max as u32;
+                push_event(m, sock, what, tx_max, &bytes[..len]);
                 let mut link = listener.pending.swap_remove(i);
                 link.connected = false;
-                link.credit = TX_BYTES;
+                link.credit = link.tx_max;
                 link.acked = 0;
                 own.conns.insert(new, link);
             }
@@ -1583,7 +1604,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 link.connected = false;
                 // What the SYN carried and is not acknowledged yet is
                 // still held.
-                link.credit = TX_BYTES - link.conn.send_queue().min(TX_BYTES);
+                link.credit = link.tx_max - link.conn.send_queue().min(link.tx_max);
                 link.acked = 0;
                 let from = match link.local.addr {
                     IpAddress::Ipv6(from) => from.0.to_vec(),
@@ -1659,9 +1680,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             }
             // Acknowledged bytes are room again, a quarter at a time.
             if link.conn.may_send() || link.acked > 0 {
-                let free = TX_BYTES - link.conn.send_queue().min(TX_BYTES);
+                let free = link.tx_max - link.conn.send_queue().min(link.tx_max);
                 let grant = free.saturating_sub(link.credit);
-                if grant >= TX_BYTES / 4 {
+                if grant >= link.tx_max / 4 {
                     if !fits(m, 0) {
                         more = true;
                         break;
@@ -1677,7 +1698,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 let now = if link.conn.notsent_lowat() == u32::MAX {
                     (link.written, u32::MAX, true)
                 } else {
-                    let (room, writable) = link.conn.write_room(TX_BYTES as u32);
+                    let (room, writable) = link.conn.write_room(link.tx_max as u32);
                     (link.written, room, writable)
                 };
                 let gone = now.1 == u32::MAX;
