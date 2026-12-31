@@ -307,3 +307,31 @@ fn refused_writes_keep_inline_data_and_leave_no_half_symlinks() {
     assert_eq!(read_all(&mut fs, small), b"eclipsefs ecl");
     fs.check().unwrap();
 }
+
+/// generic/103: `statfs` says how much a file may still take. A program
+/// that reserves what `f_bavail` reports, less a little, gets it: the
+/// blocks held back for the tree were counted as available, so such a
+/// `fallocate` failed with `ENOSPC` on an otherwise empty disk.
+#[test]
+fn what_statfs_calls_available_can_be_reserved() {
+    for mib in [64, 256, 1600] {
+        let (_d, mut fs) = fresh(mib * MIB);
+        let root = fs.root_ino();
+        for i in 0..64 {
+            fs.create(root, &format!("x.{i}"), FileKind::Regular, 0o644, 0)
+                .unwrap();
+        }
+        let st = fs.fsinfo();
+        let avail = st.avail_bytes;
+        assert!(avail <= st.total_bytes - st.bytes_used);
+        let f = fs.create(root, "spc", FileKind::Regular, 0o644, 0).unwrap();
+        let want = avail - 512 * 1024;
+        fs.fallocate(f, 0, 0, want).unwrap_or_else(|e| {
+            panic!("{mib} MiB: fallocate of {want} of {avail} available: {e:?}")
+        });
+        fs.sync().unwrap();
+        // And no more than that is promised: what is left is the slack.
+        let after = fs.fsinfo().avail_bytes;
+        assert!(after <= 512 * 1024, "{mib} MiB: {after} still available");
+    }
+}

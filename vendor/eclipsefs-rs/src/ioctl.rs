@@ -1206,8 +1206,12 @@ fn dedupe<C: Caller>(c: &C, ino: u64, buf: &mut [u8]) -> Result<(), Errno> {
     if !c.this().readable {
         return Err(EBADF);
     }
-    regular(c, ino)?;
+    let src_size = regular(c, ino)?.size;
     want_write(c)?;
+    // `vfs_dedupe_file_range`: the source range ends inside the file.
+    if src_off.checked_add(len).is_none_or(|end| end > src_size) {
+        return Err(EINVAL);
+    }
     c.flush(ino, src_off, len);
     for i in 0..count {
         let at = 24 + 32 * i;
@@ -1215,21 +1219,28 @@ fn dedupe<C: Caller>(c: &C, ino: u64, buf: &mut [u8]) -> Result<(), Errno> {
             return Err(EINVAL);
         }
         let dst_off = get64(buf, at + 8);
-        let (status, done) =
-            match dedupe_one(c, ino, get64(buf, at) as i64 as i32, src_off, dst_off, len) {
-                Ok(0) if len > 0 => (FILE_DEDUPE_RANGE_DIFFERS, 0),
-                Ok(n) => (FILE_DEDUPE_RANGE_SAME, n),
-                Err(e) => (-e, 0),
-            };
+        let (status, done) = match dedupe_one(
+            c,
+            (ino, src_size),
+            get64(buf, at) as i64 as i32,
+            src_off,
+            dst_off,
+            len,
+        ) {
+            Ok(0) if len > 0 => (FILE_DEDUPE_RANGE_DIFFERS, 0),
+            Ok(n) => (FILE_DEDUPE_RANGE_SAME, n),
+            Err(e) => (-e, 0),
+        };
         put64(buf, at + 16, done);
         put32(buf, at + 24, status as u32);
     }
     Ok(())
 }
 
+/// One destination of a `FIDEDUPERANGE` from `src` (inode, size).
 fn dedupe_one<C: Caller>(
     c: &C,
-    ino: u64,
+    (ino, src_size): (u64, u64),
     fd: i32,
     src_off: u64,
     dst_off: u64,
@@ -1241,6 +1252,20 @@ fn dedupe_one<C: Caller>(
     // `allow_file_dedupe`: open for writing, or the caller's own file.
     if !dst.writable && st.uid != c.euid() && !c.capable(CAP_SYS_ADMIN) {
         return Err(EPERM);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    // `generic_remap_checks` for a dedupe: both starts on a block, and
+    // both ranges inside their files (generic/158).
+    let inside =
+        |off: u64, size: u64| off < size && off.checked_add(len).is_some_and(|e| e <= size);
+    if !src_off.is_multiple_of(BLOCK)
+        || !dst_off.is_multiple_of(BLOCK)
+        || !inside(src_off, src_size)
+        || !inside(dst_off, st.size)
+    {
+        return Err(EINVAL);
     }
     c.flush(dst_ino, dst_off, len);
     let n = run(c, |fs| fs.dedupe_range(ino, src_off, dst_ino, dst_off, len))?;

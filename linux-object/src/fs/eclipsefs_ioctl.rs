@@ -181,7 +181,16 @@ impl Kernel<'_> {
     fn open_of(&self, file: &File) -> Open {
         let flags = file.flags();
         let inode = file.inode();
-        let ino = efs_of(&inode)
+        // An open FIFO is a pipe end standing for the node it was opened
+        // by: a dedupe or reflink into it is EINVAL (not a regular file),
+        // not EXDEV (generic/158).
+        let node = match inode.downcast_ref::<super::Pipe>() {
+            Some(pipe) => pipe.fifo_node(),
+            None => Some(inode.clone()),
+        };
+        let ino = node
+            .as_ref()
+            .and_then(efs_of)
             .filter(|(fs, _)| Arc::ptr_eq(fs, &self.target.fs))
             .map(|(_, ino)| ino);
         let open = Open {
@@ -498,7 +507,22 @@ pub fn eclipsefs_xattr(
     let Some((fs, ino)) = efs_of(inode) else {
         return super::served::xattr(inode, path, req, euid, admin);
     };
+    // The POSIX ACLs are the VFS's (`linux-syscall`'s `stored_acl`): it
+    // parses and checks them, keeps the mode in step and the registry the
+    // permission checks read; the store is `INode::xattr`.
+    let acl = |n: &str| n == super::acl::ACL_ACCESS || n == super::acl::ACL_DEFAULT;
+    if let XattrRequest::Get(n) | XattrRequest::Set { name: n, .. } | XattrRequest::Remove(n) = req
+    {
+        if acl(n) {
+            return None;
+        }
+    }
     let read_only = fs.read_only || super::path_is_read_only(path);
+    // An attribute set may be `security.capability`: the next write looks
+    // again for privileges to take off.
+    if matches!(req, XattrRequest::Set { .. }) {
+        fs.nosec.lock().remove(&ino);
+    }
     let mut efs = fs.inner.lock();
     Some(shared::xattr(&mut efs, ino, req, read_only, euid, admin).map_err(lx))
 }

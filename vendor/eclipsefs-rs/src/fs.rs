@@ -170,6 +170,9 @@ pub struct FsStat {
     pub block_size: u64,
     pub total_bytes: u64,
     pub bytes_used: u64,
+    /// What file data may still take (`statfs`'s `f_bavail`): the free
+    /// space less the blocks kept back for the tree.
+    pub avail_bytes: u64,
 }
 
 /// What [`EclipseFS::check`] verified.
@@ -603,6 +606,12 @@ impl EclipseFS {
         dispatch!(self, fs => fs.set_attr(ino, mode, uid, gid, atime, mtime))
     }
 
+    /// A read moved the access time of `ino` to `t`: no change time with
+    /// it. A v0.3 image keeps the times it has.
+    pub fn touch_atime(&mut self, ino: u64, t: (u64, u32)) -> Result<()> {
+        self.v4(|fs| fs.touch_atime(ino, t))
+    }
+
     pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
         let name = name.as_ref();
         match &mut self.driver {
@@ -947,6 +956,25 @@ impl EclipseFS {
     /// Inode flags (`FS_IOC_GETFLAGS`, Linux `FS_*_FL` values).
     pub fn get_flags(&mut self, ino: u64) -> Result<u32> {
         self.v4(|fs| fs.get_flags(ino))
+    }
+
+    /// [`get_flags`](Self::get_flags) through `&self`; `Ok(None)` as for
+    /// [`read_shared`](Self::read_shared).
+    pub fn get_flags_shared(&self, ino: u64) -> Result<Option<u32>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.get_flags_shared(ino),
+        }
+    }
+
+    /// [`get_xattr`](Self::get_xattr) through `&self`: `Some(None)` when
+    /// there is no such attribute (a v0.3 image keeps none), `None` to ask
+    /// again exclusively.
+    pub fn get_xattr_shared(&self, ino: u64, name: &str) -> Result<Option<Option<Vec<u8>>>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(Some(None)),
+            Driver::V4(fs) => fs.get_xattr_shared(ino, name),
+        }
     }
 
     /// `FS_IOC_SETFLAGS` (chattr): immutable, append-only, no-COW, ...

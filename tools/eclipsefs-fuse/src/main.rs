@@ -695,7 +695,16 @@ impl Filesystem for Fuse {
         let bs = st.block_size.max(1);
         let blocks = st.total_bytes / bs;
         let free = st.total_bytes.saturating_sub(st.bytes_used) / bs;
-        reply.statfs(blocks, free, free, 0, 0, bs as u32, 255, bs as u32);
+        reply.statfs(
+            blocks,
+            free,
+            st.avail_bytes / bs,
+            0,
+            0,
+            bs as u32,
+            255,
+            bs as u32,
+        );
     }
 
     fn create(

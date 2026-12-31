@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
 use lock::Mutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, ListedEntries, ListedEntry, Metadata, PollStatus,
-    Result, Timespec,
+    AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, ListedEntries, ListedEntry, Metadata,
+    PollStatus, Result, Timespec, XattrCall, XattrOut,
 };
 // `spin`'s, as `super::yielding` explains: the holder parks with it. Its
 // guards are `yielding`'s, which kick the waiters when they go.
@@ -355,6 +355,10 @@ pub struct EclipseMountFs {
     /// record locks, `flock`, the `O_APPEND` turn, the exec image cache and
     /// `rename`'s loop check.
     dev: usize,
+    /// Regular files known to have no set-id bit and no
+    /// `security.capability`, so a write has nothing to take off them
+    /// (Linux's `S_NOSEC`): without it every write looked both up.
+    pub(crate) nosec: Mutex<alloc::collections::BTreeSet<u64>>,
 }
 
 /// The count of `EclipseMountINode`s alive per inode, split over a few
@@ -368,8 +372,12 @@ impl Live {
         &self.0[(ino ^ (ino >> 4)) as usize % self.0.len()]
     }
 
-    fn hold(&self, ino: u64) {
-        *self.shard(ino).lock().entry(ino).or_default() += 1;
+    /// One more alive; whether it is the first.
+    fn hold(&self, ino: u64) -> bool {
+        let mut live = self.shard(ino).lock();
+        let n = live.entry(ino).or_default();
+        *n += 1;
+        *n == 1
     }
 
     fn release(&self, ino: u64) {
@@ -620,6 +628,7 @@ impl EclipseMountFs {
             live,
             caches,
             dev: rcore_fs::vfs::anon_dev(),
+            nosec: Mutex::new(alloc::collections::BTreeSet::new()),
         });
         #[cfg(not(test))]
         if !read_only {
@@ -669,11 +678,33 @@ impl EclipseMountFs {
     }
 
     pub(crate) fn inode(&self, ino: u64) -> Arc<EclipseMountINode> {
-        self.live.hold(ino);
+        if self.live.hold(ino) {
+            self.load_acls(ino);
+        }
         Arc::new(EclipseMountINode {
             fs: self.this.upgrade().expect("EclipseMountFs dropped"),
             ino,
         })
+    }
+
+    /// The POSIX ACLs of `ino` into the registry the permission checks
+    /// read (`super::acl`), as the file comes into use: they are kept on
+    /// disk, and a mount had them stored but never enforced. Never called
+    /// with `inner` held.
+    fn load_acls(&self, ino: u64) {
+        for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
+            let shared = self
+                .inner
+                .shared()
+                .and_then(|fs| fs.get_xattr_shared(ino, name).ok().flatten());
+            let value = match shared {
+                Some(v) => v,
+                None => self.inner.lock().get_xattr(ino, name).ok(),
+            };
+            let acl = value.and_then(|v| super::acl::Acl::parse(&v).ok().flatten());
+            // `None` too: a number freed and given again had its old ACLs.
+            super::acl::remember(self.dev, ino as usize, name, acl);
+        }
     }
 
     fn listing(&self, dir: u64) -> Result<Listing> {
@@ -862,6 +893,12 @@ fn mount_root(fs: &mut EclipseFS, opts: &EfsOptions) -> Result<u64> {
 }
 
 impl FileSystem for EclipseMountFs {
+    /// Reads move access times (relatime by default, `noatime` and
+    /// `strictatime` as the mount says).
+    fn updates_atime(&self) -> bool {
+        true
+    }
+
     fn sync(&self) -> Result<()> {
         // The data first, without the lock: the commit then holds it for
         // its tree nodes only.
@@ -884,7 +921,9 @@ impl FileSystem for EclipseMountFs {
             frsize: bsize as usize,
             blocks: (stat.total_bytes / bsize) as usize,
             bfree: free as usize,
-            bavail: free as usize,
+            // Less the blocks kept for the tree, which no file gets
+            // (generic/103 reserves what this says, less 512 KiB).
+            bavail: (stat.avail_bytes / bsize) as usize,
             files: 0,
             ffree: 0,
             namemax: 255,
@@ -973,6 +1012,47 @@ impl EclipseMountINode {
 }
 
 impl INode for EclipseMountINode {
+    /// A device node opens the device it names (`chrdev_open`,
+    /// generic/184): it opened as the node itself, which no write took.
+    fn device_number(&self) -> Option<usize> {
+        let st = self.fs.stat(self.ino).ok()?;
+        match st.kind {
+            FileKind::CharDevice | FileKind::BlockDevice if st.rdev != 0 => Some(st.rdev as usize),
+            _ => None,
+        }
+    }
+
+    /// A read moves the access time by the mount's rule (relatime by
+    /// default, generic/003), as Linux's `touch_atime()` does after it.
+    fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
+        let n = self.read_at(offset, buf)?;
+        if atime == AtimeMode::Never || self.fs.read_only {
+            return Ok(n);
+        }
+        let Ok(st) = self.fs.stat(self.ino) else {
+            return Ok(n);
+        };
+        if st.kind != FileKind::Regular {
+            return Ok(n);
+        }
+        let now = wall_clock();
+        let moves = match atime {
+            AtimeMode::Strict => st.atime != now,
+            // `relatime_need_update()`
+            _ => {
+                st.atime <= st.mtime
+                    || st.atime <= st.ctime
+                    || now.0.saturating_sub(st.atime.0) >= 24 * 3600
+            }
+        };
+        if moves {
+            // A full disk or a frozen file keeps its time: not the reader's
+            // error.
+            let _ = self.fs.inner.lock().touch_atime(self.ino, now);
+        }
+        Ok(n)
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         // Shared first: a regular file whose read needs nothing the
         // exclusive path has (see `EclipseFS::read_shared`).
@@ -1051,18 +1131,35 @@ impl INode for EclipseMountINode {
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
-        self.fs
-            .inner
-            .lock()
-            .set_attr(
-                self.ino,
-                Some(metadata.mode as u32),
-                Some(metadata.uid as u32),
-                Some(metadata.gid as u32),
-                Some((metadata.atime.sec as u64, metadata.atime.nsec as u32)),
-                Some((metadata.mtime.sec as u64, metadata.mtime.nsec as u32)),
-            )
-            .map_err(map_err)
+        self.fs.nosec.lock().remove(&self.ino);
+        let mut fs = self.fs.inner.lock();
+        // Only the access time, with the change time as it was: a listing
+        // of a directory (`dir_accessed`), which moves no change time.
+        // Every call that changes an attribute (`utimensat` too) stamps a
+        // new change time first.
+        if let Ok(st) = fs.stat(self.ino) {
+            let atime = (metadata.atime.sec as u64, metadata.atime.nsec as u32);
+            let mtime = (metadata.mtime.sec as u64, metadata.mtime.nsec as u32);
+            let ctime = (metadata.ctime.sec as u64, metadata.ctime.nsec as u32);
+            if st.atime != atime
+                && st.mtime == mtime
+                && st.ctime == ctime
+                && st.mode & 0o7777 == metadata.mode as u32 & 0o7777
+                && st.uid == metadata.uid as u32
+                && st.gid == metadata.gid as u32
+            {
+                return fs.touch_atime(self.ino, atime).map_err(map_err);
+            }
+        }
+        fs.set_attr(
+            self.ino,
+            Some(metadata.mode as u32),
+            Some(metadata.uid as u32),
+            Some(metadata.gid as u32),
+            Some((metadata.atime.sec as u64, metadata.atime.nsec as u32)),
+            Some((metadata.mtime.sec as u64, metadata.mtime.nsec as u32)),
+        )
+        .map_err(map_err)
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1204,6 +1301,97 @@ impl INode for EclipseMountINode {
 
     fn sync_data(&self) -> Result<()> {
         self.sync_all()
+    }
+
+    /// The `chattr` flags, for the VFS to act on: an immutable file opens
+    /// for reading only, an append-only one for appending only, and
+    /// neither is truncated, re-timed or unlinked (`may_open`,
+    /// `notify_change`). Without them every open went through and only the
+    /// write after it was refused (generic/079).
+    fn fs_flags(&self) -> Option<u32> {
+        if let Some(fs) = self.fs.inner.shared() {
+            if let Ok(Some(f)) = fs.get_flags_shared(self.ino) {
+                return Some(f);
+            }
+        }
+        self.fs.inner.lock().get_flags(self.ino).ok()
+    }
+
+    /// Whether a write has a set-id bit or `security.capability` to take
+    /// off (generic/093): looked up once per file and kept while the answer
+    /// is no (`S_NOSEC`); a change of mode or of an attribute forgets it.
+    fn privs_to_kill(&self) -> bool {
+        if self.fs.nosec.lock().contains(&self.ino) {
+            return false;
+        }
+        let mut fs = self.fs.inner.lock();
+        let setid = fs.stat(self.ino).map_or(true, |st| {
+            st.mode & 0o6000 != 0 || st.kind != FileKind::Regular
+        });
+        if setid {
+            return true;
+        }
+        match fs.get_xattr(self.ino, "security.capability") {
+            Err(EfsError::NotFound) => {}
+            _ => return true,
+        }
+        drop(fs);
+        let mut nosec = self.fs.nosec.lock();
+        if nosec.len() >= 4096 {
+            nosec.clear();
+        }
+        nosec.insert(self.ino);
+        false
+    }
+
+    /// The attributes, for the kernel's own callers (a write taking
+    /// `security.capability` off, overlayfs copying up). System calls reach
+    /// them through `eclipsefs_xattr`, which also checks who may.
+    fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
+        if matches!(call, XattrCall::Set { .. }) {
+            self.fs.nosec.lock().remove(&self.ino);
+        }
+        if self.fs.read_only && matches!(call, XattrCall::Set { .. } | XattrCall::Remove(_)) {
+            return Some(Err(FsError::ReadOnly));
+        }
+        let mut fs = self.fs.inner.lock();
+        Some(match call {
+            XattrCall::Get(name) => fs
+                .get_xattr(self.ino, name)
+                .map(XattrOut::Value)
+                .map_err(map_err),
+            XattrCall::List => fs.list_xattrs(self.ino).map_err(map_err).map(|names| {
+                let mut out = Vec::new();
+                for n in names {
+                    out.extend_from_slice(n.as_bytes());
+                    out.push(0);
+                }
+                XattrOut::Names(out)
+            }),
+            XattrCall::Set { name, value, flags } => fs
+                .set_xattr(self.ino, name, value, flags)
+                .map(|_| XattrOut::Done)
+                .map_err(map_err),
+            XattrCall::Remove(name) => fs
+                .remove_xattr(self.ino, name)
+                .map(|_| XattrOut::Done)
+                .map_err(map_err),
+        })
+    }
+
+    /// `FS_IOC_FSSETXATTR` (`xfs_io -c chattr`), which the VFS turns into
+    /// these flags; `FS_IOC_SETFLAGS` goes through `eclipsefs_ioctl`.
+    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
+        if self.fs.read_only {
+            return Some(Err(FsError::ReadOnly));
+        }
+        Some(
+            self.fs
+                .inner
+                .lock()
+                .set_flags(self.ino, flags)
+                .map_err(map_err),
+        )
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
@@ -1818,7 +2006,9 @@ mod tests {
             bytes
         );
         assert!(info.bfree <= info.blocks);
-        assert_eq!(info.bavail, info.bfree);
+        // What a file may take: the blocks kept for the tree are free, but
+        // not available.
+        assert!(info.bavail < info.bfree);
         // The longest name is the on-disk format's, not a number of this
         // adapter's own: what `statfs` promises is what `create` honours.
         assert_eq!(info.namemax, eclipsefs::format::MAX_NAME_LEN);
@@ -2487,6 +2677,261 @@ mod tests {
             fs.inner.lock().stat(ino).unwrap().size,
             63 * 4096 + 7 + 4096
         );
+    }
+
+    /// generic/079: the VFS refuses opens for writing of an immutable
+    /// file and non-append writes of an append-only one by the flags the
+    /// inode gives it. EclipseFS kept them (`chattr` worked) but never gave
+    /// them, so every such open went through.
+    #[test]
+    fn chattr_flags_reach_the_vfs() {
+        const FS_IMMUTABLE_FL: u32 = 0x10;
+        const FS_APPEND_FL: u32 = 0x20;
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let a = root.create("a", FileType::File, 0o644).unwrap();
+        let b = root.create("b", FileType::File, 0o644).unwrap();
+        assert_eq!(a.fs_flags(), Some(0));
+        let ino = |n: &Arc<dyn INode>| n.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        fs.inner.lock().set_flags(ino(&a), FS_IMMUTABLE_FL).unwrap();
+        assert_eq!(a.fs_flags(), Some(FS_IMMUTABLE_FL));
+        // Set through the VFS (`FS_IOC_FSSETXATTR`) too, and read back after
+        // a commit, from the shared side.
+        assert_eq!(b.set_fs_flags(FS_APPEND_FL), Some(Ok(())));
+        fs.sync().unwrap();
+        assert_eq!(b.fs_flags(), Some(FS_APPEND_FL));
+        assert_eq!(root.find("b").unwrap().fs_flags(), Some(FS_APPEND_FL));
+        assert_eq!(b.set_fs_flags(0), Some(Ok(())));
+        assert_eq!(b.fs_flags(), Some(0));
+    }
+
+    /// generic/093: a write to a file takes its `security.capability`
+    /// away. The write path asks the inode whether there is anything to
+    /// take (`privs_to_kill`) and removes it through `INode::xattr`;
+    /// EclipseFS answered neither, so a changed program kept its powers.
+    #[test]
+    fn a_write_takes_file_capabilities_off() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let f = root.create("prog", FileType::File, 0o755).unwrap();
+        // Nothing to take off a plain file, and the answer is kept.
+        assert!(!f.privs_to_kill());
+        assert!(fs
+            .nosec
+            .lock()
+            .contains(&f.downcast_ref::<EclipseMountINode>().unwrap().ino));
+        let cap = XattrCall::Set {
+            name: "security.capability",
+            value: &[1, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            flags: 0,
+        };
+        assert_eq!(f.xattr(cap), Some(Ok(XattrOut::Done)));
+        // Setting it forgot the kept answer.
+        assert!(f.privs_to_kill());
+        crate::fs::file::setid::remove_privs(&f);
+        assert_eq!(
+            f.xattr(XattrCall::Get("security.capability")),
+            Some(Err(FsError::EntryNotFound))
+        );
+        assert!(!f.privs_to_kill());
+        // A set-id bit given by chmod is seen too.
+        let mut m = f.metadata().unwrap();
+        m.mode |= 0o4000;
+        f.set_metadata(&m).unwrap();
+        assert!(f.privs_to_kill());
+        // Other attributes stay, and list as the VFS wants them.
+        let note = XattrCall::Set {
+            name: "user.note",
+            value: b"x",
+            flags: 0,
+        };
+        assert_eq!(f.xattr(note), Some(Ok(XattrOut::Done)));
+        assert_eq!(
+            f.xattr(XattrCall::List),
+            Some(Ok(XattrOut::Names(b"user.note\0".to_vec())))
+        );
+    }
+
+    /// generic/099: an ACL kept on an EclipseFS disk is enforced after a
+    /// remount. The permission checks read the ACL registry
+    /// (`crate::fs::acl`), which only an ACL set since the mount had
+    /// reached: a file's stored ACL meant nothing once the disk came back.
+    #[test]
+    fn a_stored_acl_comes_back_with_the_mount() {
+        // `user::rw- user:1000:rwx group::r-- mask::rwx other::r--`.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, 6u16, u32::MAX),
+            (0x02, 7, 1000),
+            (0x04, 4, u32::MAX),
+            (0x10, 7, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let disk = formatted(16 * 1024 * 1024);
+        {
+            let fs = EclipseMountFs::open(&MountBackend::Block(disk.clone()), false).unwrap();
+            let root = fs.root_inode();
+            let f = root.create("shared", FileType::File, 0o664).unwrap();
+            let d = root.create("inherits", FileType::Dir, 0o775).unwrap();
+            let set = |name| XattrCall::Set {
+                name,
+                value: &acl,
+                flags: 0,
+            };
+            assert_eq!(
+                f.xattr(set(super::super::acl::ACL_ACCESS)),
+                Some(Ok(XattrOut::Done))
+            );
+            assert_eq!(
+                d.xattr(set(super::super::acl::ACL_DEFAULT)),
+                Some(Ok(XattrOut::Done))
+            );
+            fs.sync().unwrap();
+        }
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let f = root.find("shared").unwrap().metadata().unwrap();
+        let d = root.find("inherits").unwrap().metadata().unwrap();
+        let access = super::super::acl::access_acl(f.dev, f.inode).expect("access ACL lost");
+        assert_eq!(access.to_xattr(), acl);
+        let default = super::super::acl::default_acl(d.dev, d.inode).expect("default ACL lost");
+        assert_eq!(default.to_xattr(), acl);
+        assert!(super::super::acl::default_acl(f.dev, f.inode).is_none());
+    }
+
+    /// generic/099: `setfacl`/`chacl` on EclipseFS. The ACL names went to
+    /// EclipseFS's own attribute call, which stored the bytes as any other
+    /// attribute (or refused them), and the VFS never parsed them, kept
+    /// the mode in step or told the permission checks: they are the
+    /// VFS's to judge, with `INode::xattr` as the store.
+    #[test]
+    fn acl_names_go_to_the_vfs() {
+        use crate::fs::{eclipsefs_xattr, XattrRequest};
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        for name in [
+            super::super::acl::ACL_ACCESS,
+            super::super::acl::ACL_DEFAULT,
+        ] {
+            assert!(eclipsefs_xattr(&f, "/f", XattrRequest::Get(name), 0, true).is_none());
+            let set = XattrRequest::Set {
+                name,
+                value: b"",
+                flags: 0,
+            };
+            assert!(eclipsefs_xattr(&f, "/f", set, 0, true).is_none());
+            assert!(eclipsefs_xattr(&f, "/f", XattrRequest::Remove(name), 0, true).is_none());
+        }
+        // Every other name is still EclipseFS's.
+        assert!(eclipsefs_xattr(&f, "/f", XattrRequest::Get("user.x"), 0, true).is_some());
+    }
+
+    /// generic/103: `f_bavail` is what a file may still take, so an
+    /// `fallocate` of it (less a little) fits. It said every free block,
+    /// the ones kept back for the tree included.
+    #[test]
+    fn statfs_available_space_fits_in_a_file() {
+        let disk = formatted(64 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let info = fs.info();
+        assert!(info.bavail < info.bfree);
+        let f = fs
+            .root_inode()
+            .create("spc", FileType::File, 0o644)
+            .unwrap();
+        let ino = f.downcast_ref::<EclipseMountINode>().unwrap().ino;
+        let want = (info.bavail * info.bsize - 512 * 1024) as u64;
+        fs.inner.lock().fallocate(ino, 0, 0, want).unwrap();
+    }
+
+    /// generic/003: a read moves the access time by the mount's rule, and
+    /// only it: no change time. EclipseFS kept the time a file was made
+    /// with for ever.
+    #[test]
+    fn a_read_moves_the_access_time_and_nothing_else() {
+        use rcore_fs::vfs::AtimeMode;
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        f.write_at(0, b"aaa\n").unwrap();
+        let mut m = f.metadata().unwrap();
+        m.atime = Timespec { sec: 1, nsec: 0 };
+        m.mtime = Timespec { sec: 1, nsec: 0 };
+        f.set_metadata(&m).unwrap();
+        let before = f.metadata().unwrap();
+        let mut buf = [0u8; 4];
+        // `noatime` or `O_NOATIME`: nothing moves.
+        f.read_at_atime(0, &mut buf, AtimeMode::Never).unwrap();
+        assert_eq!(f.metadata().unwrap().atime, before.atime);
+        // relatime: older than the change, so the first read moves it.
+        assert_eq!(
+            f.read_at_atime(0, &mut buf, AtimeMode::Relatime).unwrap(),
+            4
+        );
+        assert_eq!(&buf, b"aaa\n");
+        let after = f.metadata().unwrap();
+        assert!(after.atime.sec > 1, "{:?}", after.atime);
+        assert_eq!(after.mtime, before.mtime);
+        assert_eq!(after.ctime, before.ctime);
+        // ... and the next one does not.
+        f.read_at_atime(0, &mut buf, AtimeMode::Relatime).unwrap();
+        assert_eq!(f.metadata().unwrap().atime, after.atime);
+        // strictatime: every read.
+        f.read_at_atime(0, &mut buf, AtimeMode::Strict).unwrap();
+        let strict = f.metadata().unwrap();
+        assert_ne!(strict.atime, after.atime);
+        assert_eq!(strict.ctime, before.ctime);
+        // A listing of a directory moves its access time the same way
+        // (`dir_accessed`: the attributes with a new access time only).
+        let d = fs.root_inode().create("d", FileType::Dir, 0o755).unwrap();
+        let mut dm = d.metadata().unwrap();
+        let dctime = dm.ctime;
+        dm.atime = Timespec {
+            sec: dm.atime.sec + 5,
+            nsec: 0,
+        };
+        d.set_metadata(&dm).unwrap();
+        let back = d.metadata().unwrap();
+        assert_eq!(back.atime, dm.atime);
+        assert_eq!(back.ctime, dctime);
+        // `utimensat` stamps a new change time: that one is kept moving.
+        let mut um = f.metadata().unwrap();
+        um.atime = Timespec { sec: 7, nsec: 0 };
+        um.ctime = Timespec {
+            sec: um.ctime.sec + 100,
+            nsec: 0,
+        };
+        f.set_metadata(&um).unwrap();
+        assert_ne!(f.metadata().unwrap().ctime, before.ctime);
+        assert!(fs.updates_atime());
+    }
+
+    /// generic/184: `mknod c 1 3` on EclipseFS is `/dev/null`: the node
+    /// says which device it is, and the open goes to that device.
+    #[test]
+    fn a_device_node_names_its_device() {
+        let disk = formatted(16 * 1024 * 1024);
+        let fs = EclipseMountFs::open(&MountBackend::Block(disk), false).unwrap();
+        let root = fs.root_inode();
+        let null = root
+            .create2("null", FileType::CharDevice, 0o666, (1 << 8) | 3)
+            .unwrap();
+        assert_eq!(null.device_number(), Some((1 << 8) | 3));
+        let blk = root
+            .create2("sda", FileType::BlockDevice, 0o660, 8 << 8)
+            .unwrap();
+        assert_eq!(blk.device_number(), Some(8 << 8));
+        let f = root.create("f", FileType::File, 0o644).unwrap();
+        assert_eq!(f.device_number(), None);
+        let p = root.create("p", FileType::NamedPipe, 0o644).unwrap();
+        assert_eq!(p.device_number(), None);
     }
 
     /// A disk that fills up: what is kept never outgrows the room there is,

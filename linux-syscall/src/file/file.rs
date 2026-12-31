@@ -187,6 +187,7 @@ pub(super) fn btrfs_uring_cmd(
     linux_object::fs::btrfs_encoded_ioctl(f, cmd, arg, &FsIoctlCtx { proc: p })
 }
 mod btrfs_send;
+mod clone_unsupported;
 mod fs_flags;
 mod landlock_ioctl;
 mod quotactl;
@@ -2172,9 +2173,11 @@ impl Syscall<'_> {
             // FICLONE family and FS_IOC_FIEMAP are answered at the VFS layer on Linux.
             // Without a supporting mount, falling through hits sfs's unknown-cmd
             // → EINVAL, which `cp`/`apt`/`dpkg` do not treat as "copy instead" (they want EOPNOTSUPP).
-            if linux_object::fs::is_vfs_clone_ioctl(request as u32)
-                || request as u32 == linux_object::fs::FS_IOC_FIEMAP
-            {
+            if linux_object::fs::is_vfs_clone_ioctl(request as u32) {
+                let kind = file.inode().metadata().map(|m| m.type_);
+                return Err(clone_unsupported::clone_unsupported(kind));
+            }
+            if request as u32 == linux_object::fs::FS_IOC_FIEMAP {
                 return Err(LxError::EOPNOTSUPP);
             }
         }

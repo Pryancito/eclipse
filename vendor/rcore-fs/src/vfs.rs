@@ -1128,8 +1128,8 @@ pub trait FileSystem: Sync + Send {
     /// Whether a read here moves the file's access time at all.
     ///
     /// The mount reports what the filesystem does with it: a mount of one
-    /// that never writes an access time back (an EclipseFS or btrfs volume,
-    /// a filesystem served by a process) is `noatime` in `statfs(2)` and in
+    /// that never writes an access time back (a filesystem served by a
+    /// process) is `noatime` in `statfs(2)` and in
     /// `/proc/mounts` whatever it was asked for, because that is what it is.
     /// The default is `false`, so a filesystem is not taken to keep access
     /// times until it says it does; a wrapper forwards the question.

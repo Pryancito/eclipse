@@ -751,6 +751,7 @@ impl CowFs {
             total_bytes: total * BS,
             bytes_used: (total - self.sp.alloc.free_blocks() - self.sp.alloc.deferred_blocks())
                 * BS,
+            avail_bytes: (self.sp.data_avail() + (total - self.sp.alloc.total_blocks())) * BS,
         }
     }
 
@@ -2463,6 +2464,10 @@ impl CowFs {
         if d.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
+        if d.nlink == 0 {
+            // A directory removed while open (see `drop_link`).
+            return Err(Error::NotFound);
+        }
         let index = match at {
             Some(i) if (2..u64::MAX).contains(&i) => i,
             Some(_) => return Err(Error::Invalid),
@@ -2623,7 +2628,18 @@ impl CowFs {
             let mut p = self.inode(dir)?;
             p.nlink = p.nlink.saturating_sub(1).max(2);
             self.put_inode(dir, p)?;
-            return self.purge(ino);
+            if !self.is_open(self.out(ino)) {
+                return self.purge(ino);
+            }
+            // Still open (`rename` over a directory a program has open,
+            // generic/035): it stays, empty and with no links, until its
+            // last close, as an open file does; nothing is made in it.
+            i.nlink = 0;
+            i.ctime = self.now();
+            self.put_inode(ino, i)?;
+            self.upsert(Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM, ino), Vec::new())?;
+            self.orphans.insert(self.out(ino));
+            return Ok(());
         }
         if i.nlink > 1 {
             i.nlink -= 1;
@@ -2834,6 +2850,9 @@ impl CowFs {
             return Err(Error::Exists);
         }
         let d = self.inode(dir)?;
+        if d.kind() == FileKind::Dir && d.nlink == 0 {
+            return Err(Error::NotFound);
+        }
         permit(immutable(&d))?;
         let ino = self.fs_item.next_ino;
         // Past INO_MASK a number reads as another subvolume's handle: the
@@ -2965,7 +2984,11 @@ impl CowFs {
         if self.dir_lookup(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
-        permit(frozen(&i) || immutable(&self.inode(dir)?))?;
+        let d = self.inode(dir)?;
+        if d.kind() == FileKind::Dir && d.nlink == 0 {
+            return Err(Error::NotFound);
+        }
+        permit(frozen(&i) || immutable(&d))?;
         self.add_entry(dir, name, ino, i.kind())?;
         i.nlink += 1;
         i.ctime = self.now();
@@ -3011,8 +3034,12 @@ impl CowFs {
                 || frozen(&self.inode(new_dir)?)
                 || !moving_subvol && frozen(&self.inode(e.ino)?),
         )?;
-        if self.inode(new_dir)?.kind() != FileKind::Dir {
+        let nd = self.inode(new_dir)?;
+        if nd.kind() != FileKind::Dir {
             return Err(Error::NotDir);
+        }
+        if nd.nlink == 0 {
+            return Err(Error::NotFound);
         }
         if is_dir && !moving_subvol && old_dir != new_dir {
             let mut cur = new_dir;
@@ -4754,6 +4781,21 @@ impl CowFs {
         self.set_attr_l(ino, mode, uid, gid, atime, mtime)
     }
 
+    /// A read moved the access time of `h` to `t` (`touch_atime`): no
+    /// change time with it, and nothing on a file with `FL_NOATIME`
+    /// (`chattr +A`) or an immutable one.
+    pub fn touch_atime(&mut self, h: u64, t: (u64, u32)) -> Result<()> {
+        let ino = self.at_rw(h)?;
+        self.growable()?;
+        let mut i = self.inode(ino)?;
+        if frozen(&i) || i.flags & FL_NOATIME as u64 != 0 || i.atime == t {
+            return Ok(());
+        }
+        i.atime = t;
+        self.put_inode(ino, i)?;
+        self.commit()
+    }
+
     pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
         let d = self.at(dir)?;
         let ino = self.lookup_l(d, name.as_ref())?;
@@ -5317,10 +5359,11 @@ impl CowFs {
         if xattr_owners.iter().any(|o| !inodes.contains_key(o)) {
             return Err(Error::Corrupt("fsck: xattr of a missing inode"));
         }
-        if orphans
-            .iter()
-            .any(|o| inodes.get(o).is_none_or(|i| i.kind() == FileKind::Dir))
-        {
+        if orphans.iter().any(|o| {
+            inodes
+                .get(o)
+                .is_none_or(|i| i.kind() == FileKind::Dir && i.nlink != 0)
+        }) {
             return Err(Error::Corrupt("fsck: orphan item of no file"));
         }
         let root = item.root_dir;
@@ -5330,7 +5373,10 @@ impl CowFs {
             }
             let n = names.get(&ino).copied().unwrap_or(0);
             let r = refs.get(&ino).copied().unwrap_or(0);
-            let ok = if i.kind() == FileKind::Dir {
+            let ok = if i.kind() == FileKind::Dir && orphans.contains(&ino) {
+                // Removed while open: no name, no links, nothing in it.
+                n == 0 && i.nlink == 0 && subdirs.get(&ino).is_none()
+            } else if i.kind() == FileKind::Dir {
                 n == u32::from(ino != root)
                     && i.nlink == 2 + subdirs.get(&ino).copied().unwrap_or(0)
             } else {
@@ -5365,7 +5411,7 @@ impl CowFs {
         }
         let dirs: Vec<u64> = inodes
             .iter()
-            .filter(|(_, i)| i.kind() == FileKind::Dir)
+            .filter(|(n, i)| i.kind() == FileKind::Dir && !orphans.contains(n))
             .map(|(&n, _)| n)
             .collect();
         for &d in &dirs {
