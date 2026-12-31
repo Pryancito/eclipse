@@ -103,6 +103,9 @@ mod refusal_tests;
 #[cfg(test)]
 mod byte_name_tests;
 
+#[cfg(test)]
+mod name_max_tests;
+
 impl Syscall<'_> {
     /// return a null-terminated string containing an absolute pathname
     /// that is the current working directory of the calling process.
