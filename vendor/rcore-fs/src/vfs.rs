@@ -45,6 +45,13 @@ pub trait INode: Any + Sync + Send {
         Ok(())
     }
 
+    /// Whether a write may have privileges to take off this file (a
+    /// set-id bit, `security.capability`): `false` lets it skip the
+    /// lookups (Linux's `S_NOSEC`).
+    fn privs_to_kill(&self) -> bool {
+        true
+    }
+
     /// Poll the events, return a bitmap of events.
     fn poll(&self) -> Result<PollStatus>;
 
