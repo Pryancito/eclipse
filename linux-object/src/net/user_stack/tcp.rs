@@ -2543,6 +2543,10 @@ impl Socket for ServedTcpSocket {
         alloc::vec![(SOL_TCP, TCP_CM_INQ, inq)]
     }
 
+    fn zerocopy_frags(&self) -> bool {
+        self.opts.lock().zerocopy && self.link.joined(self.sock).is_none()
+    }
+
     fn send_zerocopy(&self) {
         if !self.opts.lock().zerocopy || self.link.joined(self.sock).is_some() {
             return;
