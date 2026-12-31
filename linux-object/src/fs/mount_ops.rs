@@ -200,6 +200,24 @@ fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSy
     Some(fs)
 }
 
+/// The filesystem some mount shows of `disk` (`user_get_super`), for
+/// `quotactl`.
+pub(crate) fn mounted_from(disk: &str) -> Option<Arc<dyn FileSystem>> {
+    let opened = OPENED_DISKS.lock();
+    let o = opened.iter().find(|o| o.disk == disk && o.mounts > 0)?;
+    o.fs.upgrade()
+}
+
+/// Every filesystem mounted from a disk.
+pub(crate) fn mounted_disks() -> Vec<Arc<dyn FileSystem>> {
+    OPENED_DISKS
+        .lock()
+        .iter()
+        .filter(|o| o.mounts > 0)
+        .filter_map(|o| o.fs.upgrade())
+        .collect()
+}
+
 /// Whether `a` and `b` are one filesystem, either wrapped for a mount.
 fn same_fs(a: &Arc<dyn FileSystem>, b: &Arc<dyn FileSystem>) -> bool {
     let bare = |f: &Arc<dyn FileSystem>| {
@@ -314,12 +332,14 @@ pub(super) fn reopen_writable(
 }
 
 /// Open `backend` as a filesystem of type `fstype`. `data` is mount(2)'s
-/// option string; only EclipseFS reads options of its own from it.
+/// option string; only EclipseFS reads options of its own from it. `rdev`
+/// is the block device's number, which ext4 takes as its `st_dev`.
 pub(crate) fn open_filesystem(
     backend: MountBackend,
     fstype: &str,
     read_only: bool,
     data: &str,
+    rdev: Option<usize>,
 ) -> LxResult<Arc<dyn FileSystem>> {
     match fstype {
         // Linux's btrfs has no DAX: `dax` is an option it does not know
@@ -328,7 +348,7 @@ pub(crate) fn open_filesystem(
         "btrfs" => open_btrfs(&backend, read_only).map_err(LxError::from),
         "eclipsefs" => open_eclipsefs(&backend, read_only, data).map_err(LxError::from),
         "ext4" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
-        "ext4" => super::ext4_mount::open_ext4(&backend, read_only).map_err(LxError::from),
+        "ext4" => super::ext4_mount::open_ext4(&backend, read_only, rdev).map_err(LxError::from),
         _ => Err(LxError::ENODEV),
     }
 }
@@ -743,8 +763,9 @@ fn mount_fs_in(
     {
         Some(fs) => fs,
         None => {
+            let rdev = super::block_mount::rdev_of(&source_inode);
             let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
-            let fs = open_filesystem(backend, fstype, read_only, data)?;
+            let fs = open_filesystem(backend, fstype, read_only, data, rdev)?;
             if let Some((o, _)) = &btrfs_opts {
                 super::btrfs_opts::apply_space_cache(&fs, o)?;
             }
@@ -759,6 +780,9 @@ fn mount_fs_in(
     } else {
         fs
     };
+    if fstype == "ext4" {
+        super::ext4_mount::apply_mount_options(&fs, data)?;
+    }
     let opts = match &btrfs_opts {
         Some((o, rest)) => {
             build_options_string(flags, &super::btrfs_opts::line_words(&fs, o, rest))

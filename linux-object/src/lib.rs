@@ -51,6 +51,7 @@ pub mod process;
 pub mod seccomp;
 pub mod signal;
 pub mod sud;
+pub mod swap_reclaim;
 pub mod sync;
 pub mod syscall_stats;
 pub mod sysctl;

@@ -1658,11 +1658,12 @@ fn the_descriptors_these_arms_hand_out_and_the_ones_they_ask_for() {
                 epoll
             );
 
-            // And one arm that reads nothing and refuses everything.
+            // And `quotactl`, whose type (the command's low byte, 0x92 here)
+            // is checked before anything is read.
             assert_eq!(
                 by_number(sys, Sys::QUOTACTL, [A_DESCRIPTOR_OF_NOBODY; 6]).await,
-                errno(LxError::ENOSYS),
-                "quotactl answered something other than ENOSYS"
+                errno(LxError::EINVAL),
+                "quotactl read its words in another order"
             );
         })
     });

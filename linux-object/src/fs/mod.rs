@@ -12,6 +12,7 @@ mod btrfs_props;
 mod btrfs_remap;
 mod btrfs_subvol_mount;
 pub mod protected;
+pub mod quota;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
@@ -39,6 +40,7 @@ pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod ext4_mount;
 pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
+pub use ext4_mount::{ext4_projid, ext4_set_projid, ext4_statfs_project};
 mod eclipsefs_pending;
 pub(crate) mod epoll;
 pub mod fscrypt;
@@ -143,6 +145,7 @@ mod signalfd;
 pub mod stdio;
 pub mod swap;
 pub mod ublk;
+pub mod zram;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
@@ -1088,7 +1091,18 @@ pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<
     // bad one changes nothing (btrfs/220).
     let btrfs_data = btrfs_remount_words(&ns, target, flags, data)?;
     let data = btrfs_data.as_deref().unwrap_or(data);
+    let ext4_data = ext4_remount_words(&ns, target, flags, data);
+    let data = ext4_data.as_deref().unwrap_or(data);
     mount_ops::reopen_writable(&ns, target, flags, data)?;
+    // `sync_filesystem` before a volume goes read-only: what was changed is
+    // on the disk for whoever reads it there next (quotacheck, an fsck).
+    if flags & mount_state::MS_BIND == 0 && mount_state::flags_read_only(flags, data) {
+        if let Ok(node) = mount_ops::resolve_in(&ns, &normalize_mount_target(target)) {
+            if let Some(fs) = node.mounted_inner_fs() {
+                let _ = fs.sync();
+            }
+        }
+    }
     let table = ns.table();
     let mut mounts = table.lock();
     remount_entry(&mut mounts, target, flags, data)
@@ -1120,6 +1134,27 @@ fn btrfs_remount_words(
     let node = mount_ops::resolve_in(ns, &norm)?;
     let fs = node.mounted_inner_fs().unwrap_or_else(|| node.backing_fs());
     Ok(Some(btrfs_opts::line_words(&fs, &o, &rest)))
+}
+
+/// For a remount of an ext4 that names no quota option: the line's quota
+/// options kept (`ext4_reconfigure` keeps the volume's own).
+fn ext4_remount_words(
+    ns: &Arc<mnt_ns::MountNamespace>,
+    target: &str,
+    flags: usize,
+    data: &str,
+) -> Option<String> {
+    if flags & mount_state::MS_BIND != 0 {
+        return None;
+    }
+    let norm = normalize_mount_target(target);
+    let table = ns.table();
+    let mounts = table.lock();
+    let m = mounts.iter().rev().find(|m| m.target == norm)?;
+    if m.fstype != "ext4" {
+        return None;
+    }
+    ext4_mount::kept_quota_words(&m.options, data)
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -1893,6 +1928,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    zram::init_nodes(&devfs_root);
     devfs_mknod(
         &devfs_root,
         "btrfs-control",
@@ -2831,12 +2867,12 @@ fn open_block_root(inode: Arc<dyn INode>) -> Option<(Arc<dyn FileSystem>, &'stat
         block_mount::MountBackend::File(file) => {
             return ["eclipsefs", "btrfs"].iter().copied().find_map(|fstype| {
                 let backend = block_mount::MountBackend::File(file.clone());
-                let fs = mount_ops::open_filesystem(backend, fstype, false, "").ok()?;
+                let fs = mount_ops::open_filesystem(backend, fstype, false, "", None).ok()?;
                 Some((fs, fstype))
             });
         }
     };
-    let fs = mount_ops::open_filesystem(backend, fstype, false, "").ok()?;
+    let fs = mount_ops::open_filesystem(backend, fstype, false, "", None).ok()?;
     Some((fs, fstype))
 }
 
@@ -2992,6 +3028,7 @@ async fn mount_fstab(root: &Arc<MNode>) {
                             }
                         };
 
+                        let rdev = block_mount::rdev_of(&source_inode);
                         let backend = match block_mount::MountBackend::from_inode(source_inode) {
                             Ok(b) => b,
                             Err(e) => {
@@ -3026,6 +3063,7 @@ async fn mount_fstab(root: &Arc<MNode>) {
                             fstype_parsed,
                             mount_state::flags_read_only(flags, options),
                             options,
+                            rdev,
                         ) {
                             Ok(f) => f,
                             Err(e) => {
@@ -3194,7 +3232,10 @@ pub fn register_shrinkers() -> bool {
     // EclipseFS's kept blocks are on its disk: giving one back is dropping
     // it, so direct reclaim may ask.
     let eclipsefs = kernel_hal::shrinker::register(&eclipsefs_cache::SHRINKER);
-    direct && deferred && eclipsefs
+    // Anonymous memory to swap sweeps page tables and the store may
+    // allocate: the worker only.
+    let anon = kernel_hal::shrinker::register_deferred(&crate::swap_reclaim::RECLAIMER);
+    direct && deferred && eclipsefs && anon
 }
 
 /// extension for INode

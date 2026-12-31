@@ -1,0 +1,112 @@
+//! The ext4 mount as the tools see it from outside.
+
+extern crate std;
+
+use super::*;
+use crate::fs::devfs::BlockDev;
+use crate::fs::eclipsefs_mount::testdisk::RamDisk;
+use alloc::string::String;
+use std::process::Command;
+
+/// A volume `mke2fs` made, on a RAM disk; `None` without `mke2fs`.
+fn ext4_disk(extra: &[&str]) -> Option<Arc<RamDisk>> {
+    static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(alloc::format!("eclipse-e4dev-{}-{n}", std::process::id()));
+    std::fs::write(&path, alloc::vec![0u8; 64 << 20]).ok()?;
+    let out = Command::new("mke2fs")
+        .args(["-q", "-F", "-t", "ext4", "-r", "1"])
+        .args(extra)
+        .arg(&path)
+        .output()
+        .ok()?;
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    out.status.success().then(|| {
+        Arc::new(RamDisk {
+            bytes: Mutex::new(bytes),
+        })
+    })
+}
+
+/// quota-tools find the mount of a path by comparing its `st_dev` with the
+/// `st_rdev` of the device in /proc/mounts: on Linux they are the same.
+#[test]
+fn a_volume_on_a_block_device_has_the_device_number_as_st_dev() {
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(1, disk, String::from("sdb")));
+    let rdev = crate::fs::block_mount::rdev_of(&node).expect("a block device");
+    let backend = MountBackend::from_inode(node).unwrap();
+    let fs = open_ext4(&backend, false, Some(rdev)).unwrap();
+    assert_eq!(fs.root_inode().metadata().unwrap().dev, rdev);
+}
+
+/// A volume in a file (no device number) gets one of its own, the same at
+/// each mount: a file handle names it.
+#[test]
+fn a_volume_in_a_file_keeps_its_own_number_at_each_mount() {
+    let Some(disk) = ext4_disk(&["-U", "8e4b5a9c-1d2e-4f30-9a1b-2c3d4e5f6071"]) else {
+        return;
+    };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(2, disk, String::from("sdc")));
+    let dev = |fs: Arc<dyn FileSystem>| fs.root_inode().metadata().unwrap().dev;
+    let a = dev(open_ext4(&MountBackend::from_inode(node.clone()).unwrap(), true, None).unwrap());
+    let b = dev(open_ext4(&MountBackend::from_inode(node.clone()).unwrap(), true, None).unwrap());
+    assert_eq!(a, b);
+    assert_ne!(a, crate::fs::block_mount::rdev_of(&node).unwrap());
+}
+
+/// `statfs` under a directory that hands its project down, with project
+/// limits on, is that project's: its limit, and the least of what is left
+/// of it and what the volume has (generic/762).
+#[test]
+fn statfs_of_a_project_directory_says_the_project_limit() {
+    use ext4::quota::{Dqblk, PRJQUOTA, QC_SPC_HARD};
+    let Some(disk) = ext4_disk(&["-O", "quota,project", "-I", "256"]) else {
+        return;
+    };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(3, disk, String::from("sdd")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let root = fs.root_inode();
+    let dir = root
+        .create("dir", rcore_fs::vfs::FileType::Dir, 0o755)
+        .unwrap();
+    let base = fs.info();
+    let mut info = fs.info();
+    ext4_statfs_project(&dir, &mut info);
+    assert_eq!(info.blocks, base.blocks, "no limits yet");
+    let e4 = fs
+        .as_any_ref()
+        .unwrap()
+        .downcast_ref::<Ext4MountFs>()
+        .unwrap();
+    {
+        let mut v = e4.locked();
+        v.quota_enforce(PRJQUOTA, true).unwrap();
+        let lim = Dqblk {
+            bhardlimit: 1 << 20,
+            ..Default::default()
+        };
+        v.quota_set(PRJQUOTA, 55, QC_SPC_HARD, &lim).unwrap();
+    }
+    assert_eq!(ext4_set_projid(&dir, 55), Some(Ok(())));
+    let flags = dir.fs_flags().unwrap();
+    dir.set_fs_flags(flags | 0x2000_0000).unwrap().unwrap();
+    let f = dir
+        .create("f", rcore_fs::vfs::FileType::File, 0o644)
+        .unwrap();
+    f.write_at(0, &[1u8; 8192]).unwrap();
+    let mut info = fs.info();
+    ext4_statfs_project(&dir, &mut info);
+    let bs = info.frsize;
+    assert_eq!(info.blocks, (1 << 20) / bs);
+    // The directory's own block is the project's too, as the file's are.
+    let used = (dir.metadata().unwrap().blocks + f.metadata().unwrap().blocks) * 512;
+    assert_eq!(info.bavail, (1 << 20) / bs - used / bs);
+    // The volume's own numbers are the root's.
+    let mut info = fs.info();
+    ext4_statfs_project(&root, &mut info);
+    assert_eq!(info.blocks, base.blocks);
+    assert_eq!(ext4_projid(&f), Some(55), "a new file takes the project");
+}
