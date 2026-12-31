@@ -15,6 +15,8 @@ use crate::{le, Error, Result};
 pub(crate) const NAME_MAX: usize = 255;
 const TAIL: usize = 12;
 const TAIL_FT: u8 = 0xDE;
+/// From how many blocks a directory's names are kept in memory.
+const INDEX_FROM: u64 = 4;
 
 /// An entry found: where it is.
 #[derive(Clone, Copy, Debug)]
@@ -122,7 +124,11 @@ impl Ext4 {
             let blk = self.block(p)?.to_vec();
             for r in self.parse_block(&blk)? {
                 if r.ino != 0 {
-                    out.push((blk[r.off + 8..r.off + 8 + r.name_len].to_vec(), r.ino, r.ftype));
+                    out.push((
+                        blk[r.off + 8..r.off + 8 + r.name_len].to_vec(),
+                        r.ino,
+                        r.ftype,
+                    ));
                 }
             }
         }
@@ -131,6 +137,9 @@ impl Ext4 {
 
     pub(crate) fn dir_find(&mut self, dir: u32, name: &[u8]) -> Result<Option<Found>> {
         let n = self.dir_nblocks(dir)?;
+        if n >= INDEX_FROM {
+            return self.dir_find_indexed(dir, name, n);
+        }
         for lblk in 0..n {
             let p = self.dir_pblk(dir, lblk)?;
             let blk = self.block(p)?;
@@ -156,7 +165,63 @@ impl Ext4 {
         Ok(None)
     }
 
-    /// Whether `dir` has entries other than `.` and `..`.
+    /// `dir_find` in a directory of `n` blocks, through the names kept in
+    /// memory (built on the first look): a linear directory of thousands
+    /// of names otherwise costs a read of every block per lookup.
+    fn dir_find_indexed(&mut self, dir: u32, name: &[u8], n: u64) -> Result<Option<Found>> {
+        if self.node(dir)?.names.is_none() {
+            let mut names = alloc::collections::BTreeMap::new();
+            for lblk in 0..n {
+                let p = self.dir_pblk(dir, lblk)?;
+                let blk = self.block(p)?.to_vec();
+                for r in self.parse_block(&blk)? {
+                    if r.ino != 0 {
+                        names.insert(
+                            blk[r.off + 8..r.off + 8 + r.name_len].to_vec(),
+                            (lblk, r.off as u32),
+                        );
+                    }
+                }
+            }
+            self.node(dir)?.names = Some(names);
+        }
+        let Some(&(lblk, off)) = self.node(dir)?.names.as_ref().and_then(|m| m.get(name)) else {
+            return Ok(None);
+        };
+        let off = off as usize;
+        let p = self.dir_pblk(dir, lblk)?;
+        let blk = self.block(p)?;
+        let ino = le::u32(blk, off);
+        if ino == 0
+            || blk[off + 6] as usize != name.len()
+            || off + 8 + name.len() > blk.len()
+            || &blk[off + 8..off + 8 + name.len()] != name
+        {
+            return Err(Error::Corrupt("directory name index"));
+        }
+        Ok(Some(Found {
+            ino,
+            ftype: blk[off + 7],
+            lblk,
+            off,
+        }))
+    }
+
+    /// Keep the in-memory names of `dir`, if it has them, in step.
+    fn note_name(&mut self, dir: u32, name: &[u8], at: Option<(u64, usize)>) -> Result<()> {
+        if let Some(m) = self.node(dir)?.names.as_mut() {
+            match at {
+                Some((lblk, off)) => {
+                    m.insert(name.to_vec(), (lblk, off as u32));
+                }
+                None => {
+                    m.remove(name);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn dir_is_empty(&mut self, dir: u32) -> Result<bool> {
         for (name, _, _) in self.dir_list(dir)? {
             if name != b"." && name != b".." {
@@ -232,6 +297,7 @@ impl Ext4 {
         let n = self.node(dir)?;
         le::put32(&mut n.raw, I_FLAGS, flags & !FL_INDEX);
         n.dirty = true;
+        n.names = None;
         Ok(())
     }
 
@@ -243,7 +309,11 @@ impl Ext4 {
         self.dir_unindex(dir)?;
         let need = entry_len(name.len());
         let bs = self.bs;
-        let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 { ftype } else { 0 };
+        let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 {
+            ftype
+        } else {
+            0
+        };
         let n = self.dir_nblocks(dir)?;
         // The last block first: where a new name usually fits.
         for lblk in (0..n).rev() {
@@ -264,6 +334,7 @@ impl Ext4 {
                 let rec = r.rec - used;
                 write_entry(b, at, ino, rec_len_to_disk(rec, bs), name, ftype);
                 self.seal_dir_block(dir, p)?;
+                self.note_name(dir, name, Some((lblk, at)))?;
                 return Ok(());
             }
         }
@@ -280,6 +351,7 @@ impl Ext4 {
         }
         self.seal_dir_block(dir, p)?;
         self.map(dir)?.insert(n, p, 1, false);
+        self.note_name(dir, name, Some((n, 0)))?;
         self.add_blocks(dir, 1)?;
         self.account_tree(dir)?;
         let size = (n + 1) * bs as u64;
@@ -309,18 +381,33 @@ impl Ext4 {
             b[f.off + 7] = 0;
         } else {
             let prev = &entries[i - 1];
-            le::put16(b, prev.off + 4, rec_len_to_disk(prev.rec + entries[i].rec, bs));
+            le::put16(
+                b,
+                prev.off + 4,
+                rec_len_to_disk(prev.rec + entries[i].rec, bs),
+            );
         }
         self.seal_dir_block(dir, p)?;
+        self.note_name(dir, name, None)?;
         Ok(f)
     }
 
     /// Point the entry `name` of `dir` at `ino` instead.
-    pub(crate) fn dir_retarget(&mut self, dir: u32, name: &[u8], ino: u32, ftype: u8) -> Result<u32> {
+    pub(crate) fn dir_retarget(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        ino: u32,
+        ftype: u8,
+    ) -> Result<u32> {
         self.dir_unindex(dir)?;
         let f = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
         let p = self.dir_pblk(dir, f.lblk)?;
-        let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 { ftype } else { 0 };
+        let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 {
+            ftype
+        } else {
+            0
+        };
         let b = self.block_mut(p)?;
         le::put32(b, f.off, ino);
         b[f.off + 7] = ftype;
@@ -333,7 +420,11 @@ impl Ext4 {
         let bs = self.bs;
         let (p, _) = self.alloc_blocks(self.inode_table_of((dir - 1) / self.ipg), 1)?;
         let area = if self.csum { bs - TAIL } else { bs };
-        let ft = if self.incompat() & INCOMPAT_FILETYPE != 0 { 2 } else { 0 };
+        let ft = if self.incompat() & INCOMPAT_FILETYPE != 0 {
+            2
+        } else {
+            0
+        };
         {
             let b = self.block_new(p)?;
             write_entry(b, 0, dir, rec_len_to_disk(12, bs), b".", ft);
@@ -342,6 +433,7 @@ impl Ext4 {
         self.seal_dir_block(dir, p)?;
         self.map(dir)?.insert(0, p, 1, false);
         self.add_blocks(dir, 1)?;
+        self.node(dir)?.names = None;
         crate::ops::set_inode_size(&mut self.node(dir)?.raw, bs as u64);
         self.node(dir)?.dirty = true;
         Ok(())
@@ -365,7 +457,10 @@ fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut i = 0;
     while i + needle.len() <= hay.len() {
-        match hay[i..hay.len() - needle.len() + 1].iter().position(|&b| b == first) {
+        match hay[i..hay.len() - needle.len() + 1]
+            .iter()
+            .position(|&b| b == first)
+        {
             None => return None,
             Some(k) => {
                 i += k;

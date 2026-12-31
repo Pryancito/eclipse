@@ -37,7 +37,11 @@ fn mkfs(name: &str, mib: u64, args: &[&str]) -> Img {
         .arg(&p)
         .output()
         .unwrap();
-    assert!(out.status.success(), "mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mkfs.ext4: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Img(p)
 }
 
@@ -49,7 +53,11 @@ fn clock() -> (u64, u32) {
 }
 
 fn mount(img: &Path) -> Ext4 {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     let mut fs = Ext4::mount(dev, false).unwrap();
     fs.set_clock(clock);
@@ -58,32 +66,48 @@ fn mount(img: &Path) -> Ext4 {
 
 fn check(img: &Path) {
     let out = Command::new("e2fsck").arg("-fn").arg(img).output().unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).into_owned()
-        + &String::from_utf8_lossy(&out.stderr);
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "e2fsck -fn:\n{text}");
 }
 
 fn debugfs(img: &Path, cmd: &str) -> Vec<u8> {
-    let out = Command::new("debugfs").arg("-R").arg(cmd).arg(img).output().unwrap();
+    let out = Command::new("debugfs")
+        .arg("-R")
+        .arg(cmd)
+        .arg(img)
+        .output()
+        .unwrap();
     out.stdout
 }
 
 fn pattern(n: usize, seed: u8) -> Vec<u8> {
-    (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 
 fn workload(fs: &mut Ext4) {
     let root = fs.root_ino();
     // Files of several sizes.
-    for (i, size) in [0usize, 1, 4095, 4096, 4097, 100_000, 1 << 20].iter().enumerate() {
-        let ino = fs.create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0).unwrap();
+    for (i, size) in [0usize, 1, 4095, 4096, 4097, 100_000, 1 << 20]
+        .iter()
+        .enumerate()
+    {
+        let ino = fs
+            .create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0)
+            .unwrap();
         let data = pattern(*size, i as u8);
         assert_eq!(fs.write(ino, 0, &data).unwrap(), *size);
     }
     // A sparse file, and one written in many pieces (a deep extent tree).
-    let sp = fs.create(root, "sparse", FileKind::Regular, 0o600, 0).unwrap();
+    let sp = fs
+        .create(root, "sparse", FileKind::Regular, 0o600, 0)
+        .unwrap();
     fs.write(sp, 10 << 20, b"end").unwrap();
-    let frag = fs.create(root, "frag", FileKind::Regular, 0o600, 0).unwrap();
+    let frag = fs
+        .create(root, "frag", FileKind::Regular, 0o600, 0)
+        .unwrap();
     for k in 0..1500u64 {
         fs.write(frag, k * 8192, &pattern(100, k as u8)).unwrap();
     }
@@ -91,11 +115,18 @@ fn workload(fs: &mut Ext4) {
     let d = fs.create(root, "dir", FileKind::Dir, 0o755, 0).unwrap();
     let sub = fs.create(d, "sub", FileKind::Dir, 0o755, 0).unwrap();
     for k in 0..400 {
-        fs.create(sub, &format!("entry-with-a-longish-name-{k}"), FileKind::Regular, 0o644, 0)
-            .unwrap();
+        fs.create(
+            sub,
+            &format!("entry-with-a-longish-name-{k}"),
+            FileKind::Regular,
+            0o644,
+            0,
+        )
+        .unwrap();
     }
     for k in (0..400).step_by(3) {
-        fs.unlink(sub, &format!("entry-with-a-longish-name-{k}")).unwrap();
+        fs.unlink(sub, &format!("entry-with-a-longish-name-{k}"))
+            .unwrap();
     }
     // Links, symlinks, special files.
     let f1 = fs.lookup(root, "f1").unwrap();
@@ -104,8 +135,22 @@ fn workload(fs: &mut Ext4) {
     let long = vec![b'x'; 300];
     fs.symlink(root, "slow", &long).unwrap();
     fs.create(root, "fifo", FileKind::Fifo, 0o644, 0).unwrap();
-    fs.create(root, "chr", FileKind::CharDevice, 0o644, ext4::linux_makedev(1, 3)).unwrap();
-    fs.create(root, "blk", FileKind::BlockDevice, 0o644, ext4::linux_makedev(259, 70000)).unwrap();
+    fs.create(
+        root,
+        "chr",
+        FileKind::CharDevice,
+        0o644,
+        ext4::linux_makedev(1, 3),
+    )
+    .unwrap();
+    fs.create(
+        root,
+        "blk",
+        FileKind::BlockDevice,
+        0o644,
+        ext4::linux_makedev(259, 70000),
+    )
+    .unwrap();
     // Renames: in a directory, across, over a file, a directory moved.
     fs.rename(root, "f2", root, "f2-renamed").unwrap();
     fs.rename(root, "f3", d, "f3-moved").unwrap();
@@ -119,12 +164,18 @@ fn workload(fs: &mut Ext4) {
     let f5 = fs.lookup(root, "f5").unwrap();
     fs.truncate(f5, 300_000).unwrap();
     // Extended attributes: small ones in the inode, big in a block.
-    fs.xattr_set(f6, ext4::xattr::INDEX_USER, b"small", Some(b"value"), 0).unwrap();
-    fs.xattr_set(f6, ext4::xattr::INDEX_USER, b"big", Some(&[7u8; 600]), 0).unwrap();
-    fs.xattr_set(f5, ext4::xattr::INDEX_TRUSTED, b"t", Some(b"1"), 0).unwrap();
-    fs.xattr_set(f5, ext4::xattr::INDEX_TRUSTED, b"t", None, 0).unwrap();
+    fs.xattr_set(f6, ext4::xattr::INDEX_USER, b"small", Some(b"value"), 0)
+        .unwrap();
+    fs.xattr_set(f6, ext4::xattr::INDEX_USER, b"big", Some(&[7u8; 600]), 0)
+        .unwrap();
+    fs.xattr_set(f5, ext4::xattr::INDEX_TRUSTED, b"t", Some(b"1"), 0)
+        .unwrap();
+    fs.xattr_set(f5, ext4::xattr::INDEX_TRUSTED, b"t", None, 0)
+        .unwrap();
     // Preallocation, holes punched, zeroed ranges.
-    let pre = fs.create(root, "prealloc", FileKind::Regular, 0o644, 0).unwrap();
+    let pre = fs
+        .create(root, "prealloc", FileKind::Regular, 0o644, 0)
+        .unwrap();
     fs.fallocate(pre, 0, 1 << 20, false).unwrap();
     fs.write(pre, 5000, b"inside").unwrap();
     fs.fallocate(pre, 1 << 20, 1 << 20, true).unwrap();
@@ -132,7 +183,10 @@ fn workload(fs: &mut Ext4) {
     fs.write(f7, 0, &pattern(1 << 20, 7)).unwrap();
     fs.punch_hole(f7, 100_000, 200_000).unwrap();
     fs.zero_range(f7, 500_000, 100_001, true).unwrap();
-    assert_eq!(fs.seek_data_hole(f7, false, 0).unwrap(), Some(100_000u64.div_ceil(fs.block_size() as u64) * fs.block_size() as u64));
+    assert_eq!(
+        fs.seek_data_hole(f7, false, 0).unwrap(),
+        Some(100_000u64.div_ceil(fs.block_size() as u64) * fs.block_size() as u64)
+    );
     // Removals.
     fs.unlink(root, "f0").unwrap();
     let rm = fs.create(root, "rmdir", FileKind::Dir, 0o755, 0).unwrap();
@@ -236,8 +290,16 @@ fn indexed_directory_made_linear() {
     let img = mkfs("htree", 64, &["-d", seed.to_str().unwrap()]);
     fs::remove_dir_all(&seed).unwrap();
     // `e2fsck -D` indexes the directory as Linux would.
-    let out = Command::new("e2fsck").arg("-fyD").arg(&img.0).output().unwrap();
-    assert!(out.status.code().unwrap_or(8) <= 1, "{}", String::from_utf8_lossy(&out.stdout));
+    let out = Command::new("e2fsck")
+        .arg("-fyD")
+        .arg(&img.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.code().unwrap_or(8) <= 1,
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     {
         let mut fs = mount(&img.0);
         let big = fs.lookup(fs.root_ino(), "big").unwrap();
@@ -272,7 +334,10 @@ fn encrypted_directory() {
         log2_data_unit_size: 0,
         identifier: fscrypt::key_identifier(&master),
     };
-    let ctx = |n: u8| Context { policy, nonce: [n; 16] };
+    let ctx = |n: u8| Context {
+        policy,
+        nonce: [n; 16],
+    };
     let uuid = [0u8; 16];
     let key = |c: &Context, role, ino| InodeKey::new(&master, c, role, ino, &uuid, 12).unwrap();
     let crypt_of = |k: &InodeKey| {
@@ -306,7 +371,8 @@ fn encrypted_directory() {
             let f = crypt_of(&k);
             let (e, d) = (f(true), f(false));
             let cr = ext4::Crypt { enc: &e, dec: &d };
-            fs.write_crypt(ino, 0, &pattern(*size, n as u8), &cr).unwrap();
+            fs.write_crypt(ino, 0, &pattern(*size, n as u8), &cr)
+                .unwrap();
             if *size > 5000 {
                 // A tail cut inside a block, and a hole punched.
                 fs.truncate_crypt(ino, *size as u64 - 1000, &cr).unwrap();
@@ -319,7 +385,9 @@ fn encrypted_directory() {
         let lc = ctx(30);
         let lk = key(&lc, KeyRole::Names, 0);
         let target = names::encrypt(&lk, b"file-0", 16, 4094).unwrap();
-        link = fs.symlink(dir, &lname, &names::symlink_to_disk(&target)).unwrap();
+        link = fs
+            .symlink(dir, &lname, &names::symlink_to_disk(&target))
+            .unwrap();
         fs.set_context(link, &lc.to_bytes()).unwrap();
         fs.sync().unwrap();
         files = v;
@@ -337,7 +405,10 @@ fn encrypted_directory() {
     seen.sort();
     assert_eq!(seen, ["file-0", "file-1", "file-2", "file-3", "link"]);
     for (n, (ino, c)) in files.iter().enumerate() {
-        assert_eq!(Context::parse(&fs.get_context(*ino).unwrap().unwrap()), Some(*c));
+        assert_eq!(
+            Context::parse(&fs.get_context(*ino).unwrap().unwrap()),
+            Some(*c)
+        );
         let k = key(c, KeyRole::Contents, *ino);
         let f = crypt_of(&k);
         let (e, d) = (f(true), f(false));
@@ -355,4 +426,64 @@ fn encrypted_directory() {
     let disk = fs.read_link(link).unwrap();
     let ct = names::symlink_from_disk(&disk).unwrap();
     assert_eq!(names::decrypt(&lk, ct).unwrap(), b"file-0");
+}
+
+#[test]
+fn big_directory_names_kept_in_memory() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("bigdir", 64, &[]);
+    let name = |i: u32| format!("abcdefghijklmnopqrstuvwxyz012345{i}");
+    let d;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
+        for i in 0..3000 {
+            fs.create(d, &name(i), FileKind::Regular, 0o644, 0).unwrap();
+        }
+        // Holes in the middle, filled again, and a rename inside.
+        for i in (0..3000).step_by(3) {
+            fs.unlink(d, &name(i)).unwrap();
+        }
+        for i in (0..3000).step_by(6) {
+            fs.create(d, &name(i), FileKind::Regular, 0o644, 0).unwrap();
+        }
+        fs.rename(d, &name(1), d, "renamed").unwrap();
+        for i in 0..3000 {
+            let gone = i % 3 == 0 && i % 6 != 0 || i == 1;
+            assert_eq!(fs.lookup(d, &name(i)).is_err(), gone, "{i}");
+        }
+        assert!(fs.lookup(d, "renamed").is_ok());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    assert!(fs.lookup(d, &name(2)).is_ok());
+    assert!(fs.lookup(d, &name(3)).is_err());
+    assert_eq!(fs.readdir(d).unwrap().len(), 3000 - 500 - 1 + 1);
+}
+
+#[test]
+#[ignore]
+fn time_100k_creates() {
+    let img = mkfs("t100k", 512, &["-N", "120000"]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
+    let t = std::time::Instant::now();
+    for i in 0..100000u32 {
+        let n = format!("abcdefghijklmnopqrstuvwxyz012345{i}");
+        assert!(fs.lookup(d, &n).is_err());
+        fs.create(d, &n, FileKind::Regular, 0o644, 0).unwrap();
+        if i % 20000 == 0 {
+            eprintln!("{i} {:?}", t.elapsed());
+        }
+    }
+    eprintln!("creates {:?}", t.elapsed());
+    fs.sync().unwrap();
+    eprintln!("sync {:?}", t.elapsed());
+    drop(fs);
+    check(&img.0);
 }

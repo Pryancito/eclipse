@@ -42,7 +42,11 @@ impl Extent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mapping {
     /// Blocks from `pblk`, `len` of them in a row from here.
-    Mapped { pblk: u64, len: u32, unwritten: bool },
+    Mapped {
+        pblk: u64,
+        len: u32,
+        unwritten: bool,
+    },
     /// No blocks for `len` blocks from here (to the next extent).
     Hole { len: u64 },
 }
@@ -441,7 +445,11 @@ impl Ext4 {
             .map(|e| {
                 let mut b = [0u8; 12];
                 le::put32(&mut b, 0, e.lblk);
-                le::put16(&mut b, 4, if e.unwritten { e.len + MAX_LEN } else { e.len } as u16);
+                le::put16(
+                    &mut b,
+                    4,
+                    if e.unwritten { e.len + MAX_LEN } else { e.len } as u16,
+                );
                 le::put16(&mut b, 6, (e.pblk >> 32) as u16);
                 le::put32(&mut b, 8, e.pblk as u32);
                 (e.lblk, b)
@@ -452,7 +460,12 @@ impl Ext4 {
             let nodes: Vec<Vec<(u32, [u8; 12])>> =
                 entries.chunks(per).map(|c| c.to_vec()).collect();
             counts.push(nodes.len());
-            levels.push(nodes.iter().map(|n| n.iter().map(|e| e.1).collect()).collect());
+            levels.push(
+                nodes
+                    .iter()
+                    .map(|n| n.iter().map(|e| e.1).collect())
+                    .collect(),
+            );
             // The entries of the level above, pointing at these nodes:
             // their blocks are filled in below.
             entries = nodes
@@ -611,8 +624,20 @@ mod tests {
         x.insert(8, 108, 2, false);
         assert_eq!(x.list.len(), 2);
         assert_eq!(x.list[0].len, 10);
-        assert_eq!(x.lookup(9), Mapping::Mapped { pblk: 109, len: 1, unwritten: false });
-        assert_eq!(x.lookup(12), Mapping::Hole { len: (1 << 32) - 12 });
+        assert_eq!(
+            x.lookup(9),
+            Mapping::Mapped {
+                pblk: 109,
+                len: 1,
+                unwritten: false
+            }
+        );
+        assert_eq!(
+            x.lookup(12),
+            Mapping::Hole {
+                len: (1 << 32) - 12
+            }
+        );
     }
 
     #[test]
@@ -622,7 +647,14 @@ mod tests {
         assert_eq!(f, vec![(103, 2)]);
         assert_eq!(x.list.len(), 2);
         assert_eq!(x.lookup(3), Mapping::Hole { len: 2 });
-        assert_eq!(x.lookup(5), Mapping::Mapped { pblk: 105, len: 5, unwritten: false });
+        assert_eq!(
+            x.lookup(5),
+            Mapping::Mapped {
+                pblk: 105,
+                len: 5,
+                unwritten: false
+            }
+        );
         let f = x.remove(0, 100);
         assert_eq!(f, vec![(100, 3), (105, 5)]);
         assert!(x.list.is_empty());
@@ -642,7 +674,12 @@ mod tests {
     fn tree_sizes() {
         let mut x = ExtMap::empty();
         for i in 0..1000u32 {
-            x.list.push(Extent { lblk: i * 2, len: 1, pblk: 1000 + i as u64 * 2, unwritten: false });
+            x.list.push(Extent {
+                lblk: i * 2,
+                len: 1,
+                pblk: 1000 + i as u64 * 2,
+                unwritten: false,
+            });
         }
         // 340 a leaf at 4 KiB: 3 leaves under the root.
         assert_eq!(x.tree_blocks_needed(4096), 3);

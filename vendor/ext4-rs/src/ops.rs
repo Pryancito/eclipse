@@ -97,7 +97,6 @@ fn set_gid(raw: &mut [u8], v: u32) {
     le::put16(raw, I_GID_HIGH, (v >> 16) as u16);
 }
 
-
 fn decode_rdev(raw: &[u8]) -> u64 {
     let b0 = le::u32(raw, I_BLOCK);
     let (major, minor) = if b0 != 0 {
@@ -409,9 +408,10 @@ impl Ext4 {
         let base = lblk * bs;
         let full = run * bs;
         if pos == base && stop == base + full {
-            return self
-                .dev
-                .write_at(pblk * bs, &data[(pos - offset) as usize..(stop - offset) as usize]);
+            return self.dev.write_at(
+                pblk * bs,
+                &data[(pos - offset) as usize..(stop - offset) as usize],
+            );
         }
         let mut buf = vec![0u8; full as usize];
         buf[(pos - base) as usize..(stop - base) as usize]
@@ -530,7 +530,11 @@ impl Ext4 {
         let p = self.node(d)?;
         if is_dir {
             let links = le::u16(&p.raw, I_LINKS) as u32;
-            let links = if links + 1 >= LINK_MAX || links == 1 { 1 } else { links + 1 };
+            let links = if links + 1 >= LINK_MAX || links == 1 {
+                1
+            } else {
+                links + 1
+            };
             le::put16(&mut p.raw, I_LINKS, links as u16);
         }
         set_time(&mut p.raw, I_MTIME, I_MTIME_EXTRA, s, n);
@@ -580,11 +584,7 @@ impl Ext4 {
         le::put16(raw, I_MODE, (kind.mode_bits() | (mode & 0o7777)) as u16);
         set_uid(raw, uid);
         set_gid(raw, gid);
-        le::put16(
-            raw,
-            I_LINKS,
-            if kind == FileKind::Dir { 2 } else { 1 },
-        );
+        le::put16(raw, I_LINKS, if kind == FileKind::Dir { 2 } else { 1 });
         le::put32(raw, I_FLAGS, flags);
         le::put32(raw, I_GENERATION, generation);
         if isz > GOOD_OLD_INODE_SIZE {
@@ -912,7 +912,8 @@ impl Ext4 {
                 self.free_blocks(b, 1)?;
             }
         }
-        let acl = le::u32(&raw, I_FILE_ACL_LO) as u64 | (le::u16(&raw, I_FILE_ACL_HIGH) as u64) << 32;
+        let acl =
+            le::u32(&raw, I_FILE_ACL_LO) as u64 | (le::u16(&raw, I_FILE_ACL_HIGH) as u64) << 32;
         if acl != 0 {
             self.xattr_release(ino, acl)?;
         }
@@ -1154,7 +1155,11 @@ impl Ext4 {
         self.write_check()?;
         let node = self.node(i)?;
         if !has_extra(&node.raw, I_PROJID + 4) {
-            return if projid == 0 { Ok(()) } else { Err(Error::Unsupported("no room for a project")) };
+            return if projid == 0 {
+                Ok(())
+            } else {
+                Err(Error::Unsupported("no room for a project"))
+            };
         }
         le::put32(&mut node.raw, I_PROJID, projid);
         node.dirty = true;
@@ -1192,7 +1197,10 @@ impl Ext4 {
             match self.map(i)?.lookup(lblk) {
                 Mapping::Mapped { len, .. } => lblk += len as u64,
                 Mapping::Hole { len } => {
-                    let want = len.min(last - lblk).min(crate::extent::MAX_UNWRITTEN as u64) as u32;
+                    let want = len
+                        .min(last - lblk)
+                        .min(crate::extent::MAX_UNWRITTEN as u64)
+                        as u32;
                     let goal = match self.map(i)?.goal(lblk) {
                         Some(g) => g,
                         None => self.data_goal(i),

@@ -45,11 +45,15 @@ impl FileDevice {
 impl BlockDevice for FileDevice {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file.read_exact_at(buf, offset).map_err(|_| crate::Error::Io)
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|_| crate::Error::Io)
     }
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
-        self.file.write_all_at(buf, offset).map_err(|_| crate::Error::Io)
+        self.file
+            .write_all_at(buf, offset)
+            .map_err(|_| crate::Error::Io)
     }
     fn sync(&self) -> Result<()> {
         self.file.sync_data().map_err(|_| crate::Error::Io)

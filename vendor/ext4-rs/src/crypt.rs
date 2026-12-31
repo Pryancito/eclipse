@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 
 use crate::extent::Mapping;
 use crate::fs::{Ext4, FileKind};
-use crate::ops::{inode_size, set_inode_size, set_time};
 use crate::layout::*;
+use crate::ops::{inode_size, set_inode_size, set_time};
 use crate::{le, Error, Result};
 
 /// `EXT4_XATTR_INDEX_ENCRYPTION` and the one name under it.
@@ -64,7 +64,11 @@ impl Ext4 {
     /// one (what holds ciphertext).
     fn written_block(&mut self, ino: u32, lblk: u64) -> Result<Option<u64>> {
         Ok(match self.map(ino)?.lookup(lblk) {
-            Mapping::Mapped { pblk, unwritten: false, .. } => Some(pblk),
+            Mapping::Mapped {
+                pblk,
+                unwritten: false,
+                ..
+            } => Some(pblk),
             _ => None,
         })
     }
@@ -88,7 +92,13 @@ impl Ext4 {
     }
 
     /// `read` of an encrypted file.
-    pub fn read_crypt(&mut self, ino: u64, offset: u64, buf: &mut [u8], c: &Crypt) -> Result<usize> {
+    pub fn read_crypt(
+        &mut self,
+        ino: u64,
+        offset: u64,
+        buf: &mut [u8],
+        c: &Crypt,
+    ) -> Result<usize> {
         let i = self.ino32(ino)?;
         if self.kind_of(i)? != FileKind::Regular {
             return Err(Error::Invalid);
@@ -120,7 +130,9 @@ impl Ext4 {
         if data.is_empty() {
             return Ok(0);
         }
-        let end = offset.checked_add(data.len() as u64).ok_or(Error::FileTooBig)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(Error::FileTooBig)?;
         if end > self.max_file_size() {
             return Err(Error::FileTooBig);
         }
@@ -137,7 +149,14 @@ impl Ext4 {
     }
 
     /// Put `data` (zeros if None) over `[from, to)` of an encrypted file.
-    fn fill_crypt(&mut self, i: u32, from: u64, to: u64, data: Option<&[u8]>, c: &Crypt) -> Result<()> {
+    fn fill_crypt(
+        &mut self,
+        i: u32,
+        from: u64,
+        to: u64,
+        data: Option<&[u8]>,
+        c: &Crypt,
+    ) -> Result<()> {
         let bs = self.bs as u64;
         let first = from / bs;
         let last = to.div_ceil(bs);

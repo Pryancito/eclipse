@@ -55,8 +55,10 @@ const PREFIXES: &[(&[u8], u8)] = &[
 pub fn split_name(full: &[u8]) -> Option<(u8, &[u8])> {
     for &(p, i) in PREFIXES {
         if let Some(rest) = full.strip_prefix(p) {
-            if matches!(i, INDEX_POSIX_ACL_ACCESS | INDEX_POSIX_ACL_DEFAULT | INDEX_RICHACL)
-                && !rest.is_empty()
+            if matches!(
+                i,
+                INDEX_POSIX_ACL_ACCESS | INDEX_POSIX_ACL_DEFAULT | INDEX_RICHACL
+            ) && !rest.is_empty()
             {
                 continue;
             }
@@ -239,7 +241,13 @@ impl Ext4 {
         }
         self.xattr_store(ino as u32, list)?;
         let (s, n) = self.now();
-        crate::ops::set_time(&mut self.node(ino as u32)?.raw, I_CTIME, I_CTIME_EXTRA, s, n);
+        crate::ops::set_time(
+            &mut self.node(ino as u32)?.raw,
+            I_CTIME,
+            I_CTIME_EXTRA,
+            s,
+            n,
+        );
         Ok(())
     }
 
@@ -364,8 +372,14 @@ mod tests {
             split_name(b"system.posix_acl_access"),
             Some((INDEX_POSIX_ACL_ACCESS, &b""[..]))
         );
-        assert_eq!(split_name(b"system.data"), Some((INDEX_SYSTEM, &b"data"[..])));
+        assert_eq!(
+            split_name(b"system.data"),
+            Some((INDEX_SYSTEM, &b"data"[..]))
+        );
         assert_eq!(split_name(b"bogus.x"), None);
-        assert_eq!(full_name(INDEX_SECURITY, b"selinux").unwrap(), b"security.selinux");
+        assert_eq!(
+            full_name(INDEX_SECURITY, b"selinux").unwrap(),
+            b"security.selinux"
+        );
     }
 }

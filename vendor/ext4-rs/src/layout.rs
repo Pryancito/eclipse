@@ -315,7 +315,15 @@ mod tests {
 
     #[test]
     fn time_round_trip() {
-        for s in [0i64, 1, -1, 0x7fff_ffff, 0x8000_0000, 0x3_7fff_ffff, -0x8000_0000] {
+        for s in [
+            0i64,
+            1,
+            -1,
+            0x7fff_ffff,
+            0x8000_0000,
+            0x3_7fff_ffff,
+            -0x8000_0000,
+        ] {
             let (lo, x) = encode_time(s, 123);
             assert_eq!(decode_time(lo, Some(x)), (s, 123), "{s:#x}");
         }

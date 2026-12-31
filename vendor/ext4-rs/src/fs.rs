@@ -125,6 +125,8 @@ pub(crate) struct Node {
     pub raw: Vec<u8>,
     pub map: Option<ExtMap>,
     pub dirty: bool,
+    /// For a big directory, where each name is: block and offset.
+    pub names: Option<alloc::collections::BTreeMap<Vec<u8>, (u64, u32)>>,
 }
 
 /// The blocks of metadata kept in memory before clean ones are dropped.
@@ -190,9 +192,7 @@ impl Ext4 {
             return Err(Error::Unsupported("incompat feature"));
         }
         let mut read_only = read_only;
-        if !read_only
-            && (ro_compat & !RO_COMPAT_KNOWN != 0 || incompat & INCOMPAT_RECOVER != 0)
-        {
+        if !read_only && (ro_compat & !RO_COMPAT_KNOWN != 0 || incompat & INCOMPAT_RECOVER != 0) {
             log::warn!(
                 "ext4: ro_compat {:#x} / needs recovery {}: read-only",
                 ro_compat & !RO_COMPAT_KNOWN,
@@ -479,12 +479,22 @@ impl Ext4 {
         if self.cache.len() <= CACHE_MAX {
             return;
         }
+        let want = self.cache.len() - CACHE_MAX / 2;
+        if self.cache.values().filter(|c| !c.dirty).count() < want {
+            // Mostly dirty: written out now (as `sync` would, with no
+            // journal to order), or each new block scanned them all.
+            for (&b, c) in self.cache.iter_mut().filter(|(_, c)| c.dirty) {
+                if self.dev.write_at(b * self.bs as u64, &c.data).is_ok() {
+                    c.dirty = false;
+                }
+            }
+        }
         let clean: Vec<u64> = self
             .cache
             .iter()
             .filter(|(_, c)| !c.dirty)
             .map(|(&b, _)| b)
-            .take(self.cache.len() - CACHE_MAX / 2)
+            .take(want)
             .collect();
         for b in clean {
             self.cache.remove(&b);
@@ -543,7 +553,11 @@ impl Ext4 {
         if self.cache.is_empty() {
             return;
         }
-        let gone: Vec<u64> = self.cache.range(start..start + len).map(|(&b, _)| b).collect();
+        let gone: Vec<u64> = self
+            .cache
+            .range(start..start + len)
+            .map(|(&b, _)| b)
+            .collect();
         for b in gone {
             self.cache.remove(&b);
         }
@@ -637,7 +651,9 @@ impl Ext4 {
     // ---- block allocation ----
 
     pub(crate) fn free_blocks_total(&self) -> u64 {
-        (0..self.groups).map(|g| self.group_free_blocks(g) as u64).sum()
+        (0..self.groups)
+            .map(|g| self.group_free_blocks(g) as u64)
+            .sum()
     }
 
     /// Up to `want` free blocks in a row, from `goal` on: where they start
@@ -737,12 +753,32 @@ impl Ext4 {
         if self.nodes.len() <= NODES_MAX {
             return Ok(());
         }
+        let want = self.nodes.len() - NODES_MAX / 2;
+        let evictable = |n: &Node| n.names.is_none() && n.map.as_ref().map_or(true, |m| !m.dirty);
+        let clean = self
+            .nodes
+            .values()
+            .filter(|n| !n.dirty && evictable(n))
+            .count();
+        if clean < want {
+            // Thousands of new inodes and no sync: their bytes go to their
+            // table blocks, or every new inode scanned them all again.
+            let dirty: Vec<u32> = self
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.dirty && evictable(n))
+                .map(|(&i, _)| i)
+                .collect();
+            for ino in dirty {
+                self.store_inode(ino)?;
+            }
+        }
         let clean: Vec<u32> = self
             .nodes
             .iter()
-            .filter(|(_, n)| !n.dirty && n.map.as_ref().map_or(true, |m| !m.dirty))
+            .filter(|(_, n)| !n.dirty && evictable(n))
             .map(|(&i, _)| i)
-            .take(self.nodes.len() - NODES_MAX / 2)
+            .take(want)
             .collect();
         for i in clean {
             self.nodes.remove(&i);
@@ -763,6 +799,7 @@ impl Ext4 {
                     raw,
                     map: None,
                     dirty: false,
+                    names: None,
                 },
             );
         }
@@ -804,7 +841,9 @@ impl Ext4 {
             }
         }
         let (b, o) = self.inode_place(ino)?;
-        let r = self.block_mut(b).map(|blk| blk[o..o + raw.len()].copy_from_slice(&raw));
+        let r = self
+            .block_mut(b)
+            .map(|blk| blk[o..o + raw.len()].copy_from_slice(&raw));
         let n = self.nodes.get_mut(&ino).unwrap();
         n.raw = raw;
         n.dirty = false;
@@ -876,6 +915,7 @@ impl Ext4 {
                     raw: fresh,
                     map: None,
                     dirty: true,
+                    names: None,
                 },
             );
             return Ok(ino);
