@@ -170,4 +170,23 @@ mod tests {
         assert!(IdMapFile::new(1, "uid_map").is_some());
         assert!(IdMapFile::new(1, "projid_map").is_none());
     }
+
+    /// `fopen(path, "w")` opens with `O_TRUNC`, and `/proc` takes the size
+    /// change and does nothing with it (#3518, from LTP userns02/userns07).
+    #[test]
+    fn a_truncating_open_is_accepted() {
+        for name in NAMES {
+            let f = IdMapFile::new(1, name).unwrap();
+            assert_eq!(f.resize(0), Ok(()), "{}", name);
+        }
+    }
+
+    /// `map_write` and `proc_setgroups_write` refuse with `EPERM`, not
+    /// `EACCES` (#3518, from LTP userns03): the errno a refused write of a
+    /// map reaches the program as.
+    #[test]
+    fn a_refused_map_write_is_eperm() {
+        assert_eq!(LxError::from(fs_error(LxError::EPERM)), LxError::EPERM);
+        assert_eq!(LxError::from(fs_error(LxError::EINVAL)), LxError::EINVAL);
+    }
 }
