@@ -513,3 +513,6 @@ fn root_of_a_user_namespace_brings_its_lo_up_and_sets_its_mtu() {
     assert_eq!(up_after, IFF_UP);
     assert_eq!(mtu_after, 1280);
 }
+
+/// Every option of every socket, with lengths and bytes nobody should send.
+mod sockopt_sweep;
