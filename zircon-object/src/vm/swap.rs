@@ -31,6 +31,14 @@ pub trait SwapStore: Send + Sync {
 
     /// `slot` is no longer wanted.
     fn free(&self, slot: u64);
+
+    /// Whether a [`load`](Self::load) of `slot` may wait for a disk: it is
+    /// then never asked with a lock held, but between two runs of the
+    /// operation that wants the page, as a file page is read
+    /// (`VMObjectPaged`'s `FillNeed`). A store in memory answers `false`.
+    fn may_block(&self, _slot: u64) -> bool {
+        false
+    }
 }
 
 static STORE: Mutex<Option<Arc<dyn SwapStore>>> = Mutex::new(None);
@@ -105,6 +113,17 @@ impl SwapEntry {
             store: self.store.clone(),
             slot: self.slot,
         }
+    }
+
+    /// Whether loading this page may wait for a disk
+    /// ([`SwapStore::may_block`]).
+    pub(crate) fn may_block(&self) -> bool {
+        self.store.may_block(self.slot)
+    }
+
+    /// Whether `other` is an entry for the same slot of the same store.
+    pub(crate) fn same_slot(&self, other: &SwapEntry) -> bool {
+        self.key() == other.key()
     }
 
     fn key(&self) -> (usize, u64) {

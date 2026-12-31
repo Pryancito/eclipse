@@ -114,3 +114,58 @@ fn an_object_that_goes_during_a_pass_is_skipped_and_not_held() {
     assert!(list[0].upgrade().is_none(), "the pass list kept it alive");
     assert_eq!(reclaim_from(&list, PAGE), 0);
 }
+
+/// A process that serves a disk keeps its memory: swapped out, reading it
+/// back could need the disk it serves.
+#[test]
+fn the_memory_of_a_process_that_serves_a_disk_never_goes_to_swap() {
+    use crate::process::LinuxProcess;
+    use zircon_object::task::Process;
+    use zircon_object::vm::MMUFlags;
+    let _one = SERIAL.lock();
+    const PID: zircon_object::object::KoID = 57_811;
+    let proc = Process::create_with_fixed_id_ext(
+        &zircon_object::task::ROOT_JOB,
+        PID,
+        "udrv-disk",
+        LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0),
+    )
+    .unwrap();
+    let vmo = anon(4, 7);
+    // Mapped lazily, nothing in the page table: libos keeps every process's
+    // pages in one host address space, so the place is this test's own.
+    let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    proc.vmar()
+        .map_ext(
+            Some(0x3_d7a0_0000),
+            vmo.clone(),
+            0,
+            4 * PAGE,
+            rw,
+            rw,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    let ours = |objs: &[Weak<VmObject>]| {
+        objs.iter()
+            .filter_map(Weak::upgrade)
+            .any(|o| Arc::ptr_eq(&o, &vmo))
+    };
+    assert!(
+        ours(&objects()),
+        "the shape this test turns on: a swappable object"
+    );
+    keep_resident(PID);
+    assert!(
+        !ours(&objects()),
+        "a disk server's memory was offered to swap"
+    );
+    proc.exit(0);
+    let _ = resident(&crate::process::live_processes());
+    assert!(
+        !RESIDENT.lock().contains(&PID),
+        "a gone server stays listed"
+    );
+}

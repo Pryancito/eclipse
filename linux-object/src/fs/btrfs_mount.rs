@@ -300,6 +300,9 @@ pub struct BtrfsMountFs {
     /// Waits by giving the CPU away ([`super::yielding`]): a holder may be
     /// waiting for a disk served from userspace.
     inner: YieldingMutex<Btrfs>,
+    /// The disk it is on, when it is on one (not on a file): where a swap
+    /// file on it is written, past the filesystem.
+    disk: Option<Arc<dyn BlockScheme>>,
     this: Mutex<Weak<Self>>,
     /// Cached directory listings keyed by inode number (cleared on any
     /// mutation of that directory).
@@ -496,8 +499,13 @@ impl BtrfsMountFs {
             }
         }
         let fsid = fs.volume_fsid();
+        let disk = match backend {
+            MountBackend::Block(b) => Some(b.clone()),
+            MountBackend::File(_) => None,
+        };
         let arc = Arc::new(Self {
             inner: YieldingMutex::new(fs),
+            disk,
             this: Mutex::new(Weak::new()),
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
@@ -1027,6 +1035,36 @@ impl BtrfsMountINode {
         self.fs.reap(&mut fs);
         self.fs.up()?;
         fs.trim(start, len, minlen).map_err(map_err)
+    }
+}
+
+impl BtrfsMountINode {
+    /// The disk this file is on and where `[0, size)` of it is there, as
+    /// (file offset, disk offset, length) in bytes: what a swap file is
+    /// written to. `None` for a filesystem on a file, or a file part of
+    /// which is in more than one place (DUP, RAID).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn swap_extents(
+        &self,
+        size: u64,
+    ) -> Result<Option<(Arc<dyn BlockScheme>, Vec<(u64, u64, u64)>)>> {
+        let Some(disk) = self.fs.disk.clone() else {
+            return Ok(None);
+        };
+        let (extents, _) = self.mapped_extents(0, size, true)?;
+        let fs = self.fs.inner.lock();
+        let mut out = Vec::new();
+        for e in extents {
+            let Some(runs) = fs.device_runs(e.physical, e.length).map_err(map_err)? else {
+                return Ok(None);
+            };
+            let mut file = e.logical;
+            for (at, len) in runs {
+                out.push((file, at, len));
+                file += len;
+            }
+        }
+        Ok(Some((disk, out)))
     }
 }
 

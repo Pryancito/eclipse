@@ -136,7 +136,6 @@ impl ExtMap {
     }
 
     /// The last block mapped, plus one.
-    #[allow(dead_code)]
     pub fn end(&self) -> u64 {
         self.list.last().map_or(0, |e| e.end())
     }

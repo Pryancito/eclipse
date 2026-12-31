@@ -39,6 +39,7 @@ mod device_number;
 pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod ext4_mount;
+pub use ext4_mount::ext4_move_extents;
 pub use ext4_mount::{
     ext4_fallocate_check, ext4_projid, ext4_resize_fs, ext4_set_projid, ext4_statfs_project,
     ext4_zero_range, is_ext4_inode,
@@ -147,6 +148,7 @@ pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
 pub mod swap;
+pub mod swap_disk;
 pub mod ublk;
 pub mod zram;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is

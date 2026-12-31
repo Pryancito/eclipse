@@ -2120,6 +2120,27 @@ impl Btrfs {
         self.commit(false)
     }
 
+    /// Where `[logical, logical + len)` of the volume is on its device:
+    /// runs of (device offset, length), in order. `None` when a part of it
+    /// is in more than one place (a DUP or RAID chunk): a swap file must
+    /// be in one (`btrfs_swap_activate` takes single profiles only).
+    pub fn device_runs(&self, logical: u64, len: u64) -> Result<Option<Vec<(u64, u64)>>> {
+        let mut out = Vec::new();
+        let mut done = 0;
+        while done < len {
+            let (stripes, avail) = self.vol.map_logical(logical + done, len - done)?;
+            let [at] = stripes[..] else {
+                return Ok(None);
+            };
+            if avail == 0 {
+                return Err(Error::Corrupt("empty chunk mapping"));
+            }
+            out.push((at, avail));
+            done += avail;
+        }
+        Ok(Some(out))
+    }
+
     /// The extents of `ino` that map `[start, end)`, for `FS_IOC_FIEMAP`,
     /// neighbours that follow each other on the volume merged. The address
     /// is the volume's logical one, as Linux btrfs reports it; an inline
@@ -2800,6 +2821,20 @@ impl Btrfs {
             alloc_target = alloc_target.min(from.saturating_add(room));
         }
         let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
+        // On a nearly full volume the speculative tail takes at most half
+        // of what the write itself leaves free: else an append of a few
+        // blocks swallows the last free space, and the next write that
+        // needs a block of its own (a COW of a shared extent) finds none
+        // (generic/735: 1 MiB freed, 8 KiB appended, then a 4 KiB write).
+        if target >= eof && alloc_target > target {
+            let end = target.div_ceil(sector) * sector;
+            let spare = self
+                .alloc
+                .data_usable()
+                .saturating_sub(end.saturating_sub(from));
+            let tail = spare / 2 / sector * sector;
+            alloc_target = alloc_target.min(end.saturating_add(tail)).max(target);
+        }
         let mut pos = from;
         while pos < alloc_target {
             let got = match disk_next.take() {

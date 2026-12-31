@@ -1049,6 +1049,14 @@ pub(crate) fn cache_reload(inode: &Arc<dyn INode>, offset: usize, len: usize) {
     }
 }
 
+/// Everything of `inode` still only in memory, on its disk: what a swap
+/// file needs before its pages are written there past the filesystem.
+pub(crate) fn flush_for_swap(inode: &Arc<dyn INode>) -> LxResult {
+    writeback::flush_inode(inode)?;
+    inode.sync_all()?;
+    Ok(())
+}
+
 /// Before the filesystem reads `[offset, offset + len)` of the file on its
 /// own (to share its blocks with another file, or compare them): write back
 /// every committed page there that differs from the inode, which only a

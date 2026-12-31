@@ -191,3 +191,74 @@ fn zero_range_leaves_unwritten_blocks() {
         ext
     );
 }
+
+/// `EXT4_IOC_MOVE_EXT` moves a file onto the donor's blocks: it reads the
+/// same, its blocks are the donor's, and a donor on another volume is
+/// `EINVAL` (ext4/308, e4defrag).
+#[test]
+fn move_extents_keeps_the_data_on_the_donors_blocks() {
+    use crate::error::LxError;
+    use rcore_fs::vfs::FileType;
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(6, disk, String::from("sdh")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let orig = fs.root_inode().create("o", FileType::File, 0o644).unwrap();
+    let data: alloc::vec::Vec<u8> = (0..4096 * 8).map(|i| (i % 251) as u8).collect();
+    orig.write_at(0, &data).unwrap();
+    let donor = fs.root_inode().create("d", FileType::File, 0o644).unwrap();
+    donor.write_at(0, &[7u8; 4096 * 8]).unwrap();
+    let e4 = fs
+        .as_any_ref()
+        .unwrap()
+        .downcast_ref::<Ext4MountFs>()
+        .unwrap();
+    let (oi, di) = (
+        orig.metadata().unwrap().inode as u64,
+        donor.metadata().unwrap().inode as u64,
+    );
+    let donor_blocks = e4.locked().file_extents(di, 0, 1 << 20).unwrap()[0].physical;
+    let (moved, r) = ext4_move_extents(&orig, &donor, 0, 0, 8).unwrap();
+    assert_eq!((moved, r), (8, Ok(())));
+    let mut buf = alloc::vec![0u8; data.len()];
+    orig.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, data);
+    let now = e4.locked().file_extents(oi, 0, 1 << 20).unwrap()[0].physical;
+    assert_eq!(now, donor_blocks);
+    let tmp: Arc<dyn INode> = rcore_fs_ramfs::RamFS::new().root_inode();
+    let other = tmp.create("x", FileType::File, 0o644).unwrap();
+    assert_eq!(
+        ext4_move_extents(&orig, &other, 0, 0, 8).unwrap().1,
+        Err(LxError::EINVAL)
+    );
+}
+
+/// generic/472 on ext4: an area in a file takes pages into the file's own
+/// blocks of the disk, past the filesystem.
+#[test]
+fn an_ext4_swap_file_takes_pages_into_its_own_blocks() {
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let _one = crate::swap_reclaim::SERIAL.lock();
+    zircon_object::vm::swap::set_store(None);
+    let fs = Ext4MountFs::open(&MountBackend::Block(disk.clone()), false, None).unwrap();
+    let f = fs
+        .root_inode()
+        .create("swap", rcore_fs::vfs::FileType::File, 0o600)
+        .unwrap();
+    const LEN: usize = 1 << 20;
+    f.write_at(0, &alloc::vec![0x61u8; LEN]).unwrap();
+    let mut header = alloc::vec![0u8; 4096];
+    header[4096 - 10..].copy_from_slice(b"SWAPSPACE2");
+    header[1024..1028].copy_from_slice(&1u32.to_ne_bytes());
+    header[1028..1032].copy_from_slice(&((LEN / 4096 - 1) as u32).to_ne_bytes());
+    f.write_at(0, &header).unwrap();
+    crate::fs::swap::activate(f.clone(), String::from("/mnt/e4/swap"), 0).unwrap();
+    let extents: Vec<(u64, u64, u64)> = ext4_extents(&f, 0, LEN as u64)
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(l, p, n, _)| (l, p, n))
+        .collect();
+    crate::fs::swap::tests::pages_go_to_the_files_blocks(&disk, &extents, 8);
+    crate::fs::swap::deactivate(&*f).unwrap();
+    assert!(zircon_object::vm::swap::store().is_none());
+}

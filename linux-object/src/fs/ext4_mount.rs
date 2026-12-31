@@ -18,14 +18,17 @@ use lock::Mutex;
 use super::block_mount::{backend_size, device_from_backend, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::yielding::YieldingMutex;
+use zcore_drivers::scheme::BlockScheme;
 
 mod crypt;
+mod defrag;
 mod quota;
 #[cfg(test)]
 mod tests;
 mod verity;
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
+pub use defrag::ext4_move_extents;
 pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
 pub use quota::{
     ext4_fallocate_check, ext4_projid, ext4_resize_fs, ext4_set_projid, ext4_statfs_project,
@@ -108,6 +111,9 @@ pub struct Ext4MountFs {
     /// Waits by giving the CPU away ([`super::yielding`]): a holder may be
     /// waiting for a disk served from userspace.
     inner: YieldingMutex<Ext4>,
+    /// The disk it is on, when it is on one (not on a file): where a swap
+    /// file on it is written, past the filesystem.
+    disk: Option<Arc<dyn BlockScheme>>,
     this: Mutex<Weak<Self>>,
     dev: usize,
     /// How many inode objects of each inode number are alive: an inode
@@ -139,9 +145,14 @@ impl Ext4MountFs {
         fs.set_clock(wall_clock);
         fs.set_quota_ignore(quota::may_pass_limits);
         fs.set_reserve_check(quota::may_use_reserve);
+        let disk = match backend {
+            MountBackend::Block(b) => Some(b.clone()),
+            MountBackend::File(_) => None,
+        };
         let arc = Arc::new(Self {
             dev: rdev.unwrap_or_else(|| stable_dev(fs.uuid())),
             inner: YieldingMutex::new(fs),
+            disk,
             this: Mutex::new(Weak::new()),
             live: Mutex::new(BTreeMap::new()),
             let_go: Mutex::new(Vec::new()),
@@ -1040,6 +1051,13 @@ pub(super) fn ext4_extents(
             })
             .map_err(map_err),
     )
+}
+
+/// The disk an ext4 file is on, when its filesystem is on one: `None` for
+/// another file, `Some(None)` for a filesystem on a file.
+pub(super) fn ext4_disk(inode: &Arc<dyn INode>) -> Option<Option<Arc<dyn BlockScheme>>> {
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    Some(node.fs.disk.clone())
 }
 
 pub fn open_ext4(

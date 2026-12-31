@@ -1,10 +1,13 @@
 //! Pages of anonymous memory out in swap and back (`swap.rs`).
 use super::*;
+use crate::vm::swap::SwapStore;
 use crate::vm::swap::{
     self as swap_store,
     ram::{install, RamStore},
 };
 use crate::vm::{VmAddressRegion, VmObject};
+use core::sync::atomic::AtomicUsize;
+use std::sync::Mutex as StdMutex;
 /// `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` of `n` pages, page `i` holding
 /// `i + 1` in its first byte and `0xa5` in its last.
 fn anon(n: usize) -> Arc<VmObject> {
@@ -300,4 +303,112 @@ fn every_slot_goes_when_both_sides_of_a_fork_go_unread() {
         assert_eq!(swap.store.kept(), 0, "parent first: {parent_first}");
         assert_eq!(swap_store::swapped_pages(), before);
     }
+}
+
+/// A store on "disk": its loads may wait, so each one is counted as made
+/// with or without the family lock of `watched` held.
+struct Disk {
+    ram: RamStore,
+    watched: StdMutex<Option<Arc<VMObjectPaged>>>,
+    locked: AtomicUsize,
+    unlocked: AtomicUsize,
+}
+
+impl SwapStore for Disk {
+    fn store(&self, src: PhysAddr) -> Option<u64> {
+        self.ram.store(src)
+    }
+    fn load(&self, slot: u64, dst: PhysAddr) -> ZxResult {
+        if let Some(vmo) = self.watched.lock().unwrap().as_ref() {
+            let n = if vmo.lock.is_locked() {
+                &self.locked
+            } else {
+                &self.unlocked
+            };
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+        self.ram.load(slot, dst)
+    }
+    fn free(&self, slot: u64) {
+        self.ram.free(slot)
+    }
+    fn may_block(&self, _slot: u64) -> bool {
+        true
+    }
+}
+
+/// `n` pages of a root object out on a [`Disk`]: `(disk, vmo)`, the store
+/// installed until the serial guard goes.
+fn on_disk(
+    n: usize,
+) -> (
+    Arc<Disk>,
+    Arc<VMObjectPaged>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let serial = swap_store::ram::serial();
+    let disk = Arc::new(Disk {
+        ram: RamStore::default(),
+        watched: StdMutex::new(None),
+        locked: AtomicUsize::new(0),
+        unlocked: AtomicUsize::new(0),
+    });
+    swap_store::set_store(Some(disk.clone() as Arc<dyn SwapStore>));
+    let vmo = VMObjectPaged::new(n);
+    for page in 0..n {
+        vmo.write(page * PAGE_SIZE, &[page as u8 + 1]).unwrap();
+    }
+    assert_eq!(vmo.swap_out(0, n).unwrap(), n);
+    *disk.watched.lock().unwrap() = Some(vmo.clone());
+    (disk, vmo, serial)
+}
+
+#[test]
+fn a_page_on_disk_is_read_back_with_no_lock_held() {
+    let (disk, vmo, _serial) = on_disk(3);
+    let mut b = [0];
+    vmo.read(PAGE_SIZE, &mut b).unwrap();
+    assert_eq!(b[0], 2);
+    vmo.commit_page(2, MMUFlags::WRITE).unwrap();
+    VMObjectTrait::swap_in_all(&*vmo).unwrap();
+    assert_eq!(
+        disk.locked.load(Ordering::Relaxed),
+        0,
+        "a disk read under the family lock"
+    );
+    assert_eq!(disk.unlocked.load(Ordering::Relaxed), 3);
+    assert_eq!(disk.ram.kept(), 0, "a slot outlived its page");
+    for page in 0..3 {
+        vmo.read(page * PAGE_SIZE, &mut b).unwrap();
+        assert_eq!(b[0], page as u8 + 1);
+    }
+    *disk.watched.lock().unwrap() = None;
+    swap_store::set_store(None);
+}
+
+#[test]
+fn a_page_on_disk_let_go_of_during_its_read_is_not_put_back() {
+    let (disk, vmo, _serial) = on_disk(1);
+    // As if the read had been made and the page decommitted meanwhile: the
+    // staged frame must not land where the page no longer is.
+    let mut staged = None;
+    let mut first = true;
+    let ret = vmo.filling(|range_changes| {
+        if first {
+            first = false;
+            return vmo.commit_page_locked(0, MMUFlags::READ, range_changes);
+        }
+        vmo.decommit(0, PAGE_SIZE).unwrap();
+        staged = Some(());
+        vmo.commit_page_locked(0, MMUFlags::READ, range_changes)
+    });
+    assert!(staged.is_some());
+    assert_eq!(
+        ret.unwrap(),
+        kernel_hal::mem::ZERO_FRAME.paddr(),
+        "a page decommitted while it was read came back with its old bytes"
+    );
+    assert_eq!(disk.ram.kept(), 0);
+    *disk.watched.lock().unwrap() = None;
+    swap_store::set_store(None);
 }
