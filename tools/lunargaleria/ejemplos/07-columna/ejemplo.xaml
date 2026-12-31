@@ -1,9 +1,15 @@
 <Pagina xmlns="https://github.com/ferroui" Datos="muestra">
-  <Tabla Filas="{Binding Funciones}">
-    <Columna Titulo="Solo texto" Texto="{Binding Nombre}"/>
-    <Columna Titulo="Con debajo" Texto="{Binding Driver}"
-             Debajo="{Binding Ranura}"/>
-    <Columna Titulo="Con color" Texto="{Binding Estado}"
-             Color="{Binding Tono}"/>
+  <Tabla Filas="{Binding Servicios}" Elegida="{Binding Elegido}">
+    <Columna Titulo="Con debajo" Texto="{Binding Nombre}"
+             Debajo="{Binding Descripcion}"/>
+    <Columna Titulo="Con punto" Texto="{Binding Estado}"
+             Color="{Binding Tono}" Punto="si"/>
+    <Columna Titulo="Con barra" Texto="{Binding Memoria}"
+             Color="{Binding Tono}" Barra="{Binding Carga}"/>
+    <Columna Titulo="Con fichas" Fichas="{Binding AlArrancar}"
+             Opciones="si:sí no:no" Fijo="{Binding Esencial}"
+             Marca="{Binding Cambiado}"/>
+    <Columna Titulo="Tono fijo" Texto="{Binding Huella}" Tono="acento"
+             Firma="{Binding Bytes}"/>
   </Tabla>
 </Pagina>

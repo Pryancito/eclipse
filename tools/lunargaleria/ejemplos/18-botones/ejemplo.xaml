@@ -1,0 +1,11 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Tabla Filas="{Binding Llaves}" Elegida="{Binding Llave}">
+    <Columna Titulo="Llave" Texto="{Binding Nombre}" Debajo="{Binding Para}"/>
+    <Columna Titulo="Estado" Texto="{Binding Estado}" Color="{Binding Tono}"/>
+  </Tabla>
+  <Botones>
+    <Boton Texto="Exportar" Orden="exportar" Ver="{Binding Llave.Raiz}"/>
+    <Boton Texto="Renovar" Orden="renovar" Ver="{Binding Llave.Renovable}"/>
+    <Boton Texto="Apartar" Orden="apartar"/>
+  </Botones>
+</Pagina>

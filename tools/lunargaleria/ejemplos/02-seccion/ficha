@@ -11,5 +11,7 @@ descripcion.en = rule and how many settings it holds. If the search leaves all i
 descripcion.en = rows out, the whole section goes. Try typing in the field above.
 propiedad   = Grupo | texto | el grupo de claves.d que encabeza
 propiedad   = Titulo | texto | otro nombre, si no se quiere el del grupo
+propiedad   = Nota | texto | lo de la derecha, en vez de la cuenta
 propiedad.en = Grupo | text | the claves.d group it heads
 propiedad.en = Titulo | text | another name, instead of the group's
+propiedad.en = Nota | text | what goes on the right, instead of the count

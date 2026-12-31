@@ -1,0 +1,5 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Fichas Valores="{Binding Filtros}" Valor="{Binding Filtro}"/>
+  <Detalle Titulo="Filtro" Texto="{Binding Filtro}"/>
+  <Fichas Valores="{Binding Filtros}" Valor="{Binding Fijado}" Fijo="si"/>
+</Pagina>
