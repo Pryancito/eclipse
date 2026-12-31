@@ -485,6 +485,61 @@ impl<'a> Tree<'a> {
         self.vol.write_block(bytenr, b)
     }
 
+    /// Write leaf `bytenr` again as its current items with one `edit`, read
+    /// straight from the block: no list of copied items, which was most of
+    /// the cost of an insert or delete into a full leaf. `Ok(false)` when
+    /// the edited items do not fit in one leaf (nothing written).
+    fn edit_leaf(&mut self, tree: u64, bytenr: u64, edit: LeafEdit<'_>) -> Result<bool> {
+        let nodesize = self.vol.nodesize;
+        let old = self.vol.read_block(bytenr)?;
+        let n = header::nritems(&old) as usize;
+        let mut used = 0usize;
+        for slot in 0..n {
+            used += ITEM_SIZE + leaf::data_size(&old, slot);
+        }
+        let (new_n, used) = match edit {
+            LeafEdit::Insert(_, _, d) => (n + 1, used + ITEM_SIZE + d.len()),
+            LeafEdit::Remove(s) => (n - 1, used - ITEM_SIZE - leaf::data_size(&old, s)),
+            LeafEdit::Replace(s, d) => (n, used - leaf::data_size(&old, s) + d.len()),
+        };
+        if used > self.leaf_capacity() {
+            return Ok(false);
+        }
+        let mut b = self.header_template(tree, bytenr, self.vol.transid, 0);
+        header::set_nritems(&mut b, new_n as u32);
+        let mut data_off = nodesize - HEADER_SIZE;
+        let mut put = |b: &mut [u8], slot: usize, key: &Key, data: &[u8]| {
+            data_off -= data.len();
+            leaf::set_key(b, slot, key);
+            leaf::set_data_off(b, slot, data_off);
+            leaf::set_data_size(b, slot, data.len());
+            b[HEADER_SIZE + data_off..HEADER_SIZE + data_off + data.len()].copy_from_slice(data);
+        };
+        let mut out = 0usize;
+        for slot in 0..=n {
+            if let LeafEdit::Insert(at, key, d) = edit {
+                if at == slot {
+                    put(&mut b, out, &key, d);
+                    out += 1;
+                }
+            }
+            if slot == n {
+                break;
+            }
+            match edit {
+                LeafEdit::Remove(s) if s == slot => continue,
+                LeafEdit::Replace(s, d) if s == slot => {
+                    put(&mut b, out, &leaf::key(&old, slot), d);
+                }
+                _ => put(&mut b, out, &leaf::key(&old, slot), leaf::data(&old, slot)),
+            }
+            out += 1;
+        }
+        drop(old);
+        self.vol.write_block(bytenr, b)?;
+        Ok(true)
+    }
+
     /// A new tree of one empty leaf, owned by `tree`: its root block. The
     /// caller records it in the root tree.
     pub fn new_empty_tree(&mut self, tree: u64, generation: u64) -> Result<u64> {
@@ -656,18 +711,20 @@ impl<'a> Tree<'a> {
         key: Key,
         data: &[u8],
     ) -> Result<(Option<(Key, u64)>, bool)> {
-        let mut items = self.leaf_items(bytenr)?;
-        let generation = self.vol.transid;
-        let slot = match items.binary_search_by(|(k, _)| k.cmp(&key)) {
-            Ok(_) => return Err(Error::Exists),
-            Err(s) => s,
+        let slot = {
+            let block = self.vol.read_block(bytenr)?;
+            match leaf_slot(&block, &key) {
+                Ok(_) => return Err(Error::Exists),
+                Err(s) => s,
+            }
         };
-        items.insert(slot, (key, data.to_vec()));
-        let capacity = self.leaf_capacity();
-        if Self::items_size(&items) <= capacity {
-            self.write_leaf(tree, bytenr, generation, &items)?;
+        if self.edit_leaf(tree, bytenr, LeafEdit::Insert(slot, key, data))? {
             return Ok((None, true));
         }
+        let mut items = self.leaf_items(bytenr)?;
+        let generation = self.vol.transid;
+        items.insert(slot, (key, data.to_vec()));
+        let capacity = self.leaf_capacity();
         // Split. Sequential append (slot at the end) keeps the left leaf full;
         // otherwise split around half of the byte usage.
         let split_at = if slot == items.len() - 1 {
@@ -755,15 +812,11 @@ impl<'a> Tree<'a> {
         // As in `insert_rec`: the expected level, before the block is read.
         let block = self.read_at_level(bytenr, level)?;
         if level == 0 {
+            let slot = leaf_slot(&block, &key).map_err(|_| Error::NotFound)?;
+            let left = header::nritems(&block) as usize - 1;
             drop(block);
-            let mut items = self.leaf_items(bytenr)?;
-            let generation = self.vol.transid;
-            let slot = items
-                .binary_search_by(|(k, _)| k.cmp(&key))
-                .map_err(|_| Error::NotFound)?;
-            items.remove(slot);
-            self.write_leaf(tree, bytenr, generation, &items)?;
-            return Ok(if items.is_empty() {
+            self.edit_leaf(tree, bytenr, LeafEdit::Remove(slot))?;
+            return Ok(if left == 0 {
                 DeleteOutcome::Empty
             } else {
                 DeleteOutcome::Done
@@ -852,13 +905,37 @@ impl<'a> Tree<'a> {
         drop(block);
         if data.len() <= old_size || data.len() - old_size <= free {
             // Rebuild this leaf with the new data.
-            let bytenr = last.bytenr;
-            let mut items = self.leaf_items(bytenr)?;
-            let generation = self.vol.transid;
-            items[last.slot].1 = data.to_vec();
-            return self.write_leaf(tree, bytenr, generation, &items);
+            if self.edit_leaf(tree, last.bytenr, LeafEdit::Replace(last.slot, data))? {
+                return Ok(());
+            }
+            return Err(Error::Corrupt("leaf overflow"));
         }
         self.delete(tree, key)?;
         self.insert(tree, key, data)
     }
+}
+
+/// One change [`Tree::edit_leaf`] makes to a leaf's items.
+#[derive(Clone, Copy)]
+enum LeafEdit<'a> {
+    /// A new item at this slot.
+    Insert(usize, Key, &'a [u8]),
+    /// The item at this slot goes.
+    Remove(usize),
+    /// The item at this slot gets this data.
+    Replace(usize, &'a [u8]),
+}
+
+/// The slot of `key` in a leaf (`Ok`), or where it would go (`Err`).
+fn leaf_slot(block: &[u8], key: &Key) -> core::result::Result<usize, usize> {
+    let (mut lo, mut hi) = (0usize, header::nritems(block) as usize);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match leaf::key(block, mid).cmp(key) {
+            core::cmp::Ordering::Less => lo = mid + 1,
+            core::cmp::Ordering::Greater => hi = mid,
+            core::cmp::Ordering::Equal => return Ok(mid),
+        }
+    }
+    Err(lo)
 }
