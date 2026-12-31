@@ -3194,7 +3194,10 @@ pub fn register_shrinkers() -> bool {
     // EclipseFS's kept blocks are on its disk: giving one back is dropping
     // it, so direct reclaim may ask.
     let eclipsefs = kernel_hal::shrinker::register(&eclipsefs_cache::SHRINKER);
-    direct && deferred && eclipsefs
+    // Anonymous memory to swap sweeps page tables and the store may
+    // allocate: the worker only.
+    let anon = kernel_hal::shrinker::register_deferred(&crate::swap_reclaim::RECLAIMER);
+    direct && deferred && eclipsefs && anon
 }
 
 /// extension for INode

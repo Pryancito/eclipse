@@ -1,0 +1,93 @@
+use super::*;
+use alloc::collections::BTreeMap;
+use kernel_hal::PhysAddr;
+use lock::Mutex;
+use zircon_object::{vm::swap::SwapStore, ZxResult};
+
+/// One store for the whole kernel: one test at a time installs it.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Keeps every page as its bytes.
+#[derive(Default)]
+struct Bytes(Mutex<(BTreeMap<u64, alloc::vec::Vec<u8>>, u64)>);
+
+impl SwapStore for Bytes {
+    fn store(&self, src: PhysAddr) -> Option<u64> {
+        let mut page = alloc::vec![0; PAGE];
+        kernel_hal::mem::pmem_read(src, &mut page);
+        let mut inner = self.0.lock();
+        inner.1 += 1;
+        let slot = inner.1;
+        inner.0.insert(slot, page);
+        Some(slot)
+    }
+    fn load(&self, slot: u64, dst: PhysAddr) -> ZxResult {
+        kernel_hal::mem::pmem_write(dst, &self.0.lock().0[&slot]);
+        Ok(())
+    }
+    fn free(&self, slot: u64) {
+        self.0.lock().0.remove(&slot);
+    }
+}
+
+fn anon(pages: usize, byte: u8) -> Arc<VmObject> {
+    let vmo = VmObject::new_paged(pages);
+    vmo.set_anon_private();
+    for page in 0..pages {
+        vmo.write(page * PAGE, &[byte]).unwrap();
+    }
+    vmo
+}
+
+#[test]
+fn without_swap_nothing_moves() {
+    let _serial = SERIAL.lock();
+    swap::set_store(None);
+    let vmo = anon(4, 1);
+    assert_eq!(reclaim(4 * PAGE), 0);
+    assert_eq!(reclaim_from(&[vmo.clone()], 4 * PAGE), 0);
+    assert_eq!(vmo.resident_pages(), 4);
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn idle_pages_go_until_the_want_is_met_and_the_next_call_starts_further_on() {
+    let _serial = SERIAL.lock();
+    let store = Arc::new(Bytes::default());
+    swap::set_store(Some(store.clone()));
+    let objects = [anon(4, 1), anon(4, 2), anon(4, 3)];
+    NEXT.store(0, Ordering::Relaxed);
+    assert_eq!(reclaim_from(&objects, 3 * PAGE), 3 * PAGE);
+    assert_eq!(
+        objects[0].swapped_pages(),
+        3,
+        "the first object was not asked first"
+    );
+    assert_eq!(reclaim_from(&objects, 3 * PAGE), 3 * PAGE);
+    assert_eq!(
+        objects[1].swapped_pages(),
+        3,
+        "the second call did not start from the next object"
+    );
+    for (i, vmo) in objects.iter().enumerate() {
+        for page in 0..4 {
+            let mut b = [0];
+            vmo.read(page * PAGE, &mut b).unwrap();
+            assert_eq!(b[0], i as u8 + 1, "a page came back with other bytes");
+        }
+    }
+    assert_eq!(
+        store.0.lock().0.len(),
+        0,
+        "pages read back kept their slots"
+    );
+    swap::set_store(None);
+}
+
+#[test]
+fn swappiness_weighs_anonymous_memory_against_the_page_cache() {
+    assert_eq!(weigh(140 * PAGE, 60), 60 * PAGE);
+    assert_eq!(weigh(PAGE, 200), PAGE);
+    assert_eq!(weigh(PAGE, 0), 0);
+    assert_eq!(weigh(100 * PAGE, 100), 100 * PAGE);
+}

@@ -76,6 +76,19 @@ pub trait GenericPTE: Debug + Clone + Copy + Sync + Send {
         false
     }
 
+    /// Whether the hardware has recorded an access through this entry since
+    /// the bit was last cleared, forgetting it: `None` when this format has
+    /// no bit the hardware keeps (it is set by software at map time, and a
+    /// clear one faults instead of being set).
+    ///
+    /// No TLB flush follows, as in Linux's `ptep_clear_young`: a CPU that
+    /// still holds the entry may go on reading without setting the bit
+    /// again, and the page then looks idle when it was not. That only makes
+    /// reclaim pick it a little early; the next touch brings it back.
+    fn take_accessed(&mut self) -> Option<bool> {
+        None
+    }
+
     /// Whether this leaf carries [`MMUFlags::SPECIAL`]: Linux's `pte_special`.
     ///
     /// `false` by default, which is sound because the page table asks the
@@ -581,6 +594,15 @@ impl<L: PageTableLevel, PTE: GenericPTE> Default for PageTableImpl<L, PTE> {
 impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, PTE> {
     fn table_phys(&self) -> PhysAddr {
         self.root.paddr()
+    }
+
+    fn take_accessed(&mut self, vaddr: VirtAddr) -> Option<bool> {
+        let table = self.p1_table_of_mut(vaddr).ok()?;
+        let entry = &mut table[p1_index(vaddr)];
+        if !entry.is_present() {
+            return None;
+        }
+        entry.take_accessed()
     }
 
     fn map(&mut self, page: Page, paddr: PhysAddr, flags: MMUFlags) -> PagingResult {

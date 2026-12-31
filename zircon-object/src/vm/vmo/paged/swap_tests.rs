@@ -231,3 +231,22 @@ fn a_mapped_page_leaves_the_page_table_and_faults_back() {
     assert!(mapped(&mapping));
     assert_eq!(vmo.test_read(0), 1);
 }
+
+#[test]
+fn a_sweep_takes_idle_pages_from_its_hand_on_and_wraps_round() {
+    let swap = install(RamStore::default());
+    let vmo = anon(6);
+    // No mapping touched any page: all idle. Two go, from page 0.
+    assert_eq!(vmo.swap_out_idle(2).unwrap(), (2, 2));
+    assert!(vmo.committed_paddr(0).is_none() && vmo.committed_paddr(1).is_none());
+    // The next sweep goes on from page 2.
+    assert_eq!(vmo.swap_out_idle(3).unwrap().0, 3);
+    assert_eq!(vmo.committed_paddr(5).map(|_| ()), Some(()));
+    // Then round past the end: page 5, and nothing else is left.
+    assert_eq!(vmo.swap_out_idle(4).unwrap().0, 1);
+    assert_eq!(vmo.swap_out_idle(4).unwrap(), (0, 0));
+    assert_eq!(swap.store.kept(), 6);
+    for page in 0..6 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}

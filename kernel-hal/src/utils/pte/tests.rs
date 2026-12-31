@@ -837,6 +837,32 @@ fn the_x86_entry_reports_the_hardware_dirty_bit() {
 }
 
 #[test]
+fn the_x86_entry_tells_an_access_once_and_keeps_everything_else() {
+    let fresh = a_leaf(X86PTE::zeroed(), FRAME, rw(), false);
+    let mut read = X86PTE::from_raw(fresh.raw() | X86_ACCESSED | X86_DIRTY);
+    assert_eq!(read.take_accessed(), Some(true));
+    assert_eq!(
+        read.raw(),
+        fresh.raw() | X86_DIRTY,
+        "only bit 5 goes: the frame, the permissions and D stay"
+    );
+    assert_eq!(read.take_accessed(), Some(false), "an access was told twice");
+    // A global entry is the kernel's: it reads touched and keeps its bit.
+    const X86_GLOBAL: u64 = 1 << 8;
+    let mut global = X86PTE::from_raw(fresh.raw() | X86_GLOBAL);
+    assert_eq!(global.take_accessed(), Some(true));
+    assert_eq!(global.raw(), fresh.raw() | X86_GLOBAL);
+}
+
+#[test]
+fn formats_whose_bit_software_keeps_cannot_tell_an_access() {
+    // riscv64 and aarch64 entries are made with A (AF) set and a clear one
+    // faults: their bit says nothing of use, and they answer None.
+    let mut rv = a_leaf(Rv64PTE::zeroed(), FRAME, rw(), false);
+    assert_eq!(rv.take_accessed(), None);
+}
+
+#[test]
 fn the_x86_entry_forgets_a_write_and_nothing_else() {
     let fresh = a_leaf(X86PTE::zeroed(), FRAME, rw(), false);
     let mut written = X86PTE::from_raw(fresh.raw() | X86_DIRTY | X86_ACCESSED);

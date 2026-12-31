@@ -585,6 +585,9 @@ pub struct VMObjectPaged {
     /// the file. Only grows on a question to the source, and comes down
     /// with a truncate ([`VMObjectTrait::note_eof`]). 0 for "not asked".
     eof_hint: core::sync::atomic::AtomicUsize,
+    /// Where reclaim's next sweep of this object for idle pages starts
+    /// (`swap_out_idle`): the hand of a clock.
+    swap_hand: core::sync::atomic::AtomicUsize,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -1000,6 +1003,7 @@ impl VMObjectPaged {
             fill_epoch: AtomicU64::new(0),
             may_fill: core::sync::atomic::AtomicBool::new(may_fill),
             eof_hint: core::sync::atomic::AtomicUsize::new(0),
+            swap_hand: core::sync::atomic::AtomicUsize::new(0),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -2007,6 +2011,20 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn swapped_pages(&self) -> usize {
         self.get_inner().swapped_len()
+    }
+
+    fn resident_pages(&self) -> usize {
+        let inner = self.get_inner();
+        // A root holds every page it shows: its count is its map's length.
+        if inner.parent.is_none() && !inner.type_.is_hidden() {
+            return inner.frames.len();
+        }
+        drop(inner);
+        self.committed_pages_in_range(0, self.len() / PAGE_SIZE)
+    }
+
+    fn swap_out_idle(&self, want: usize) -> ZxResult<(usize, usize)> {
+        self.swap_out_idle_pages(want)
     }
 
     fn remove_write_all(&self) {

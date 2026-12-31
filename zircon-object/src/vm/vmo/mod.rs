@@ -270,6 +270,21 @@ pub trait VMObjectTrait: Sync + Send {
         0
     }
 
+    /// Pages of this object in memory: [`Self::committed_pages_in_range`]
+    /// over the whole object, in one step where it can be counted so.
+    fn resident_pages(&self) -> usize {
+        self.committed_pages_in_range(0, self.len() / PAGE_SIZE)
+    }
+
+    /// Up to `want` pages that no mapping touched since the last sweep out
+    /// to swap, sweeping on from where the last one stopped: (pages that
+    /// went, pages looked at). A page touched since is left, and looks idle
+    /// to the next sweep unless touched again (a clock, Linux's
+    /// second chance on the inactive list).
+    fn swap_out_idle(&self, _want: usize) -> ZxResult<(usize, usize)> {
+        Ok((0, 0))
+    }
+
     /// The file this object caches is now `len` bytes long (a truncate).
     fn note_eof(&self, _len: usize) {}
 
@@ -1168,20 +1183,32 @@ impl VmObject {
     /// cache, memory shared with other processes, a zircon clone's parent,
     /// contiguous or physical memory) keeps its pages: 0.
     pub fn swap_out(&self, first: usize, end: usize) -> ZxResult<usize> {
-        if !self
-            .anon_private
+        if !self.may_swap() {
+            return Ok(0);
+        }
+        self.trait_.swap_out(first, end)
+    }
+
+    /// [`VMObjectTrait::swap_out_idle`], for private anonymous memory only
+    /// (what [`Self::swap_out`] moves).
+    pub fn swap_out_idle(&self, want: usize) -> ZxResult<(usize, usize)> {
+        if !self.may_swap() {
+            return Ok((0, 0));
+        }
+        self.trait_.swap_out_idle(want)
+    }
+
+    /// Whether this object's pages may go to swap at all.
+    fn may_swap(&self) -> bool {
+        self.anon_private
             .load(core::sync::atomic::Ordering::Relaxed)
-            || self.is_shared_object()
-            || self
+            && !self.is_shared_object()
+            && !self
                 .inner
                 .lock()
                 .children
                 .iter()
                 .any(|c| c.strong_count() != 0)
-        {
-            return Ok(0);
-        }
-        self.trait_.swap_out(first, end)
     }
 
     /// Pages of this object out in swap (`VmSwap`).

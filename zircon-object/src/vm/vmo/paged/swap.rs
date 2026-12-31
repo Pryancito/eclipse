@@ -168,6 +168,87 @@ impl VMObjectPaged {
     }
 }
 
+/// Pages a sweep asks the mappings about per turn of the family lock.
+const SWEEP_BATCH: usize = 64;
+
+impl VMObjectPaged {
+    /// [`VMObjectTrait::swap_out_idle`]: one sweep at most, from the hand
+    /// round to it again, stopping once `want` pages went.
+    pub(super) fn swap_out_idle_pages(&self, want: usize) -> ZxResult<(usize, usize)> {
+        if want == 0 || crate::vm::swap::store().is_none() {
+            return Ok((0, 0));
+        }
+        let (pages, mappings) = {
+            let inner = self.get_inner();
+            if !inner.may_swap() || self.shared.load(Ordering::Relaxed) {
+                return Ok((0, 0));
+            }
+            (inner.size / PAGE_SIZE, inner.collect_live_mappings().0)
+        };
+        if pages == 0 {
+            return Ok((0, 0));
+        }
+        let start = self.swap_hand.load(Ordering::Relaxed) % pages;
+        let (mut gone, mut looked) = (0, 0);
+        // The run of idle pages not yet moved, `[lo, hi)`.
+        let mut run: Option<(usize, usize)> = None;
+        let mut at = start;
+        let mut wrapped = false;
+        'sweep: while gone < want {
+            let stop = if wrapped { start } else { pages };
+            let mut batch = [0usize; SWEEP_BATCH];
+            let mut n = 0;
+            {
+                let inner = self.get_inner();
+                for (idx, state) in inner.frames.range(at..stop) {
+                    if n == SWEEP_BATCH {
+                        break;
+                    }
+                    if state.swappable() {
+                        batch[n] = idx;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                if wrapped || start == 0 {
+                    at = stop;
+                    break;
+                }
+                wrapped = true;
+                at = 0;
+                continue;
+            }
+            for &idx in &batch[..n] {
+                looked += 1;
+                // Asked of every mapping: each forgets the access, so the
+                // next sweep sees only what came after this one.
+                let mut touched = false;
+                for map in mappings.iter() {
+                    touched |= map.take_accessed(idx) == Some(true);
+                }
+                if touched {
+                    if let Some((lo, hi)) = run.take() {
+                        gone += self.swap_out_range(lo, hi)?;
+                    }
+                } else {
+                    run = Some(run.map_or((idx, idx + 1), |(lo, _)| (lo, idx + 1)));
+                    if run.is_some_and(|(lo, hi)| hi - lo + gone >= want) {
+                        at = idx + 1;
+                        break 'sweep;
+                    }
+                }
+            }
+            at = batch[n - 1] + 1;
+        }
+        if let Some((lo, hi)) = run {
+            gone += self.swap_out_range(lo, hi)?;
+        }
+        self.swap_hand.store(at, Ordering::Relaxed);
+        Ok((gone, looked))
+    }
+}
+
 #[cfg(test)]
 #[path = "swap_tests.rs"]
 mod tests;

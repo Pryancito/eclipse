@@ -194,6 +194,19 @@ impl GenericPTE for X86PTE {
         true
     }
 
+    /// The CPU sets A on any access through the entry; cleared atomically,
+    /// the entry being live. Not on a global entry (a kernel one, never
+    /// reclaimed): it is left as it is and reads accessed.
+    fn take_accessed(&mut self) -> Option<bool> {
+        if self.0 & PTF::GLOBAL.bits() != 0 {
+            return Some(true);
+        }
+        // SAFETY: as in `clear_dirty`.
+        let cell = unsafe { &*(self as *mut Self as *const AtomicU64) };
+        let old = cell.fetch_and(!PTF::ACCESSED.bits(), Ordering::AcqRel);
+        Some(old & PTF::ACCESSED.bits() != 0)
+    }
+
     fn is_special(&self) -> bool {
         self.0 & SPECIAL != 0
     }
