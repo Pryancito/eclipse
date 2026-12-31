@@ -61,7 +61,8 @@ use zircon_object::task::Process;
 use zircon_object::{ZxError, ZxResult};
 
 use super::net_wire::{
-    decode, encode, MAX_LONG_FRAME, MAX_TX_SLOTS, NET_MSG, OP_RX, OP_RX_PART, OP_TX, SLOT,
+    decode, encode, MAX_LONG_FRAME, MAX_TX_SLOTS, NET_MSG, OP_RX, OP_RX_GRO, OP_RX_PART, OP_TX,
+    SLOT,
 };
 
 /// [`ECLIPSE_NET_LENT_TURN`](super::ECLIPSE_NET_LENT_TURN) flag: sleep
@@ -173,6 +174,11 @@ const LOOK: Duration = Duration::from_millis(100);
 struct State {
     /// Frames the card received, for the borrower to take.
     incoming: VecDeque<Vec<u8>>,
+    /// With each of `incoming`, the GSO size of its segments when it is a
+    /// GRO packet (a TUN card's `gso_size`), else 0.
+    gros: VecDeque<u16>,
+    /// The GSO size of the frame [`LentCard::next`] last handed.
+    handed_gro: u16,
     /// The receive slots the borrower is not reading: free for a frame.
     rx_free: Vec<u32>,
     /// Per receive slot, whether the borrower has a frame there.
@@ -330,6 +336,8 @@ impl LentCard {
             tx_slots,
             state: lock::Mutex::new(State {
                 incoming: VecDeque::new(),
+                gros: VecDeque::new(),
+                handed_gro: 0,
                 // The lowest slot first.
                 rx_free: (0..rx_slots as u32).rev().collect(),
                 rx_held: alloc::vec![false; rx_slots],
@@ -352,10 +360,17 @@ impl LentCard {
 
     /// A frame from the card.
     fn arrived(&self, frame: Vec<u8>) {
+        self.arrived_gro(frame, 0);
+    }
+
+    /// A frame from the card that joins segments of `gro` bytes each (0:
+    /// an ordinary frame).
+    fn arrived_gro(&self, frame: Vec<u8>, gro: u16) {
         let mut state = self.state.lock();
         let fits = parts_of(frame.len()).is_some_and(|n| n <= self.rx_slots);
         if fits && state.incoming.len() < RX_BACKLOG {
             state.incoming.push_back(frame);
+            state.gros.push_back(gro);
         } else {
             state.dropped += 1;
         }
@@ -505,10 +520,17 @@ impl LentCard {
             .front()
             .and_then(|f| parts_of(f.len()))
             .unwrap_or(1);
+        // A GRO packet says so first ([`OP_RX_GRO`]), in the same turn.
+        let gro = state.gros.front().copied().unwrap_or(0);
+        let says = parts + (gro != 0) as usize;
+        if frames && says > room && !state.incoming.is_empty() {
+            return None;
+        }
+        state.handed_gro = 0;
         if frames && parts > 1 {
             // All its slots at once, and all its messages in this turn; or it
             // waits for a turn with them.
-            if state.rx_free.len() < parts || room < parts {
+            if state.rx_free.len() < parts {
                 return None;
             }
             let at = state.rx_free.len() - parts;
@@ -517,6 +539,7 @@ impl LentCard {
                 state.rx_held[slot as usize] = true;
             }
             let frame = state.incoming.pop_front().expect("not empty");
+            state.handed_gro = state.gros.pop_front().unwrap_or(0);
             state.handed += 1;
             return Some(Answer::Parts(slots, frame));
         }
@@ -524,11 +547,18 @@ impl LentCard {
             if let Some(slot) = state.rx_free.pop() {
                 state.rx_held[slot as usize] = true;
                 let frame = state.incoming.pop_front().expect("not empty");
+                state.handed_gro = state.gros.pop_front().unwrap_or(0);
                 state.handed += 1;
                 return Some(Answer::Frame(slot, frame));
             }
         }
         None
+    }
+
+    /// The GSO size of the frame [`next`](Self::next) last handed, 0 for
+    /// an ordinary frame.
+    pub(super) fn handed_gro(&self) -> u16 {
+        self.state.lock().handed_gro
     }
 
     /// The borrower could not be given the frame of `slot`: the slot is
@@ -606,6 +636,12 @@ impl FrameTaker for Taker {
     fn take(&self, frame: Vec<u8>) {
         if let Some(lent) = self.lent() {
             lent.arrived(frame);
+        }
+    }
+
+    fn take_gro(&self, frame: Vec<u8>, gso: u16) {
+        if let Some(lent) = self.lent() {
+            lent.arrived_gro(frame, gso);
         }
     }
 
@@ -926,6 +962,10 @@ impl Turn {
                 match self.card.next(frames, room) {
                     Some(Answer::Sent(slot)) => out.push(encode(OP_TX, slot, 0, 0)),
                     Some(Answer::Frame(slot, frame)) => {
+                        let gro = self.card.handed_gro();
+                        if gro != 0 {
+                            out.push(encode(OP_RX_GRO, 0, gro.into(), 0));
+                        }
                         let at = slot as usize * SLOT;
                         let put = slots.as_ref().is_some_and(|slots| slots.put(at, &frame));
                         if !put {
@@ -936,6 +976,10 @@ impl Turn {
                         out.push(encode(OP_RX, slot, frame.len() as u32, 0));
                     }
                     Some(Answer::Parts(parts, frame)) => {
+                        let gro = self.card.handed_gro();
+                        if gro != 0 {
+                            out.push(encode(OP_RX_GRO, 0, gro.into(), 0));
+                        }
                         let mut put = true;
                         let last = parts.len() - 1;
                         for (i, (&slot, piece)) in
@@ -1322,6 +1366,21 @@ mod tests {
         assert_eq!(*wire.sent.lock(), [frame(1, 1534)]);
         assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
         assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(1)));
+    }
+
+    /// A GRO packet goes with its GSO size, which takes a message of its
+    /// own in the same turn: it waits for a turn with room for both.
+    #[test]
+    fn a_gro_frame_goes_with_its_segment_size() {
+        let wire = Wire::with_room(0);
+        let card = lent(&wire, 2, 1);
+        card.arrived_gro(frame(1, 60), 1000);
+        card.arrived(frame(2, 60));
+        assert_eq!(card.next(true, 1), None);
+        assert_eq!(card.next(true, 2), Some(Answer::Frame(0, frame(1, 60))));
+        assert_eq!(card.handed_gro(), 1000);
+        assert_eq!(card.next(true, 1), Some(Answer::Frame(1, frame(2, 60))));
+        assert_eq!(card.handed_gro(), 0);
     }
 
     #[test]

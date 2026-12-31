@@ -18,6 +18,9 @@ pub(super) const OP_TX: u32 = 2;
 /// rest, in order (a packet a program wrote into a TUN card, which needs no
 /// MTU).
 pub(super) const OP_RX_PART: u32 = 3;
+/// Just before a frame's first message: the frame is a GRO packet of
+/// segments of `len` bytes each (a TUN card's `gso_size`). No slot.
+pub(super) const OP_RX_GRO: u32 = 4;
 /// The longest frame a borrower is given: an IP packet of 64 KiB and its
 /// Ethernet header, in parts of a card's longest frame.
 pub(super) const MAX_LONG_FRAME: usize = 65535 + 14;

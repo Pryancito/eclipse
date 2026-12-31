@@ -305,8 +305,9 @@ impl TunCard {
         }
     }
 
-    /// A frame for the stack, as if it had arrived on the wire.
-    fn to_stack(&self, frame: Vec<u8>) {
+    /// A frame for the stack, as if it had arrived on the wire: a GRO
+    /// packet of segments of `gso` bytes each, or an ordinary one (0).
+    fn to_stack(&self, frame: Vec<u8>, gso: u16) {
         {
             let mut stats = self.stats.lock();
             stats.rx_packets += 1;
@@ -314,7 +315,7 @@ impl TunCard {
         }
         match self.lent.taker() {
             Some(taker) => {
-                taker.take(frame);
+                taker.take_gro(frame, gso);
                 taker.done();
             }
             None => self.stats.lock().rx_dropped += 1,
@@ -1042,8 +1043,10 @@ impl TunFile {
         }
         let flags = card.flags();
         let mut at = 0;
+        let mut gso = 0;
         if flags & IFF_VNET_HDR != 0 {
             at += card.vnet_hdr_sz.load(Ordering::Relaxed);
+            gso = vnet_gso_size(buf.get(..at).ok_or(LxError::EINVAL)?);
         }
         let mut proto = None;
         if flags & IFF_NO_PI == 0 {
@@ -1068,7 +1071,7 @@ impl TunFile {
                 payload,
                 crate::net::packet::FrameMeta::ethernet(on, crate::net::packet::PACKET_HOST),
             );
-            card.to_stack(payload.to_vec());
+            card.to_stack(payload.to_vec(), gso);
             return Ok(buf.len());
         }
         if payload.is_empty() {
@@ -1091,7 +1094,7 @@ impl TunFile {
         frame.extend_from_slice(&PEER_MAC);
         frame.extend_from_slice(&ethertype.to_be_bytes());
         frame.extend_from_slice(payload);
-        card.to_stack(frame);
+        card.to_stack(frame, gso);
         Ok(buf.len())
     }
 
@@ -1413,6 +1416,20 @@ mod tests {
         assert!(tun.set_mtu(65536).is_err());
     }
 
+    /// A GSO header (packetdrill's gro-mss-option.pkt: TCPV4, gso_size
+    /// 1000) says the size of the segments the packet joins.
+    #[test]
+    fn a_virtio_header_says_the_gso_size_of_a_tcp_packet() {
+        let hdr = |gso_type: u8| [0, gso_type, 54, 0, 0xe8, 0x03, 0, 0, 0, 0];
+        assert_eq!(vnet_gso_size(&hdr(1)), 1000);
+        assert_eq!(vnet_gso_size(&hdr(4)), 1000);
+        assert_eq!(vnet_gso_size(&hdr(0x81)), 1000);
+        // None, and UDP.
+        assert_eq!(vnet_gso_size(&hdr(0)), 0);
+        assert_eq!(vnet_gso_size(&hdr(3)), 0);
+        assert_eq!(vnet_gso_size(&[0, 1]), 0);
+    }
+
     /// The stack that has the card is told its MTU: what was set before
     /// it took it, and each change after.
     #[test]
@@ -1425,6 +1442,19 @@ mod tests {
         assert!(tun.set_mtu(65536).is_err());
         assert_eq!(stack.told.lock().mtus, [1520, 9000]);
     }
+}
+
+/// The `gso_size` a `virtio_net_hdr` says of a TCP packet (`gso_type`
+/// `VIRTIO_NET_HDR_GSO_TCPV4` or `TCPV6`, with or without ECN): the size of
+/// the segments it joins, which the stack takes it as. 0 for any other.
+fn vnet_gso_size(hdr: &[u8]) -> u16 {
+    const GSO_TCPV4: u8 = 1;
+    const GSO_TCPV6: u8 = 4;
+    const GSO_ECN: u8 = 0x80;
+    if hdr.len() < 6 || !matches!(hdr[1] & !GSO_ECN, GSO_TCPV4 | GSO_TCPV6) {
+        return 0;
+    }
+    u16::from_le_bytes([hdr[4], hdr[5]])
 }
 
 /// `write(2)` on `file`: a frame written to a TUN or TAP card that a stack
