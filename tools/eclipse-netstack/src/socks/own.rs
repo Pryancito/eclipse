@@ -359,13 +359,25 @@ struct Link {
     /// The last [`EV_ROOM`] said: as of which byte written, what a write
     /// may take, whether it is writable.
     room_said: Option<(u64, u32, bool)>,
+    /// What the room was last worked out of (`Conn::room_key`), and
+    /// `written` then.
+    room_key: Option<([u32; 7], u64)>,
     /// What the program may have written and not acknowledged at most:
     /// `SO_SNDBUF` as Linux keeps it (doubled), or [`TX_BYTES`].
     tx_max: usize,
 }
 
 impl Link {
+    /// What the program may have written and not acknowledged at most
+    /// now: [`tx_max`](Self::tx_max), or the send buffer once it grew
+    /// past it.
+    fn cap(&self) -> usize {
+        self.tx_max.max(self.conn.sndbuf() as usize)
+    }
+
     fn new(mut conn: Conn, local: IpEndpoint, remote: IpEndpoint, window: usize) -> Link {
+        // A socket without `SO_SNDBUF` holds what it always held here.
+        conn.set_sndbuf_floor(TX_BYTES as u32);
         // Each segment written from what the program wrote straight into
         // the raw socket: no copy between.
         conn.set_payload_by_reference(true);
@@ -391,6 +403,7 @@ impl Link {
             taken: 0,
             zerocopy: VecDeque::new(),
             room_said: None,
+            room_key: None,
         }
     }
 
@@ -1703,9 +1716,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             }
             // Acknowledged bytes are room again, a quarter at a time.
             if link.conn.may_send() || link.acked > 0 {
-                let free = link.tx_max - link.conn.send_queue().min(link.tx_max);
+                let cap = link.cap();
+                let free = cap - link.conn.send_queue().min(cap);
                 let grant = free.saturating_sub(link.credit);
-                if grant >= link.tx_max / 4 {
+                if grant >= cap / 4 {
                     if !fits(m, 0) {
                         more = true;
                         break;
@@ -1718,16 +1732,24 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             // What a write may take, while the send buffer or
             // `TCP_NOTSENT_LOWAT` bounds it (and once more when neither
             // does).
-            if link.conn.may_send() || link.room_said.is_some() {
-                let (room, writable, bound) = link.conn.write_room_bound(link.tx_max as u32);
+            let key = (link.conn.room_key(), link.written);
+            if (link.conn.may_send() || link.room_said.is_some()) && link.room_key != Some(key) {
+                link.room_key = Some(key);
+                let (room, writable, bound) = link.conn.write_room_bound(link.cap() as u32);
                 let now = if bound {
                     (link.written, room, writable)
                 } else {
                     (link.written, u32::MAX, true)
                 };
                 let gone = now.1 == u32::MAX;
-                if link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
+                // While it is not writable, more room is not said: a writer
+                // waits for a third of the buffer to be free.
+                let little = link.room_said.is_some_and(|(at, was, w)| {
+                    !w && !now.2 && at == now.0 && !gone && was != u32::MAX && now.1 >= was
+                });
+                if !little && link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
                     if !fits(m, 9) {
+                        link.room_key = None;
                         more = true;
                         break;
                     }

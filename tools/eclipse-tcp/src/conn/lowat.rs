@@ -89,6 +89,20 @@ impl Conn {
         (walk.taken, writable, bound)
     }
 
+    /// What [`write_room`](Self::write_room) depends on: when it is the
+    /// same, so is the room.
+    pub fn room_key(&self) -> [u32; 7] {
+        [
+            self.snd_una.0,
+            self.snd_nxt.0,
+            self.tx.len() as u32,
+            self.sndbuf_in_force(),
+            self.snd_wnd,
+            self.cwnd,
+            self.notsent_lowat(),
+        ]
+    }
+
     /// The bytes written that were not sent yet.
     pub(super) fn unsent_bytes(&self) -> u32 {
         let end = self.data_start() + self.tx.len() as u32;
@@ -138,7 +152,7 @@ impl Conn {
             full: false,
             fulls: fulls.then(alloc::vec::Vec::new),
         };
-        let buf = self.sndbuf as u64;
+        let buf = self.sndbuf_in_force() as u64;
         let head = super::sndbuf::SKB_HEAD as u64;
         let wnd_end = self.wnd_end();
         let start = |k: &Walk| if k.t.after(k.s) { k.t } else { k.s };

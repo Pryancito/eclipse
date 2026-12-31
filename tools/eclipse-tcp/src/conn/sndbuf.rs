@@ -29,6 +29,22 @@ impl Conn {
         self.sndbuf
     }
 
+    /// The least a buffer nobody set holds, whatever Linux's would: the
+    /// owner's own default.
+    pub fn set_sndbuf_floor(&mut self, bytes: u32) {
+        self.sndbuf_floor = bytes;
+    }
+
+    /// The buffer writes are counted against: `sk_sndbuf`, at least the
+    /// floor when `SO_SNDBUF` did not set it.
+    pub(super) fn sndbuf_in_force(&self) -> u32 {
+        if self.sndbuf_locked {
+            self.sndbuf
+        } else {
+            self.sndbuf.max(self.sndbuf_floor)
+        }
+    }
+
     /// A write found the buffer full, or waits for it (`SOCK_NOSPACE`).
     pub fn set_nospace(&mut self) {
         self.nospace = true;
@@ -37,20 +53,10 @@ impl Conn {
     /// `sk_wmem_queued`: the skbs sent and not acknowledged (Linux's are
     /// the GSO packets they went in), and those not sent.
     pub(super) fn wmem_queued(&self) -> u64 {
-        let mut mem = 0u64;
-        let mut last = None;
-        for s in &self.book.skbs {
-            if s.chunk == 0 || last != Some(s.chunk) {
-                mem += SKB_HEAD as u64;
-            }
-            last = Some(s.chunk);
-            let from = if s.seq.before(self.snd_una) {
-                self.snd_una
-            } else {
-                s.seq
-            };
-            if s.end.after(from) {
-                mem += (s.end - from) as u64;
+        let mut mem = self.book.heads as u64 * SKB_HEAD as u64;
+        if let Some(last) = self.book.skbs.back() {
+            if last.end.after(self.snd_una) {
+                mem += (last.end - self.snd_una) as u64;
             }
         }
         let unsent = self.unsent_bytes();
@@ -72,7 +78,7 @@ impl Conn {
     /// (`sk_stream_wspace >= sk_stream_min_wspace`), there is room for an
     /// skb, and fewer than half the not-sent mark wait.
     pub(super) fn stream_writeable(&self, queued: u64) -> bool {
-        let buf = self.sndbuf as u64;
+        let buf = self.sndbuf_in_force() as u64;
         let free = buf.saturating_sub(queued);
         free >= queued >> 1
             && queued < buf
