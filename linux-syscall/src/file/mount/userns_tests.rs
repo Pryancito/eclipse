@@ -239,3 +239,66 @@ fn an_ordinary_user_maps_only_its_own_id() {
     );
     assert_eq!(got.2, Err(LxError::EPERM), "setgroups with no gid map");
 }
+
+/// Chromium's sandbox: an ordinary user makes a user namespace, maps itself
+/// to 0, and chroots, which `CAP_SYS_CHROOT` in that namespace allows; then
+/// `/proc` is out of its reach. Out of the namespace, the same user is
+/// refused.
+#[test]
+fn an_ordinary_user_chroots_inside_its_own_user_namespace() {
+    let top = "uns_chroot";
+    let proc = a_process(45_733, top);
+    let steps = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let jail = format!("/{}/jail", top);
+            let mut steps: Vec<(&'static str, SysResult)> = Vec::new();
+            steps.push(("mkdir", mkdir(sys, &jail)));
+            let lp = sys.linux_process();
+            lp.set_resgid(1000, 1000, 1000).unwrap();
+            lp.set_resuid(1000, 1000, 1000).unwrap();
+            let path = c(&jail);
+            steps.push((
+                "refused outside",
+                match sys.sys_chroot(at(&Some(path.clone()))) {
+                    Err(LxError::EPERM) => Ok(0),
+                    other => Err(other.err().unwrap_or(LxError::EEXIST)),
+                },
+            ));
+            steps.push(("unshare", sys.sys_unshare(CLONE_NEWUSER)));
+            steps.push(("maps", map_self_to_root(sys).map(|_| 0)));
+            steps.push((
+                "/proc is there before",
+                lp.lookup_inode("/proc/self/fdinfo").map(|_| 0),
+            ));
+            steps.push(("chroot inside", sys.sys_chroot(at(&Some(path)))));
+            // What Chromium checks next: the jail has no `/proc`, and no
+            // shortcut to the kernel's own reaches it.
+            for gone in [
+                "/proc",
+                "/proc/self/exe",
+                "/proc/self/fd",
+                "/sys",
+                "/dev/null",
+            ] {
+                steps.push((
+                    gone,
+                    match lp.lookup_inode(gone) {
+                        Err(LxError::ENOENT) => Ok(0),
+                        other => Err(other.err().unwrap_or(LxError::EEXIST)),
+                    },
+                ));
+            }
+            steps.push((
+                "/ is the jail",
+                match lp.lookup_inode(&jail) {
+                    Err(LxError::ENOENT) => Ok(0),
+                    other => Err(other.err().unwrap_or(LxError::EEXIST)),
+                },
+            ));
+            steps
+        })
+    });
+    for (what, r) in steps {
+        assert_eq!(r, Ok(0), "{}", what);
+    }
+}
