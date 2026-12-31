@@ -2,7 +2,9 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_encoded;
 mod btrfs_fiemap;
+mod btrfs_inspect;
 mod btrfs_ioctl;
 mod btrfs_mount;
 mod btrfs_opts;
@@ -302,6 +304,8 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_encoded::btrfs_encoded_ioctl;
+pub use btrfs_inspect::btrfs_inspect_ioctl;
 pub use btrfs_ioctl::{btrfs_ioctl, btrfs_send_begin, BtrfsSend, BTRFS_IOC_SEND};
 pub use btrfs_props::{btrfs_prop, PropRequest};
 pub use btrfs_remap::{

@@ -46,6 +46,9 @@ pub(crate) struct BtrfsOpts {
     pub discard_async: bool,
     pub noacl: bool,
     pub nospace_cache: bool,
+    /// `space_cache=v2` said in words: a volume without a free space tree
+    /// gets one.
+    pub space_cache_v2: bool,
     pub rescan_uuid_tree: bool,
     pub clear_cache: bool,
     pub user_subvol_rm_allowed: bool,
@@ -83,6 +86,7 @@ impl Default for BtrfsOpts {
             discard_async: false,
             noacl: false,
             nospace_cache: false,
+            space_cache_v2: false,
             rescan_uuid_tree: false,
             clear_cache: false,
             user_subvol_rm_allowed: false,
@@ -254,10 +258,20 @@ impl BtrfsOpts {
                     o.discard_async = false;
                 }
                 "space_cache" => match val {
-                    None | Some("v1") | Some("v2") => o.nospace_cache = false,
+                    None | Some("v1") => {
+                        o.nospace_cache = false;
+                        o.space_cache_v2 = false;
+                    }
+                    Some("v2") => {
+                        o.nospace_cache = false;
+                        o.space_cache_v2 = true;
+                    }
                     _ => return Err(LxError::EINVAL),
                 },
-                "nospace_cache" => o.nospace_cache = true,
+                "nospace_cache" => {
+                    o.nospace_cache = true;
+                    o.space_cache_v2 = false;
+                }
                 "rescan_uuid_tree" => o.rescan_uuid_tree = true,
                 "clear_cache" => o.clear_cache = true,
                 "user_subvol_rm_allowed" => o.user_subvol_rm_allowed = true,
@@ -496,6 +510,24 @@ pub(crate) fn line_words(
         }
     }
     words.join(",")
+}
+
+/// What a first mount's options ask of the volume's free space tree
+/// (`Btrfs::set_space_cache`): `EINVAL` for `nospace_cache` on one that has
+/// it (btrfs/342).
+pub(crate) fn apply_space_cache(
+    fs: &alloc::sync::Arc<dyn rcore_fs::vfs::FileSystem>,
+    opts: &BtrfsOpts,
+) -> LxResult<()> {
+    let Some((b, _)) = super::btrfs_mount::btrfs_of(&fs.root_inode()) else {
+        return Ok(());
+    };
+    let mut v = b.locked();
+    match v.set_space_cache(opts.space_cache_v2, opts.nospace_cache, opts.clear_cache) {
+        Ok(()) => Ok(()),
+        Err(btrfs::Error::Invalid) => Err(LxError::EINVAL),
+        Err(_) => Err(LxError::EIO),
+    }
 }
 
 /// The btrfs options a mount line says (what [`BtrfsOpts::show`] wrote

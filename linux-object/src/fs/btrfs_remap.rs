@@ -36,8 +36,14 @@ const CAP_SYS_ADMIN: u32 = 21;
 /// `BTRFS_IOC_DEFRAG_RANGE` (`struct btrfs_ioctl_defrag_range_args`).
 const BTRFS_IOC_DEFRAG: u32 = 0x5000_9402;
 const BTRFS_IOC_DEFRAG_RANGE: u32 = 0x4030_9410;
-/// `BTRFS_DEFRAG_RANGE_COMPRESS` / `_START_IO` (`_NOCOMPRESS` in 6.x).
-const DEFRAG_FLAGS: u64 = 0x1 | 0x2 | 0x4;
+/// `BTRFS_DEFRAG_RANGE_COMPRESS` / `_START_IO` / `_COMPRESS_LEVEL` /
+/// `_NOCOMPRESS`.
+const DEFRAG_COMPRESS: u64 = 0x1;
+const DEFRAG_COMPRESS_LEVEL: u64 = 0x4;
+const DEFRAG_NOCOMPRESS: u64 = 0x8;
+const DEFRAG_FLAGS: u64 = DEFRAG_COMPRESS | 0x2 | DEFRAG_NOCOMPRESS | DEFRAG_COMPRESS_LEVEL;
+/// `BTRFS_NR_COMPRESS_TYPES`: zlib 1, lzo 2, zstd 3.
+const NR_COMPRESS_TYPES: u32 = 4;
 
 fn get16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
@@ -411,20 +417,52 @@ fn defrag(
     if !may_write {
         return Err(LxError::EPERM);
     }
-    let (start, len, thresh) = if cmd == BTRFS_IOC_DEFRAG_RANGE {
+    let (start, len, thresh, compress) = if cmd == BTRFS_IOC_DEFRAG_RANGE {
         let b = UserInPtr::<u8>::from(arg).read_array(48)?;
-        if get64(&b, 16) & !DEFRAG_FLAGS != 0 {
+        let flags = get64(&b, 16);
+        if flags & !DEFRAG_FLAGS != 0 {
             return Err(LxError::EOPNOTSUPP);
         }
-        (get64(&b, 0), get64(&b, 8), get32(&b, 24) as u64)
+        (
+            get64(&b, 0),
+            get64(&b, 8),
+            get32(&b, 24) as u64,
+            defrag_compress(flags, &b)?,
+        )
     } else {
-        (0, u64::MAX, 0)
+        (0, u64::MAX, 0, None)
     };
     // Linux's default threshold when none is given (`SZ_32M`).
     let thresh = if thresh == 0 { 32 << 20 } else { thresh };
     cache_flush(&side.inode, start as usize, len_or_all(len));
-    side.fs.defrag(side.ino, start, len, thresh)?;
+    side.fs.defrag(side.ino, start, len, thresh, compress)?;
     Ok(0)
+}
+
+/// The algorithm and level (0: its default) a defrag compresses with, from
+/// its flags and `compress_type` (or, with `_COMPRESS_LEVEL`, the
+/// `{ type: u8, level: s8 }` in its place): zlib when it names none
+/// (`btrfs_ioctl_defrag`). `_NOCOMPRESS` is "none": every extent written
+/// again uncompressed (btrfs/355).
+fn defrag_compress(flags: u64, b: &[u8]) -> LxResult<Option<(u8, u8)>> {
+    if flags & DEFRAG_NOCOMPRESS != 0 {
+        if flags & DEFRAG_COMPRESS != 0 {
+            return Err(LxError::EINVAL);
+        }
+        return Ok(Some((0, 0)));
+    }
+    if flags & DEFRAG_COMPRESS == 0 {
+        return Ok(None);
+    }
+    let (kind, level) = if flags & DEFRAG_COMPRESS_LEVEL != 0 {
+        (b[28] as u32, (b[29] as i8).max(0) as u8)
+    } else {
+        (get32(b, 28), 0)
+    };
+    if kind >= NR_COMPRESS_TYPES {
+        return Err(LxError::EINVAL);
+    }
+    Ok(Some((if kind == 0 { 1 } else { kind as u8 }, level)))
 }
 
 /// `fallocate(FALLOC_FL_COLLAPSE_RANGE)` (`collapse`) or `(INSERT_RANGE)`

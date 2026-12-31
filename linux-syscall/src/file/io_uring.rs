@@ -16,6 +16,7 @@
 //! own ([`AliasGuard`]), so closing the descriptor afterwards does not take
 //! it away, as in Linux.
 
+use super::file::btrfs_uring_cmd;
 use super::*;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -2424,7 +2425,11 @@ impl Syscall<'_> {
                 if let Some(r) = self.ublk_cmd(ring, req, inline).await {
                     return r;
                 }
-                match block_cmd(req.file.as_ref(), &req.sqe) {
+                // btrfs's encoded read and write (`btrfs_uring_cmd`).
+                let enc = req.file.as_ref().and_then(|f| f.downcast_ref::<File>());
+                let (cmd_op, arg) = (req.sqe.off() as u32, req.sqe.addr() as usize);
+                let enc = enc.and_then(|f| btrfs_uring_cmd(self.linux_process(), f, cmd_op, arg));
+                match block_cmd(req.file.as_ref(), &req.sqe).or(enc) {
                     Some(r) => Issued::Done(r.map_or_else(neg, |v| v as i32), 0),
                     None => self.socket_cmd(req, fdu()),
                 }

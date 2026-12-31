@@ -16,6 +16,10 @@ log = "0.4"
 # the disk, so this is one of the few places where a fuzzed, widely used
 # implementation is worth a dependency over 400 lines of our own.
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+# lzo (LZO1X) and zstd extents, read and written as Linux does
+# (`src/codec.rs`). Both no_std + alloc; ruzstd is the one EclipseFS uses.
+lzokay = { version = "2.0.1", default-features = false, features = ["alloc", "compress", "decompress"] }
+ruzstd = { version = "0.8", default-features = false }
 
 # `cfg(kani)` is set by `cargo kani` (see `src/kani_proofs.rs`).
 [lints.rust]
