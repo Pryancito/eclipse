@@ -43,13 +43,16 @@ pub const XMLNS: &str = "https://eclipse.os/lunui";
 
 /// El hueco entre las partes de una pagina y entre celdas: la rejilla de
 /// 4 px de LunUI, dos pasos.
-const HUECO: f64 = 8.0;
+pub(crate) const HUECO: f64 = 8.0;
 /// El relleno de una fila de la tabla, arriba y abajo.
 const RELLENO_FILA: f64 = 6.0;
 /// El hueco entre columnas: tres pasos de la rejilla.
-const HUECO_COLUMNAS: f64 = 12.0;
+pub(crate) const HUECO_COLUMNAS: f64 = 12.0;
 
-const NAMESPACES: &[(&str, &str)] = &[("lunui::pagina::controles", "LunUI.Paginas")];
+const NAMESPACES: &[(&str, &str)] = &[
+    ("lunui::pagina::controles", "LunUI.Paginas"),
+    ("lunui::pagina::ajustes", "LunUI.Paginas"),
+];
 
 const TYPES: &[&TypeInfo] = &[
     Pagina::TYPE,
@@ -59,6 +62,13 @@ const TYPES: &[&TypeInfo] = &[
     Pie::TYPE,
     Cuenta::TYPE,
     Boton::TYPE,
+    super::ajustes::Interruptor::TYPE,
+    super::ajustes::Desplegable::TYPE,
+    super::ajustes::Opciones::TYPE,
+    super::ajustes::Deslizador::TYPE,
+    super::ajustes::Interruptores::TYPE,
+    super::ajustes::Seccion::TYPE,
+    super::ajustes::Campo::TYPE,
 ];
 
 /// Registra los controles para el lector de XAML. Barato y se puede llamar
@@ -101,7 +111,7 @@ static ENSAMBLADO: MarkupAssembly = MarkupAssembly {
 // ── lo comun ────────────────────────────────────────────────────────────────
 
 /// Un pincel del tema, por su clave de recurso (`TextFillColorSecondaryBrush`).
-fn pincel(desde: &StyledElement, clave: &str) -> Option<Rc<dyn IBrush>> {
+pub(crate) fn pincel(desde: &StyledElement, clave: &str) -> Option<Rc<dyn IBrush>> {
     let valor = desde.try_find_resource(&ResourceKey::String(clave.into()), None)??;
     if let Some(p) = valor.downcast_ref::<Rc<dyn IBrush>>() {
         return Some(p.clone());
@@ -147,6 +157,10 @@ fn texto_de(valor: Option<super::Valor>) -> String {
 /// La pagina: su titulo arriba, sus partes una debajo de otra, la primera
 /// tabla con todo el alto que sobra y el pie abajo del todo.
 ///
+/// Si no hay tabla y las partes no caben (una pagina de ajustes), lo de en
+/// medio se desplaza con la rueda, y el control que recibe el foco con el
+/// tabulador se pone a la vista; el titulo y el pie se quedan quietos.
+///
 /// `Datos="dispositivos"` dice que fuente de datos pide; el programa que la
 /// abre le pone esos datos como `DataContext`.
 #[repr(C)]
@@ -154,11 +168,18 @@ pub struct Pagina {
     base: Panel,
     titulo: RefCell<Option<Ref<TextBlock>>>,
     ordenes: RefCell<Option<Orden>>,
+    /// Lo que se ha bajado lo de en medio, y lo que mide entero.
+    desplazado: Cell<f64>,
+    alto_medio: Cell<f64>,
+    /// El hueco que se ve de lo de en medio: desde y alto.
+    ventana_medio: Cell<(f64, f64)>,
+    /// La columna de los controles de las filas de ajustes.
+    columna: Cell<f64>,
 }
 
 ferro_class!(Pagina: Panel);
 ferro_class_info!(Pagina { new: Pagina::new });
-ferro_impl_classes!(Pagina: StyledElementImpl, InteractiveImpl, InputElementImpl, ControlImpl, PanelImpl, VisualImpl);
+ferro_impl_classes!(Pagina: InteractiveImpl, ControlImpl, PanelImpl, VisualImpl);
 
 ferro_properties! { impl Pagina {
     pub fn titulo_property() -> StyledProperty<Option<String>> {
@@ -169,13 +190,37 @@ ferro_properties! { impl Pagina {
     }
 } }
 
+/// Lo que baja un golpe de rueda: tres lineas de 16 px.
+const PASO_DE_RUEDA: f64 = 48.0;
+
 impl FerroObjectImpl for Pagina {
     fn constructed(this: &Self) {
         Self::parent_constructed(this);
         let titulo = TextBlock::new();
         titulo.set_font_weight(ferroui_base::media::FontWeight::Bold);
+        // Encima de lo que se desplaza, y tapandolo.
+        titulo.set_z_index(1);
         this.children().add(titulo.clone());
         *this.titulo.borrow_mut() = Some(titulo);
+        // Lo que se desplaza no asoma fuera de la pagina.
+        this.set_clip_to_bounds(true);
+        // Con fondo (transparente) la rueda llega aunque el puntero este en
+        // un hueco entre filas, y no solo sobre la tinta de las letras.
+        this.set_background(Some(
+            ferroui_base::media::Brushes::transparent() as Rc<dyn IBrush>
+        ));
+        // El control que coge el foco (con el tabulador) se pone a la vista.
+        let yo = this.to_ref().downgrade();
+        this.add_handler(
+            ferroui_base::input::InputElement::got_focus_event(),
+            move |_, e: &ferroui_base::input::FocusChangedEventArgs| {
+                let Some(yo) = yo.upgrade() else { return };
+                let Some(v) = e.source().and_then(|s| s.cast::<ferroui_base::Visual>()) else {
+                    return;
+                };
+                yo.a_la_vista(&v);
+            },
+        );
     }
 
     fn on_property_changed(this: &Self, cambio: &FerroPropertyChangedEventArgs<'_>) {
@@ -184,6 +229,38 @@ impl FerroObjectImpl for Pagina {
             if let Some(t) = this.titulo.borrow().as_ref() {
                 t.set_text(this.titulo().map(|t| t.to_uppercase()).as_deref());
             }
+        }
+    }
+}
+
+impl StyledElementImpl for Pagina {
+    /// El fondo del titulo y del pie es el de la ventana, para que tapen lo
+    /// que pasa por debajo al desplazar. Es un recurso del tema: se busca al
+    /// entrar en el arbol.
+    fn on_attached_to_logical_tree(this: &Self, e: &LogicalTreeAttachmentEventArgs) {
+        Self::parent_on_attached_to_logical_tree(this, e);
+        let fondo = pincel(this, "SolidBackgroundFillColorBaseBrush");
+        if let Some(t) = this.titulo.borrow().as_ref() {
+            t.set_background(fondo.clone());
+        }
+        for h in this.children().snapshot().iter() {
+            if let Some(pie) = h.cast::<Pie>() {
+                pie.set_background(fondo.clone());
+                pie.set_z_index(1);
+            }
+        }
+    }
+}
+
+impl InputElementImpl for Pagina {
+    fn on_pointer_wheel_changed(this: &Self, e: &PointerWheelEventArgs) {
+        Self::parent_on_pointer_wheel_changed(this, e);
+        if e.handled() {
+            return;
+        }
+        let golpes = e.delta().y;
+        if golpes != 0.0 && this.desplazar(this.desplazado.get() - golpes * PASO_DE_RUEDA) {
+            e.set_handled(true);
         }
     }
 }
@@ -200,6 +277,9 @@ impl LayoutableImpl for Pagina {
             alto += hijo.desired_size().height;
         }
         alto += HUECO * n.saturating_sub(1) as f64;
+        this.columna.set(super::ajustes::columna_de(
+            &this.to_ref().upcast::<Control>(),
+        ));
         Size::new(ancho.min(disponible.width), alto.min(disponible.height))
     }
 
@@ -211,33 +291,71 @@ impl LayoutableImpl for Pagina {
             .cloned()
             .partition(|h| h.cast::<Pie>().is_some());
         let alto_pies: f64 = pies.iter().map(|p| p.desired_size().height + HUECO).sum();
-        // La tabla no pide: se queda con lo que dejan los demas, y si sus
-        // filas no caben, se desplaza.
-        let tabla = resto.iter().position(|h| h.cast::<Tabla>().is_some());
-        let alto_otros: f64 = resto
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != tabla)
-            .map(|(_, h)| h.desired_size().height)
-            .sum::<f64>()
-            + HUECO * resto.len().saturating_sub(1) as f64;
-        let para_tabla = (tamaño.height - alto_pies - alto_otros).max(0.0);
-        let mut y = 0.0;
-        for (i, hijo) in resto.iter().enumerate() {
-            let alto = if Some(i) == tabla {
-                para_tabla
-            } else {
-                hijo.desired_size().height
-            };
-            hijo.arrange(Rect::new(0.0, y, tamaño.width, alto));
-            y += alto + HUECO;
-        }
         let mut y = tamaño.height;
         for pie in pies.iter().rev() {
             let alto = pie.desired_size().height;
             y -= alto;
             pie.arrange(Rect::new(0.0, y, tamaño.width, alto));
             y -= HUECO;
+        }
+        // La tabla no pide: se queda con lo que dejan los demas, y si sus
+        // filas no caben, se desplaza.
+        let tabla = resto.iter().position(|h| h.cast::<Tabla>().is_some());
+        if let Some(tabla) = tabla {
+            let alto_otros: f64 = resto
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != tabla)
+                .map(|(_, h)| h.desired_size().height)
+                .sum::<f64>()
+                + HUECO * resto.len().saturating_sub(1) as f64;
+            let para_tabla = (tamaño.height - alto_pies - alto_otros).max(0.0);
+            let mut y = 0.0;
+            for (i, hijo) in resto.iter().enumerate() {
+                let alto = if i == tabla {
+                    para_tabla
+                } else {
+                    hijo.desired_size().height
+                };
+                hijo.arrange(Rect::new(0.0, y, tamaño.width, alto));
+                y += alto + HUECO;
+            }
+            return tamaño;
+        }
+        // Sin tabla: el titulo quieto arriba y lo de en medio desplazable
+        // entre el y el pie.
+        let mut y = 0.0;
+        let mut medio = Vec::new();
+        for hijo in resto.iter() {
+            if this.es_titulo(hijo) {
+                // Con el hueco de debajo, que tambien tapa.
+                let alto = hijo.desired_size().height;
+                hijo.arrange(Rect::new(0.0, 0.0, tamaño.width, alto + HUECO));
+                y = alto + HUECO;
+            } else {
+                medio.push(hijo.clone());
+            }
+        }
+        let arriba = y;
+        let alto_visible = (tamaño.height - alto_pies - arriba).max(0.0);
+        let alto_medio: f64 = medio
+            .iter()
+            .map(|h| h.desired_size().height)
+            .filter(|a| *a > 0.0)
+            .map(|a| a + HUECO)
+            .sum::<f64>();
+        this.alto_medio.set(alto_medio);
+        this.ventana_medio.set((arriba, alto_visible));
+        let maximo = (alto_medio - alto_visible).max(0.0);
+        let d = this.desplazado.get().clamp(0.0, maximo);
+        this.desplazado.set(d);
+        let mut y = arriba - d;
+        for hijo in medio {
+            let alto = hijo.desired_size().height;
+            hijo.arrange(Rect::new(0.0, y, tamaño.width, alto));
+            if alto > 0.0 {
+                y += alto + HUECO;
+            }
         }
         tamaño
     }
@@ -249,6 +367,10 @@ impl Pagina {
             base: Panel::construct(),
             titulo: RefCell::new(None),
             ordenes: RefCell::new(None),
+            desplazado: Cell::new(0.0),
+            alto_medio: Cell::new(0.0),
+            ventana_medio: Cell::new((0.0, 0.0)),
+            columna: Cell::new(0.0),
         }
     }
 
@@ -274,6 +396,55 @@ impl Pagina {
         let f = self.ordenes.borrow().clone();
         if let Some(f) = f {
             f(orden);
+        }
+    }
+
+    fn es_titulo(&self, hijo: &Ref<Control>) -> bool {
+        self.titulo
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| t.clone().upcast::<Control>() == *hijo)
+    }
+
+    /// Donde empiezan los controles de las filas de ajustes, contado desde la
+    /// derecha: lo que pide el mas ancho de la pagina.
+    pub fn columna_de_ajustes(&self) -> f64 {
+        self.columna.get()
+    }
+
+    /// Lo que se ha bajado lo de en medio, en px.
+    pub fn desplazado(&self) -> f64 {
+        self.desplazado.get()
+    }
+
+    /// Lo baja hasta `y` (o lo mas cerca que se pueda). Dice si se movio.
+    pub fn desplazar(&self, y: f64) -> bool {
+        let (_, visible) = self.ventana_medio.get();
+        let maximo = (self.alto_medio.get() - visible).max(0.0);
+        let y = y.clamp(0.0, maximo);
+        if (y - self.desplazado.get()).abs() < 0.5 {
+            return false;
+        }
+        self.desplazado.set(y);
+        self.invalidate_arrange();
+        true
+    }
+
+    /// Desplaza lo justo para que `v` se vea entero.
+    fn a_la_vista(&self, v: &ferroui_base::Ref<ferroui_base::Visual>) {
+        let Some(p) = v.translate_point(ferroui_base::Point::new(0.0, 0.0), self) else {
+            return;
+        };
+        let alto = v.bounds().height;
+        let (arriba, visible) = self.ventana_medio.get();
+        if visible <= 0.0 {
+            return;
+        }
+        let d = self.desplazado.get();
+        if p.y < arriba {
+            self.desplazar(d - (arriba - p.y) - HUECO);
+        } else if p.y + alto > arriba + visible {
+            self.desplazar(d + (p.y + alto - arriba - visible) + HUECO);
         }
     }
 }

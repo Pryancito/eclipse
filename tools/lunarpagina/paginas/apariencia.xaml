@@ -1,0 +1,39 @@
+<!-- Apariencia. Ni medidas, ni colores, ni textos: el nombre, la ayuda y
+     los valores de cada ajuste salen de su bloque en claves.d. Aqui solo
+     se dice que ajustes van, en que orden y con que control. -->
+<Pagina xmlns="https://github.com/ferroui"
+        Titulo="Apariencia"
+        Datos="claves">
+
+  <Campo Texto="{Binding Filtro, Mode=TwoWay}" Pista="buscar ajuste"/>
+
+  <Seccion Grupo="apariencia">
+    <Desplegable Clave="aspecto"/>
+    <Opciones Clave="acento"/>
+    <Opciones Clave="reloj"/>
+  </Seccion>
+
+  <Seccion Grupo="escritorio">
+    <Interruptor Clave="efectos"/>
+    <Interruptor Clave="texto"/>
+  </Seccion>
+
+  <Seccion Grupo="fondo">
+    <Interruptor Clave="fondo.animado"/>
+    <Deslizador Clave="fondo.fps"/>
+    <Opciones Clave="fondo.lecturas"/>
+    <Interruptores Titulo="En el fondo"
+                   Claves="fondo.reloj fondo.fecha lectura.*"/>
+  </Seccion>
+
+  <Seccion Grupo="barra">
+    <Deslizador Clave="barra.alto"/>
+    <Interruptores Titulo="En la barra" Claves="barra.*"/>
+  </Seccion>
+
+  <Pie>
+    <Cuenta Valor="{Binding SinAplicar}" Texto="sin aplicar" Tono="acento"/>
+    <Boton Texto="Deshacer" Orden="deshacer"/>
+    <Boton Texto="Aplicar" Orden="aplicar" Principal="si"/>
+  </Pie>
+</Pagina>
