@@ -2819,6 +2819,9 @@ mod suite_regress_tests;
 mod loop_grow_tests;
 
 #[cfg(test)]
+mod remount_edge_tests;
+
+#[cfg(test)]
 mod name_max_tests;
 
 #[cfg(test)]

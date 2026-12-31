@@ -499,14 +499,25 @@ fn reset_mount_table(whole: bool, root: MountEntry) {
         .collect();
     table.retain(|m| !gone.contains(&m.id));
     record_mount(&mut table, root);
-    // A line that hung from a replaced one hangs from what is now there:
-    // the new `/` at the least, so that a lazy unmount of what is above it
-    // takes it too.
+    rehang(&mut table, &gone);
+}
+
+/// A line that hung from one of `gone` (taken out of `table`) hangs from
+/// what is now there: the new `/` at the least, so that a lazy unmount of
+/// what is above it takes it too. Never from what hangs from it: a stack
+/// of mounts at one target hung its bottom one from its top one, and the
+/// stack made a ring that no lazy unmount could take apart (a test
+/// binary's bubblewrap test found lines of another test left under its
+/// old root).
+fn rehang(table: &mut [MountEntry], gone: &[usize]) {
     let parents: Vec<(usize, usize)> = table
         .iter()
         .filter(|m| gone.contains(&m.parent))
         .map(|m| {
-            let others = table.iter().filter(|o| o.id != m.id);
+            let below = descendants(table, m.id);
+            let others = table
+                .iter()
+                .filter(|o| o.id != m.id && !below.contains(&o.id));
             (m.id, mountinfo::parent_of(&m.target, others))
         })
         .collect();

@@ -303,6 +303,12 @@ fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
                     .map(|fd| sys.sys_close(FileDesc::from(fd)))
                     .is_ok()
             };
+            // In a mount namespace of its own: the initial one's tree is the
+            // last root any test made (`create_root_fs`), which another test
+            // making a process now and then changed under this one, and the
+            // tmpfs went on that tree or was only a line.
+            const CLONE_NEWNS: usize = 1 << 17;
+            sys.sys_unshare(CLONE_NEWNS).unwrap();
             let (source, target, fstype) = (Some(c("t")), Some(c("/sf_t/n")), Some(c("tmpfs")));
             let mounted = sys
                 .sys_mount(ptr(&source), ptr(&target), ptr(&fstype), 0, ptr(&None))
