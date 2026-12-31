@@ -32,6 +32,7 @@ fn every_shipped_block_is_used_and_none_is_left_out() {
             "aspecto",
             "acento",
             "reloj",
+            "pagina-apariencia",
             "idioma",
             "teclado",
             "teclado.idioma",

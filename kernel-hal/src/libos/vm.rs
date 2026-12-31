@@ -241,14 +241,36 @@ impl GenericPageTable for PageTable {
             return Ok(());
         }
         debug_assert!(is_aligned(vaddr));
-        MOCK_PHYS_MEM.munmap(vaddr as _, size);
+        // Only the pages this mock mapped, on the host as in the table. The
+        // host address space is the test binary's own: a host munmap of the
+        // whole range of a huge guest mapping took the binary's libraries,
+        // heap and thread stacks with it (SIGSEGV in a parallel run). And a
+        // walk of every page of the range made a munmap of a sparse
+        // terabyte take seconds (the bare-metal walker skips absent
+        // subtrees the same way).
         let mut mapped = MAPPED_PAGES.lock();
-        for page in (vaddr..vaddr + size).step_by(PAGE_SIZE) {
+        let pages: alloc::vec::Vec<VirtAddr> = mapped
+            .range(vaddr..vaddr.saturating_add(size))
+            .map(|(&page, _)| page)
+            .collect();
+        let mut run: Option<(VirtAddr, usize)> = None;
+        for page in pages {
             if let Some((_, f)) = mapped.remove(&page) {
                 if !f.contains(MMUFlags::SPECIAL) {
                     self.resident.sub(PAGE_SIZE);
                 }
             }
+            run = match run {
+                Some((start, len)) if start + len == page => Some((start, len + PAGE_SIZE)),
+                Some((start, len)) => {
+                    MOCK_PHYS_MEM.munmap(start, len);
+                    Some((page, PAGE_SIZE))
+                }
+                None => Some((page, PAGE_SIZE)),
+            };
+        }
+        if let Some((start, len)) = run {
+            MOCK_PHYS_MEM.munmap(start, len);
         }
         Ok(())
     }

@@ -178,7 +178,11 @@ async fn enable(
 
 /// `build_merkle_tree`: every data block hashed, each tree block written as
 /// it fills.
-async fn build(thread: &Arc<Thread>, target: &dyn VerityTarget, params: &Params) -> LxResult<[u8; 64]> {
+async fn build(
+    thread: &Arc<Thread>,
+    target: &dyn VerityTarget,
+    params: &Params,
+) -> LxResult<[u8; 64]> {
     let size = params.data_size();
     let bs = params.block_size;
     let mut builder = TreeBuilder::new(params.clone());

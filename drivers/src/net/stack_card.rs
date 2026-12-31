@@ -283,6 +283,12 @@ pub trait Wire: Send + Sync {
     fn queue(&self, _card: u64, _queue: crate::scheme::Queue) -> bool {
         false
     }
+
+    /// Tell the stack what the route to `dst` says of the way. False
+    /// when there is no stack to tell.
+    fn route_metrics(&self, _card: u64, _dst: IpCidr, _m: crate::scheme::RouteMetrics) -> bool {
+        false
+    }
 }
 
 /// What can be asked of a stack about a card of its.
@@ -587,6 +593,15 @@ impl NetScheme for StackCard {
     fn set_queue(&self, queue: crate::scheme::Queue) -> DeviceResult {
         let wire = self.wire.as_ref().ok_or(DeviceError::NotSupported)?;
         if wire.queue(self.card, queue) {
+            Ok(())
+        } else {
+            Err(DeviceError::NotReady)
+        }
+    }
+
+    fn set_route_metrics(&self, dst: IpCidr, m: crate::scheme::RouteMetrics) -> DeviceResult {
+        let wire = self.wire.as_ref().ok_or(DeviceError::NotSupported)?;
+        if wire.route_metrics(self.card, dst, m) {
             Ok(())
         } else {
             Err(DeviceError::NotReady)

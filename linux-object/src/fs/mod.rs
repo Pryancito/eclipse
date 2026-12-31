@@ -23,7 +23,9 @@ pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
 }
 pub mod verity_files;
 pub use btrfs_mount::verity::{btrfs_verity_target, BtrfsVerity};
-pub use verity_files::{note_writer as note_verity_writer, verity_target, VerityFile, VerityTarget};
+pub use verity_files::{
+    note_writer as note_verity_writer, verity_target, VerityFile, VerityTarget,
+};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
@@ -39,9 +41,9 @@ mod eclipsefs_mount;
 mod ext4_mount;
 pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
 pub use ext4_mount::{ext4_projid, ext4_set_projid, ext4_statfs_project};
-pub mod fscrypt;
 mod eclipsefs_pending;
 pub(crate) mod epoll;
+pub mod fscrypt;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
 /// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
@@ -141,6 +143,7 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+pub mod swap;
 pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
@@ -499,14 +502,25 @@ fn reset_mount_table(whole: bool, root: MountEntry) {
         .collect();
     table.retain(|m| !gone.contains(&m.id));
     record_mount(&mut table, root);
-    // A line that hung from a replaced one hangs from what is now there:
-    // the new `/` at the least, so that a lazy unmount of what is above it
-    // takes it too.
+    rehang(&mut table, &gone);
+}
+
+/// A line that hung from one of `gone` (taken out of `table`) hangs from
+/// what is now there: the new `/` at the least, so that a lazy unmount of
+/// what is above it takes it too. Never from what hangs from it: a stack
+/// of mounts at one target hung its bottom one from its top one, and the
+/// stack made a ring that no lazy unmount could take apart (a test
+/// binary's bubblewrap test found lines of another test left under its
+/// old root).
+fn rehang(table: &mut [MountEntry], gone: &[usize]) {
     let parents: Vec<(usize, usize)> = table
         .iter()
         .filter(|m| gone.contains(&m.parent))
         .map(|m| {
-            let others = table.iter().filter(|o| o.id != m.id);
+            let below = descendants(table, m.id);
+            let others = table
+                .iter()
+                .filter(|o| o.id != m.id && !below.contains(&o.id));
             (m.id, mountinfo::parent_of(&m.target, others))
         })
         .collect();

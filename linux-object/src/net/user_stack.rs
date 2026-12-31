@@ -1883,15 +1883,6 @@ pub struct Listed {
     pub v6: bool,
 }
 
-/// The states of a [`Listed`].
-pub const TCP_ESTABLISHED: u8 = 1;
-pub const TCP_SYN_SENT: u8 = 2;
-pub const TCP_FIN_WAIT2: u8 = 5;
-pub const TCP_CLOSE: u8 = 7;
-pub const TCP_CLOSE_WAIT: u8 = 8;
-pub const TCP_LAST_ACK: u8 = 9;
-pub const TCP_LISTEN: u8 = 10;
-
 /// The stack process that serves now.
 struct Served {
     channel: Arc<Channel>,
@@ -2039,6 +2030,15 @@ impl zcore_drivers::net::stack_card::Wire for StackLink {
 
     fn queue(&self, card: u64, queue: zcore_drivers::scheme::Queue) -> bool {
         self.tell(queue_message(card, queue), true).is_ok()
+    }
+
+    fn route_metrics(
+        &self,
+        card: u64,
+        dst: IpCidr,
+        m: zcore_drivers::scheme::RouteMetrics,
+    ) -> bool {
+        self.tell(route_message(card, dst, m), true).is_ok()
     }
 }
 
@@ -3633,7 +3633,7 @@ impl Socket for ServedUdpSocket {
         // at it and sends from it, which the stack is told; at
         // everybody's or a group's it is as one bound to no address.
         let bound = match local.addr {
-            IpAddress::Ipv6(addr) if self.link.sixes.has(&addr) => Some(local.addr),
+            IpAddress::Ipv6(a) if self.link.has6(&a) => Some(local.addr),
             IpAddress::Ipv6(_) => return Err(LxError::EADDRNOTAVAIL),
             IpAddress::Ipv4(addr) if addr.is_unspecified() || addr.is_loopback() => None,
             IpAddress::Ipv4(addr) if self.link.is_here(addr) => Some(local.addr),

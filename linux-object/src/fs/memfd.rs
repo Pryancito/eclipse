@@ -441,7 +441,10 @@ pub fn new_memfd(name: &str, flags: usize) -> LxResult<Arc<File>> {
 
     let root = MEMFD_FS.root_inode();
     let seq = MEMFD_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let backing = alloc::format!(".memfd.{}.{}", seq, name);
+    // The user's name is the path the fd shows (`/memfd:<name>`), not this
+    // hidden entry's: with it in, a name of `MFD_NAME_MAX_LEN` bytes made
+    // an entry past `NAME_MAX`, which the ramfs refuses.
+    let backing = alloc::format!(".memfd.{}", seq);
     let inode = if flags & MFD_HUGETLB != 0 {
         super::hugetlbfs::internal_file()?
     } else {

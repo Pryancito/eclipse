@@ -6,7 +6,7 @@ use super::*;
 use crate::fs::verity_sig::REQUIRE_SIGNATURES;
 use core::sync::atomic::Ordering;
 
-const DIR_INODE: usize = 196;
+const DIR_INODE: usize = 194;
 
 fn gen_require() -> String {
     alloc::format!("{}\n", REQUIRE_SIGNATURES.load(Ordering::Relaxed) as u8)

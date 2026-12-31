@@ -1324,7 +1324,7 @@ impl ServedTcpSocket {
         // address of the card's own is this machine in IPv6 too.
         let here = match peer.addr {
             IpAddress::Ipv4(addr) => self.link.is_here(addr),
-            IpAddress::Ipv6(addr) => self.link.sixes().has(&addr),
+            IpAddress::Ipv6(addr) => self.link.has6(&addr),
             _ => return Err(LxError::EAFNOSUPPORT),
         };
         // `tcp_v6_connect`: nobody to connect to at a group's address, and
@@ -1981,7 +1981,7 @@ impl Socket for ServedTcpSocket {
             // An address of a card's, its first or another: heard at like
             // every address, and what the socket connects from.
             IpAddress::Ipv4(addr) if self.link.is_here(addr) => {}
-            IpAddress::Ipv6(addr) if self.link.sixes().has(&addr) => {}
+            IpAddress::Ipv6(addr) if self.link.has6(&addr) => {}
             IpAddress::Ipv4(_) | IpAddress::Ipv6(_) => return Err(LxError::EADDRNOTAVAIL),
             _ => return Err(LxError::EAFNOSUPPORT),
         }
@@ -2424,10 +2424,9 @@ impl Socket for ServedTcpSocket {
             return Some(Ok((self.opts.lock().cork as i32).to_ne_bytes().to_vec()));
         }
         if opt == TCP_SYNCNT {
-            let n = self.opts.lock().syncnt.map_or_else(
-                || super::sysctl::int("ipv4", "tcp_syn_retries").unwrap_or(6) as u32,
-                |n| n,
-            );
+            let n = self.opts.lock().syncnt.unwrap_or_else(|| {
+                super::sysctl::int("ipv4", "tcp_syn_retries").unwrap_or(6) as u32
+            });
             return Some(Ok(n.to_ne_bytes().to_vec()));
         }
         let (phase, info) = {
@@ -2856,10 +2855,19 @@ impl FileLike for ServedTcpSocket {
 mod fastopen_tests;
 #[cfg(test)]
 mod listen_tests;
+/// A connection on `lo` holds 1 MiB unread (liburing recvsend_bundle-inc).
+#[cfg(test)]
+mod loopback_window_tests;
 #[cfg(test)]
 mod loss_tests;
 #[cfg(test)]
 mod poll_tests;
+/// `TCP_SYNCNT` kept and read back as Linux does.
+#[cfg(test)]
+mod syncnt_tests;
 
+/// A full connection on `lo` soaked both ways: no byte lost, half closes end.
+#[cfg(test)]
+mod loopback_soak_tests;
 #[cfg(test)]
 mod tests;

@@ -264,6 +264,15 @@ pub(crate) fn note_mounted_again(fs: &Arc<dyn FileSystem>) {
     }
 }
 
+/// Whether some mount holds the disk named `disk`: what `swapon` of the
+/// disk refuses (`EBUSY`), as Linux's exclusive open of it would.
+pub(crate) fn disk_is_mounted(disk: &str) -> bool {
+    OPENED_DISKS
+        .lock()
+        .iter()
+        .any(|o| o.disk == disk && o.mounts > 0 && o.fs.strong_count() > 0)
+}
+
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
     let mut opened = OPENED_DISKS.lock();
     opened.retain(|o| o.fs.strong_count() > 0 && o.disk != disk);
@@ -517,7 +526,14 @@ fn mount_fs_in(
         if super::top_locked(&ns.table().lock(), &normalize_target(source)) {
             return Err(LxError::EINVAL);
         }
+        let onto = match normalize_target(source) == target_norm {
+            true => None,
+            false => propagation::before_move(&ns, &normalize_target(source), &target_norm)?,
+        };
         move_from(&root, ns.table(), source, &target_norm)?;
+        if let Some(onto) = onto {
+            propagation::after_move(&ns, &onto, &target_norm);
+        }
         if ns.is_initial() {
             hunter::media::note_move(&normalize_target(source), &target_norm);
         }
@@ -737,6 +753,10 @@ fn mount_fs_in(
         return Err(LxError::EACCES);
     }
     let disk = super::block_mount::disk_name_of(&source_inode);
+    // A disk that is swap is held by it, as by an exclusive open.
+    if disk.as_deref().is_some_and(super::swap::is_swap_disk) {
+        return Err(LxError::EBUSY);
+    }
     let fs = match disk
         .as_deref()
         .and_then(|d| opened_on(d, fstype, read_only))
@@ -1675,24 +1695,90 @@ pub fn attach_detached(built: &super::mount_fd::Built, target: &str) -> LxResult
     Ok(())
 }
 
-/// A copy of the mount `new` of `from_ns` made at `at` in `to_ns` by
-/// propagation: the same filesystem from the same root, with flags of its
-/// own, in the peer group `shared` and a slave of `master`.
-pub(super) fn mount_copy_of(
+/// The node the mount `entry` of `ns` is mounted on, found by the mounts
+/// it hangs from and not by its path: a peer that another mount covers
+/// (a bind of a directory on itself) is reached as well as the top one.
+/// `None` for a line nothing is mounted under, or one whose parent this
+/// cannot follow.
+fn holder_of(root: &Arc<MNode>, table: &[MountEntry], entry: &MountEntry) -> Option<Arc<MNode>> {
+    if !entry.backed {
+        return None;
+    }
+    let Some(parent) = table.iter().find(|m| m.id == entry.parent) else {
+        // Hung from nothing in the table: the path finds it.
+        return mount_holder_from(root, &entry.target).ok().flatten();
+    };
+    let base = root_of(root, table, parent)?;
+    if parent.target == entry.target {
+        return Some(base);
+    }
+    let rest = entry
+        .target
+        .strip_prefix(parent.target.trim_end_matches('/'))?;
+    let names: Vec<&str> = rest.split('/').filter(|n| !n.is_empty()).collect();
+    let (last, dirs) = names.split_last()?;
+    let mut node = base;
+    for name in dirs {
+        node = node.find(false, name).ok()?;
+    }
+    node.backing_find(last).ok()
+}
+
+/// The root of the mount `entry` (see [`holder_of`]).
+fn root_of(root: &Arc<MNode>, table: &[MountEntry], entry: &MountEntry) -> Option<Arc<MNode>> {
+    if !entry.backed {
+        return None;
+    }
+    if !table.iter().any(|m| m.id == entry.parent) {
+        // The namespace's own root, or a mount hung from nothing: by path.
+        return resolve_from(root, &entry.target).ok();
+    }
+    holder_of(root, table, entry)?.mounted_root()
+}
+
+/// The directory `at` of the mount `onto` of `ns`, found from `onto`'s
+/// root, or by its path where that root cannot be found.
+fn node_in(ns: &MountNamespace, onto: &MountEntry, at: &str) -> LxResult<Arc<MNode>> {
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    let table = ns.table().lock().clone();
+    let Some(mut node) = root_of(&root, &table, onto) else {
+        return resolve_from(&root, at);
+    };
+    let rest = at
+        .strip_prefix(onto.target.trim_end_matches('/'))
+        .ok_or(LxError::EINVAL)?;
+    for name in rest.split('/').filter(|n| !n.is_empty()) {
+        node = node.find(false, name).map_err(LxError::from)?;
+    }
+    Ok(node)
+}
+
+/// A copy of the mount `new` of `from_ns` made at `at` on the mount `onto`
+/// of `to_ns` by propagation: the same filesystem from the same root, with
+/// flags of its own, in the peer group `shared` and a slave of `master`.
+/// It hangs from `onto` even where another mount covers that one, and its
+/// line goes right after `onto`'s, under the lines of what covers it.
+pub(super) fn mount_copy_on(
     from_ns: &MountNamespace,
     new: &MountEntry,
     to_ns: &MountNamespace,
+    onto: &MountEntry,
     at: &str,
     shared: u32,
     master: u32,
-) -> LxResult<()> {
+) -> LxResult<MountEntry> {
     let state = if new.backed {
-        let inner = resolve_in(from_ns, &new.target)?.vfs().inner_fs();
+        let from_root = from_ns.root().ok_or(LxError::EINVAL)?;
+        let from_table = from_ns.table().lock().clone();
+        let inner = match root_of(&from_root, &from_table, new) {
+            Some(node) => node.vfs().inner_fs(),
+            None => resolve_in(from_ns, &new.target)?.vfs().inner_fs(),
+        };
         let (fs, state) = match super::flagged_fs::copy_with_own_state(&inner) {
             Some((copy, _, state)) => (copy, state),
             None => (inner, Arc::new(new.state.duplicate())),
         };
-        resolve_in(to_ns, at)?.mount(fs).map_err(LxError::from)?;
+        node_in(to_ns, onto, at)?.mount(fs).map_err(LxError::from)?;
         state
     } else {
         Arc::new(new.state.duplicate())
@@ -1700,11 +1786,36 @@ pub(super) fn mount_copy_of(
     state.set_propagation(shared, master, false);
     let entry = MountEntry {
         id: super::mountinfo::next_id(),
+        parent: onto.id,
         target: String::from(at),
         state,
         ..new.clone()
     };
-    super::record_mount(&mut to_ns.table().lock(), entry);
+    super::mount_event();
+    let mut table = to_ns.table().lock();
+    let at_index = table
+        .iter()
+        .position(|m| m.id == onto.id)
+        .map_or(table.len(), |i| i + 1);
+    table.insert(at_index, entry.clone());
+    Ok(entry)
+}
+
+/// The mount `entry` of `ns` taken off by propagation, found by what it
+/// hangs from ([`holder_of`]) and not by its path.
+pub(super) fn detach_entry(ns: &MountNamespace, entry: &MountEntry) -> LxResult<()> {
+    if entry.backed {
+        let root = ns.root().ok_or(LxError::EINVAL)?;
+        let table = ns.table().lock().clone();
+        match holder_of(&root, &table, entry) {
+            Some(holder) => {
+                holder.detach_mounted().map_err(LxError::from)?;
+            }
+            None => return detach_in(ns, &entry.target),
+        }
+    }
+    super::mount_event();
+    ns.table().lock().retain(|m| m.id != entry.id);
     Ok(())
 }
 
@@ -2457,6 +2568,9 @@ mod cgroup_mount;
 mod fuse_mount;
 #[cfg(test)]
 mod mount_tree_tests;
+
+#[cfg(test)]
+mod opened_disk_tests;
 mod overlay_mount;
 
 #[cfg(test)]

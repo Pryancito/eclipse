@@ -196,3 +196,26 @@ fn every_recorded_mount_counts_as_a_change() {
     record_mount(&mut t, new_mount_entry("tmpfs", "/t", "tmpfs", "rw", None));
     assert!(mount_events() > before, "{} -> {}", before, mount_events());
 }
+
+/// A second root dressed in a test binary replaces the `/` line while
+/// another test has three mounts stacked at one directory: the bottom one
+/// hangs from the new `/`, the others from the one under each, and a lazy
+/// unmount of what is above them takes all three. The bottom one was hung
+/// from the top one, and the three made a ring.
+#[test]
+fn a_stack_whose_parent_went_is_rehung_without_a_ring() {
+    let mut t = table(&[("rootfs", "/"), ("a", "/s/e"), ("b", "/s/e"), ("c", "/s/e")]);
+    let old_root = t[0].id;
+    let (a, b, c) = (t[1].id, t[2].id, t[3].id);
+    assert_eq!((t[1].parent, t[2].parent, t[3].parent), (old_root, a, b));
+    t.retain(|m| m.id != old_root);
+    record_mount(&mut t, new_mount_entry("rootfs", "/", "rootfs", "rw", None));
+    let new_root = t.last().unwrap().id;
+    rehang(&mut t, &[old_root]);
+    let parent = |id| t.iter().find(|m| m.id == id).unwrap().parent;
+    assert_eq!(parent(a), new_root, "the bottom of the stack");
+    assert_eq!((parent(b), parent(c)), (a, b), "the stack itself");
+    let mut gone = descendants(&t, new_root);
+    gone.sort_unstable();
+    assert_eq!(gone, [a, b, c]);
+}

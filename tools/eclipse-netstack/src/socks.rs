@@ -171,6 +171,52 @@ pub fn queue_of(m: &[u8]) -> Option<(u64, Option<u32>, bool)> {
         m[HEADER_LEN + 4] != 0,
     ))
 }
+/// `ROUTE_METRICS` (the header's socket is the card): what the route to
+/// a network says of the way, `16 u8 family (4 or 6)  17 u8 prefix
+/// 18 [u8; 16] address  34 u32 mtu  38 u8 mtu locked  39 u32 advmss
+/// 43 u32 initcwnd`, each 0 when it says nothing.
+pub const OP_ROUTE_METRICS: u32 = 48;
+
+/// What the kernel says of a card of the stack's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardSaid {
+    /// Its queueing discipline: the most packets it holds, and whether
+    /// it paces ([`OP_QUEUE`]).
+    Queue(Option<u32>, bool),
+    /// What the route to a network says ([`OP_ROUTE_METRICS`]).
+    Route(IpCidr, ::tcp::conn::RouteMetrics),
+}
+
+/// A `QUEUE` or a `ROUTE_METRICS`: of which card, and what it says.
+pub fn card_said(m: &[u8]) -> Option<(u64, CardSaid)> {
+    if let Some((card, most, paces)) = queue_of(m) {
+        return Some((card, CardSaid::Queue(most, paces)));
+    }
+    let (op, card) = parse_header(m)?;
+    if op != OP_ROUTE_METRICS || m.len() < HEADER_LEN + 31 {
+        return None;
+    }
+    let b = &m[HEADER_LEN..];
+    let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let cidr = match b[0] {
+        4 => IpCidr::new(
+            IpAddress::Ipv4(Ipv4Address::from_bytes(&b[2..6])),
+            b[1].min(32),
+        ),
+        6 => IpCidr::new(
+            IpAddress::Ipv6(Ipv6Address::from_bytes(&b[2..18])),
+            b[1].min(128),
+        ),
+        _ => return None,
+    };
+    let metrics = ::tcp::conn::RouteMetrics {
+        mtu: word(18),
+        mtu_locked: b[22] != 0,
+        advmss: word(23),
+        initcwnd: word(27),
+    };
+    Some((card, CardSaid::Route(cidr, metrics)))
+}
 pub const EV_FASTOPEN: u16 = 11;
 /// `MSG_ZEROCOPY`: the peer has every byte of the send `number`, which the
 /// kernel marked with a `SOCKOPT` of [`SOCKOPT_ZEROCOPY`] after it.
@@ -638,6 +684,17 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// The card's queueing discipline holds at most `most` packets now
     /// (`None`: it drops none on its own): with none at all, what TCP
     /// sends fails as Linux's does on a full device queue.
+    pub fn card_said(&mut self, what: CardSaid) {
+        match what {
+            CardSaid::Queue(most, paces) => self.set_queue(most, paces),
+            CardSaid::Route(cidr, metrics) => {
+                if let Some(own) = self.own.as_mut() {
+                    own.route_metrics(cidr, metrics);
+                }
+            }
+        }
+    }
+
     pub fn set_queue(&mut self, most: Option<u32>, paces: bool) {
         if let Some(own) = self.own.as_mut() {
             own.drops = most == Some(0);

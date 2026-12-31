@@ -87,7 +87,11 @@ impl Ext4 {
             let ino = le::u32(blk, off);
             let rec = rec_len_from_disk(le::u16(blk, off + 4), self.bs);
             let name_len = blk[off + 6] as usize;
-            if rec < 8 || rec % 4 != 0 || off + rec > self.bs || (ino != 0 && 8 + name_len > rec) {
+            if rec < 8
+                || !rec.is_multiple_of(4)
+                || off + rec > self.bs
+                || (ino != 0 && 8 + name_len > rec)
+            {
                 return Err(Error::Corrupt("directory entry"));
             }
             out.push(Raw {
@@ -459,18 +463,15 @@ fn memfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let first = needle[0];
     let mut i = 0;
     while i + needle.len() <= hay.len() {
-        match hay[i..hay.len() - needle.len() + 1]
-            .iter()
-            .position(|&b| b == first)
         {
-            None => return None,
-            Some(k) => {
-                i += k;
-                if &hay[i..i + needle.len()] == needle {
-                    return Some(i);
-                }
-                i += 1;
+            let k = hay[i..hay.len() - needle.len() + 1]
+                .iter()
+                .position(|&b| b == first)?;
+            i += k;
+            if &hay[i..i + needle.len()] == needle {
+                return Some(i);
             }
+            i += 1;
         }
     }
     None

@@ -294,11 +294,7 @@ impl Btrfs {
         if a.flags & ARGS_PROFILES != 0 && a.profiles & profile_of(bg.flags) == 0 {
             return false;
         }
-        let pct = if bg.len == 0 {
-            0
-        } else {
-            bg.used * 100 / bg.len
-        };
+        let pct = (bg.used * 100).checked_div(bg.len).unwrap_or(0);
         if a.flags & ARGS_USAGE != 0 && pct >= a.usage.min(100) && a.usage < 100 {
             return false;
         }
@@ -308,10 +304,10 @@ impl Btrfs {
                 return false;
             }
         }
-        if a.flags & ARGS_DEVID != 0 {
-            if !chunk.is_some_and(|c| c.stripes.iter().any(|s| s.devid == a.devid)) {
-                return false;
-            }
+        if a.flags & ARGS_DEVID != 0
+            && !chunk.is_some_and(|c| c.stripes.iter().any(|s| s.devid == a.devid))
+        {
+            return false;
         }
         if a.flags & ARGS_DRANGE != 0 {
             let hit = chunk.is_some_and(|c| {
@@ -334,13 +330,9 @@ impl Btrfs {
                 return false;
             }
         }
-        if a.flags & ARGS_CONVERT != 0
+        !(a.flags & ARGS_CONVERT != 0
             && a.flags & ARGS_SOFT != 0
-            && profile_of(bg.flags) == a.target
-        {
-            return false;
-        }
-        true
+            && profile_of(bg.flags) == a.target)
     }
 
     /// Move everything out of block group `start` into chunks of profile
@@ -369,12 +361,11 @@ impl Btrfs {
             match k.item_type {
                 EXTENT_ITEM_KEY | METADATA_ITEM_KEY => {
                     let meta = k.item_type == METADATA_ITEM_KEY;
-                    if inside(k.objectid) {
-                        if d.len() >= EXTENT_ITEM_LEN
-                            && get_u64(d, 16) & EXTENT_FLAG_FULL_BACKREF != 0
-                        {
-                            bad = true;
-                        }
+                    if inside(k.objectid)
+                        && d.len() >= EXTENT_ITEM_LEN
+                        && get_u64(d, 16) & EXTENT_FLAG_FULL_BACKREF != 0
+                    {
+                        bad = true;
                     }
                     match inline_parents(d, meta) {
                         Some(p) if p.iter().any(|&v| inside(v)) => bad = true,
@@ -382,10 +373,8 @@ impl Btrfs {
                         None => bad = true,
                     }
                 }
-                SHARED_BLOCK_REF_KEY | SHARED_DATA_REF_KEY => {
-                    if inside(k.offset) {
-                        bad = true;
-                    }
+                SHARED_BLOCK_REF_KEY | SHARED_DATA_REF_KEY if inside(k.offset) => {
+                    bad = true;
                 }
                 _ => {}
             }

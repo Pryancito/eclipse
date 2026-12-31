@@ -14,6 +14,7 @@
 //!
 //! Not kept: a metadata snapshot (`held_root` is written as none, and a
 //! pool read back has none held) and the times of mappings, all 0.
+#![allow(clippy::type_complexity)]
 
 use alloc::collections::BTreeMap;
 use alloc::vec;

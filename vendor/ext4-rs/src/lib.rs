@@ -24,9 +24,9 @@ mod dir;
 mod extent;
 mod fs;
 pub mod layout;
-pub mod verity;
 mod ops;
 pub mod quota;
+pub mod verity;
 pub mod xattr;
 
 pub use crypt::Crypt;

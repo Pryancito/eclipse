@@ -20,7 +20,7 @@ use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::Ipv6Address;
 use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Address};
 
-use tcp::conn::{rst_for, Config, Conn, Event, Out, State};
+use tcp::conn::{rst_for, Config, Conn, Event, Out, RouteMetrics, State};
 use tcp::fastopen;
 use tcp::seq::Seq;
 use tcp::time::Instant as When;
@@ -112,6 +112,9 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_ecn", Some(n)) => cfg.ecn = n.min(2) as u8,
             ("ipv4/tcp_notsent_lowat", Some(n)) => cfg.notsent_lowat = n,
             ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
+            ("ipv4/tcp_mtu_probing", Some(n)) => cfg.mtu_probing = n.min(2) as u8,
+            ("ipv4/tcp_base_mss", Some(n)) => cfg.base_mss = n.max(48),
+            ("ipv4/tcp_probe_threshold", Some(n)) => cfg.probe_threshold = n,
             ("ipv4/tcp_slow_start_after_idle", Some(n)) => cfg.slow_start_after_idle = n != 0,
             ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
             ("tcp_cubic/bic_scale", Some(n)) => cfg.cubic.bic_scale = n.max(1),
@@ -228,6 +231,7 @@ impl Opts {
     fn config(&self, mut cfg: Config) -> Config {
         if let Some(mss) = self.maxseg {
             cfg.mss = cfg.mss.min(mss.max(88));
+            cfg.user_mss = mss.max(88);
         }
         if let Some(n) = self.syn_retries {
             cfg.syn_retries = n;
@@ -547,6 +551,9 @@ pub(super) struct Own {
     /// looked at each turn (a hundred in TIME-WAIT cost each echo).
     closing_next: Option<When>,
     closing_dirty: bool,
+    /// What the kernel's routes say of the way to networks
+    /// (`ip route ... mtu ... advmss ...`), as it said them last.
+    routes: Vec<(IpCidr, RouteMetrics)>,
 }
 
 /// The link a segment went to, to answer it alone.
@@ -629,7 +636,7 @@ impl Own {
         let is_syn =
             seg.has(tcp::wire::SYN) && !seg.has(tcp::wire::ACK) && !seg.has(tcp::wire::RST);
         let version = dst.version();
-        let mss = own.mss_for(src);
+        let own_cfg = own.config_for(src);
         // The listener most particular to where it arrived.
         let listener = own
             .listeners
@@ -663,7 +670,7 @@ impl Own {
                 return Touched::None;
             }
             let iss = Seq(super::isn::initial_seq(local, remote));
-            let cfg = listener.opts.config(config(mss));
+            let cfg = listener.opts.config(own_cfg);
             let mut conn = Conn::accept(cfg, iss, &seg, now);
             listener.opts.apply(&mut conn);
             let children =
@@ -823,6 +830,7 @@ impl Own {
             rsts: Vec::new(),
             accepted: 0,
             hint: None,
+            routes: Vec::new(),
             closing_next: None,
             closing_dirty: false,
         }
@@ -868,6 +876,67 @@ impl Own {
             }
         }
         at.map(instant)
+    }
+
+    /// The settings a connection to `remote` is made with: the
+    /// machine's, and what the route to it says.
+    fn config_for(&self, remote: IpAddress) -> Config {
+        let mut cfg = config(self.mss_for(remote));
+        cfg.net_header = match remote {
+            IpAddress::Ipv6(_) => 40,
+            _ => 20,
+        };
+        if let Some(m) = self.route_to(remote) {
+            m.apply(&mut cfg);
+        }
+        if cfg.mtu_probing > 1 && cfg.path_mtu == 0 {
+            // Probing starts from the card's MTU.
+            cfg.path_mtu = self.mss_for(remote) as u32 + cfg.net_header + 20;
+        }
+        cfg
+    }
+
+    /// What the most particular route to `remote` says, if anything.
+    fn route_to(&self, remote: IpAddress) -> Option<RouteMetrics> {
+        self.routes
+            .iter()
+            .filter(|(c, _)| c.contains_addr(&remote))
+            .max_by_key(|(c, _)| c.prefix_len())
+            .map(|&(_, m)| m)
+    }
+
+    /// The route to `cidr` says `metrics` now (nothing, to forget it):
+    /// what connects after goes by it, and connections that go by it
+    /// take its MTU with their next segment (`ip route change`).
+    pub(super) fn route_metrics(&mut self, cidr: IpCidr, metrics: RouteMetrics) {
+        self.routes.retain(|(c, _)| *c != cidr);
+        if metrics != RouteMetrics::default() {
+            self.routes.push((cidr, metrics));
+        }
+        let mut mtus = Vec::new();
+        for (&id, link) in &self.conns {
+            let addr = link.remote.addr;
+            if !cidr.contains_addr(&addr) {
+                continue;
+            }
+            let mtu = self.route_to(addr).map_or(0, |m| m.mtu);
+            let mtu = if mtu == 0 {
+                self.mss_for(addr) as u32
+                    + if addr.version() == IpVersion::Ipv6 {
+                        60
+                    } else {
+                        40
+                    }
+            } else {
+                mtu
+            };
+            mtus.push((id, mtu));
+        }
+        for (id, mtu) in mtus {
+            if let Some(link) = self.conns.get_mut(&id) {
+                link.conn.set_route_mtu(mtu);
+            }
+        }
     }
 
     fn mss_for(&self, remote: IpAddress) -> u16 {
@@ -1123,7 +1192,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let now = when(self.now);
         let own = self.own();
         let early = own.early.remove(&sock).unwrap_or_default();
-        let cfg = early.config(config(own.mss_for(addr)));
+        let cfg = early.config(own.config_for(addr));
         // A connection between the same two ends that waits out its
         // TIME-WAIT gives way to the new one (`tcp_twsk_unique`).
         own.closing.retain(|l| {

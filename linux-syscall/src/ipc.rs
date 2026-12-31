@@ -3174,6 +3174,9 @@ mod mq_wiring_tests;
 #[cfg(test)]
 mod shm_wiring_tests;
 
+#[cfg(test)]
+mod shm_size_edges_tests;
+
 /// How many bytes the `mtype` of a `struct msgbuf` takes, and so where the
 /// payload starts: `sizeof(long)` in the CALLER's ABI.
 ///

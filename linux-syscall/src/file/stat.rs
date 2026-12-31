@@ -676,6 +676,8 @@ mod pipe_tests;
 mod fd_link_tests;
 
 #[cfg(test)]
+mod attr_tests;
+#[cfg(test)]
 mod dev_tests;
 #[cfg(test)]
 mod devpts_tests;

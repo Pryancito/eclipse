@@ -5,8 +5,9 @@
 //! path is on -- through links, from the working directory, and for a bind
 //! remounted read-only apart from its source.
 //!
-//! Every test has a top directory and a pid of its own: the mount table and
-//! the path cache are shared by every process in this binary.
+//! Every test has a top directory, a pid and a mount namespace of its own:
+//! the initial mount table and the path cache are shared by every process
+//! in this binary.
 
 use super::*;
 use crate::on_a_thread::on_a_thread;
@@ -58,6 +59,17 @@ fn a_process(pid: KoID, top: &str) -> Arc<Process> {
 /// are still there to ask about. A tmpfs is a fresh filesystem now, as in
 /// Linux, and would hide them.
 const LINE_FSTYPE: &str = "debugfs";
+
+/// Every test here runs in a mount namespace of its own. The initial one's
+/// tree is the last root any test in this binary made (`create_root_fs`):
+/// when another test made a process between this one's start and its
+/// mount, a tmpfs or a bind went on that other tree, or was only a line,
+/// and this module's lines were left in the table every other test copies
+/// (bubblewrap's test found them under its old root).
+fn own_namespace(sys: &Syscall<'_>) {
+    const CLONE_NEWNS: usize = 1 << 17;
+    sys.sys_unshare(CLONE_NEWNS).unwrap();
+}
 
 /// A NUL-terminated copy of `s`.
 fn c(s: &str) -> String {
@@ -153,6 +165,7 @@ fn statfs_of_a_nosuid_nodev_noexec_mount_says_so() {
     let proc = a_process(45_630, "sf_n");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_n").await;
             let got = (flags_at(sys, "/sf_n/n/f"), flags_at(sys, "/sf_n/n/d"));
             unmounted(sys, "sf_n");
@@ -169,6 +182,7 @@ fn statfs_of_a_read_only_mount_has_st_rdonly_and_a_plain_one_none() {
     let proc = a_process(45_631, "sf_r");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_r").await;
             let got = (flags_at(sys, "/sf_r/r/f"), flags_at(sys, "/sf_r/e/f"));
             unmounted(sys, "sf_r");
@@ -190,6 +204,7 @@ fn fstatfs_says_what_statfs_says() {
     let proc = a_process(45_632, "sf_fd");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_fd").await;
             let got = (
                 flags_of_fd(sys, "/sf_fd/n/f", O_RDONLY),
@@ -215,6 +230,7 @@ fn a_bind_remounted_read_only_is_st_rdonly_and_its_source_is_not() {
     let proc = a_process(45_633, "sf_b");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_b").await;
             let bind = mount(sys, Some("/sf_b/e/d"), "/sf_b/b", MS_BIND).await;
             let remount = mount(sys, None, "/sf_b/b", MS_REMOUNT | MS_BIND | MS_RDONLY).await;
@@ -233,6 +249,7 @@ fn statfs_through_a_link_is_of_the_mount_it_leads_to() {
     let proc = a_process(45_634, "sf_l");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_l").await;
             let got = (flags_at(sys, "/sf_l/l/f"), flags_at(sys, "/sf_l/l"));
             unmounted(sys, "sf_l");
@@ -249,6 +266,7 @@ fn statfs_of_a_relative_path_is_of_the_working_directorys_mount() {
     let proc = a_process(45_635, "sf_rel");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             mounted(sys, "sf_rel").await;
             let dir = Some(c("/sf_rel/r"));
             sys.sys_chdir(ptr(&dir)).unwrap();
@@ -267,6 +285,7 @@ fn nosuid_nodev_and_noexec_are_each_their_own_bit() {
     let proc = a_process(45_636, "sf_bit");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             let mut got = [Ok(0); 3];
             for (i, &flag) in [MS_NOSUID, MS_NODEV, MS_NOEXEC].iter().enumerate() {
                 tmpfs(sys, "/sf_bit/e", flag).await;
@@ -297,6 +316,7 @@ fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
     let proc = a_process(45_637, "sf_t");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             let open = |path: &str, flags: usize| {
                 let path = Some(c(path));
                 sys.sys_openat(FileDesc::CWD, ptr(&path), flags, 0o644)
@@ -351,6 +371,7 @@ fn a_file_on_a_read_only_mount_does_not_open_for_writing() {
     let proc = a_process(49_919, "sf_rofile");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
+            own_namespace(sys);
             tmpfs(sys, "/sf_rofile/r", MS_RDONLY).await;
             let got = (
                 open_answer(sys, "/sf_rofile/r/f", O_WRONLY),

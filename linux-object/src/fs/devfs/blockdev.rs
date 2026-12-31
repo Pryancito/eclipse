@@ -2623,3 +2623,6 @@ mod naming_tests {
         assert_eq!(partition_node_name("nvme0n1", 1), "nvme0n1p1");
     }
 }
+
+#[cfg(test)]
+mod ro_tests;
