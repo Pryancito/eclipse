@@ -2869,3 +2869,6 @@ mod syncnt_tests;
 
 #[cfg(test)]
 mod tests;
+/// A full connection on `lo` soaked both ways: no byte lost, half closes end.
+#[cfg(test)]
+mod loopback_soak_tests;
