@@ -1179,6 +1179,11 @@ impl<P: Policy> IoVecs<P> {
     pub fn total_len(&self) -> usize {
         self.vec.iter().map(|vec| vec.len).sum()
     }
+
+    /// The length of each element, in order.
+    pub fn lens(&self) -> impl Iterator<Item = usize> + '_ {
+        self.vec.iter().map(|vec| vec.len)
+    }
 }
 
 impl<P: Read> IoVecs<P> {

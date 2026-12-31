@@ -2013,6 +2013,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `MSG_ZEROCOPY` of a send that queued something, on a socket with
     /// `SO_ZEROCOPY`: it is told of on the error queue once sent.
     fn send_zerocopy(&self) {}
+    /// Whether a `MSG_ZEROCOPY` send lends its pages: each element of
+    /// the send is a frag (`SO_ZEROCOPY` on a stream that has a device).
+    fn zerocopy_frags(&self) -> bool {
+        false
+    }
     /// The oldest of the error queue, for `MSG_ERRQUEUE`: the level, the
     /// type and the bytes of its control message (a `sock_extended_err`
     /// and the offender's address). `None` when it is empty.

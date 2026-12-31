@@ -37,7 +37,74 @@ pub(crate) async fn recv_buf_ok(
 /// `MSG_ERRQUEUE`.
 const MSG_ERRQUEUE: usize = 0x2000;
 
+/// Where a `MSG_ZEROCOPY` send of `len` bytes gathered from `iovs`
+/// (`skip` of them left out) on a stream that lends its pages begins a new
+/// skb: after each `MAX_SKB_FRAGS` (17) elements, one frag each
+/// (`tcp_sendmsg_locked`, `skb_zerocopy_iter_stream`).
+pub(super) fn zerocopy_cuts<P: kernel_hal::user::Policy>(
+    file_like: &Arc<dyn FileLike>,
+    flags: usize,
+    skip: usize,
+    iovs: &kernel_hal::user::IoVecs<P>,
+    len: usize,
+) -> Vec<usize> {
+    const MSG_ZEROCOPY: usize = 0x400_0000;
+    const MAX_SKB_FRAGS: usize = 17;
+    let mut cuts = Vec::new();
+    let stream = file_like.as_socket().is_ok_and(|s| s.zerocopy_frags());
+    if flags & MSG_ZEROCOPY == 0 || skip != 0 || !stream {
+        return cuts;
+    }
+    let (mut at, mut frags) = (0, 0);
+    for n in iovs.lens().filter(|&n| n > 0) {
+        if frags == MAX_SKB_FRAGS {
+            if at >= len {
+                break;
+            }
+            cuts.push(at);
+            frags = 0;
+        }
+        at += n;
+        frags += 1;
+    }
+    cuts
+}
+
 impl Syscall<'_> {
+    /// [`send_opening`](Self::send_opening) of `data`, gathered from
+    /// `iovs` past `skip`: a `MSG_ZEROCOPY` send on a stream whose
+    /// elements are frags goes in parts that each end an skb
+    /// ([`zerocopy_cuts`]), each but the last pushed and a record of its
+    /// own (`tcp_mark_push`). A part not taken whole ends it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_cut<P: kernel_hal::user::Policy>(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        (data, iovs, skip): (&[u8], &kernel_hal::user::IoVecs<P>, usize),
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        let mut done = 0;
+        for cut in zerocopy_cuts(file_like, flags, skip, iovs, data.len()) {
+            let part = &data[done..cut];
+            done += self
+                .send_opening_now(file_like, part, endpoint.clone(), mode, flags, fds, creds)
+                .await?;
+            if done != cut {
+                return Ok(done);
+            }
+            file_like.as_socket()?.send_eor();
+        }
+        let rest = &data[done..];
+        Ok(done
+            + self
+                .send_opening(file_like, rest, endpoint, mode, flags, fds, creds)
+                .await?)
+    }
+
     /// After a `setsockopt` of TCP, or of `SO_SNDBUF`: the socket's
     /// `tcp_settle`.
     pub async fn tcp_settle(&self, sockfd: usize, level: usize, optname: usize) {

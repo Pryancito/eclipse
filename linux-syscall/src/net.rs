@@ -2263,9 +2263,9 @@ impl Syscall<'_> {
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
         let mut sent = self
-            .send_opening(
+            .send_cut(
                 &file_like,
-                &data,
+                (&data, &iovs, skip),
                 endpoint.clone(),
                 mode,
                 flags,
