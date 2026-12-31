@@ -58,6 +58,7 @@ pub mod client;
 pub mod login1;
 pub mod message;
 pub mod notify;
+pub mod open_uri;
 pub mod portal;
 
 use std::collections::VecDeque;

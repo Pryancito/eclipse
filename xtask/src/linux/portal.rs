@@ -46,6 +46,7 @@ impl LinuxRootfs {
             "src/message.rs",
             "src/client.rs",
             "src/portal.rs",
+            "src/open_uri.rs",
             "src/notify.rs",
             "src/login1.rs",
             "src/bin/eclipse-portald.rs",
