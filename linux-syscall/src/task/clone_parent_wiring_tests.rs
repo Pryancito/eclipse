@@ -72,6 +72,9 @@ fn a_plain_fork_is_still_the_callers() {
 #[test]
 fn clone_sysvsem_without_a_thread_shares_the_undo_list() {
     let proc = a_process(44_413, "sysvsem");
+    // A forked child here has nothing to run and ends at once, and its
+    // exit lets go of the list: asked after that, it has none.
+    let _held = crate::on_a_thread::hold_children_of(&proc);
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
             sys.linux_process().semaphores_make_undo_list();
@@ -94,8 +97,11 @@ fn clone_sysvsem_without_a_thread_shares_the_undo_list() {
 }
 
 /// Init has no parent to give a sibling to. The one test in this binary
-/// that makes a process with pid 1, which is global: the suite runs one
-/// test at a time, and the process is gone when its thread is.
+/// that makes a process with pid 1, which is global: the process is gone
+/// when its thread is. While it lives it adopts the orphans of the tests
+/// running beside it, so the wait asks only for children in init's own
+/// process group, where a child it forked would be and an adopted orphan
+/// is not.
 #[test]
 fn init_cannot_make_a_sibling() {
     let init = a_process(zircon_object::task::INIT_PID, "init");
@@ -110,7 +116,7 @@ fn init_cannot_make_a_sibling() {
                 Err(LxError::EINVAL)
             );
             assert_eq!(
-                sys.sys_wait4(-1, UserOutPtr::from(0), 1, UserOutPtr::from(0))
+                sys.sys_wait4(0, UserOutPtr::from(0), 1, UserOutPtr::from(0))
                     .await,
                 Err(LxError::ECHILD),
                 "it forked before it refused"
