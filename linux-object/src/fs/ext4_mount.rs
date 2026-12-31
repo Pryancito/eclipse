@@ -22,12 +22,12 @@ use super::yielding::YieldingMutex;
 mod crypt;
 mod verity;
 use crypt::with_blocks;
-pub(super) use verity::{ext4_note_writer, ext4_verity_target};
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{
     AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result,
     Timespec, XattrCall, XattrOut,
 };
+pub(super) use verity::{ext4_note_writer, ext4_verity_target};
 
 impl ext4::BlockDevice for DevAdapter {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> ext4::Result<()> {
@@ -824,7 +824,9 @@ impl INode for Ext4MountINode {
         if let Err(e) = Ext4MountFs::no_change(&mut fs, self.ino) {
             return Some(Err(e));
         }
-        if let Err(e) = Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f)) {
+        if let Err(e) =
+            Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f))
+        {
             return Some(Err(e));
         }
         // An encrypted file's partial blocks are zeroed in plaintext first.
@@ -857,7 +859,9 @@ impl INode for Ext4MountINode {
             Ok(fs) => fs,
             Err(e) => return Some(Err(e)),
         };
-        if let Err(e) = Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f)) {
+        if let Err(e) =
+            Ext4MountFs::flags_of(&mut fs, self.ino).and_then(|f| self.no_verity_change(f))
+        {
             return Some(Err(e));
         }
         Some(
@@ -990,6 +994,7 @@ pub fn fscrypt_file_open(inode: &Arc<dyn INode>) -> crate::error::LxResult<()> {
 
 /// The extents of an ext4 file in `[start, end)`, as FIEMAP reports
 /// them: (logical, physical, length, unwritten), bytes.
+#[allow(clippy::type_complexity)]
 pub(super) fn ext4_extents(
     inode: &Arc<dyn INode>,
     start: u64,

@@ -168,6 +168,7 @@ impl VerityFiles {
 /// the bytes asked for. A block that does not check is `EIO` for the whole
 /// read, as Linux fails the folio. `data` reads the file's bytes, `tree`
 /// its Merkle tree.
+#[allow(clippy::type_complexity)]
 pub fn read_verified<E: core::fmt::Debug>(
     file: &VerityFile,
     what: &str,

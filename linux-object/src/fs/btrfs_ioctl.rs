@@ -149,6 +149,7 @@ pub struct BtrfsSend {
 
 impl BtrfsSend {
     /// The next piece of the stream; empty at the end.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> LxResult<Vec<u8>> {
         const PIECE: usize = 256 << 10;
         let stream = &mut self.stream;

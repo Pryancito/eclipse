@@ -17,7 +17,7 @@ fn has_id(tag: u16) -> bool {
 
 /// `posix_acl_xattr` bytes as ext4 stores them.
 pub fn to_disk(v: &[u8]) -> Result<Vec<u8>> {
-    if v.len() < 4 || (v.len() - 4) % 8 != 0 || le::u32(v, 0) != XATTR_VERSION {
+    if v.len() < 4 || !(v.len() - 4).is_multiple_of(8) || le::u32(v, 0) != XATTR_VERSION {
         return Err(Error::Invalid);
     }
     let mut out = Vec::with_capacity(v.len());

@@ -30,7 +30,7 @@ impl Btrfs {
         let mut t = self.tree();
         match t.get(UUID_TREE, key)? {
             Some(mut ids) => {
-                if ids.chunks_exact(8).any(|c| get_u64(c, 0) == id) {
+                if ids.as_chunks::<8>().0.iter().any(|c| get_u64(c, 0) == id) {
                     return Ok(());
                 }
                 ids.extend_from_slice(&id.to_le_bytes());
@@ -38,7 +38,6 @@ impl Btrfs {
             }
             None => t.insert(UUID_TREE, key, &id.to_le_bytes())?,
         }
-        drop(t);
         self.apply_pending()
     }
 
@@ -51,8 +50,10 @@ impl Btrfs {
         let mut t = self.tree();
         if let Some(ids) = t.get(UUID_TREE, key)? {
             let rest: Vec<u8> = ids
-                .chunks_exact(8)
-                .filter(|c| get_u64(c, 0) != id)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter(|c| get_u64(&c[..], 0) != id)
                 .flatten()
                 .copied()
                 .collect();
@@ -62,7 +63,6 @@ impl Btrfs {
                 t.set_item(UUID_TREE, key, &rest)?;
             }
         }
-        drop(t);
         self.apply_pending()
     }
 

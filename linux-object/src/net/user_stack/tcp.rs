@@ -2424,10 +2424,9 @@ impl Socket for ServedTcpSocket {
             return Some(Ok((self.opts.lock().cork as i32).to_ne_bytes().to_vec()));
         }
         if opt == TCP_SYNCNT {
-            let n = self.opts.lock().syncnt.map_or_else(
-                || super::sysctl::int("ipv4", "tcp_syn_retries").unwrap_or(6) as u32,
-                |n| n,
-            );
+            let n = self.opts.lock().syncnt.unwrap_or_else(|| {
+                super::sysctl::int("ipv4", "tcp_syn_retries").unwrap_or(6) as u32
+            });
             return Some(Ok(n.to_ne_bytes().to_vec()));
         }
         let (phase, info) = {
