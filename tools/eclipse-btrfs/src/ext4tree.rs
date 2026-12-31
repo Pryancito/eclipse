@@ -32,6 +32,12 @@ impl Tree for Ext4 {
     fn mount<B: Blocks + Send + 'static>(dev: Dev<B>, read_only: bool) -> Result<Self, String> {
         let dev: Arc<dyn ext4::BlockDevice> = Arc::new(dev);
         let mut fs = Ext4::mount(dev, read_only).map_err(|e| format!("{e:?}"))?;
+        // The keys of an encrypted volume are the kernel's (its keyrings,
+        // the ioctls of `fs/fscrypt.rs`): refused here, the mount is the
+        // kernel's own.
+        if fs.has_feature_encrypt() {
+            return Err(String::from("encrypted volume: the kernel mounts it"));
+        }
         fs.set_clock(wall_clock);
         Ok(fs)
     }

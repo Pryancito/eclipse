@@ -798,7 +798,7 @@ pub(super) fn served_by_default(fstype: &str, flags: usize, data: &str, ufs: Opt
         return false;
     }
     match fstype {
-        "btrfs" | "eclipsefs" => data
+        "btrfs" | "eclipsefs" | "ext4" => data
             .split(',')
             .map(str::trim)
             .all(|o| SERVED_OPTIONS.contains(&o) || o.starts_with("x-")),
@@ -2292,7 +2292,7 @@ mod tests {
     #[test]
     fn what_is_served_by_default_and_what_stays_with_the_kernel() {
         use super::served_by_default as served;
-        for fstype in ["btrfs", "eclipsefs"] {
+        for fstype in ["btrfs", "eclipsefs", "ext4"] {
             assert!(served(fstype, 0, "", None), "{}", fstype);
             assert!(
                 served(fstype, MS_RDONLY, "defaults,noatime", None),
@@ -2313,6 +2313,7 @@ mod tests {
         // the kernel; an NFS mount's are the server's own.
         assert!(!served("btrfs", 0, "subvol=@home", None));
         assert!(!served("btrfs", 0, "compress=zstd", None));
+        assert!(!served("ext4", 0, "errors=remount-ro", None));
         // MIXED, which is how an fstab line really reads: one option the
         // server does not read is enough, however many it does. Every case
         // above is all-known or all-unknown, and those answer the same

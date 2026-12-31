@@ -376,9 +376,14 @@ mod tests {
         );
         // A block filesystem's source is a path; NFS's is not.
         assert_eq!(command(b"srv:/x\0/mnt\0btrfs", 0, b""), Err(libc::EINVAL));
-        assert_eq!(command(b"/img\0/mnt\0ext4", 0, b""), Err(libc::ENODEV));
         assert_eq!(
-            make(b"/img\0/mnt\0ext4", 0, b"", false),
+            command(b"/img\0/mnt\0ext4", MS_RDONLY, b""),
+            Ok(("/bin/eclipse-ext4", words(&["-r", "/img", "/mnt"])))
+        );
+        // A type with no server here is the kernel's.
+        assert_eq!(command(b"/img\0/mnt\0xfs", 0, b""), Err(libc::ENODEV));
+        assert_eq!(
+            make(b"/img\0/mnt\0xfs", 0, b"", false),
             -libc::ENODEV as i64
         );
     }
