@@ -2433,6 +2433,9 @@ mod cgroup_mount;
 mod fuse_mount;
 #[cfg(test)]
 mod mount_tree_tests;
+
+#[cfg(test)]
+mod opened_disk_tests;
 mod overlay_mount;
 
 #[cfg(test)]
