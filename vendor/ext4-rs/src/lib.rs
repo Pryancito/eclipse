@@ -23,6 +23,7 @@ pub mod device;
 mod dir;
 mod extent;
 mod fs;
+pub mod htree;
 pub mod layout;
 mod mmp;
 mod ops;
