@@ -44,9 +44,21 @@ async fn anon(sys: &Syscall<'_>, addr: usize, len: usize, flags: usize) -> SysRe
     .await
 }
 
+/// Where each test's canary goes: an address of its own, by its pid.
+///
+/// On the host every process's pages are the test binary's own addresses.
+/// Picked by `mmap(0, ..)`, the three canaries all landed on the lowest
+/// free page, one host page: a test's munmap or mprotect took another's
+/// away under it (SIGSEGV for the whole run, about 1 in 25).
+fn canary_address(sys: &Syscall<'_>) -> usize {
+    0x0063_8000_0000 + (sys.zircon_process().id() as usize - 63_800) * 0x10_0000
+}
+
 /// A mapped page with a byte in it, for the calls to leave alone.
 async fn a_canary(sys: &Syscall<'_>) -> usize {
-    let at = anon(sys, 0, PAGE, 0).await.unwrap();
+    let want = canary_address(sys);
+    let at = anon(sys, want, PAGE, MAP_FIXED).await.unwrap();
+    assert_eq!(at, want);
     // Under libos no CPU takes the fault a store would: ask the VMAR.
     sys.zircon_process()
         .vmar()

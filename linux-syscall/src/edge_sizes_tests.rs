@@ -204,7 +204,12 @@ fn affinity_robust_list_mempolicy_and_process_vm_edges() {
                 "no CPU at all"
             );
 
-            let head = [0usize; 3];
+            // `robust_list_head` { list.next, futex_offset, list_op_pending }:
+            // an empty list points at itself. The one registered below is
+            // taken back before the thread ends, whose exit walks it: on the
+            // host it is this future's own memory, gone by then.
+            let mut head = [0usize; 3];
+            head[0] = head.as_ptr() as usize;
             let h = head.as_ptr() as usize;
             assert_eq!(
                 call(sys, Sys::SET_ROBUST_LIST, [h, 0, 0, 0, 0, 0]).await,
@@ -217,6 +222,11 @@ fn affinity_robust_list_mempolicy_and_process_vm_edges() {
             assert_eq!(
                 call(sys, Sys::SET_ROBUST_LIST, [h, 24, 0, 0, 0, 0]).await,
                 0
+            );
+            assert_eq!(
+                call(sys, Sys::SET_ROBUST_LIST, [0, 24, 0, 0, 0, 0]).await,
+                0,
+                "no list at all"
             );
 
             let nodes = [1u64; 2];
