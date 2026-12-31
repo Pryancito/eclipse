@@ -7898,8 +7898,14 @@ mod weak_ceiling_tests {
     #[test]
     fn a_cpu_parks_up_to_its_ceiling_and_no_further() {
         assert!(weak_park_allowed(0, 0));
-        assert!(weak_park_allowed(MAX_WEAK_HARD_PER_CPU - 1, MAX_WEAK_HARD_PER_CPU - 1));
-        assert!(!weak_park_allowed(MAX_WEAK_HARD_PER_CPU, MAX_WEAK_HARD_PER_CPU));
+        assert!(weak_park_allowed(
+            MAX_WEAK_HARD_PER_CPU - 1,
+            MAX_WEAK_HARD_PER_CPU - 1
+        ));
+        assert!(!weak_park_allowed(
+            MAX_WEAK_HARD_PER_CPU,
+            MAX_WEAK_HARD_PER_CPU
+        ));
     }
 
     #[test]
