@@ -182,3 +182,50 @@ fn freeing_an_unlinked_inode_works_on_a_full_volume() {
     }
     check(&img.0);
 }
+
+/// generic/334: whole-file clones of a 64 MiB file while it is rewritten
+/// backwards in 64 KiB blocks, until the 400 MiB volume is full. A clone
+/// that runs out of room stops at a whole extent with its inode written:
+/// no backref without its file extent, no wrong nbytes.
+#[test]
+fn a_clone_that_fills_the_volume_stops_at_a_whole_extent() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("clone334", 400 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let f = fs
+            .create(root, "file1", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        let a = vec![0x61u8; 65536];
+        for i in 0..1024u64 {
+            fs.write(f, i * 65536, &a).unwrap();
+        }
+        fs.sync().unwrap();
+        let c = vec![0x63u8; 65536];
+        let (mut n, mut i, mut refused) = (0, 1023u64, 0);
+        while refused <= 60 {
+            for _ in 0..7 {
+                if fs.write(f, i * 65536, &c).is_err() {
+                    refused += 1;
+                }
+                i = if i == 0 { 1023 } else { i - 1 };
+            }
+            let name = format!("snap_{n}");
+            n += 1;
+            match fs.create(root, name.as_str(), FileKind::Regular, 0o644, 0) {
+                Ok(s) => {
+                    if fs.clone_range(f, 0, s, 0, 1024 * 65536).is_err() {
+                        refused += 1;
+                    }
+                }
+                Err(_) => refused += 1,
+            }
+            fs.sync().unwrap();
+        }
+    }
+    check(&img.0);
+}

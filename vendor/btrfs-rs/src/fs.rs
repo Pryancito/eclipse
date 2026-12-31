@@ -865,13 +865,22 @@ impl Btrfs {
             if dirty.is_empty() && self.alloc.fst_touched.is_empty() {
                 break;
             }
-            for (start, len, item) in dirty {
+            for (i, (start, len, item)) in dirty.iter().enumerate() {
                 let mut t = self.tree();
-                t.set_item(
+                let done = t.set_item(
                     EXTENT_TREE,
-                    Key::new(start, BLOCK_GROUP_ITEM_KEY, len),
+                    Key::new(*start, BLOCK_GROUP_ITEM_KEY, *len),
                     &item.encode(),
-                )?;
+                );
+                if let Err(e) = done {
+                    // As the free space tree: left to the next commit.
+                    for (s, _, _) in &dirty[i..] {
+                        if let Some(bg) = self.alloc.bgs.get_mut(s) {
+                            bg.dirty = true;
+                        }
+                    }
+                    return Err(e);
+                }
             }
             self.apply_pending()?;
         }
@@ -911,6 +920,24 @@ impl Btrfs {
     // ------------------------------------------------------------------
     // Chunk management
     // ------------------------------------------------------------------
+
+    /// Room for one more step of a long operation (a clone of many
+    /// extents) with the reserve of a whole operation still left for what
+    /// ends it: a new metadata chunk when short, but no commit, which would
+    /// write the operation half done. `false`: stop here, while the end
+    /// still fits, rather than fail in the middle of a step (generic/334:
+    /// a backref without its file extent, nbytes wrong).
+    pub(crate) fn room_for_step(&mut self) -> Result<bool> {
+        let need = (OP_RESERVE_BLOCKS + GLOBAL_RESERVE_BLOCKS) * self.vol.nodesize as u64;
+        if self.alloc.meta_free() >= need {
+            return Ok(true);
+        }
+        match self.create_chunk(BLOCK_GROUP_METADATA, META_CHUNK_SIZE) {
+            Ok(()) | Err(Error::NoSpace) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(self.alloc.meta_free() >= need)
+    }
 
     fn ensure_metadata_space(&mut self) -> Result<()> {
         let nodesize = self.vol.nodesize as u64;

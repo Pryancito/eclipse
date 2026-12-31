@@ -78,7 +78,7 @@ impl Btrfs {
         let touched: Vec<(u64, u64)> = core::mem::take(&mut self.alloc.fst_touched)
             .iter()
             .collect();
-        for (start, len) in touched {
+        for (i, &(start, len)) in touched.iter().enumerate() {
             let end = start + len;
             let groups: Vec<(u64, u64)> = self
                 .alloc
@@ -88,7 +88,17 @@ impl Btrfs {
                 .filter(|&(s, l)| s + l > start)
                 .collect();
             for (bs, bl) in groups {
-                self.fst_fix(bs, bl, start.max(bs), end.min(bs + bl))?;
+                if let Err(e) = self.fst_fix(bs, bl, start.max(bs), end.min(bs + bl)) {
+                    // A commit refused (no room for the tree copies on a
+                    // full volume) runs again later: what was not brought
+                    // up to date stays to do, or the next commit writes a
+                    // tree that disagrees with the extent tree (generic/334
+                    // "cache appears valid but isn't").
+                    for &(s, l) in &touched[i..] {
+                        self.alloc.fst_touched.insert(s, l);
+                    }
+                    return Err(e);
+                }
             }
         }
         Ok(true)
