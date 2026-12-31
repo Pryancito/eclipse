@@ -853,6 +853,7 @@ impl Conn {
         let ack = seg.ack;
         let old = ack.before(prior_una);
         self.space_check |= ack.after(prior_una);
+        self.acked_push |= ack.after(prior_una);
         let prior_in_flight = self.book.in_flight();
         let prior_delivered = self.book.delivered;
         let prior_lost = self.book.lost;

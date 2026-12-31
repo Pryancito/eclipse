@@ -2687,6 +2687,8 @@ impl FileLike for ServedTcpSocket {
     }
 
     fn write(&self, buf: &[u8]) -> LxResult<usize> {
+        // `write(2)` is a send without `MSG_MORE`.
+        self.send_more(false);
         Socket::write(self, buf, None)
     }
 

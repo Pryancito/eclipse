@@ -315,6 +315,9 @@ pub struct Conn {
     orphan: bool,
     /// `MSG_MORE` of the sends under way: as the cork, and no PSH.
     more: bool,
+    /// An ACK came: what is pending goes with the socket's own Nagle,
+    /// not the `MSG_MORE` of the write (`tcp_data_snd_check`).
+    acked_push: bool,
     /// What a push takes out whatever the cork (`TCP_NAGLE_PUSH`): the
     /// bytes written before it.
     push_through: Option<Seq>,
@@ -491,6 +494,7 @@ impl Conn {
             pacing: false,
             wstamp: Instant::from_millis(0),
             pace_at: None,
+            acked_push: false,
             run_open: false,
             sndbuf: cfg.wmem[1],
             sndbuf_locked: false,
@@ -591,6 +595,7 @@ impl Conn {
         }
         self.note_written(bytes.len() as u32);
         self.tx.extend(bytes);
+        self.acked_push = false;
         // `tcp_skb_entail` asks whether the window was idle: at the next
         // output, which has the time.
         self.entailed |= !bytes.is_empty();
@@ -736,6 +741,7 @@ impl Conn {
         if core::mem::take(&mut self.space_check) {
             self.check_space(now);
         }
+        self.acked_push = false;
     }
 
     /// Whether the program may still write.
@@ -1917,7 +1923,10 @@ impl Conn {
             && self
                 .push_through
                 .is_some_and(|p| !p.before(self.snd_nxt + len as u32));
-        if short && (self.cork || self.more) && !pushed {
+        if short && (self.cork || (self.more && !self.acked_push)) && !pushed {
+            // Held with nothing in flight: the probe timer lets it go
+            // (`tcp_push` -> `tcp_check_probe_timer`, `tcp_write_wakeup`).
+            self.check_probe_timer(now);
             return None;
         }
         // Nagle (`tcp_nagle_check` with Minshall's rule): a short
@@ -1937,7 +1946,9 @@ impl Conn {
         let mut flags = 0;
         // Its skb's PSH, on the segment that ends it.
         let syn_data_end = resent_syn_data && self.fo.resend_to == Some(seq + len as u32);
-        if len > 0 && (syn_data_end || self.pushes(seq + len as u32)) {
+        // `tcp_write_wakeup` sends what it sends with PSH.
+        let wakeup = probe && partial;
+        if len > 0 && (syn_data_end || wakeup || self.pushes(seq + len as u32)) {
             flags |= PSH;
         }
         let with_fin = self.fin_queued && last && (seq + len as u32) == self.fin_seq();
