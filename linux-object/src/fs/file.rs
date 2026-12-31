@@ -357,7 +357,7 @@ impl Drop for File {
         let inner = self.inner.get_mut();
         super::served::closed(&*inner.inode);
         if inner.flags.writable() {
-            super::note_btrfs_writer(&*inner.inode, false);
+            super::note_verity_writer(&*inner.inode, false);
         }
         if let Some(state) = &self.writer_of {
             state.add_writer(false);
@@ -1700,7 +1700,7 @@ impl File {
         // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
         // under (`ETXTBSY`).
         if flags.writable() {
-            super::note_btrfs_writer(&*inode, true);
+            super::note_verity_writer(&*inode, true);
         }
         Arc::new(File {
             base: KObjectBase::new(),

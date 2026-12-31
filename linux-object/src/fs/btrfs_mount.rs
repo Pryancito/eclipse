@@ -1030,7 +1030,7 @@ impl BtrfsMountINode {
         let st = fs.stat(self.ino).map_err(map_err)?;
         // A verity file is loaded (its descriptor checked) the first time
         // it is looked at, as `fsverity_file_open` does at open.
-        self.fs.verity.note_flags(fs, self.ino, st.size, st.flags)?;
+        verity::note_flags(&self.fs.verity, fs, self.ino, st.size, st.flags)?;
         *cached = Some(st.kind);
         Ok(st.kind)
     }

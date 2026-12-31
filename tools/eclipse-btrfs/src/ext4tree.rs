@@ -33,10 +33,13 @@ impl Tree for Ext4 {
         let dev: Arc<dyn ext4::BlockDevice> = Arc::new(dev);
         let mut fs = Ext4::mount(dev, read_only).map_err(|e| format!("{e:?}"))?;
         // The keys of an encrypted volume are the kernel's (its keyrings,
-        // the ioctls of `fs/fscrypt.rs`): refused here, the mount is the
-        // kernel's own.
+        // the ioctls of `fs/fscrypt.rs`), and so are the checks of a verity
+        // file's reads: refused here, the mount is the kernel's own.
         if fs.has_feature_encrypt() {
             return Err(String::from("encrypted volume: the kernel mounts it"));
+        }
+        if fs.has_feature_verity() {
+            return Err(String::from("volume with verity: the kernel mounts it"));
         }
         fs.set_clock(wall_clock);
         Ok(fs)

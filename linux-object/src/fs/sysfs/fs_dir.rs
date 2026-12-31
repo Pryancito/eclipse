@@ -48,6 +48,7 @@ impl INode for SysFsDir {
             (SysFsDir::Fs, "." | "") => Ok(Arc::new(SysFsDir::Fs)),
             (SysFsDir::Fs, "..") => Ok(SYS_ROOT.clone()),
             (SysFsDir::Fs, "btrfs") => Ok(Arc::new(super::SysFsDirINode::Btrfs)),
+            (SysFsDir::Fs, "ext4") => Ok(Arc::new(super::SysFsDirINode::Ext4)),
             (SysFsDir::Fs, "fuse") | (SysFsDir::Fuse, "." | "") => Ok(Arc::new(SysFsDir::Fuse)),
             (SysFsDir::Fuse, "..") => Ok(Arc::new(SysFsDir::Fs)),
             (SysFsDir::Fuse, "connections") => Ok(crate::fs::fuse::ctl::root()),
@@ -57,7 +58,7 @@ impl INode for SysFsDir {
 
     fn get_entry(&self, id: usize) -> Result<String> {
         match self {
-            SysFsDir::Fs => nth_entry(id, &["btrfs", "fuse"]),
+            SysFsDir::Fs => nth_entry(id, &["btrfs", "ext4", "fuse"]),
             SysFsDir::Fuse => nth_entry(id, &["connections"]),
         }
     }
