@@ -378,6 +378,7 @@ pub struct Conn {
     /// `sk_sndbuf`, and whether `SO_SNDBUF` set it (`SOCK_SNDBUF_LOCK`).
     sndbuf: u32,
     sndbuf_locked: bool,
+    sndbuf_floor: u32,
     /// `SOCK_NOSPACE`: a write found no room.
     nospace: bool,
     /// An ACK took bytes off the queues: [`check_space`] after sending.
@@ -493,6 +494,7 @@ impl Conn {
             run_open: false,
             sndbuf: cfg.wmem[1],
             sndbuf_locked: false,
+            sndbuf_floor: 0,
             nospace: false,
             space_check: false,
             timed: None,

@@ -98,6 +98,8 @@ pub(super) struct Book {
     pub skbs: VecDeque<Skb>,
     /// The last number given a GSO packet ([`Skb::chunk`]).
     pub chunks: u32,
+    /// How many of Linux's skbs `skbs` is: its GSO packets.
+    pub heads: u32,
     pub sacked_out: u32,
     pub lost_out: u32,
     pub retrans_out: u32,
@@ -132,6 +134,7 @@ impl Book {
     pub fn new(iss: Seq) -> Book {
         Book {
             chunks: 0,
+            heads: 0,
             skbs: VecDeque::new(),
             sacked_out: 0,
             lost_out: 0,
@@ -179,9 +182,30 @@ impl Book {
         };
         self.chunks = self.chunks.wrapping_add(1).max(1);
         let chunk = self.chunks;
-        for s in self.skbs.range_mut(end + 1 - run.min(end + 1)..=end) {
+        let from = end + 1 - run.min(end + 1);
+        let before = Self::heads_of(self.skbs.range(from..=end));
+        for s in self.skbs.range_mut(from..=end) {
             s.chunk = chunk;
         }
+        self.heads = self.heads + 1 - before.min(self.heads + 1);
+    }
+
+    /// How many GSO packets `skbs` are.
+    fn heads_of<'a>(skbs: impl Iterator<Item = &'a Skb>) -> u32 {
+        let mut n = 0;
+        let mut last = None;
+        for s in skbs {
+            if s.chunk == 0 || last != Some(s.chunk) {
+                n += 1;
+            }
+            last = Some(s.chunk);
+        }
+        n
+    }
+
+    /// [`heads`](Self::heads) worked out again.
+    pub fn recount_heads(&mut self) {
+        self.heads = Self::heads_of(self.skbs.iter());
     }
 
     /// Whether the segment `i`, sent again at `now`, ends a GSO packet of
@@ -727,6 +751,9 @@ impl Conn {
             }
             let s = self.book.skbs.pop_front().unwrap();
             let b = &mut self.book;
+            if s.chunk == 0 || b.skbs.front().is_none_or(|f| f.chunk != s.chunk) {
+                b.heads = b.heads.saturating_sub(1);
+            }
             if s.ever_retrans {
                 if s.retrans {
                     b.retrans_out -= 1;
@@ -1318,6 +1345,7 @@ impl Conn {
 
     /// A segment of new data went: it goes in the book.
     pub(super) fn record_sent(&mut self, seq: Seq, end: Seq, fin: bool, psh: bool, now: Instant) {
+        self.book.heads += 1;
         self.book.skbs.push_back(Skb {
             seq,
             end,

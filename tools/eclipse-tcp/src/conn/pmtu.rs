@@ -76,6 +76,7 @@ impl Conn {
             }
             self.book.skbs.insert(i + 1, tail);
         }
+        self.book.recount_heads();
         for i in 0..self.book.skbs.len() {
             if !self.book.skbs[i].sacked {
                 self.book.mark_lost(i);
