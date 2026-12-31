@@ -477,8 +477,7 @@ fn a_child_dies_with_the_signal_its_own_parent_chose() {
 #[test]
 fn an_orphan_of_a_dying_pid_namespace_goes_to_nobody_outside() {
     let outside = a_process(63_790);
-    let ns =
-        PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns()).unwrap();
+    let ns = PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns()).unwrap();
     let init = Process::fork_into(&outside, false, Some(ns.clone())).unwrap();
     let member = a_child_of(&init);
     assert!(Arc::ptr_eq(member.linux().pid_ns(), &ns), "the premise");
