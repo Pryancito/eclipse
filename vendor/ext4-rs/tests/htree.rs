@@ -99,8 +99,8 @@ fn name_hashes_are_the_ones_e2fsprogs_computes() {
     }
     let seed_text = "01234567-89ab-cdef-0123-456789abcdef";
     let seed_bytes = [
-        0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
-        0xcd, 0xef,
+        0x01u8, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
     ];
     let mut seed = [0u32; 4];
     for (i, w) in seed.iter_mut().enumerate() {
@@ -157,7 +157,12 @@ fn levels(img: &Path, path: &str) -> u32 {
         .lines()
         .find(|l| l.contains("Indirect levels:"))
         .unwrap_or_else(|| panic!("{out}"));
-    line.split("Indirect levels:").nth(1).unwrap().trim().parse().unwrap()
+    line.split("Indirect levels:")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
 }
 
 fn name(k: usize, long: bool) -> String {
@@ -236,12 +241,24 @@ fn a_directory_past_one_block_is_indexed() {
 #[test]
 fn an_index_grows_a_level_with_checksums() {
     // 1K blocks hold three long names: the root's 123 leaves fill fast.
-    run("1k-csum", &["-b", "1024", "-O", "metadata_csum"], 700, true, 1);
+    run(
+        "1k-csum",
+        &["-b", "1024", "-O", "metadata_csum"],
+        700,
+        true,
+        1,
+    );
 }
 
 #[test]
 fn an_index_grows_a_level_without_checksums() {
-    run("1k-nocsum", &["-b", "1024", "-O", "^metadata_csum"], 700, true, 1);
+    run(
+        "1k-nocsum",
+        &["-b", "1024", "-O", "^metadata_csum"],
+        700,
+        true,
+        1,
+    );
 }
 
 #[test]
@@ -294,7 +311,11 @@ fn an_index_e2fsprogs_built_is_kept_up() {
     let img = mkfs("progs", &["-b", "1024", "-d", src.to_str().unwrap()]);
     fs::remove_dir_all(&src).unwrap();
     // e2fsck -D indexes every directory, as Linux would have.
-    let out = Command::new("e2fsck").arg("-fyD").arg(&img.0).output().unwrap();
+    let out = Command::new("e2fsck")
+        .arg("-fyD")
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(out.status.code().unwrap_or(8) < 4);
     check(&img.0);
     assert_eq!(levels(&img.0, "/d"), 1);
