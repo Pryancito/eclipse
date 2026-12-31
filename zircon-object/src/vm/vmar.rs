@@ -2539,7 +2539,7 @@ fn apply_range_change_locked(
         // unmapped+flushed in `dontneed` before `decommit` reaches here via
         // `unmap_released`; a second unconditional `remote_flush_all` was a
         // free synchronous IPI on every mozjemalloc purge.
-        let mut any = false;
+        let mut changed = Changed::default();
         for i in (start - vmo_page)..(end - vmo_page) {
             match op {
                 RangeChangeOp::RemoveWrite => {
@@ -2558,7 +2558,7 @@ fn apply_range_change_locked(
                         .update_no_shootdown(inner.addr + i * PAGE_SIZE, None, Some(new_flag))
                         .is_ok()
                     {
-                        any = true;
+                        changed.note(inner.addr + i * PAGE_SIZE);
                     }
                 }
                 RangeChangeOp::Unmap => {
@@ -2566,14 +2566,39 @@ fn apply_range_change_locked(
                         .unmap_no_shootdown(inner.addr + i * PAGE_SIZE)
                         .is_ok()
                     {
-                        any = true;
+                        changed.note(inner.addr + i * PAGE_SIZE);
                     }
                 }
             };
         }
-        if any {
-            pg_table.remote_flush_all();
+        match changed {
+            Changed::None => {}
+            Changed::One(vaddr) => pg_table.remote_flush_page(vaddr),
+            Changed::Many => pg_table.remote_flush_all(),
         }
+    }
+}
+
+/// Which entries one range change touched, for the flush it owes: none,
+/// the one page of a copy-on-write fault or of an `munmap` of a page, which
+/// is flushed alone, or more, which flush the whole TLB. A copy-on-write
+/// fault paid a full flush (a `CR3` reload) for its one page: with
+/// `FORKCOW=flat` a write fault after a fork cost 3 times a zero-fill one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Changed {
+    #[default]
+    None,
+    One(VirtAddr),
+    Many,
+}
+
+impl Changed {
+    /// The entry of `vaddr` changed.
+    pub(super) fn note(&mut self, vaddr: VirtAddr) {
+        *self = match *self {
+            Changed::None => Changed::One(vaddr),
+            _ => Changed::Many,
+        };
     }
 }
 
@@ -4256,3 +4281,6 @@ mod remap_bounds_tests;
 /// The last byte of a region belongs to it: three bounds that say so.
 #[cfg(test)]
 mod exact_end_tests;
+
+#[cfg(test)]
+mod flush_one_page_tests;
