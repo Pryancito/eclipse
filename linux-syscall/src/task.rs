@@ -3804,6 +3804,9 @@ mod sched_attr_tests;
 mod setpgid_argument_tests;
 
 #[cfg(test)]
+mod pgid_in_pid_ns_tests;
+
+#[cfg(test)]
 mod failed_exec_exit_tests;
 
 #[cfg(test)]

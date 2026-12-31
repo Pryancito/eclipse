@@ -61,3 +61,80 @@ pub(super) fn check(caller: &LinuxProcess, ns: &Arc<PidNamespace>, tids: &[u32])
     }
     Ok(())
 }
+
+/// `set_tid` as `alloc_pid` judges it, level by level (#3479, from what
+/// kselftest `clone3_set_tid` checks): the refusals and their order.
+///
+/// Fixed pids live in 63_75x here.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linux_object::process::ProcessExt;
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::task::{Process, ROOT_JOB};
+
+    #[test]
+    fn the_array_and_its_size_come_together_and_no_deeper_than_32() {
+        let one = [5i32];
+        let at = one.as_ptr() as u64;
+        assert_eq!(read_set_tid(0, 0), Ok(Vec::new()));
+        assert_eq!(read_set_tid(at, 1), Ok(alloc::vec![5]));
+        assert_eq!(read_set_tid(0, 1), Err(LxError::EINVAL), "size, no array");
+        assert_eq!(read_set_tid(at, 0), Err(LxError::EINVAL), "array, no size");
+        assert_eq!(read_set_tid(at, 33), Err(LxError::EINVAL), "past 32 levels");
+    }
+
+    #[test]
+    fn in_the_machines_namespace() {
+        let taken = Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            63_750,
+            "taken",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap();
+        let root = LinuxProcess::new(RamFS::new(), 0);
+        let ns = PidNamespace::initial();
+        assert_eq!(check(&root, &ns, &[63_759]), Ok(()));
+        assert_eq!(check(&root, &ns, &[taken.id() as u32]), Err(LxError::EEXIST));
+        assert_eq!(check(&root, &ns, &[0]), Err(LxError::EINVAL), "0 is no pid");
+        assert_eq!(
+            check(&root, &ns, &[linux_object::process::pid_max()]),
+            Err(LxError::EINVAL),
+            "pid_max itself is out"
+        );
+        assert_eq!(
+            check(&root, &ns, &[63_758, 63_759]),
+            Err(LxError::EINVAL),
+            "more levels than the namespace has"
+        );
+        // Without CAP_SYS_ADMIN, a free pid is EPERM, and EPERM comes
+        // before EEXIST.
+        let user = LinuxProcess::new(RamFS::new(), 0);
+        user.set_resuid(1000, 1000, 1000).unwrap();
+        assert_eq!(check(&user, &ns, &[63_759]), Err(LxError::EPERM));
+        assert_eq!(check(&user, &ns, &[taken.id() as u32]), Err(LxError::EPERM));
+    }
+
+    #[test]
+    fn in_a_child_namespace() {
+        let outside = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 63_751).unwrap();
+        let ns = PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns())
+            .unwrap();
+        let root = outside.linux();
+        // No init yet: only 1 may be asked for there.
+        assert_eq!(check(root, &ns, &[1]), Ok(()));
+        assert_eq!(check(root, &ns, &[2]), Err(LxError::EINVAL));
+        // A number at the outer level too: it is checked as the machine's.
+        assert_eq!(check(root, &ns, &[1, 63_757]), Ok(()));
+        assert_eq!(
+            check(root, &ns, &[1, outside.id() as u32]),
+            Err(LxError::EEXIST)
+        );
+        // Once it has its init, 1 is taken and others may be asked for.
+        let init = Process::fork_into(&outside, false, Some(ns.clone())).unwrap();
+        assert!(ns.init().is_some(), "the premise: {:?} is its init", init.id());
+        assert_eq!(check(root, &ns, &[1]), Err(LxError::EEXIST));
+        assert_eq!(check(root, &ns, &[2]), Ok(()));
+    }
+}

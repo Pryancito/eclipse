@@ -438,3 +438,50 @@ fn a_target_that_moved_its_filesystem_ids_is_still_its_owners() {
     assert!(!attach_allowed(&pointed_at, &target, false));
     assert!(!LinuxProcess::may_touch_limits_of(&pointed_at, &target));
 }
+
+// ---- cap_ptrace_access_check (#3461, from gVisor's ptrace/proc tests) ----
+//
+// Past the uid rules, a caller in the target's user namespace must hold
+// every capability the target may use, and any other caller needs
+// `CAP_SYS_PTRACE` over the target's namespace. A process that went into a
+// user namespace of its own keeps its uids: without this rule it could
+// still reach into the processes it left behind.
+
+/// [`plain`], after an `unshare(CLONE_NEWUSER)`: the same ids, every
+/// capability, but only inside a namespace of its own.
+fn in_a_user_ns_of_its_own(uid: u32, gid: u32) -> Credentials {
+    let mut c = plain(uid, gid);
+    c.user_ns = crate::process::UserNamespace::new_child(&c.user_ns, uid, gid).unwrap();
+    c.caps.effective = crate::process::CAP_FULL_SET;
+    c.caps.permitted = crate::process::CAP_FULL_SET;
+    c
+}
+
+#[test]
+fn a_process_that_left_for_a_user_namespace_cannot_reach_back() {
+    let left = in_a_user_ns_of_its_own(USER, GROUP);
+    let stayed = plain(USER, GROUP);
+    assert!(!attach_allowed(&left, &stayed, false), "attach");
+    assert!(!read_allowed(&left, &stayed, false), "read");
+    // The premise: the uids alone would have let it.
+    assert!(attach_allowed(&plain(USER, GROUP), &stayed, false));
+}
+
+#[test]
+fn a_target_holding_capabilities_the_caller_lacks_is_out_of_reach() {
+    let caller = plain(USER, GROUP);
+    let mut target = plain(USER, GROUP);
+    let admin = 1u64 << crate::process::CAP_SYS_ADMIN;
+    // Permitted only: the attach (real creds) asks the permitted set.
+    target.caps.permitted = admin;
+    assert!(!attach_allowed(&caller, &target, false), "attach");
+    // Effective too: the read (fs creds) asks the effective set.
+    target.caps.effective = admin;
+    assert!(!read_allowed(&caller, &target, false), "read");
+    // A caller holding them is fine.
+    let mut strong = plain(USER, GROUP);
+    strong.caps.permitted = admin;
+    strong.caps.effective = admin;
+    assert!(attach_allowed(&strong, &target, false));
+    assert!(read_allowed(&strong, &target, false));
+}
