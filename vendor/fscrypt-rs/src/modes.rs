@@ -42,7 +42,10 @@ pub enum Cipher {
     Cts256(Box<Aes256>),
     /// AES-128-CBC with ESSIV: the IV is first encrypted with AES-256
     /// keyed by the SHA-256 of the key.
-    CbcEssiv { cbc: Box<Aes128>, essiv: Box<Aes256> },
+    CbcEssiv {
+        cbc: Box<Aes128>,
+        essiv: Box<Aes256>,
+    },
     Cts128(Box<Aes128>),
     Adiantum(Box<adiantum::Cipher<XChaCha12, Aes256>>),
     /// `hctr2::Cipher` works through `&mut self`: it is keyed for each
@@ -69,7 +72,9 @@ impl Cipher {
                 Aes256::new(GenericArray::from_slice(&key[..32])),
                 Aes256::new(GenericArray::from_slice(&key[32..])),
             ))),
-            MODE_AES_256_CTS => Cipher::Cts256(Box::new(Aes256::new(GenericArray::from_slice(key)))),
+            MODE_AES_256_CTS => {
+                Cipher::Cts256(Box::new(Aes256::new(GenericArray::from_slice(key))))
+            }
             MODE_AES_128_CBC => {
                 let mut h: [u8; 32] = Sha256::digest(key).into();
                 let essiv = Box::new(Aes256::new(GenericArray::from_slice(&h)));
@@ -79,7 +84,9 @@ impl Cipher {
                     essiv,
                 }
             }
-            MODE_AES_128_CTS => Cipher::Cts128(Box::new(Aes128::new(GenericArray::from_slice(key)))),
+            MODE_AES_128_CTS => {
+                Cipher::Cts128(Box::new(Aes128::new(GenericArray::from_slice(key))))
+            }
             MODE_ADIANTUM => Cipher::Adiantum(Box::new(adiantum::Cipher::new(
                 GenericArray::from_slice(key),
             ))),

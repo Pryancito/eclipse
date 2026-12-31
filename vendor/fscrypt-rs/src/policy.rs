@@ -103,11 +103,22 @@ impl Policy {
     pub fn to_user(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(POLICY_V2_SIZE);
         match *self {
-            Policy::V1 { contents, filenames, flags, descriptor } => {
+            Policy::V1 {
+                contents,
+                filenames,
+                flags,
+                descriptor,
+            } => {
                 v.extend_from_slice(&[POLICY_V1, contents, filenames, flags]);
                 v.extend_from_slice(&descriptor);
             }
-            Policy::V2 { contents, filenames, flags, log2_data_unit_size, identifier } => {
+            Policy::V2 {
+                contents,
+                filenames,
+                flags,
+                log2_data_unit_size,
+                identifier,
+            } => {
                 v.extend_from_slice(&[POLICY_V2, contents, filenames, flags, log2_data_unit_size]);
                 v.extend_from_slice(&[0; 3]);
                 v.extend_from_slice(&identifier);
@@ -150,9 +161,10 @@ impl Policy {
     /// a smaller one.
     pub fn data_unit_bits(&self, block_bits: u8) -> u8 {
         match *self {
-            Policy::V2 { log2_data_unit_size, .. } if log2_data_unit_size != 0 => {
-                log2_data_unit_size
-            }
+            Policy::V2 {
+                log2_data_unit_size,
+                ..
+            } if log2_data_unit_size != 0 => log2_data_unit_size,
             _ => block_bits,
         }
     }
@@ -161,12 +173,23 @@ impl Policy {
     /// (`fscrypt_supported_policy`).
     pub fn supported(&self, fs: &FsLimits) -> bool {
         match *self {
-            Policy::V1 { contents, filenames, flags, .. } => {
+            Policy::V1 {
+                contents,
+                filenames,
+                flags,
+                ..
+            } => {
                 valid_modes_v1(contents, filenames)
                     && flags & !(FLAGS_PAD_MASK | FLAG_DIRECT_KEY) == 0
                     && (flags & FLAG_DIRECT_KEY == 0 || direct_key_ok(contents, filenames))
             }
-            Policy::V2 { contents, filenames, flags, log2_data_unit_size: du, .. } => {
+            Policy::V2 {
+                contents,
+                filenames,
+                flags,
+                log2_data_unit_size: du,
+                ..
+            } => {
                 let iv_flags = FLAG_DIRECT_KEY | FLAG_IV_INO_LBLK_64 | FLAG_IV_INO_LBLK_32;
                 if !valid_modes_v2(contents, filenames)
                     || flags & !(FLAGS_PAD_MASK | iv_flags) != 0

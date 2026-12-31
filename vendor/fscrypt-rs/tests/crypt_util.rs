@@ -15,10 +15,12 @@ use fscrypt::policy::{Context, Policy};
 use fscrypt::*;
 
 fn util() -> Option<PathBuf> {
-    let p = std::env::var_os("FSCRYPT_CRYPT_UTIL").map(PathBuf::from).unwrap_or_else(|| {
-        let x = std::env::var_os("XFSTESTS").unwrap_or_else(|| "/home/user/xfstests".into());
-        PathBuf::from(x).join("src/fscrypt-crypt-util")
-    });
+    let p = std::env::var_os("FSCRYPT_CRYPT_UTIL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let x = std::env::var_os("XFSTESTS").unwrap_or_else(|| "/home/user/xfstests".into());
+            PathBuf::from(x).join("src/fscrypt-crypt-util")
+        });
     if p.exists() {
         Some(p)
     } else {
@@ -166,7 +168,13 @@ impl Case {
 }
 
 fn case(v2: bool, contents: u8, filenames: u8, flags: u8) -> Case {
-    Case { v2, contents, filenames, flags, du_bits: 12 }
+    Case {
+        v2,
+        contents,
+        filenames,
+        flags,
+        du_bits: 12,
+    }
 }
 
 #[test]
@@ -198,16 +206,40 @@ fn aes_256_hctr2() {
 
 #[test]
 fn iv_ino_lblk() {
-    case(true, MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_IV_INO_LBLK_64).check();
-    case(true, MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_IV_INO_LBLK_32).check();
+    case(
+        true,
+        MODE_AES_256_XTS,
+        MODE_AES_256_CTS,
+        FLAG_IV_INO_LBLK_64,
+    )
+    .check();
+    case(
+        true,
+        MODE_AES_256_XTS,
+        MODE_AES_256_CTS,
+        FLAG_IV_INO_LBLK_32,
+    )
+    .check();
 }
 
 #[test]
 fn data_units_smaller_than_a_block() {
-    Case { v2: true, contents: MODE_AES_256_XTS, filenames: MODE_AES_256_CTS, flags: 0, du_bits: 9 }
-        .check();
-    Case { v2: true, contents: MODE_AES_256_XTS, filenames: MODE_AES_256_CTS, flags: 0, du_bits: 10 }
-        .check();
+    Case {
+        v2: true,
+        contents: MODE_AES_256_XTS,
+        filenames: MODE_AES_256_CTS,
+        flags: 0,
+        du_bits: 9,
+    }
+    .check();
+    Case {
+        v2: true,
+        contents: MODE_AES_256_XTS,
+        filenames: MODE_AES_256_CTS,
+        flags: 0,
+        du_bits: 10,
+    }
+    .check();
 }
 
 #[test]
@@ -217,7 +249,14 @@ fn key_identifiers() {
     }
     for n in [16, 32, 64] {
         let master = data(n, n as u8);
-        let out = run(&["--dump-key-identifier".into(), "--kdf=HKDF-SHA512".into(), hex(&master)], b"");
+        let out = run(
+            &[
+                "--dump-key-identifier".into(),
+                "--kdf=HKDF-SHA512".into(),
+                hex(&master),
+            ],
+            b"",
+        );
         let want = String::from_utf8(out).unwrap();
         assert_eq!(want.trim(), hex(&key_identifier(&master)));
     }
@@ -225,7 +264,12 @@ fn key_identifiers() {
 
 #[test]
 fn policies_linux_refuses_are_refused() {
-    let fs = FsLimits { block_bits: 12, stable_32bit_inodes: true, lblk_bits: 32, subblock_data_units: true };
+    let fs = FsLimits {
+        block_bits: 12,
+        stable_32bit_inodes: true,
+        lblk_bits: 32,
+        subblock_data_units: true,
+    };
     let v2 = |c, f, flags, du| Policy::V2 {
         contents: c,
         filenames: f,
@@ -238,13 +282,23 @@ fn policies_linux_refuses_are_refused() {
     assert!(!v2(MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_DIRECT_KEY, 0).supported(&fs));
     assert!(v2(MODE_ADIANTUM, MODE_ADIANTUM, FLAG_DIRECT_KEY, 0).supported(&fs));
     assert!(!v2(MODE_ADIANTUM, MODE_ADIANTUM, FLAG_IV_INO_LBLK_64, 0).supported(&fs));
-    assert!(!v2(MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_IV_INO_LBLK_64 | FLAG_IV_INO_LBLK_32, 0)
-        .supported(&fs));
+    assert!(!v2(
+        MODE_AES_256_XTS,
+        MODE_AES_256_CTS,
+        FLAG_IV_INO_LBLK_64 | FLAG_IV_INO_LBLK_32,
+        0
+    )
+    .supported(&fs));
     assert!(!v2(MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_IV_INO_LBLK_32, 10).supported(&fs));
     assert!(v2(MODE_AES_256_XTS, MODE_AES_256_CTS, 0, 9).supported(&fs));
     assert!(!v2(MODE_AES_256_XTS, MODE_AES_256_CTS, 0, 13).supported(&fs));
     assert!(!v2(MODE_AES_256_XTS, MODE_AES_256_CTS, 0x20, 0).supported(&fs));
-    let v1 = |c, f, flags| Policy::V1 { contents: c, filenames: f, flags, descriptor: [0; 8] };
+    let v1 = |c, f, flags| Policy::V1 {
+        contents: c,
+        filenames: f,
+        flags,
+        descriptor: [0; 8],
+    };
     assert!(v1(MODE_AES_256_XTS, MODE_AES_256_CTS, 0).supported(&fs));
     assert!(!v1(MODE_AES_256_XTS, MODE_AES_256_HCTR2, 0).supported(&fs));
     assert!(!v1(MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_IV_INO_LBLK_64).supported(&fs));
@@ -252,8 +306,18 @@ fn policies_linux_refuses_are_refused() {
     // Round trips of the ioctl and on-disk forms.
     for p in [v1(1, 4, 2), v2(1, 10, 3, 9)] {
         assert_eq!(Policy::from_user(&p.to_user()), Ok(p));
-        let c = Context { policy: p, nonce: [5; 16] };
+        let c = Context {
+            policy: p,
+            nonce: [5; 16],
+        };
         assert_eq!(Context::parse(&c.to_bytes()), Some(c));
     }
-    assert_eq!(Context { policy: v1(1, 4, 0), nonce: [0; 16] }.to_bytes()[0], 1);
+    assert_eq!(
+        Context {
+            policy: v1(1, 4, 0),
+            nonce: [0; 16]
+        }
+        .to_bytes()[0],
+        1
+    );
 }

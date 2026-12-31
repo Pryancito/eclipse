@@ -93,7 +93,12 @@ impl NoKey {
         } else {
             (raw[NOKEY_HEAD..].to_vec(), None)
         };
-        Some(NoKey { hash, minor, bytes, sha })
+        Some(NoKey {
+            hash,
+            minor,
+            bytes,
+            sha,
+        })
     }
 
     /// Whether the entry whose ciphertext name is `ct` is the one named.

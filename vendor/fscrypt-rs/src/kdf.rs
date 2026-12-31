@@ -109,7 +109,10 @@ impl InodeKey {
             Policy::V1 { .. } => {
                 let aes = Aes128::new(GenericArray::from_slice(&ctx.nonce));
                 for (o, i) in k.chunks_exact_mut(16).zip(master.chunks_exact(16)) {
-                    aes.encrypt_block_b2b(GenericArray::from_slice(i), GenericArray::from_mut_slice(o));
+                    aes.encrypt_block_b2b(
+                        GenericArray::from_slice(i),
+                        GenericArray::from_mut_slice(o),
+                    );
                 }
                 IvKind::Plain
             }
