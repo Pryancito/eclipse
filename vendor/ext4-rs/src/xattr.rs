@@ -196,6 +196,7 @@ impl Ext4 {
             if le::u32(&blk, 0) != MAGIC {
                 return Err(Error::Corrupt("xattr block"));
             }
+            self.check_xattr_block(b, &blk)?;
             out.extend(parse_entries(&blk, HEADER, 0, self.bs)?);
         }
         Ok(out)
@@ -271,6 +272,10 @@ impl Ext4 {
                 outer.push(x);
             }
         }
+        // Refused before anything changes: what is in the inode stays.
+        if !outer.is_empty() && region_len(&outer) + HEADER > self.bs {
+            return Err(Error::NoSpace);
+        }
         // The inode's own.
         if let Some((start, end)) = self.ibody_range(&raw) {
             let n = self.node(ino)?;
@@ -329,6 +334,65 @@ impl Ext4 {
         le::put32(&mut data, 12, h);
         self.seal_xattr_block(b, &mut data);
         self.block_new(b)?.copy_from_slice(&data);
+        Ok(())
+    }
+
+    /// `ext4_expand_extra_isize`: an inode written with less room for the
+    /// newer inode fields than the volume wants (`s_want_extra_isize`)
+    /// gets it, its attributes moved on to its block as they must; where
+    /// the block cannot take them, `s_min_extra_isize` is tried, else the
+    /// inode stays as it is.
+    pub(crate) fn expand_extra_isize(&mut self, ino: u32) -> Result<()> {
+        if self.isz <= GOOD_OLD_INODE_SIZE || self.ro_compat() & RO_COMPAT_EXTRA_ISIZE == 0 {
+            return Ok(());
+        }
+        let room = self.isz - GOOD_OLD_INODE_SIZE;
+        let want = (le::u16(&self.sb, S_WANT_EXTRA_ISIZE) as usize).max(32);
+        let min = le::u16(&self.sb, S_MIN_EXTRA_ISIZE) as usize;
+        let raw = &self.node(ino)?.raw;
+        let cur = le::u16(raw, I_EXTRA_ISIZE) as usize;
+        if le::u16(raw, I_LINKS) == 0 || le::u16(raw, I_MODE) == 0 {
+            return Ok(());
+        }
+        if cur >= want || want > room || !want.is_multiple_of(4) {
+            return Ok(());
+        }
+        let list = self.xattr_list(ino as u64)?;
+        for target in [want, min] {
+            if target <= cur || target > room || !target.is_multiple_of(4) {
+                continue;
+            }
+            let saved = self.node(ino)?.raw.clone();
+            {
+                let raw = &mut self.node(ino)?.raw;
+                raw[GOOD_OLD_INODE_SIZE + cur..].fill(0);
+                le::put16(raw, I_EXTRA_ISIZE, target as u16);
+            }
+            match self.xattr_store(ino, list.clone()) {
+                Ok(()) => {
+                    self.node(ino)?.dirty = true;
+                    return Ok(());
+                }
+                Err(_) => self.node(ino)?.raw = saved,
+            }
+        }
+        Ok(())
+    }
+
+    /// `ext4_xattr_block_csum_verify`, once per block read from the disk:
+    /// a block that does not match is corrupt, and nothing is added to it
+    /// (ext4/018).
+    fn check_xattr_block(&mut self, b: u64, blk: &[u8]) -> Result<()> {
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let mut data = blk.to_vec();
+        let want = le::u32(&data, 16);
+        self.seal_xattr_block(b, &mut data);
+        if le::u32(&data, 16) != want {
+            return Err(Error::Corrupt("xattr block checksum"));
+        }
+        self.csum_ok.insert(b);
         Ok(())
     }
 

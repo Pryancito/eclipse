@@ -39,8 +39,11 @@ mod device_number;
 pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod ext4_mount;
+pub use ext4_mount::{
+    ext4_fallocate_check, ext4_projid, ext4_resize_fs, ext4_set_projid, ext4_statfs_project,
+    ext4_zero_range, is_ext4_inode,
+};
 pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
-pub use ext4_mount::{ext4_projid, ext4_set_projid, ext4_statfs_project};
 mod eclipsefs_pending;
 pub(crate) mod epoll;
 pub mod fscrypt;
@@ -3105,8 +3108,9 @@ async fn mount_fstab(root: &Arc<MNode>) {
 
 pub use mount_fd::path_now;
 pub use mount_ops::{
-    attach_detached, clone_tree, fstype_known, mount_fs, mount_setattr, mount_setattr_in,
-    nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
+    attach_detached, clone_tree, disk_held_exclusively, fstype_known, mount_fs, mount_setattr,
+    mount_setattr_in, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
+    with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,

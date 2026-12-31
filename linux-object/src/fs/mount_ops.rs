@@ -273,6 +273,14 @@ pub(crate) fn disk_is_mounted(disk: &str) -> bool {
         .any(|o| o.disk == disk && o.mounts > 0 && o.fs.strong_count() > 0)
 }
 
+/// Whether an exclusive open of the block device `inode` (`O_EXCL`, as
+/// mkfs, e2fsck and resize2fs make to learn whether a disk is in use) is
+/// refused (`EBUSY`): a mount or swap holds the disk (`bd_prepare_to_claim`).
+pub fn disk_held_exclusively(inode: &Arc<dyn INode>) -> bool {
+    super::block_mount::disk_name_of(inode)
+        .is_some_and(|d| disk_is_mounted(&d) || super::swap::is_swap_disk(&d))
+}
+
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
     let mut opened = OPENED_DISKS.lock();
     opened.retain(|o| o.fs.strong_count() > 0 && o.disk != disk);
@@ -2151,6 +2159,28 @@ mod tests {
         super::forget_unmounted(&[fs.clone()]);
         super::forget_unmounted(&[fs.clone()]);
         assert!(super::opened_on("test-disk-9", "btrfs", false).is_none());
+    }
+
+    /// mkfs, e2fsck and resize2fs open a disk with `O_EXCL` to learn
+    /// whether it is in use: while a mount holds it the answer is `EBUSY`,
+    /// or resize2fs resized a mounted volume offline under it (ext4/306).
+    #[test]
+    fn a_mounted_disk_is_held_against_exclusive_opens() {
+        use crate::fs::devfs::BlockDev;
+        use crate::fs::eclipsefs_mount::testdisk::RamDisk;
+        use alloc::sync::Arc;
+        use rcore_fs::vfs::{FileSystem, INode};
+        let disk = Arc::new(RamDisk {
+            bytes: lock::Mutex::new(alloc::vec![0u8; 4096]),
+        });
+        let node: Arc<dyn INode> = Arc::new(BlockDev::new(9, disk, String::from("sdx-excl")));
+        assert!(!super::disk_held_exclusively(&node));
+        let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
+        let name = crate::fs::block_mount::disk_name_of(&node).unwrap();
+        super::note_opened(name, "ext4", false, &fs);
+        assert!(super::disk_held_exclusively(&node));
+        super::forget_unmounted(&[fs.clone()]);
+        assert!(!super::disk_held_exclusively(&node));
     }
 
     #[test]

@@ -11,6 +11,8 @@ pub const MAGIC: u16 = 0xEF53;
 pub const S_INODES_COUNT: usize = 0x0;
 pub const S_BLOCKS_COUNT_LO: usize = 0x4;
 pub const S_R_BLOCKS_COUNT_LO: usize = 0x8;
+pub const S_DEF_RESUID: usize = 0x50;
+pub const S_DEF_RESGID: usize = 0x52;
 pub const S_FREE_BLOCKS_LO: usize = 0xC;
 pub const S_FREE_INODES: usize = 0x10;
 pub const S_FIRST_DATA_BLOCK: usize = 0x14;
@@ -37,7 +39,9 @@ pub const S_LAST_ORPHAN: usize = 0xE8;
 pub const S_HASH_SEED: usize = 0xEC;
 pub const S_DEF_HASH_VERSION: usize = 0xFC;
 pub const S_DESC_SIZE: usize = 0xFE;
+pub const S_BLOCK_GROUP_NR: usize = 0x5A;
 pub const S_FIRST_META_BG: usize = 0x104;
+pub const S_OVERHEAD_CLUSTERS: usize = 0x248;
 pub const S_BLOCKS_COUNT_HI: usize = 0x150;
 pub const S_R_BLOCKS_COUNT_HI: usize = 0x154;
 pub const S_FREE_BLOCKS_HI: usize = 0x158;
@@ -105,6 +109,8 @@ pub const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
 /// outside these is not mounted; with a ro_compat one outside them, only
 /// read-only.
 pub const INCOMPAT_KNOWN: u32 = INCOMPAT_FILETYPE
+    | INCOMPAT_META_BG
+    | INCOMPAT_MMP
     | INCOMPAT_RECOVER
     | INCOMPAT_EXTENTS
     | INCOMPAT_64BIT
@@ -269,6 +275,40 @@ pub fn group_csum(sb: &[u8], seed: u32, group: u32, desc: &[u8]) -> u16 {
 /// (`ext4_bg_has_super`): all with no `sparse_super`, else 0, 1 and the
 /// powers of 3, 5 and 7; with `sparse_super2` 0 and the two backups the
 /// superblock names.
+/// The blocks at the start of group `g` that hold a copy of the
+/// superblock, descriptor blocks and the blocks kept for more of them
+/// (`ext4_num_base_meta_clusters`). `desc_blocks` is how many descriptor
+/// blocks the volume has, `per` how many descriptors fit in one.
+pub fn group_base_meta(sb: &[u8], g: u32, desc_blocks: u64, per: u64) -> u64 {
+    let sup = group_has_super(sb, g) as u64;
+    let meta_bg = le::u32(sb, S_FEATURE_INCOMPAT) & INCOMPAT_META_BG != 0;
+    let first_meta = le::u32(sb, S_FIRST_META_BG) as u64;
+    if !meta_bg || (g as u64) < first_meta * per {
+        if sup == 0 {
+            return 0;
+        }
+        let gdb = if meta_bg { first_meta } else { desc_blocks };
+        1 + gdb + le::u16(sb, S_RESERVED_GDT_BLOCKS) as u64
+    } else {
+        // `meta_bg`: each run of `per` groups keeps its own descriptor
+        // block in its first group, with copies in the second and last.
+        let r = g as u64 % per;
+        sup + (r == 0 || r == 1 || r == per - 1) as u64
+    }
+}
+
+/// Where descriptor block `i` is (`descriptor_loc`): after the superblock,
+/// or with `meta_bg` past `s_first_meta_bg`, in the first group of the
+/// groups it describes.
+pub fn gdt_block_at(sb: &[u8], i: u64, first_data_block: u64, bpg: u64, per: u64) -> u64 {
+    let meta_bg = le::u32(sb, S_FEATURE_INCOMPAT) & INCOMPAT_META_BG != 0;
+    if !meta_bg || i < le::u32(sb, S_FIRST_META_BG) as u64 {
+        return first_data_block + 1 + i;
+    }
+    let g = i * per;
+    first_data_block + g * bpg + group_has_super(sb, g as u32) as u64
+}
+
 pub fn group_has_super(sb: &[u8], g: u32) -> bool {
     if g == 0 {
         return true;

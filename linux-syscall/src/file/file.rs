@@ -1302,6 +1302,12 @@ impl Syscall<'_> {
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
         if matches!(op, FallocateOp::Allocate { .. }) && resizable {
+            linux_object::fs::ext4_fallocate_check(
+                &file.inode(),
+                offset as u64,
+                len as u64,
+                keep_size,
+            )?;
             if let Some(res) = file.inode().preallocate(offset, len) {
                 res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }

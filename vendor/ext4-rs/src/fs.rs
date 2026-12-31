@@ -146,7 +146,7 @@ pub struct Ext4 {
     pub(crate) desc_size: usize,
     pub(crate) groups: u32,
     pub(crate) gdt: Vec<u8>,
-    gdt_start: u64,
+    pub(crate) gdt_start: u64,
     dirty_groups: BTreeSet<u32>,
     pub(crate) csum: bool,
     pub(crate) seed: u32,
@@ -161,13 +161,26 @@ pub struct Ext4 {
     /// The flex group size, in groups.
     pub(crate) flex: u32,
     pub(crate) has_extents: bool,
-    overhead: u64,
+    pub(crate) overhead: u64,
     /// Inodes the caller holds open.
     pub(crate) open: BTreeSet<u32>,
     /// Inodes on the orphan list.
     pub(crate) orphans: BTreeSet<u32>,
     /// Disk quota, while some is on.
     pub(crate) quota: crate::quota::Quotas,
+    /// Whether the caller may take the blocks kept for `s_def_resuid` /
+    /// `s_def_resgid` (theirs, or `CAP_SYS_RESOURCE`), asked with them.
+    reserve_ok: fn(u32, u32) -> bool,
+    /// Writing out block maps: their blocks come from the reserve too.
+    flushing: bool,
+    /// `statfs` counts every block, metadata too (`minixdf`).
+    minixdf: bool,
+    /// Metadata blocks whose checksum was checked when first read from the
+    /// disk (extent tree and xattr blocks); what this volume writes it seals.
+    pub(crate) csum_ok: BTreeSet<u64>,
+    /// Groups whose bitmap did not match its checksum: nothing is taken
+    /// from them (`EXT4_GROUP_INFO_*BITMAP_CORRUPT`, ext4/010).
+    pub(crate) bad_groups: BTreeSet<u32>,
 }
 
 fn no_clock() -> (u64, u32) {
@@ -200,11 +213,6 @@ impl Ext4 {
                 ro_compat & !RO_COMPAT_KNOWN,
                 incompat & INCOMPAT_RECOVER != 0
             );
-            return Err(Error::ReadOnly);
-        }
-        if !read_only && incompat & INCOMPAT_EXTENTS == 0 {
-            // Files mapped by indirect blocks are read, not written yet.
-            log::warn!("ext4: a volume without extents is mounted read-only");
             return Err(Error::ReadOnly);
         }
         if ro_compat & RO_COMPAT_READONLY != 0 {
@@ -247,7 +255,11 @@ impl Ext4 {
         let gdt_start = first_data_block + 1;
         let gdt_len = (groups as usize * desc_size).div_ceil(bs) * bs;
         let mut gdt = vec![0u8; gdt_len];
-        dev.read_at(gdt_start * bs as u64, &mut gdt)?;
+        let per = (bs / desc_size) as u64;
+        for (i, chunk) in gdt.chunks_mut(bs).enumerate() {
+            let at = gdt_block_at(&sb, i as u64, first_data_block, bpg as u64, per);
+            dev.read_at(at * bs as u64, chunk)?;
+        }
         let seed = csum_seed(&sb);
         let flex = if incompat & INCOMPAT_FLEX_BG != 0 {
             1u32 << sb[S_LOG_GROUPS_PER_FLEX].min(31)
@@ -283,6 +295,11 @@ impl Ext4 {
             open: BTreeSet::new(),
             orphans: BTreeSet::new(),
             quota: Default::default(),
+            reserve_ok: |_, _| true,
+            flushing: false,
+            minixdf: false,
+            csum_ok: BTreeSet::new(),
+            bad_groups: BTreeSet::new(),
         };
         let mut fs = fs;
         for g in 0..fs.groups.min(4) {
@@ -294,6 +311,10 @@ impl Ext4 {
                 return Err(Error::Corrupt("group descriptor checksum"));
             }
         }
+        fs.check_journal()?;
+        if !fs.read_only {
+            fs.mmp_claim()?;
+        }
         fs.overhead = fs.count_overhead()?;
         // Quota before the orphans, whose blocks it counts.
         fs.load_hidden_quota()?;
@@ -301,6 +322,35 @@ impl Ext4 {
             fs.process_orphans()?;
         }
         Ok(fs)
+    }
+
+    /// `ext4_load_journal`: a volume that says it has a journal in an inode
+    /// mounts only if that journal's superblock is there (`jbd2_journal_load`
+    /// checks its magic), even though this crate does not write to it: a
+    /// zapped journal is for e2fsck to rebuild (ext4/012).
+    fn check_journal(&mut self) -> Result<()> {
+        let ino = le::u32(&self.sb, 0xE0);
+        if self.compat() & COMPAT_HAS_JOURNAL == 0 || ino == 0 {
+            return Ok(());
+        }
+        const JBD2_MAGIC: u32 = 0xC03B_3998;
+        let bad = Error::Corrupt("journal superblock");
+        let pblk = match self
+            .map(ino)
+            .map_err(|_| Error::Corrupt("journal inode"))?
+            .lookup(0)
+        {
+            crate::extent::Mapping::Mapped { pblk, .. } => pblk,
+            _ => return Err(bad),
+        };
+        if pblk >= self.blocks_count {
+            return Err(bad);
+        }
+        let b = self.block(pblk)?;
+        if u32::from_be_bytes([b[0], b[1], b[2], b[3]]) != JBD2_MAGIC {
+            return Err(bad);
+        }
+        Ok(())
     }
 
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
@@ -356,6 +406,11 @@ impl Ext4 {
         Ok(())
     }
 
+    /// Multiple mount protection (`mmp`): the mount stamps a block.
+    pub fn has_feature_mmp(&self) -> bool {
+        self.incompat() & INCOMPAT_MMP != 0
+    }
+
     pub fn has_feature_encrypt(&self) -> bool {
         self.incompat() & INCOMPAT_ENCRYPT != 0
     }
@@ -386,7 +441,7 @@ impl Ext4 {
         &self.gdt[o..o + self.desc_size]
     }
 
-    fn desc_mut(&mut self, g: u32) -> &mut [u8] {
+    pub(crate) fn desc_mut(&mut self, g: u32) -> &mut [u8] {
         self.dirty_groups.insert(g);
         let o = g as usize * self.desc_size;
         &mut self.gdt[o..o + self.desc_size]
@@ -401,7 +456,7 @@ impl Ext4 {
         v
     }
 
-    fn lohi16(&self, g: u32, lo: usize, hi: usize) -> u32 {
+    pub(crate) fn lohi16(&self, g: u32, lo: usize, hi: usize) -> u32 {
         let d = self.desc(g);
         let mut v = le::u16(d, lo) as u32;
         if self.desc_size >= hi + 2 {
@@ -410,7 +465,7 @@ impl Ext4 {
         v
     }
 
-    fn set_lohi16(&mut self, g: u32, lo: usize, hi: usize, v: u32) {
+    pub(crate) fn set_lohi16(&mut self, g: u32, lo: usize, hi: usize, v: u32) {
         let big = self.desc_size >= hi + 2;
         let d = self.desc_mut(g);
         le::put16(d, lo, v as u16);
@@ -431,7 +486,7 @@ impl Ext4 {
         self.lohi(g, BG_INODE_TABLE_LO, BG_INODE_TABLE_HI)
     }
 
-    fn group_free_blocks(&self, g: u32) -> u32 {
+    pub(crate) fn group_free_blocks(&self, g: u32) -> u32 {
         self.lohi16(g, BG_FREE_BLOCKS_LO, BG_FREE_BLOCKS_HI)
     }
 
@@ -447,17 +502,17 @@ impl Ext4 {
         self.lohi16(g, BG_ITABLE_UNUSED_LO, BG_ITABLE_UNUSED_HI)
     }
 
-    fn group_flags(&self, g: u32) -> u16 {
+    pub(crate) fn group_flags(&self, g: u32) -> u16 {
         le::u16(self.desc(g), BG_FLAGS)
     }
 
-    fn set_group_flags(&mut self, g: u32, f: u16) {
+    pub(crate) fn set_group_flags(&mut self, g: u32, f: u16) {
         le::put16(self.desc_mut(g), BG_FLAGS, f);
     }
 
     /// Whether the groups' lazy initialisation is in use (`uninit_bg`,
     /// `metadata_csum`).
-    fn lazy_groups(&self) -> bool {
+    pub(crate) fn lazy_groups(&self) -> bool {
         self.ro_compat() & (RO_COMPAT_GDT_CSUM | RO_COMPAT_METADATA_CSUM) != 0
     }
 
@@ -465,7 +520,7 @@ impl Ext4 {
         self.first_data_block + g as u64 * self.bpg as u64
     }
 
-    fn group_len(&self, g: u32) -> u32 {
+    pub(crate) fn group_len(&self, g: u32) -> u32 {
         let first = self.group_first(g);
         (self.blocks_count - first).min(self.bpg as u64) as u32
     }
@@ -474,8 +529,32 @@ impl Ext4 {
         ((b.saturating_sub(self.first_data_block)) / self.bpg as u64) as u32
     }
 
-    fn gdt_blocks(&self) -> u64 {
+    pub(crate) fn gdt_blocks(&self) -> u64 {
         (self.groups as u64 * self.desc_size as u64).div_ceil(self.bs as u64)
+    }
+
+    /// The descriptor blocks right after the superblock: all of them, but
+    /// with `meta_bg` those before `s_first_meta_bg`.
+    fn contiguous_gdt_blocks(&self) -> u64 {
+        if self.incompat() & INCOMPAT_META_BG != 0 {
+            self.gdt_blocks()
+                .min(le::u32(&self.sb, S_FIRST_META_BG) as u64)
+        } else {
+            self.gdt_blocks()
+        }
+    }
+
+    /// Where descriptor block `i` is on the disk.
+    fn gdt_block_loc(&self, i: u64) -> u64 {
+        let per = (self.bs / self.desc_size) as u64;
+        gdt_block_at(&self.sb, i, self.first_data_block, self.bpg as u64, per)
+    }
+
+    /// The blocks at the start of group `g` its superblock copy and
+    /// descriptor blocks take.
+    pub(crate) fn group_base_meta(&self, g: u32) -> u64 {
+        let per = (self.bs / self.desc_size) as u64;
+        group_base_meta(&self.sb, g, self.gdt_blocks(), per)
     }
 
     // ---- the metadata block cache ----
@@ -507,7 +586,7 @@ impl Ext4 {
     }
 
     fn check_block(&self, b: u64) -> Result<()> {
-        if b >= self.blocks_count || b < self.gdt_start + self.gdt_blocks() {
+        if b >= self.blocks_count || b < self.gdt_start + self.contiguous_gdt_blocks() {
             return Err(Error::Corrupt("block number"));
         }
         Ok(())
@@ -573,17 +652,45 @@ impl Ext4 {
     /// The block bitmap of `g`, made in memory when the group was never
     /// used (`BLOCK_UNINIT`): what its own metadata and the metadata of
     /// the groups whose tables are in it take.
-    fn load_block_bitmap(&mut self, g: u32) -> Result<u64> {
+    pub(crate) fn load_block_bitmap(&mut self, g: u32) -> Result<u64> {
         let b = self.block_bitmap_of(g);
         if self.lazy_groups() && self.group_flags(g) & BG_BLOCK_UNINIT != 0 {
             let bits = self.uninit_block_bitmap(g);
             self.block_new(b)?.copy_from_slice(&bits);
             let f = self.group_flags(g) & !BG_BLOCK_UNINIT;
             self.set_group_flags(g, f);
+            // Made here: its checksum is written at the next seal.
+            self.csum_ok.insert(b);
         } else {
             self.block(b)?;
+            let n = self.bpg as usize / 8;
+            self.check_bitmap(g, b, n, BG_BLOCK_BITMAP_CSUM_LO, BG_BLOCK_BITMAP_CSUM_HI)?;
         }
         Ok(b)
+    }
+
+    /// `ext4_*_bitmap_csum_verify`, once, when the bitmap is first read: a
+    /// group whose bitmap does not match is left alone from then on.
+    fn check_bitmap(&mut self, g: u32, b: u64, n: usize, lo: usize, hi: usize) -> Result<()> {
+        if self.bad_groups.contains(&g) {
+            return Err(Error::Corrupt("group bitmap checksum"));
+        }
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let c = crc32c(self.seed, &self.block(b)?[..n]);
+        let mask = if self.desc_size >= hi + 2 {
+            u32::MAX
+        } else {
+            0xFFFF
+        };
+        if c & mask != self.lohi16(g, lo, hi) {
+            log::warn!("ext4: group {g} bitmap at block {b} does not match its checksum");
+            self.bad_groups.insert(g);
+            return Err(Error::Corrupt("group bitmap checksum"));
+        }
+        self.csum_ok.insert(b);
+        Ok(())
     }
 
     fn uninit_block_bitmap(&self, g: u32) -> Vec<u8> {
@@ -598,13 +705,10 @@ impl Ext4 {
                 }
             }
         };
-        if group_has_super(&self.sb, g) {
-            let resv = le::u16(&self.sb, S_RESERVED_GDT_BLOCKS) as u64;
-            // The superblock (block 0 of the group, or 1 with 1 KiB blocks
-            // where the first data block is 1), the descriptors and the
-            // blocks kept for their growth.
-            mark(first, 1 + self.gdt_blocks() + resv);
-        }
+        // The superblock (block 0 of the group, or 1 with 1 KiB blocks
+        // where the first data block is 1), the descriptors and the blocks
+        // kept for their growth.
+        mark(first, self.group_base_meta(g));
         let itable_blocks = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs as u64);
         for h in 0..self.groups {
             mark(self.block_bitmap_of(h), 1);
@@ -627,8 +731,11 @@ impl Ext4 {
             }
             let f = self.group_flags(g) & !BG_INODE_UNINIT;
             self.set_group_flags(g, f);
+            self.csum_ok.insert(b);
         } else {
             self.block(b)?;
+            let n = self.ipg as usize / 8;
+            self.check_bitmap(g, b, n, BG_INODE_BITMAP_CSUM_LO, BG_INODE_BITMAP_CSUM_HI)?;
         }
         Ok(b)
     }
@@ -663,9 +770,44 @@ impl Ext4 {
 
     /// Up to `want` free blocks in a row, from `goal` on: where they start
     /// and how many.
+    /// `minixdf` (`true`) or `bsddf`: whether `statfs` says the volume's
+    /// size whole, or less what its metadata takes (the default).
+    pub fn set_minixdf(&mut self, on: bool) {
+        self.minixdf = on;
+    }
+
+    /// Who may take the reserved blocks (`resuid=`/`resgid=` and root's
+    /// share, `ext4_has_free_clusters`): `ok(resuid, resgid)` answers for
+    /// the caller. Without it everyone may.
+    pub fn set_reserve_check(&mut self, ok: fn(u32, u32) -> bool) {
+        self.reserve_ok = ok;
+    }
+
+    fn reserved_blocks(&self) -> u64 {
+        let mut r = le::u32(&self.sb, S_R_BLOCKS_COUNT_LO) as u64;
+        if self.incompat() & INCOMPAT_64BIT != 0 {
+            r |= (le::u32(&self.sb, S_R_BLOCKS_COUNT_HI) as u64) << 32;
+        }
+        r
+    }
+
     pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u32) -> Result<(u64, u32)> {
         self.write_check()?;
-        let want = want.max(1);
+        let mut want = want.max(1);
+        let reserved = self.reserved_blocks();
+        if reserved != 0 && !self.flushing {
+            let (uid, gid) = (
+                le::u16(&self.sb, S_DEF_RESUID) as u32,
+                le::u16(&self.sb, S_DEF_RESGID) as u32,
+            );
+            if !(self.reserve_ok)(uid, gid) {
+                let usable = self.free_blocks_total().saturating_sub(reserved);
+                if usable == 0 {
+                    return Err(Error::NoSpace);
+                }
+                want = want.min(usable.min(u32::MAX as u64) as u32);
+            }
+        }
         let goal = if goal >= self.first_data_block && goal < self.blocks_count {
             goal
         } else {
@@ -683,7 +825,10 @@ impl Ext4 {
                 0
             };
             let len = self.group_len(g) as usize;
-            let bb = self.load_block_bitmap(g)?;
+            let bb = match self.load_block_bitmap(g) {
+                Err(Error::Corrupt(_)) => continue,
+                r => r?,
+            };
             let bits = self.block(bb)?;
             let found = find_zero(bits, start_bit, len).or_else(|| {
                 if start_bit > 0 {
@@ -715,12 +860,25 @@ impl Ext4 {
 
     pub(crate) fn free_blocks(&mut self, mut start: u64, mut len: u64) -> Result<()> {
         self.forget_blocks(start, len);
+        // What was checked there is not any more: the blocks go.
+        let mut tail = self.csum_ok.split_off(&start);
+        let mut after = tail.split_off(&start.saturating_add(len));
+        self.csum_ok.append(&mut after);
         while len > 0 {
             let g = self.group_of_block(start);
             let first = self.group_first(g);
             let i = (start - first) as usize;
             let n = len.min(self.group_len(g) as u64 - i as u64) as usize;
-            let bb = self.load_block_bitmap(g)?;
+            // A group whose bitmap is corrupt is not written to: what it
+            // would free stays taken until e2fsck (`ext4_free_blocks`).
+            let bb = match self.load_block_bitmap(g) {
+                Err(Error::Corrupt(_)) => {
+                    start += n as u64;
+                    len -= n as u64;
+                    continue;
+                }
+                r => r?,
+            };
             let bits = self.block_mut(bb)?;
             let mut freed = 0;
             for x in i..i + n {
@@ -886,7 +1044,10 @@ impl Ext4 {
             if self.group_free_inodes(g) == 0 {
                 continue;
             }
-            let ib = self.load_inode_bitmap(g)?;
+            let ib = match self.load_inode_bitmap(g) {
+                Err(Error::Corrupt(_)) => continue,
+                r => r?,
+            };
             let low = if g == 0 { first_ino as usize - 1 } else { 0 };
             let ipg = self.ipg as usize;
             let bits = self.block(ib)?;
@@ -931,7 +1092,10 @@ impl Ext4 {
     pub(crate) fn free_inode_bit(&mut self, ino: u32, dir: bool) -> Result<()> {
         let g = (ino - 1) / self.ipg;
         let i = ((ino - 1) % self.ipg) as usize;
-        let ib = self.load_inode_bitmap(g)?;
+        let ib = match self.load_inode_bitmap(g) {
+            Err(Error::Corrupt(_)) => return Ok(()),
+            r => r?,
+        };
         let bits = self.block_mut(ib)?;
         if bits[i / 8] & (1 << (i % 8)) == 0 {
             log::warn!("ext4: inode {ino} freed twice");
@@ -957,6 +1121,13 @@ impl Ext4 {
 
     // ---- writing it all out ----
 
+    /// The last of a mount: everything to the disk, and the volume marked
+    /// as no host's (multiple mount protection).
+    pub fn unmount(&mut self) -> Result<()> {
+        self.sync()?;
+        self.mmp_release()
+    }
+
     /// Everything changed goes to the disk.
     pub fn sync(&mut self) -> Result<()> {
         if self.read_only {
@@ -969,9 +1140,10 @@ impl Ext4 {
             .filter(|(_, n)| n.map.as_ref().is_some_and(|m| m.dirty))
             .map(|(&i, _)| i)
             .collect();
-        for ino in mapped {
-            self.flush_map(ino)?;
-        }
+        self.flushing = true;
+        let flushed = mapped.into_iter().try_for_each(|ino| self.flush_map(ino));
+        self.flushing = false;
+        flushed?;
         let dirty: Vec<u32> = self
             .nodes
             .iter()
@@ -979,6 +1151,9 @@ impl Ext4 {
             .map(|(&i, _)| i)
             .collect();
         for ino in dirty {
+            // Best effort, as Linux: an inode that cannot grow is written
+            // as it is.
+            let _ = self.expand_extra_isize(ino);
             self.store_inode(ino)?;
         }
         let groups: Vec<u32> = self.dirty_groups.iter().copied().collect();
@@ -1008,7 +1183,7 @@ impl Ext4 {
             for i in gdt_blocks {
                 let bytes = &self.gdt[i * self.bs..(i + 1) * self.bs];
                 self.dev
-                    .write_at((self.gdt_start + i as u64) * self.bs as u64, bytes)?;
+                    .write_at(self.gdt_block_loc(i as u64) * self.bs as u64, bytes)?;
             }
             self.dirty_groups.clear();
             self.write_super()?;
@@ -1037,17 +1212,14 @@ impl Ext4 {
 
     pub fn fsinfo(&self) -> FsStat {
         let free = self.free_blocks_total();
-        let mut r = le::u32(&self.sb, S_R_BLOCKS_COUNT_LO) as u64;
-        if self.incompat() & INCOMPAT_64BIT != 0 {
-            r |= (le::u32(&self.sb, S_R_BLOCKS_COUNT_HI) as u64) << 32;
-        }
+        let r = self.reserved_blocks();
         let free_files: u64 = (0..self.groups)
             .map(|g| self.group_free_inodes(g) as u64)
             .sum();
         // What metadata takes is not counted as the disk's (Linux's
         // `s_overhead`): the groups' tables and the copies of the
         // superblock.
-        let overhead = self.overhead;
+        let overhead = if self.minixdf { 0 } else { self.overhead };
         let blocks = self.blocks_count - overhead;
         FsStat {
             block_size: self.bs as u64,
@@ -1061,19 +1233,15 @@ impl Ext4 {
         }
     }
 
-    fn count_overhead(&mut self) -> Result<u64> {
+    pub(crate) fn count_overhead(&mut self) -> Result<u64> {
         let ov = le::u32(&self.sb, 0x248) as u64;
         if ov != 0 {
             return Ok(ov);
         }
         let itable_blocks = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs as u64);
-        let resv = le::u16(&self.sb, S_RESERVED_GDT_BLOCKS) as u64;
         let mut n = self.first_data_block;
         for g in 0..self.groups {
-            if group_has_super(&self.sb, g) {
-                n += 1 + self.gdt_blocks() + resv;
-            }
-            n += 2 + itable_blocks;
+            n += self.group_base_meta(g) + 2 + itable_blocks;
         }
         // The journal is a file, and Linux counts it too.
         if self.compat() & COMPAT_HAS_JOURNAL != 0 && le::u32(&self.sb, 0xE0) == JOURNAL_INO {

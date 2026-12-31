@@ -110,3 +110,84 @@ fn statfs_of_a_project_directory_says_the_project_limit() {
     assert_eq!(info.blocks, base.blocks);
     assert_eq!(ext4_projid(&f), Some(55), "a new file takes the project");
 }
+
+/// On a volume without extents a file's preallocated blocks are zeroed and
+/// grow it, and none may be kept past its end (`KEEP_SIZE`): ext4/309
+/// fallocates there as a user would.
+#[test]
+fn fallocate_on_a_volume_without_extents() {
+    let Some(disk) = ext4_disk(&["-O", "^extents,^64bit"]) else {
+        return;
+    };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(4, disk, String::from("sde")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let file = fs
+        .root_inode()
+        .create("f", rcore_fs::vfs::FileType::File, 0o644)
+        .unwrap();
+    file.write_at(0, &[7u8; 100]).unwrap();
+    assert_eq!(
+        ext4_fallocate_check(&file, 0, 1 << 20, true).unwrap_err(),
+        crate::error::LxError::EOPNOTSUPP
+    );
+    assert!(ext4_fallocate_check(&file, 0, 50, true).is_ok());
+    ext4_fallocate_check(&file, 0, 1 << 20, false).unwrap();
+    file.preallocate(0, 1 << 20).unwrap().unwrap();
+    assert!(file.metadata().unwrap().blocks * 512 >= 1 << 20);
+    let mut buf = [1u8; 16];
+    file.read_at(4096 * 3, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16]);
+}
+
+/// `-o minixdf`: `statfs` says every block of the volume; `bsddf` (the
+/// default) less what the metadata takes (ext4/042).
+#[test]
+fn minixdf_counts_every_block() {
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(5, disk, String::from("sdf")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let bsd = fs.info().blocks;
+    apply_mount_options(&fs, "acl,minixdf").unwrap();
+    let minix = fs.info().blocks;
+    assert_eq!(minix as u64 * fs.info().bsize as u64, 64 << 20);
+    assert!(bsd < minix);
+    apply_mount_options(&fs, "bsddf").unwrap();
+    assert_eq!(fs.info().blocks, bsd);
+}
+
+/// `FALLOC_FL_ZERO_RANGE` is the volume's own: the whole blocks of the
+/// range read as zeros and are unwritten (FIEMAP), not data written as
+/// zeros (ext4/001).
+#[test]
+fn zero_range_leaves_unwritten_blocks() {
+    use crate::fs::File;
+    use rcore_fs::vfs::FileType;
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(6, disk, String::from("sdg")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let inode = fs.root_inode().create("z", FileType::File, 0o644).unwrap();
+    inode.write_at(0, &[9u8; 4096 * 4]).unwrap();
+    let file = File::new(
+        inode.clone(),
+        crate::fs::OpenFlags::RDWR,
+        String::from("/z"),
+    );
+    ext4_zero_range(&file, 4096, 4096 * 2).unwrap().unwrap();
+    let mut buf = [1u8; 4096 * 4];
+    inode.read_at(0, &mut buf).unwrap();
+    assert!(buf[..4096].iter().all(|&b| b == 9));
+    assert!(buf[4096..4096 * 3].iter().all(|&b| b == 0));
+    assert!(buf[4096 * 3..].iter().all(|&b| b == 9));
+    let e4 = fs
+        .as_any_ref()
+        .unwrap()
+        .downcast_ref::<Ext4MountFs>()
+        .unwrap();
+    let ino = inode.metadata().unwrap().inode as u64;
+    let ext = e4.locked().file_extents(ino, 0, 1 << 20).unwrap();
+    assert!(
+        ext.iter().any(|e| e.unwritten && e.logical == 4096),
+        "{:?}",
+        ext
+    );
+}
