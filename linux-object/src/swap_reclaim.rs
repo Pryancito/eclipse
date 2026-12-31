@@ -18,6 +18,7 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
+use zircon_object::object::KernelObject;
 use zircon_object::vm::{swap, VmObject};
 
 const PAGE: usize = 4096;
@@ -50,7 +51,12 @@ const SWEEPS: usize = 2;
 /// that exited under pressure stayed taken for as long as reclaim went on.
 fn objects() -> Vec<Weak<VmObject>> {
     let mut out = Vec::new();
-    for proc in crate::process::live_processes() {
+    let live = crate::process::live_processes();
+    let resident = resident(&live);
+    for proc in live {
+        if resident.contains(&proc.id()) {
+            continue;
+        }
         let mut theirs = Vec::new();
         let full = proc.vmar().anon_objects(&mut theirs).is_err();
         if out.try_reserve(theirs.len()).is_err() {
@@ -62,6 +68,28 @@ fn objects() -> Vec<Weak<VmObject>> {
         }
     }
     out
+}
+
+/// The processes that serve a disk (`block_serve`). None of their memory
+/// goes to swap: reading it back from a disk could take the very process
+/// that serves that disk -- in Linux the driver is the kernel's own, and
+/// never paged out.
+static RESIDENT: lock::Mutex<Vec<zircon_object::object::KoID>> = lock::Mutex::new(Vec::new());
+
+/// Keep the memory of process `pid` out of swap, for as long as it lives.
+pub fn keep_resident(pid: zircon_object::object::KoID) {
+    let mut r = RESIDENT.lock();
+    if !r.contains(&pid) && r.try_reserve(1).is_ok() {
+        r.push(pid);
+    }
+}
+
+/// [`RESIDENT`] among `live`, the ones gone forgotten (a pid is not given
+/// again while its process lives, so one gone may come back as another).
+fn resident(live: &[Arc<zircon_object::task::Process>]) -> Vec<zircon_object::object::KoID> {
+    let mut r = RESIDENT.lock();
+    r.retain(|pid| live.iter().any(|p| p.id() == *pid));
+    r.clone()
 }
 
 /// Move about `want` bytes of idle anonymous memory out to swap: the bytes

@@ -62,6 +62,9 @@ struct Inner {
     /// LZO's dictionary and the buffers of one page in and out, made with
     /// the device (`disksize`): nothing is allocated per page.
     work: Option<Work>,
+    /// A page that does not compress is kept whole for reclaim too: the
+    /// front of a disk area, which writes it out soon after.
+    whole_ok: bool,
 }
 
 struct Work {
@@ -137,6 +140,7 @@ impl Zram {
                 stats: Stats::default(),
                 mem_limit: 0,
                 work: None,
+                whole_ok: false,
             }),
             disksize: AtomicUsize::new(0),
         }
@@ -257,9 +261,65 @@ impl Zram {
     }
 
     /// Page `idx` holds nothing any more (a slot let go of, a discard).
-    fn discard(&self, idx: usize) {
+    pub(super) fn discard(&self, idx: usize) {
         let mut inner = self.inner.lock();
         inner.set(idx, EMPTY);
+    }
+
+    /// A device of `bytes` no node shows: the compressed pages a swap area
+    /// on a disk keeps until they are written to it (`super::swap_disk`),
+    /// at most `limit` bytes of frames.
+    pub(super) fn hidden(bytes: usize, limit: usize) -> LxResult<Arc<Zram>> {
+        let dev = Arc::new(Zram::new(usize::MAX));
+        dev.inner.lock().whole_ok = true;
+        dev.set_disksize(bytes)?;
+        dev.set_mem_limit(limit);
+        Ok(dev)
+    }
+
+    /// [`store_phys`](Self::store_phys), for another store.
+    pub(super) fn keep_phys(&self, idx: usize, src: PhysAddr) -> bool {
+        self.store_phys(idx, src)
+    }
+
+    /// Page `idx` to `dst` if this device holds it: `None` when it holds
+    /// nothing there (it went to the disk), in one take of the lock, so a
+    /// page is either read here or known to be gone.
+    pub(super) fn load_held(&self, idx: usize, dst: PhysAddr) -> Option<ZxResult> {
+        let mut inner = self.inner.lock();
+        if inner.table.get(idx).is_none_or(|&raw| raw == EMPTY) {
+            return None;
+        }
+        if inner.load_page(idx).is_err() {
+            return Some(Err(ZxError::IO));
+        }
+        let work = inner.work.as_ref()?;
+        kernel_hal::mem::pmem_write(dst, &work.page);
+        Some(Ok(()))
+    }
+
+    /// Page `idx` into `buf` (a page) if this device holds it.
+    pub(super) fn read_held(&self, idx: usize, buf: &mut [u8]) -> bool {
+        let mut inner = self.inner.lock();
+        if inner.table.get(idx).is_none_or(|&raw| raw == EMPTY) || inner.load_page(idx).is_err() {
+            return false;
+        }
+        match inner.work.as_ref() {
+            Some(work) => {
+                buf.copy_from_slice(&work.page);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether this device holds page `idx`.
+    pub(super) fn holds(&self, idx: usize) -> bool {
+        self.inner
+            .lock()
+            .table
+            .get(idx)
+            .is_some_and(|&raw| raw != EMPTY)
     }
 }
 
@@ -316,7 +376,9 @@ impl Inner {
                 Ok(n) if n <= pool::MAX_PACKED => Some(n),
                 _ => None,
             };
-        if reclaim && packed.is_none() {
+        // Kept whole for reclaim it frees nothing -- unless it is only
+        // waiting to be written to a disk (`whole_ok`), which frees it then.
+        if reclaim && packed.is_none() && !self.whole_ok {
             return false;
         }
         if self.mem_limit != 0 && (self.pool.frames() + 1) * PAGE > self.mem_limit {
@@ -425,7 +487,7 @@ pub struct ZramSwap {
     slots: Mutex<Slots>,
 }
 
-struct Slots {
+pub(super) struct Slots {
     /// A bit per page of the area, set when the slot is taken (or not
     /// one: page 0, a bad page).
     taken: Vec<u64>,
@@ -442,6 +504,26 @@ impl ZramSwap {
     /// `bad` pages. `ENOMEM` when the slot map cannot be had.
     pub fn new(dev: Arc<Zram>, last_page: usize, bad: &[usize]) -> LxResult<Self> {
         let len = (last_page + 1).min(dev.disksize() / PAGE);
+        Ok(ZramSwap {
+            dev,
+            slots: Mutex::new(Slots::new(len, bad)?),
+        })
+    }
+
+    /// Slots of the area, and how many are taken.
+    pub fn usage(&self) -> (usize, usize) {
+        self.slots.lock().usage()
+    }
+
+    pub fn device(&self) -> &Arc<Zram> {
+        &self.dev
+    }
+}
+
+impl Slots {
+    /// The slots of an area of `len` pages: every page but the header
+    /// (page 0) and the `bad` ones. `ENOMEM` when the map cannot be had.
+    pub(super) fn new(len: usize, bad: &[usize]) -> LxResult<Slots> {
         let mut taken = Vec::new();
         taken
             .try_reserve_exact(len.div_ceil(64))
@@ -458,31 +540,21 @@ impl ZramSwap {
                 usable -= 1;
             }
         }
-        Ok(ZramSwap {
-            dev,
-            slots: Mutex::new(Slots {
-                taken,
-                len,
-                next: 1,
-                used: 0,
-                usable,
-            }),
+        Ok(Slots {
+            taken,
+            len,
+            next: 1,
+            used: 0,
+            usable,
         })
     }
 
     /// Slots of the area, and how many are taken.
-    pub fn usage(&self) -> (usize, usize) {
-        let s = self.slots.lock();
-        (s.usable, s.used)
+    pub(super) fn usage(&self) -> (usize, usize) {
+        (self.usable, self.used)
     }
 
-    pub fn device(&self) -> &Arc<Zram> {
-        &self.dev
-    }
-}
-
-impl Slots {
-    fn take(&mut self) -> Option<usize> {
+    pub(super) fn take(&mut self) -> Option<usize> {
         if self.used == self.usable {
             return None;
         }
@@ -498,7 +570,7 @@ impl Slots {
         None
     }
 
-    fn put(&mut self, i: usize) {
+    pub(super) fn put(&mut self, i: usize) {
         let (w, b) = (i / 64, i % 64);
         assert!(
             self.taken[w] & 1 << b != 0,
@@ -518,7 +590,7 @@ impl Slots {
 /// must not stop are charged into (`kmem`): once room is down to that, the
 /// store takes nothing more and memory runs short as with no swap, where
 /// the OOM killer frees it, rather than the heap running out. Pure.
-fn heap_short(used: usize, total: usize, limit: usize) -> bool {
+pub(super) fn heap_short(used: usize, total: usize, limit: usize) -> bool {
     if total == 0 {
         return false;
     }

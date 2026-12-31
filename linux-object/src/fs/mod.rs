@@ -147,6 +147,7 @@ pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
 pub mod swap;
+pub mod swap_disk;
 pub mod ublk;
 pub mod zram;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is

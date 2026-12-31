@@ -206,6 +206,15 @@ enum FillNeed {
     /// the cache reads it (with no lock of either family held) and the
     /// borrower commits again.
     Cache { cache: Arc<VmObject>, page: usize },
+    /// A page of `node` out in swap, in a store whose load may wait for a
+    /// disk: read into a frame with no lock held, from `entry`, a second
+    /// entry for its slot, which keeps the slot from being let go of and
+    /// used again meanwhile.
+    Swap {
+        node: Arc<VMObjectPaged>,
+        page: usize,
+        entry: SwapEntry,
+    },
 }
 
 /// A page read from its source with no lock held, for the retry to use.
@@ -217,6 +226,9 @@ struct Staged {
     /// the commit then goes the demand-zero way, as it did when it asked the
     /// source's length itself.
     frame: Option<PhysFrame>,
+    /// For a page read from swap, the slot it was read from: the frame goes
+    /// in only while the page is still out in that slot.
+    swap: Option<SwapEntry>,
 }
 
 impl FillNeed {
@@ -254,6 +266,18 @@ impl FillNeed {
                     page,
                     epoch,
                     frame,
+                    swap: None,
+                }))
+            }
+            FillNeed::Swap { node, page, entry } => {
+                let frame = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
+                entry.load(frame.paddr())?;
+                Ok(Some(Staged {
+                    node,
+                    page,
+                    epoch: 0,
+                    frame: Some(frame),
+                    swap: Some(entry),
                 }))
             }
             FillNeed::Cache { cache, page } => {
@@ -391,7 +415,8 @@ impl Deferred {
     /// the family lock is down.
     fn take_staged(&mut self, node: &WeakRef, page: usize) -> Option<Option<PhysFrame>> {
         let staged = self.staged.as_mut()?;
-        if Arc::as_ptr(&staged.node) != node.as_ptr() || staged.page != page {
+        if Arc::as_ptr(&staged.node) != node.as_ptr() || staged.page != page || staged.swap.is_some()
+        {
             return None;
         }
         if staged.node.fill_epoch.load(Ordering::Acquire) != staged.epoch {
@@ -415,6 +440,39 @@ impl Deferred {
                     source,
                     page,
                     epoch,
+                });
+            }
+        }
+        ZxError::SHOULD_WAIT
+    }
+
+    /// The frame read from swap for page `page` of `node`, if that is what
+    /// is in hand and the page is still out in the slot it was read from.
+    fn take_staged_swap(
+        &mut self,
+        node: &WeakRef,
+        page: usize,
+        entry: &SwapEntry,
+    ) -> Option<PhysFrame> {
+        let staged = self.staged.as_mut()?;
+        if Arc::as_ptr(&staged.node) != node.as_ptr()
+            || staged.page != page
+            || !staged.swap.as_ref().is_some_and(|e| e.same_slot(entry))
+        {
+            return None;
+        }
+        staged.frame.take()
+    }
+
+    /// Write down that page `page` of `node` has to be read from swap with
+    /// no lock held; the commit gives up with `SHOULD_WAIT` right after.
+    fn need_swap(&mut self, node: &VMObjectPagedInner, page: usize) -> ZxError {
+        if self.need.is_none() {
+            if let (Some(arc), Some(entry)) = (node.self_ref.upgrade(), node.swapped.get(&page)) {
+                self.need = Some(FillNeed::Swap {
+                    node: arc,
+                    page,
+                    entry: entry.dup(),
                 });
             }
         }
@@ -1800,6 +1858,13 @@ impl VMObjectTrait for VMObjectPaged {
         if !page_aligned(offset) || !page_aligned(len) {
             return Err(ZxError::INVALID_ARGS);
         }
+        // The tree moves frames between its nodes, so none may be out in
+        // swap: they come back here, with no lock held for a store on disk.
+        // One that goes out again before the lock below is taken makes the
+        // clone `SHOULD_WAIT` (`VMObjectPagedInner::swap_in_all`).
+        if !self.get_inner().swapped.is_empty() {
+            VMObjectTrait::swap_in_all(self)?;
+        }
         let (mappings, dead, cow_fault_guard) = loop {
             let inner = self.get_inner();
             inner.validate_create_child()?;
@@ -2027,7 +2092,18 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn swap_in_all(&self) -> ZxResult {
-        self.get_inner_mut().swap_in_all()
+        // A page whose load waits for a disk is read between two runs, with
+        // no lock held (`FillNeed::Swap`); each run goes on from the first
+        // page still out.
+        self.filling(|range_changes| {
+            let mut inner = self.get_inner_mut();
+            loop {
+                let Some(page_idx) = inner.swapped.iter().next().map(|(i, _)| i) else {
+                    return Ok(());
+                };
+                inner.swap_in_page(page_idx, false, range_changes)?;
+            }
+        })
     }
 
     fn resident_pages(&self) -> usize {
@@ -2518,7 +2594,9 @@ impl VMObjectPagedInner {
         // A page out in swap comes back before anything else is asked: only
         // a plain anonymous root holds any (`swap`).
         if !self.swapped.is_empty() {
-            if let Some(paddr) = self.swap_in_page(page_idx, range_changes.blank_fills)? {
+            if let Some(paddr) =
+                self.swap_in_page(page_idx, range_changes.blank_fills, range_changes)?
+            {
                 return Ok(CommitResult::Ref(paddr));
             }
         }

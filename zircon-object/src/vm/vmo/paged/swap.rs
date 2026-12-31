@@ -45,14 +45,29 @@ impl VMObjectPagedInner {
     /// Page `page_idx` back from swap if it is out there: its new frame.
     /// `blank` for a page about to be zeroed whole, whose bytes are not
     /// wanted: the slot just goes.
+    ///
+    /// A load that may wait for a disk is not made here, under the family
+    /// lock: the page is written down in `range_changes` and the commit gives
+    /// up with `SHOULD_WAIT`, its caller reads it with no lock held, and the
+    /// next run finds the frame in hand (`FillNeed::Swap`).
     pub(super) fn swap_in_page(
         &mut self,
         page_idx: usize,
         blank: bool,
+        range_changes: &mut Deferred,
     ) -> ZxResult<Option<PhysAddr>> {
         let Some(entry) = self.swapped.get(&page_idx) else {
             return Ok(None);
         };
+        if !blank && entry.may_block() {
+            let Some(frame) = range_changes.take_staged_swap(&self.self_ref, page_idx, entry) else {
+                return Err(range_changes.need_swap(self, page_idx));
+            };
+            self.swapped.remove(&page_idx);
+            let paddr = frame.paddr();
+            self.frames.insert(page_idx, PageState::new(frame));
+            return Ok(Some(paddr));
+        }
         let frame = if blank {
             PhysFrame::new_user_zero()
         } else {
@@ -70,12 +85,21 @@ impl VMObjectPagedInner {
 
     /// Every page out in swap back in its frame: before the frames are
     /// shared, copied or moved into a tree.
+    ///
+    /// Under the family lock, so only from a store in memory: a page whose
+    /// load may wait for a disk is `SHOULD_WAIT`, for the caller to bring
+    /// back first with no lock held (`VMObjectTrait::swap_in_all`) and try
+    /// again.
     pub(super) fn swap_in_all(&mut self) -> ZxResult {
+        let mut range_changes = Deferred::new();
         loop {
-            let Some(page_idx) = self.swapped.iter().next().map(|(i, _)| i) else {
+            let Some((page_idx, entry)) = self.swapped.iter().next() else {
                 return Ok(());
             };
-            self.swap_in_page(page_idx, false)?;
+            if entry.may_block() {
+                return Err(ZxError::SHOULD_WAIT);
+            }
+            self.swap_in_page(page_idx, false, &mut range_changes)?;
         }
     }
 

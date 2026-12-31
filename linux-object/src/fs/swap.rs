@@ -107,8 +107,8 @@ struct Area {
     /// `false` while `swapon` is still checking it: a write is refused
     /// already, `/proc/swaps` does not show it yet.
     ready: bool,
-    /// Where pages of this area go: a zram device's.
-    store: Option<Arc<super::zram::ZramSwap>>,
+    /// Where pages of this area go: a zram device's, or a disk's.
+    store: Option<Arc<dyn AreaStore>>,
 }
 
 struct Areas {
@@ -316,7 +316,7 @@ impl Claim {
         Ok(Claim { key, done: false })
     }
 
-    fn commit(mut self, pages: usize, flags: usize, store: Option<Arc<super::zram::ZramSwap>>) {
+    fn commit(mut self, pages: usize, flags: usize, store: Option<Arc<dyn AreaStore>>) {
         let mut areas = AREAS.lock();
         let prio = if flags & SWAP_FLAG_PREFER != 0 {
             (flags & SWAP_FLAG_PRIO_MASK) as i32
@@ -411,14 +411,14 @@ pub fn activate(inode: Arc<dyn INode>, path: String, flags: usize) -> LxResult<(
     if !partition {
         file_can_swap(&inode, size as u64)?;
     }
-    let store = match &claim.key {
+    let store: Option<Arc<dyn AreaStore>> = match &claim.key {
         Key::Disk(name) => match super::zram::by_name(name) {
             Some(dev) => Some(Arc::new(super::zram::ZramSwap::new(
                 dev,
                 header.last_page,
                 &header.bad,
             )?)),
-            None => None,
+            None => disk_store(&inode, &header, size / PAGE)?,
         },
         Key::File { .. } => None,
     };
@@ -509,10 +509,50 @@ fn escape(path: &str) -> String {
     out
 }
 
+/// What an area's pages go to, and how many of its slots are taken.
+pub trait AreaStore: zircon_object::vm::swap::SwapStore {
+    /// Slots of the area, and how many are taken.
+    fn usage(&self) -> (usize, usize);
+}
+
+impl AreaStore for super::zram::ZramSwap {
+    fn usage(&self) -> (usize, usize) {
+        super::zram::ZramSwap::usage(self)
+    }
+}
+
+impl AreaStore for super::swap_disk::DiskSwap {
+    fn usage(&self) -> (usize, usize) {
+        super::swap_disk::DiskSwap::usage(self)
+    }
+}
+
+/// The store of an area on the disk of `inode` (a block device, not a
+/// zram one), of `pages` pages; its writer is running.
+fn disk_store(
+    inode: &Arc<dyn INode>,
+    header: &Header,
+    pages: usize,
+) -> LxResult<Option<Arc<dyn AreaStore>>> {
+    let Some(dev) = inode.as_any_ref().downcast_ref::<super::devfs::BlockDev>() else {
+        return Ok(None);
+    };
+    let ram = kernel_hal::mem::memory_usage().1;
+    let store = Arc::new(super::swap_disk::DiskSwap::new(
+        dev.block_scheme(),
+        header.last_page,
+        &header.bad,
+        pages,
+        super::swap_disk::front_limit(ram),
+    )?);
+    store.start();
+    Ok(Some(store))
+}
+
 /// Every page out in `store` back in memory, with no page going to it
 /// meanwhile; `ENOMEM` (and the store taking pages again) when some could
 /// not come back.
-fn bring_back(store: &Arc<super::zram::ZramSwap>) -> LxResult<()> {
+fn bring_back(store: &Arc<dyn AreaStore>) -> LxResult<()> {
     use zircon_object::vm::swap;
     let ours = |s: &Arc<dyn swap::SwapStore>| {
         core::ptr::eq(Arc::as_ptr(s) as *const u8, Arc::as_ptr(store) as *const u8)
@@ -534,8 +574,8 @@ fn bring_back(store: &Arc<super::zram::ZramSwap>) -> LxResult<()> {
             .lock()
             .list
             .iter()
-            .filter(|a| a.ready && a.key != Key::Disk(store.device().name()))
-            .find_map(|a| a.store.clone());
+            .filter_map(|a| a.store.clone().filter(|_| a.ready))
+            .find(|s| !Arc::ptr_eq(s, store));
         if let Some(next) = next {
             swap::set_store(Some(next));
         }
