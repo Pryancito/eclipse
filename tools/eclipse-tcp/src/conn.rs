@@ -443,8 +443,11 @@ impl Conn {
         } else {
             0
         };
-        let rcv_ssthresh = initial_window(&cfg);
-        let rcv_space = cfg.rcv_space.max(rcv_ssthresh);
+        let space = initial_window(&cfg);
+        let rcv_space = cfg.rcv_space.max(space);
+        // `tcp_select_initial_window`: the first window is what 16 bits
+        // say at most, and grows from there (`tcp_grow_window`).
+        let rcv_ssthresh = space.min(u16::MAX as u32);
         Conn {
             iss,
             snd_una: iss,
@@ -1668,12 +1671,18 @@ impl Conn {
             return self.window_now().min(65535) as u16;
         }
         let mut wnd = self.window_now();
+        let shift = self.rcv_wscale as u32;
+        let free = self.rcv_space.saturating_sub(self.rx.len() as u32);
+        if shift > 0 && free >= self.rcv_space / 2 {
+            // `__tcp_select_window`: enough that the scale does not take
+            // it away, rounded up.
+            wnd = wnd.next_multiple_of(1 << shift);
+        }
         let edge = self.rcv_nxt + wnd;
         if self.rcv_adv.after(edge) {
             wnd = self.rcv_adv - self.rcv_nxt;
         }
         // Rounded down to what the scale can say.
-        let shift = self.rcv_wscale as u32;
         let field = (wnd >> shift).min(65535);
         self.rcv_adv = self.rcv_adv.max(self.rcv_nxt + (field << shift));
         field as u16
