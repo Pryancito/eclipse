@@ -2675,8 +2675,11 @@ impl Btrfs {
             // what is still not writable there (a shared extent, a hole, a
             // compressed extent) gets new extents (see `reflink`).
             Ok(false) => self
-                .convert_prealloc(ino, &mut inode, offset, write_end)
-                .and_then(|()| self.write_extents(ino, offset, part))
+                .convert_prealloc(ino, &mut inode, offset, part)
+                .and_then(|all| match all {
+                    true => Ok(true),
+                    false => self.write_extents(ino, offset, part),
+                })
                 .and_then(|done| match done {
                     true => Ok(()),
                     false => self.cow_write(ino, &mut inode, offset, part),

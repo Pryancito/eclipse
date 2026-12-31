@@ -287,3 +287,39 @@ fn a_refused_write_over_a_shared_range_leaves_the_file_as_it_was() {
     assert_eq!(fs.read(b, 0, &mut got).unwrap(), len);
     assert!(got == want, "file2 changed under a write the device refused");
 }
+
+/// xfstests generic/250: a write over preallocated room that the device
+/// refuses leaves the room preallocated (zeros), once the device works
+/// again and the volume is mounted afresh.
+#[test]
+fn a_refused_write_over_preallocated_room_leaves_it_as_it_was() {
+    let mem = MemDev::new(256 * 1024 * 1024);
+    // Free space holds old bytes, as a used disk does.
+    mem.data.lock().unwrap().fill(0xee);
+    mkfs::format(&*mem, &opts()).unwrap();
+    let dev = Arc::new(Broken {
+        inner: mem.clone(),
+        broken: false.into(),
+    });
+    let len = 1usize << 20;
+    let mut want = vec![0u8; len];
+    {
+        let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
+        let root = fs.root_ino();
+        let f = fs.create(root, "file2", FileKind::Regular, 0o644, 0).unwrap();
+        fs.fallocate(f, 0, len as u64, false).unwrap();
+        fs.write(f, 4096, &[0x63]).unwrap();
+        fs.sync().unwrap();
+        dev.broken.store(true, Ordering::Relaxed);
+        assert!(fs.write(f, 8192, &vec![0x62u8; len - 8192]).is_err());
+        dev.broken.store(false, Ordering::Relaxed);
+        let _ = fs.sync();
+    }
+    want[4096] = 0x63;
+    let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
+    let root = fs.root_ino();
+    let f = fs.lookup(root, "file2").unwrap();
+    let mut got = vec![1u8; len];
+    assert_eq!(fs.read(f, 0, &mut got).unwrap(), len);
+    assert!(got == want, "file2 changed under a write the device refused");
+}

@@ -595,3 +595,68 @@ fn a_map_past_the_end_shows_nothing_of_the_room_before_it() {
         assert_eq!(last.len(), 1);
     });
 }
+
+#[test]
+fn nbytes_stays_right_through_writes_and_fallocate() {
+    // generic/083 (fsstress -f write -f fallocate): `btrfs check` found
+    // "nbytes wrong" on files that mixed writes and preallocation.
+    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    for seed in 0..seeds {
+        each_layout(&format!("nb{seed}"), |fs, img| {
+            let root = fs.root_ino();
+            let mut rng = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+            let mut next = |m: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % m
+            };
+            let files: Vec<u64> = (0..3)
+                .map(|i| fs.create(root, &format!("f{i}"), FileKind::Regular, 0o644, 0).unwrap())
+                .collect();
+            for step in 0..std::env::var("STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(300usize) {
+                let f = files[next(3) as usize];
+                // fsstress: offsets up to a MiB past the end, writes up to
+                // 64 KiB, fallocate up to a MiB.
+                let size = fs.stat(f).unwrap().size;
+                let off = next(size + (1 << 20));
+                let len = 1 + next(if step % 3 == 0 { 1 << 20 } else { 64 << 10 });
+                let off = if next(4) == 0 { next(4096) } else { off };
+                match next(3) {
+                    0 | 1 => {
+                        fs.write(f, off, &vec![(step % 251) as u8; len as usize]).unwrap();
+                    }
+                    _ => {
+                        // As the kernel does mode 0: room kept past the
+                        // end, then the length grown over it.
+                        let grow = next(2) == 0;
+                        if fs.fallocate(f, off, len, true).is_ok() && grow {
+                            let size = fs.stat(f).unwrap().size;
+                            if off + len > size {
+                                fs.truncate(f, off + len).unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+            fs.sync().unwrap();
+            check(img);
+        });
+    }
+}
+
+#[test]
+fn a_fallocate_that_does_not_fit_keeps_nbytes_right() {
+    // generic/083: the speculative room a write left past the end is
+    // trimmed before the allocation; an ENOSPC then must not leave the
+    // inode counting it.
+    each_layout("enospc-nb", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        for i in 0..8u64 {
+            fs.write(a, i * 65536 + 100, &[5u8; 65536]).unwrap();
+        }
+        assert_eq!(fs.fallocate(a, 7 * 65536, 4 << 30, true), Err(Error::NoSpace));
+        fs.sync().unwrap();
+    });
+}
