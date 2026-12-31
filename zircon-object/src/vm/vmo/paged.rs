@@ -1648,7 +1648,13 @@ impl VMObjectTrait for VMObjectPaged {
                 let ret = inner.commit_page(page_idx, flags, &mut deferred);
                 deferred.ranges.drain_into(&mut ranges);
                 let need = deferred.need.take();
-                spent.push(deferred);
+                // Kept only for what must be dropped with the lock down. Kept
+                // always, it was one record per page committed: a populate of
+                // a 4 GiB `brk` held ~1 M of them at once, and the vector of
+                // them took 128-256 MiB of kernel heap in one block.
+                if !deferred.released.is_empty() || deferred.staged.is_some() {
+                    spent.push(deferred);
+                }
                 let Some(need) = need else {
                     return ret;
                 };
@@ -1816,6 +1822,17 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn append_mapping(&self, mapping: Weak<VmMapping>) {
         let mut inner = self.get_inner_mut();
+        // Nothing takes a mapping back out of this list (`VmMapping`'s `Drop`
+        // only lowers the count), and a dead `Weak` keeps the mapping's whole
+        // `Arc` allocation alive. A page cache outlives every process that
+        // maps it, so each `exec` of a cached binary, and each `mmap` of a
+        // shared library, left ~170 B of kernel heap behind for good: a loop
+        // of `execve` grew the heap by that much per round, without end.
+        // Pruned when the push would grow the vector, so the dead are never
+        // more than the live peak and the cost stays O(1) per append.
+        if inner.mappings.len() == inner.mappings.capacity() {
+            inner.mappings.retain(|m| m.strong_count() > 0);
+        }
         inner.mappings.push(mapping.clone());
         // A borrower's mapping holds the cache's frames: let the cache know,
         // so a decommit there unmaps it. (Order: this leaf's family lock,
@@ -3729,5 +3746,7 @@ mod pin_tests;
 
 #[cfg(test)]
 mod committed_count_tests;
+#[cfg(test)]
+mod heap_bound_tests;
 #[cfg(test)]
 mod range_bound_tests;
