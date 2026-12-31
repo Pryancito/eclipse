@@ -213,11 +213,89 @@ fn receivers(
 /// joins a peer group if it had none, and its copies are its peers where
 /// they go on a peer and its slaves where they go on a slave.
 pub(super) fn after_mount(ns: &MountNamespace, parent: &Arc<MountState>, target: &str) {
-    let (new, parent_entry) = {
+    let new = {
         let table = ns.table().lock();
         let Some(new) = table.iter().rev().find(|m| m.target == target).cloned() else {
             return;
         };
+        new
+    };
+    propagate_tree(ns, parent, &new, &[]);
+}
+
+/// `do_move_mount`'s checks, before the mount at `source` of `ns` goes to
+/// `target`: a mount on a shared one is not moved, and a tree with an
+/// unbindable mount in it does not go onto a shared one (both `EINVAL`).
+/// The shared mount it goes onto, which it is then propagated from.
+pub(super) fn before_move(
+    ns: &MountNamespace,
+    source: &str,
+    target: &str,
+) -> LxResult<Option<Arc<MountState>>> {
+    let table = ns.table().lock();
+    let Some(top) = table.iter().rev().find(|m| m.target == source) else {
+        return Ok(None);
+    };
+    if table
+        .iter()
+        .find(|m| m.id == top.parent)
+        .is_some_and(|p| p.state.shared() != 0)
+    {
+        return Err(LxError::EINVAL);
+    }
+    let dest = containing(&table, target)
+        .filter(|m| m.state.shared() != 0)
+        .map(|m| m.state.clone());
+    if dest.is_some() {
+        let below = super::descendants(&table, top.id);
+        let unbindable = top.state.is_unbindable()
+            || table
+                .iter()
+                .any(|m| below.contains(&m.id) && m.state.is_unbindable());
+        if unbindable {
+            return Err(LxError::EINVAL);
+        }
+    }
+    Ok(dest)
+}
+
+/// `attach_recursive_mnt` of a moved tree, whose top is now at `target` of
+/// `ns` on the shared mount `parent`: every mount of it becomes shared, and
+/// the tree is copied onto each peer and slave of `parent`.
+pub(super) fn after_move(ns: &MountNamespace, parent: &Arc<MountState>, target: &str) {
+    let (top, below) = {
+        let table = ns.table().lock();
+        let Some(top) = table.iter().rev().find(|m| m.target == target).cloned() else {
+            return;
+        };
+        let ids = super::descendants(&table, top.id);
+        // Each after the one it hangs from.
+        let below: Vec<MountEntry> = ids
+            .iter()
+            .filter_map(|id| table.iter().find(|m| m.id == *id).cloned())
+            .collect();
+        (top, below)
+    };
+    for m in below.iter() {
+        if m.state.shared() == 0 {
+            m.state
+                .set_propagation(new_group(), m.state.master(), false);
+        }
+    }
+    propagate_tree(ns, parent, &top, &below);
+}
+
+/// `top` (and the tree `below` it, each after its parent) just put on the
+/// shared mount `parent` of `ns`, copied onto each peer and slave of
+/// `parent` that shows the place.
+fn propagate_tree(
+    ns: &MountNamespace,
+    parent: &Arc<MountState>,
+    top: &MountEntry,
+    below: &[MountEntry],
+) {
+    let parent_entry = {
+        let table = ns.table().lock();
         let Some(p) = table
             .iter()
             .find(|m| Arc::ptr_eq(&m.state, parent))
@@ -225,37 +303,61 @@ pub(super) fn after_mount(ns: &MountNamespace, parent: &Arc<MountState>, target:
         else {
             return;
         };
-        (new, p)
+        p
     };
-    if new.state.shared() == 0 {
-        new.state
-            .set_propagation(new_group(), new.state.master(), false);
+    if top.state.shared() == 0 {
+        top.state
+            .set_propagation(new_group(), top.state.master(), false);
     }
-    let group = new.state.shared();
-    // The slaves that are shared each take one group for their copies.
-    let mut slave_groups: Vec<(u32, u32)> = Vec::new();
-    for (to_ns, to, as_slave) in receivers(parent, Some(&new.state)) {
-        let Some(at) = place_on(&parent_entry, target, &to) else {
+    let tree: Vec<&MountEntry> = core::iter::once(top).chain(below.iter()).collect();
+    // The slaves that are shared each take one group for the copies of
+    // each mount of the tree.
+    let mut slave_groups: Vec<(u32, usize, u32)> = Vec::new();
+    let mut group_for =
+        |g: u32, id: usize| match slave_groups.iter().find(|(f, i, _)| *f == g && *i == id) {
+            Some((_, _, copy)) => *copy,
+            None => {
+                let copy = new_group();
+                slave_groups.push((g, id, copy));
+                copy
+            }
+        };
+    let skip = |s: &Arc<MountState>| tree.iter().any(|m| Arc::ptr_eq(&m.state, s));
+    for (to_ns, to, as_slave) in receivers(parent, Some(&top.state)) {
+        if skip(&to.state) {
+            continue;
+        }
+        let Some(at) = place_on(&parent_entry, &top.target, &to) else {
             continue;
         };
-        let (shared, master) = if as_slave {
-            let shared = match to.state.shared() {
-                0 => 0,
-                g => match slave_groups.iter().find(|(from, _)| *from == g) {
-                    Some((_, copy)) => *copy,
-                    None => {
-                        let copy = new_group();
-                        slave_groups.push((g, copy));
-                        copy
-                    }
-                },
+        // The copies made so far, by the id of what each copies.
+        let mut copies: Vec<(usize, MountEntry)> = Vec::new();
+        for m in tree.iter() {
+            let (onto, place) = if m.id == top.id {
+                (to.clone(), at.clone())
+            } else {
+                let Some((_, up)) = copies.iter().find(|(id, _)| *id == m.parent) else {
+                    continue;
+                };
+                let Some(src_up) = tree.iter().find(|t| t.id == m.parent) else {
+                    continue;
+                };
+                let rest = &m.target[src_up.target.trim_end_matches('/').len()..];
+                (up.clone(), join(&up.target, rest))
             };
-            (shared, group)
-        } else {
-            (group, new.state.master())
-        };
-        if let Err(e) = mount_ops::mount_copy_of(ns, &new, &to_ns, &at, shared, master) {
-            warn!("propagation: mount of {} at {}: {:?}", target, at, e);
+            let (shared, master) = if as_slave {
+                let shared = match to.state.shared() {
+                    0 => 0,
+                    g => group_for(g, m.id),
+                };
+                (shared, m.state.shared())
+            } else {
+                (m.state.shared(), m.state.master())
+            };
+            match mount_ops::mount_copy_on(ns, m, &to_ns, &onto, &place, shared, master) {
+                Ok(copy) => copies.push((m.id, copy)),
+                Err(e) => warn!("propagation: mount of {} at {}: {:?}", m.target, place, e),
+            }
         }
     }
     super::dcache::invalidate();
@@ -278,18 +380,18 @@ pub(super) fn after_umount(gone: &MountEntry, parent: &MountEntry) {
         let Some(at) = place_on(parent, &gone.target, &to) else {
             continue;
         };
+        // The one hung from `to` there, covered or not, with none on it.
         let doomed = {
             let table = to_ns.table().lock();
             table
                 .iter()
                 .rev()
-                .find(|m| m.target == at)
-                .filter(|m| m.parent == to.id && m.fstype == gone.fstype)
+                .find(|m| m.target == at && m.parent == to.id && m.fstype == gone.fstype)
                 .filter(|m| !table.iter().any(|c| c.parent == m.id))
-                .is_some()
+                .cloned()
         };
-        if doomed {
-            if let Err(e) = mount_ops::detach_in(&to_ns, &at) {
+        if let Some(doomed) = doomed {
+            if let Err(e) = mount_ops::detach_entry(&to_ns, &doomed) {
                 warn!("propagation: umount at {}: {:?}", at, e);
             }
         }
