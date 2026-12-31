@@ -633,6 +633,15 @@ impl NewChild for Process {
         let koid = (set_tid.len() == levels).then(|| set_tid[levels - 1] as KoID);
         let new_proc = match memory {
             ChildMemory::Copy => {
+                // `dup_mmap` charges the child's copy of every accounted
+                // range, and a fork that would overcommit fails (fork14).
+                let (used, total) = kernel_hal::mem::memory_usage();
+                let used = used.saturating_sub(kernel_hal::shrinker::reclaimable());
+                linux_parent
+                    .with_mm_attrs(|a| {
+                        vm_attrs::fork_commit_ok(&a.accounted, &a.dontfork, used, total)
+                    })
+                    .map_err(|_| ZxError::NO_MEMORY)?;
                 let new_proc =
                     Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep
