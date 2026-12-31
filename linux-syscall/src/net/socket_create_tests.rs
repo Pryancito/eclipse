@@ -330,3 +330,186 @@ fn the_fd_comes_before_the_address_and_af_unspec_disconnects_a_datagram() {
         })
     });
 }
+
+// What root of a user namespace may do to the network namespace it made,
+// as LTP's `tst_setup_netns` does before bind06, sendmsg03, sendto03 and
+// setsockopt05-09: `unshare(CLONE_NEWUSER | CLONE_NEWNET)` as an ordinary
+// user, then raw sockets and `SIOCSIF*` on its own `lo`. Linux asks
+// `ns_capable(net->user_ns, CAP_NET_RAW)` in `inet_create` and
+// `packet_create`, and `CAP_NET_ADMIN` the same way in `dev_ioctl`; the
+// same user without a namespace of its own is refused both.
+
+const AF_NETLINK: usize = 16;
+const AF_PACKET: usize = 17;
+const IPPROTO_ICMP: usize = 1;
+const NETLINK_ROUTE: usize = 0;
+const ETH_P_ALL_BE: usize = 0x0300;
+const CLONE_NEWUSER: usize = 0x1000_0000;
+const CLONE_NEWNET: usize = 0x4000_0000;
+const SIOCGIFFLAGS: usize = 0x8913;
+const SIOCSIFFLAGS: usize = 0x8914;
+const SIOCGIFMTU: usize = 0x8921;
+const SIOCSIFMTU: usize = 0x8922;
+const IFF_UP: u16 = 1;
+
+/// An `ifreq` for `lo` with `value` in its first union bytes (`ifr_flags`
+/// or `ifr_mtu`).
+fn lo_ifreq(value: &[u8]) -> [u8; 40] {
+    let mut ifr = [0u8; 40];
+    ifr[..2].copy_from_slice(b"lo");
+    ifr[16..16 + value.len()].copy_from_slice(value);
+    ifr
+}
+
+/// A `lo` in the machine's device list, as every boot has one, for as
+/// long as the guard lives (the test binary has no cards of its own).
+struct Lo(Option<zcore_drivers::Device>);
+
+impl Lo {
+    fn plug() -> Self {
+        let has = kernel_hal::net::get_net_device()
+            .iter()
+            .any(|i| i.get_ifname() == "lo");
+        if has {
+            return Lo(None);
+        }
+        let dev = zcore_drivers::Device::Net(Arc::new(zcore_drivers::net::ShownLoopback::new()));
+        kernel_hal::drivers::add_device_hosted(dev.clone());
+        Lo(Some(dev))
+    }
+}
+
+impl Drop for Lo {
+    fn drop(&mut self) {
+        if let Some(dev) = self.0.take() {
+            kernel_hal::drivers::remove_device_hosted(&dev);
+        }
+    }
+}
+
+/// An ordinary user (uid 1000, no capabilities).
+fn drop_to_user(sys: &Syscall<'_>) {
+    let lp = sys.linux_process();
+    lp.set_resgid(1000, 1000, 1000).unwrap();
+    lp.set_resuid(1000, 1000, 1000).unwrap();
+}
+
+/// A raw socket of an ordinary user is refused in the machine's network
+/// namespace and made in one of its own user namespace.
+#[test]
+fn root_of_a_user_namespace_makes_raw_sockets_in_its_own_network_namespace() {
+    let proc = a_process(52_401);
+    let steps = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            drop_to_user(&s);
+            let mut steps: Vec<(&'static str, SysResult)> = Vec::new();
+            steps.push(("raw icmp", s.sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)));
+            steps.push(("packet", s.sys_socket(AF_PACKET, SOCK_RAW, ETH_P_ALL_BE)));
+            steps.push(("unshare", s.sys_unshare(CLONE_NEWUSER | CLONE_NEWNET)));
+            steps.push((
+                "raw icmp in ns",
+                s.sys_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP),
+            ));
+            steps.push((
+                "packet in ns",
+                s.sys_socket(AF_PACKET, SOCK_RAW, ETH_P_ALL_BE),
+            ));
+            steps
+        })
+    });
+    assert_eq!(steps[0], ("raw icmp", Err(LxError::EPERM)), "{:?}", steps);
+    assert_eq!(steps[1], ("packet", Err(LxError::EPERM)), "{:?}", steps);
+    assert_eq!(steps[2], ("unshare", Ok(0)), "{:?}", steps);
+    assert!(
+        steps[3].1.is_ok(),
+        "inet_create asks over the netns: {:?}",
+        steps
+    );
+    assert!(
+        steps[4].1.is_ok(),
+        "packet_create asks over the netns: {:?}",
+        steps
+    );
+}
+
+/// `SIOCSIFFLAGS` and `SIOCSIFMTU` on the `lo` of a network namespace its
+/// user namespace made: refused outside it, done inside, and read back by
+/// `SIOCGIFFLAGS` and `SIOCGIFMTU`. Its `lo` starts down, at 64 KiB.
+#[test]
+fn root_of_a_user_namespace_brings_its_lo_up_and_sets_its_mtu() {
+    let _lo = Lo::plug();
+    let proc = a_process(52_402);
+    let (outside, inside) = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            drop_to_user(&s);
+            let fd = s.sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+            let up = lo_ifreq(&IFF_UP.to_ne_bytes());
+            let outside = (
+                s.sys_ioctl(fd.into(), SIOCSIFFLAGS, up.as_ptr() as usize, 0, 0)
+                    .await,
+                s.sys_ioctl(
+                    fd.into(),
+                    SIOCSIFMTU,
+                    lo_ifreq(&1280i32.to_ne_bytes()).as_ptr() as usize,
+                    0,
+                    0,
+                )
+                .await,
+            );
+            s.sys_unshare(CLONE_NEWUSER | CLONE_NEWNET).unwrap();
+            let fd = s.sys_socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+            let mut flags_before = lo_ifreq(&[]);
+            let at = flags_before.as_mut_ptr() as usize;
+            s.sys_ioctl(fd.into(), SIOCGIFFLAGS, at, 0, 0)
+                .await
+                .unwrap();
+            let mut mtu_before = lo_ifreq(&[]);
+            let at = mtu_before.as_mut_ptr() as usize;
+            s.sys_ioctl(fd.into(), SIOCGIFMTU, at, 0, 0).await.unwrap();
+            let set_up = s
+                .sys_ioctl(fd.into(), SIOCSIFFLAGS, up.as_ptr() as usize, 0, 0)
+                .await;
+            let mtu = lo_ifreq(&1280i32.to_ne_bytes());
+            let set_mtu = s
+                .sys_ioctl(fd.into(), SIOCSIFMTU, mtu.as_ptr() as usize, 0, 0)
+                .await;
+            let negative = lo_ifreq(&(-1i32).to_ne_bytes());
+            let set_negative = s
+                .sys_ioctl(fd.into(), SIOCSIFMTU, negative.as_ptr() as usize, 0, 0)
+                .await;
+            let mut flags_after = lo_ifreq(&[]);
+            let at = flags_after.as_mut_ptr() as usize;
+            s.sys_ioctl(fd.into(), SIOCGIFFLAGS, at, 0, 0)
+                .await
+                .unwrap();
+            let mut mtu_after = lo_ifreq(&[]);
+            let at = mtu_after.as_mut_ptr() as usize;
+            s.sys_ioctl(fd.into(), SIOCGIFMTU, at, 0, 0).await.unwrap();
+            let word = |ifr: [u8; 40]| i32::from_ne_bytes(ifr[16..20].try_into().unwrap());
+            let flags = |ifr: [u8; 40]| u16::from_ne_bytes([ifr[16], ifr[17]]);
+            (
+                outside,
+                (
+                    flags(flags_before) & IFF_UP,
+                    word(mtu_before),
+                    set_up,
+                    set_mtu,
+                    set_negative,
+                    flags(flags_after) & IFF_UP,
+                    word(mtu_after),
+                ),
+            )
+        })
+    });
+    assert_eq!(outside, (Err(LxError::EPERM), Err(LxError::EPERM)));
+    let (up_before, mtu_before, set_up, set_mtu, set_negative, up_after, mtu_after) = inside;
+    assert_eq!(up_before, 0, "a new namespace's lo starts down");
+    assert_eq!(mtu_before, 64 * 1024, "gen_lo_setup's MTU");
+    assert_eq!(set_up, Ok(0), "dev_ioctl asks CAP_NET_ADMIN over the netns");
+    assert_eq!(set_mtu, Ok(0));
+    assert_eq!(set_negative, Err(LxError::EINVAL));
+    assert_eq!(up_after, IFF_UP);
+    assert_eq!(mtu_after, 1280);
+}

@@ -588,6 +588,40 @@ mod tests {
         assert!(a.link_carrier_up());
     }
 
+    /// Names are a namespace's own (`__dev_get_by_name` on its list): the
+    /// pair `vq0`/`vq1` made for one namespace leaves both names free in
+    /// another, and taken in its own (`EEXIST`, as `ip link add` says).
+    #[test]
+    fn a_name_is_taken_only_in_the_namespace_its_card_is_in() {
+        const EEXIST: i32 = 17;
+        const NS_A: u64 = 0xF6AA_0001;
+        const NS_B: u64 = 0xF6AA_0002;
+        let _g = crate::net::NET_TEST_LOCK.lock();
+        kernel_hal::drivers::install_hotplug_sink();
+        let (a0, a1) = make_pair("vq0", "vq1", 0, NS_A, NS_A).unwrap();
+        a0.set_netns(NS_A).unwrap();
+        a1.set_netns(NS_A).unwrap();
+        assert!(taken("vq0", NS_A) && taken("vq1", NS_A));
+        assert!(!taken("vq0", NS_B) && !taken("vq0", 0));
+        assert_eq!(
+            make_pair("vq0", "vq9", 0, NS_A, NS_A).map(|_| ()),
+            Err(EEXIST)
+        );
+        assert_eq!(
+            make_pair("vq8", "vq1", 0, NS_B, NS_A).map(|_| ()),
+            Err(EEXIST),
+            "the peer's name is checked where the peer goes"
+        );
+        let made = make_pair("vq0", "vq1", 0, NS_B, NS_B);
+        for end in [&a0, &a1] {
+            let _ = end.delete();
+        }
+        let (b0, b1) = made.expect("the same names in another namespace");
+        for end in [&b0, &b1] {
+            let _ = end.delete();
+        }
+    }
+
     #[test]
     fn a_moved_end_goes_down_and_forgets_its_addresses() {
         let a = VethCard::new("vt-m".into(), 0);

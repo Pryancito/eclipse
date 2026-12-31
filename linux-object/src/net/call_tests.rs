@@ -113,6 +113,7 @@ fn each_request_says_its_own_length_and_whether_it_answers() {
 fn every_request_that_changes_the_network_says_so() {
     for changes in [
         SIOCSIFFLAGS,
+        SIOCSIFMTU,
         SIOCSIFADDR,
         SIOCSIFBRDADDR,
         SIOCSIFNETMASK,

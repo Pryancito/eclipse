@@ -2856,6 +2856,9 @@ impl FileLike for ServedTcpSocket {
 mod fastopen_tests;
 #[cfg(test)]
 mod listen_tests;
+/// A connection on `lo` holds 1 MiB unread (liburing recvsend_bundle-inc).
+#[cfg(test)]
+mod loopback_window_tests;
 #[cfg(test)]
 mod loss_tests;
 #[cfg(test)]

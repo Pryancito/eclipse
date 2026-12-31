@@ -377,5 +377,8 @@ fn set_owner_ex(
 
 #[cfg(test)]
 mod sigio_tests;
+/// `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP` on a socket.
+#[cfg(test)]
+mod socket_ioctl_tests;
 #[cfg(test)]
 mod tests;
