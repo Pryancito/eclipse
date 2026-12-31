@@ -188,6 +188,7 @@ pub(super) fn btrfs_uring_cmd(
 }
 mod btrfs_send;
 mod fs_flags;
+mod quotactl;
 mod landlock_ioctl;
 mod verity;
 mod wb_err;

@@ -343,6 +343,7 @@ impl Ext4 {
             Some(g) => g,
             None => self.inode_table_of((dir - 1) / self.ipg),
         };
+        self.quota_room(dir, 1)?;
         let (p, _) = self.alloc_blocks(goal, 1)?;
         let area = if self.csum { bs - TAIL } else { bs };
         {
@@ -418,6 +419,7 @@ impl Ext4 {
     /// The first block of a new directory: `.` and `..`.
     pub(crate) fn dir_init(&mut self, dir: u32, parent: u32) -> Result<()> {
         let bs = self.bs;
+        self.quota_room(dir, 1)?;
         let (p, _) = self.alloc_blocks(self.inode_table_of((dir - 1) / self.ipg), 1)?;
         let area = if self.csum { bs - TAIL } else { bs };
         let ft = if self.incompat() & INCOMPAT_FILETYPE != 0 {

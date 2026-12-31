@@ -39,7 +39,7 @@ pub(crate) fn set_inode_size(raw: &mut [u8], v: u64) {
     le::put32(raw, I_SIZE_HIGH, (v >> 32) as u32);
 }
 
-fn has_extra(raw: &[u8], field_end: usize) -> bool {
+pub(crate) fn has_extra(raw: &[u8], field_end: usize) -> bool {
     raw.len() > GOOD_OLD_INODE_SIZE
         && GOOD_OLD_INODE_SIZE + le::u16(raw, I_EXTRA_ISIZE) as usize >= field_end
 }
@@ -58,6 +58,10 @@ pub(crate) fn set_time(raw: &mut [u8], lo: usize, extra: usize, s: i64, n: u32) 
     if has_extra(raw, extra + 4) {
         le::put32(raw, extra, x);
     }
+}
+
+pub(crate) fn i_blocks(raw: &[u8]) -> u64 {
+    raw_blocks(raw)
 }
 
 fn raw_blocks(raw: &[u8]) -> u64 {
@@ -79,11 +83,11 @@ pub(crate) fn is_fast_symlink(raw: &[u8], bs: usize) -> bool {
     raw_blocks(raw) == ea
 }
 
-fn uid_of(raw: &[u8]) -> u32 {
+pub(crate) fn uid_of(raw: &[u8]) -> u32 {
     le::u16(raw, I_UID) as u32 | (le::u16(raw, I_UID_HIGH) as u32) << 16
 }
 
-fn gid_of(raw: &[u8]) -> u32 {
+pub(crate) fn gid_of(raw: &[u8]) -> u32 {
     le::u16(raw, I_GID) as u32 | (le::u16(raw, I_GID_HIGH) as u32) << 16
 }
 
@@ -327,6 +331,10 @@ impl Ext4 {
         if end > self.max_file_size() {
             return Err(Error::FileTooBig);
         }
+        // Up to where the disk quota allows (a short write, as Linux's).
+        let fit = self.quota_fit(i, offset, data.len() as u64)? as usize;
+        let data = &data[..fit];
+        let end = offset + fit as u64;
         self.write_blocks(i, offset, data)?;
         let (s, n) = self.now();
         let node = self.node(i)?;
@@ -513,8 +521,18 @@ impl Ext4 {
         if is_dir && parent_links >= LINK_MAX && !dir_nlink {
             return Err(Error::TooManyLinks);
         }
+        let prj = {
+            let raw = &self.node(d)?.raw;
+            if le::u32(raw, I_FLAGS) & FL_PROJINHERIT != 0 && has_extra(raw, I_PROJID + 4) {
+                le::u32(raw, I_PROJID)
+            } else {
+                0
+            }
+        };
+        self.quota_may_create([uid, gid, prj])?;
         let ino = self.alloc_inode(d, is_dir)?;
         let r = self.init_inode(ino, d, kind, mode, rdev, uid, gid);
+        let r = r.and_then(|()| self.quota_inode(ino, 1));
         let r = r.and_then(|()| {
             if is_dir {
                 self.dir_init(ino, d)?;
@@ -681,6 +699,12 @@ impl Ext4 {
             node.dirty = true;
             return Ok(());
         }
+        // The block first: a target refused for want of room or quota
+        // leaves the inode as it was, not marked for a block it never got
+        // (e2fsck: "Fast symlink has EXTENT_FL set", generic/233).
+        let goal = self.data_goal(i);
+        self.quota_room(i, 1)?;
+        let (p, _) = self.alloc_blocks(goal, 1)?;
         if was_fast {
             let has_extents = self.has_extents;
             let node = self.node(i)?;
@@ -696,8 +720,6 @@ impl Ext4 {
         }
         let mut block = vec![0u8; bs];
         block[..target.len()].copy_from_slice(target);
-        let goal = self.data_goal(i);
-        let (p, _) = self.alloc_blocks(goal, 1)?;
         self.dev.write_at(p * bs as u64, &block)?;
         self.map(i)?.insert(0, p, 1, false);
         self.add_blocks(i, 1)?;
@@ -731,6 +753,7 @@ impl Ext4 {
         if self.kind_of(d)? != FileKind::Dir {
             return Err(Error::NotDir);
         }
+        self.project_barrier(d, i)?;
         let kind = self.kind_of(i)?;
         if kind == FileKind::Dir {
             return Err(Error::NotPermitted);
@@ -917,6 +940,9 @@ impl Ext4 {
         if acl != 0 {
             self.xattr_release(ino, acl)?;
         }
+        let held = raw_blocks(&self.node(ino)?.raw) * 512;
+        self.quota_space(ino, -(held as i64))?;
+        self.quota_inode(ino, -1)?;
         let (s, _) = self.now();
         let node = self.node(ino)?;
         let raw = &mut node.raw;
@@ -935,6 +961,27 @@ impl Ext4 {
         self.store_inode(ino)?;
         self.nodes.remove(&ino);
         self.free_inode_bit(ino, kind == FileKind::Dir)
+    }
+
+    /// `EXDEV` for `ino` going into `dir`, which hands its project down
+    /// (`PROJINHERIT`) and has another one: project quota stays exact.
+    fn project_barrier(&mut self, dir: u32, ino: u32) -> Result<()> {
+        let proj = |raw: &[u8]| {
+            if has_extra(raw, I_PROJID + 4) {
+                le::u32(raw, I_PROJID)
+            } else {
+                0
+            }
+        };
+        let draw = &self.node(dir)?.raw;
+        if le::u32(draw, I_FLAGS) & FL_PROJINHERIT == 0 {
+            return Ok(());
+        }
+        let dp = proj(draw);
+        if dp != proj(&self.node(ino)?.raw) {
+            return Err(Error::CrossDevice);
+        }
+        Ok(())
     }
 
     /// Whether `ino` is `dir` or under it.
@@ -968,6 +1015,7 @@ impl Ext4 {
             return Err(Error::NotDir);
         }
         let src = self.dir_find(fd, name)?.ok_or(Error::NotFound)?;
+        self.project_barrier(td, src.ino)?;
         let kind = self.kind_of(src.ino)?;
         let is_dir = kind == FileKind::Dir;
         if is_dir && fd != td && self.is_under(td, src.ino)? {
@@ -1041,6 +1089,8 @@ impl Ext4 {
         self.write_check()?;
         let fa = self.dir_find(ad, a)?.ok_or(Error::NotFound)?;
         let fb = self.dir_find(bd, b)?.ok_or(Error::NotFound)?;
+        self.project_barrier(bd, fa.ino)?;
+        self.project_barrier(ad, fb.ino)?;
         if fa.ino == fb.ino {
             return Ok(());
         }
@@ -1098,6 +1148,19 @@ impl Ext4 {
     ) -> Result<()> {
         let i = self.ino32(ino)?;
         self.write_check()?;
+        {
+            let raw = &self.node(i)?.raw;
+            let (ou, og) = (uid_of(raw), gid_of(raw));
+            let prj = if has_extra(raw, I_PROJID + 4) {
+                le::u32(raw, I_PROJID)
+            } else {
+                0
+            };
+            let (nu, ng) = (uid.unwrap_or(ou), gid.unwrap_or(og));
+            if (nu, ng) != (ou, og) {
+                self.quota_transfer(i, [nu, ng, prj])?;
+            }
+        }
         let (s, n) = self.now();
         let node = self.node(i)?;
         let raw = &mut node.raw;
@@ -1153,6 +1216,15 @@ impl Ext4 {
     pub fn set_projid(&mut self, ino: u64, projid: u32) -> Result<()> {
         let i = self.ino32(ino)?;
         self.write_check()?;
+        // `ext4_ioctl_setproject`: a volume without the feature has only
+        // project 0.
+        if !self.has_project_feature() {
+            return if projid == 0 {
+                Ok(())
+            } else {
+                Err(Error::Unsupported("no project feature"))
+            };
+        }
         let node = self.node(i)?;
         if !has_extra(&node.raw, I_PROJID + 4) {
             return if projid == 0 {
@@ -1161,6 +1233,11 @@ impl Ext4 {
                 Err(Error::Unsupported("no room for a project"))
             };
         }
+        let (u, g) = (uid_of(&node.raw), gid_of(&node.raw));
+        if le::u32(&node.raw, I_PROJID) != projid {
+            self.quota_transfer(i, [u, g, projid])?;
+        }
+        let node = self.node(i)?;
         le::put32(&mut node.raw, I_PROJID, projid);
         node.dirty = true;
         Ok(())
@@ -1204,6 +1281,13 @@ impl Ext4 {
                     let goal = match self.map(i)?.goal(lblk) {
                         Some(g) => g,
                         None => self.data_goal(i),
+                    };
+                    let want = match self.quota_room(i, want as u64) {
+                        Ok(w) => w as u32,
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
                     };
                     let (p, got) = match self.alloc_blocks(goal, want) {
                         Ok(x) => x,

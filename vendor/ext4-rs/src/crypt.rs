@@ -136,6 +136,9 @@ impl Ext4 {
         if end > self.max_file_size() {
             return Err(Error::FileTooBig);
         }
+        let fit = self.quota_fit(i, offset, data.len() as u64)? as usize;
+        let data = &data[..fit];
+        let end = offset + fit as u64;
         self.fill_crypt(i, offset, end, Some(data), c)?;
         let (s, n) = self.now();
         let node = self.node(i)?;

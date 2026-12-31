@@ -85,6 +85,11 @@ pub(super) fn fs_flags_ioctl(
     }
     let inode = file.inode();
     let old = inode.fs_flags()?;
+    // ext4 keeps a project per inode and `FS_XFLAG_PROJINHERIT` for its
+    // directories (`ext4_fileattr_get/set`); tmpfs has neither.
+    let projid = linux_object::fs::ext4_projid(&inode);
+    const FS_PROJINHERIT_FL: u32 = 0x2000_0000;
+    const FS_XFLAG_PROJINHERIT: u32 = 0x200;
     Some((|| {
         let to_x = |f: u32| {
             XFLAGS
@@ -99,29 +104,55 @@ pub(super) fn fs_flags_ioctl(
             }
             FS_IOC_FSGETXATTR => {
                 let mut out = [0u8; 28];
-                out[..4].copy_from_slice(&to_x(old).to_ne_bytes());
+                let mut x = to_x(old);
+                if old & FS_PROJINHERIT_FL != 0 {
+                    x |= FS_XFLAG_PROJINHERIT;
+                }
+                out[..4].copy_from_slice(&x.to_ne_bytes());
+                out[12..16].copy_from_slice(&projid.unwrap_or(0).to_ne_bytes());
                 UserOutPtr::<u8>::from(arg).write_array(&out)?;
                 return Ok(0);
             }
             _ => {}
         }
+        let mut new_projid = None;
         let new = if cmd == FS_IOC_FSSETXATTR {
             let raw = UserInPtr::<u8>::from(arg).read_array(28)?;
-            let x = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let mut x = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
             let extsize = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
-            let projid = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            let want = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
             let cowext = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
             let known = XFLAGS.iter().fold(0, |a, (xf, _)| a | xf);
-            if x & !known != 0 || extsize != 0 || projid != 0 || cowext != 0 {
+            let mut inherit = 0;
+            if let Some(now) = projid {
+                // ext4 takes the inheritance flag, on directories only
+                // (`ext4_mask_flags`), and any project the volume can keep.
+                if x & FS_XFLAG_PROJINHERIT != 0 {
+                    x &= !FS_XFLAG_PROJINHERIT;
+                    if inode.metadata()?.type_ == rcore_fs::vfs::FileType::Dir {
+                        inherit = FS_PROJINHERIT_FL;
+                    }
+                }
+                if want != now {
+                    new_projid = Some(want);
+                }
+            } else if want != 0 {
+                return Err(LxError::EOPNOTSUPP);
+            }
+            if x & !known != 0 || extsize != 0 || cowext != 0 {
                 return Err(LxError::EOPNOTSUPP);
             }
             // The flags of the other interface that this one does not
             // name stay as they are.
-            let named = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
+            let mut named =
+                FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL | FS_SYNC_FL;
+            if projid.is_some() {
+                named |= FS_PROJINHERIT_FL;
+            }
             XFLAGS
                 .iter()
                 .filter(|(xf, _)| x & xf != 0)
-                .fold(old & !named, |a, (_, fl)| a | fl)
+                .fold((old & !named) | inherit, |a, (_, fl)| a | fl)
         } else {
             UserInPtr::<u32>::from(arg).read()?
         };
@@ -143,10 +174,16 @@ pub(super) fn fs_flags_ioctl(
         }
         // `shmem_fileattr_set`: any other flag is `EOPNOTSUPP`.
         match inode.set_fs_flags(new) {
-            Some(Ok(())) => Ok(0),
-            Some(Err(e)) => Err(e.into()),
-            None => Err(LxError::ENOTTY),
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => return Err(LxError::ENOTTY),
         }
+        // `ext4_ioctl_setproject`, after the flags: the usage moves to the
+        // new project's quota (`EDQUOT` when it does not fit).
+        if let Some(p) = new_projid {
+            linux_object::fs::ext4_set_projid(&inode, p).unwrap_or(Err(LxError::EOPNOTSUPP))?;
+        }
+        Ok(0)
     })())
 }
 

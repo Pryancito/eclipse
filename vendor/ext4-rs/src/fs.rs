@@ -166,6 +166,8 @@ pub struct Ext4 {
     pub(crate) open: BTreeSet<u32>,
     /// Inodes on the orphan list.
     pub(crate) orphans: BTreeSet<u32>,
+    /// Disk quota, while some is on.
+    pub(crate) quota: crate::quota::Quotas,
 }
 
 fn no_clock() -> (u64, u32) {
@@ -280,6 +282,7 @@ impl Ext4 {
             overhead: 0,
             open: BTreeSet::new(),
             orphans: BTreeSet::new(),
+            quota: Default::default(),
         };
         let mut fs = fs;
         for g in 0..fs.groups.min(4) {
@@ -292,6 +295,8 @@ impl Ext4 {
             }
         }
         fs.overhead = fs.count_overhead()?;
+        // Quota before the orphans, whose blocks it counts.
+        fs.load_hidden_quota()?;
         if !fs.read_only {
             fs.process_orphans()?;
         }
