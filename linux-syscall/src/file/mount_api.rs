@@ -116,6 +116,21 @@ pub(crate) fn across_clones(
             clone_of(proc, fd)
         }
     };
+    // A descriptor's magic link (`linkat` of an `O_TMPFILE` by
+    // `/proc/self/fd/N`) is on whatever mount its file was opened from,
+    // which this does not follow: no refusal for it (generic/696).
+    let magic = |path: &str| {
+        path.strip_prefix("/proc/")
+            .and_then(|rest| rest.split_once("/fd/"))
+            .is_some_and(|(pid, n)| {
+                (pid == "self" || pid == "thread-self" || pid.bytes().all(|b| b.is_ascii_digit()))
+                    && !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    if magic(path1) || magic(path2) {
+        return Ok(());
+    }
     if of(fd1, path1) != of(fd2, path2) {
         return Err(LxError::EXDEV);
     }
