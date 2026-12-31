@@ -127,8 +127,8 @@ pub(super) fn write_galeria(rootfs: &Path) {
          GenericName=Widget gallery\n\
          Comment=Every LunUI control with a live example and its code\n\
          Comment[es]=Cada control de LunUI con un ejemplo vivo y su código\n\
-         Exec=lunargaleria\n\
-         TryExec=lunargaleria\n\
+         Exec=/usr/local/bin/eclipse-galeria\n\
+         TryExec=/usr/local/bin/eclipse-galeria\n\
          Terminal=false\n\
          Icon=applications-development\n\
          Categories=Development;GUIDesigner;\n\
@@ -136,4 +136,28 @@ pub(super) fn write_galeria(rootfs: &Path) {
          StartupNotify=false\n",
     )
     .unwrap();
+    write_wrapper(&rootfs.join("usr/local/bin"));
+}
+
+/// `/usr/local/bin/eclipse-galeria`: what the launcher entry runs. A wrapper
+/// and not the binary, like `eclipse-pagina` for lunarpagina: the gallery is
+/// built best-effort, and a fixed path that always exists says so on stderr
+/// instead of leaving a menu row that does nothing.
+fn write_wrapper(localbin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::create_dir_all(localbin);
+    let script = localbin.join("eclipse-galeria");
+    fs::write(
+        &script,
+        b"#!/bin/sh\n\
+          # Eclipse OS: the LunUI gallery, every control with a live example.\n\
+          # Examples: /usr/share/eclipse/galeria.\n\
+          if command -v lunargaleria >/dev/null 2>&1; then\n\
+          \x20 exec lunargaleria \"$@\"\n\
+          fi\n\
+          echo 'eclipse-galeria: this image has no lunargaleria' >&2\n\
+          exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 }
