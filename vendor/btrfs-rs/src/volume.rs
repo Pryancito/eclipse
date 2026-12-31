@@ -71,6 +71,14 @@ pub struct Volume {
     /// keys off this so any mutation transparently invalidates it, without
     /// having to track every individual write site.
     write_epoch: core::sync::atomic::AtomicU64,
+    /// The running transaction: the generation every tree block written
+    /// now carries, one past the superblock's until the superblock that
+    /// commits it is written. A block of an older generation is one some
+    /// superblock on the device may point at, so it is never written over:
+    /// [`crate::tree::Tree`] copies it first (Linux's
+    /// `btrfs_cow_block`/`should_cow_block`), and [`Volume::write_block`]
+    /// refuses it.
+    pub transid: u64,
 }
 
 impl Volume {
@@ -144,7 +152,9 @@ impl Volume {
             cache: BTreeMap::new(),
             cache_tick: 0,
             write_epoch: core::sync::atomic::AtomicU64::new(0),
+            transid: 0,
         };
+        vol.transid = vol.sb.generation() + 1;
         vol.bootstrap_chunks()?;
         vol.load_chunk_tree()?;
         Ok(vol)
@@ -387,13 +397,29 @@ impl Volume {
     /// and send to the device (all stripes).
     pub fn write_block(&mut self, logical: u64, data: Vec<u8>) -> Result<()> {
         debug_assert_eq!(data.len(), self.nodesize);
+        // Only a block of the running transaction is written: one stamped
+        // with an older generation may be what the superblock on the device
+        // points at, and writing over it is how a power cut in the middle of
+        // `flush_dirty` left a tree half old and half new (generic/648).
+        if header::generation(&data) != self.transid {
+            error!(
+                "btrfs: refusing to write tree block {:#x} of generation {} in transaction {}",
+                logical,
+                header::generation(&data),
+                self.transid
+            );
+            debug_assert!(false, "tree block written in place");
+            return Err(Error::Corrupt(
+                "tree block of an older generation written in place",
+            ));
+        }
         // The checksum is computed once, by `flush_dirty`, when the block
         // goes to the device: a leaf edited a hundred times between commits
         // was summed a hundred times (half of a write's cost in fsx).
         // Write-back: keep the block in the cache marked dirty instead of
-        // writing it to the device now. CoW means a tree block modified many
-        // times between syncs is re-allocated (old one `forget_block`-ed), so
-        // only the live version is dirty; `flush_dirty` writes each once at
+        // writing it to the device now. A block is copied once per
+        // transaction (the old one `forget_block`-ed) and then edited where
+        // the copy lives, so `flush_dirty` writes each live block once at
         // commit time. This collapses the per-write metadata write storm.
         // The mutation still bumps the write epoch (it would have via
         // `write_logical`) so the fs read cache is invalidated.
@@ -432,6 +458,11 @@ impl Volume {
             }
         }
         Ok(())
+    }
+
+    /// Whether any tree block waits for `flush_dirty`.
+    pub fn has_dirty(&self) -> bool {
+        self.cache.values().any(|b| b.dirty)
     }
 
     /// Forget every block not written yet: the device is not this

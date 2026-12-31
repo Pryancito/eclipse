@@ -43,7 +43,7 @@ impl Btrfs {
         }
         // A mapping across `offset` is cut there first (one more reference
         // to its extent, from the same backref).
-        let generation = self.generation;
+        let generation = self.vol.transid;
         for (fo, ext, raw) in self.extents_in_range(ino, offset, offset + 1)? {
             if let FileExtent::Regular {
                 disk_bytenr,

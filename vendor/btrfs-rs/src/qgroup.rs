@@ -272,7 +272,7 @@ impl Btrfs {
                 Err(Error::Invalid)
             };
         }
-        let generation = self.generation;
+        let generation = self.vol.transid;
         if self.tree().root(QUOTA_TREE).is_err() {
             let bytenr = self.tree().new_empty_tree(QUOTA_TREE, generation)?;
             let mut item = alloc::vec![0u8; ROOT_ITEM_LEN];
@@ -707,7 +707,7 @@ impl Btrfs {
     }
 
     fn write_dirty_qgroups(&mut self) -> Result<()> {
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let Some(q) = self.quota.as_mut() else {
             return Ok(());
         };

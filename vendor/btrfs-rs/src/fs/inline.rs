@@ -54,13 +54,13 @@ impl Btrfs {
             .filter(|(_, z)| z.len() < buf.len() && z.len() as u64 <= MAX_INLINE);
         let item = match &packed {
             Some((kind, z)) => {
-                let mut item = FileExtent::encode_inline(self.generation, z);
+                let mut item = FileExtent::encode_inline(self.vol.transid, z);
                 put_u64(&mut item, 8, buf.len() as u64); // ram_bytes
                 item[16] = *kind;
                 item
             }
             None if new_size > MAX_INLINE => return Ok(None),
-            None => FileExtent::encode_inline(self.generation, &buf),
+            None => FileExtent::encode_inline(self.vol.transid, &buf),
         };
         if let Some((kind, _)) = &packed {
             self.note_compress_kind(*kind);
