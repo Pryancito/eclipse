@@ -20,9 +20,9 @@ pub mod verity_sig;
 pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
     file::cache_flush(inode, 0, usize::MAX);
 }
-pub use btrfs_mount::verity::{
-    btrfs_verity_target, note_writer as note_btrfs_writer, BtrfsVerity, VerityFile,
-};
+pub mod verity_files;
+pub use btrfs_mount::verity::{btrfs_verity_target, BtrfsVerity};
+pub use verity_files::{note_writer as note_verity_writer, verity_target, VerityFile, VerityTarget};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;

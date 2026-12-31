@@ -213,7 +213,7 @@ impl Syscall<'_> {
             x.stx_attributes_mask |= 0x74;
             if inode
                 .as_ref()
-                .is_some_and(|i| linux_object::fs::btrfs_verity_target(i).is_some())
+                .is_some_and(|i| linux_object::fs::verity_target(i).is_some())
             {
                 x.stx_attributes_mask |= verity as u64;
             }

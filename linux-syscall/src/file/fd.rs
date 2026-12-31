@@ -1081,7 +1081,7 @@ impl Syscall<'_> {
                         }
                         // `ensure_verity_info`: its signature, as checked
                         // when it was loaded.
-                        if let Some(t) = linux_object::fs::btrfs_verity_target(&inode) {
+                        if let Some(t) = linux_object::fs::verity_target(&inode) {
                             if let Some(file) = t.info()? {
                                 file.signature?;
                             }

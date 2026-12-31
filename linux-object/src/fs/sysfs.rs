@@ -160,6 +160,9 @@ mod ino {
     pub const FS_BTRFS: usize = 38;
     pub const FS_BTRFS_FEATURES: usize = 39;
     pub const FS_BTRFS_VERITY: usize = 40;
+    /// `/sys/fs/ext4` and its `features`.
+    pub const FS_EXT4: usize = 41;
+    pub const FS_EXT4_FEATURES: usize = 42;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -207,7 +210,21 @@ mod ino {
     /// Plus the place of the file in `/sys/fs/btrfs/features` (a file
     /// numbered 0 is left out of a shell's glob: btrfs/354).
     pub const FS_BTRFS_FEATURE: usize = 0x28000;
+    /// Plus one and the place of the file in `/sys/fs/ext4/features`.
+    pub const FS_EXT4_FEATURE: usize = 0x28100;
 }
+
+/// What `/sys/fs/ext4/features` lists (`fs/ext4/sysfs.c`), each reading
+/// `supported`: what this kernel's ext4 does. xfstests asks for
+/// `encryption` and `verity` there (`_require_scratch_verity`).
+const EXT4_FEATURES: &[&str] = &[
+    "lazy_itable_init",
+    "batched_discard",
+    "meta_bg_resize",
+    "encryption",
+    "metadata_csum_seed",
+    "verity",
+];
 
 /// What `/sys/fs/btrfs/features` lists besides `verity`.
 mod btrfs;
@@ -464,6 +481,8 @@ pub(crate) fn kernel_dir() -> Result<Arc<dyn INode>> {
 enum SysFsDirINode {
     Btrfs,
     BtrfsFeatures,
+    Ext4,
+    Ext4Features,
 }
 
 impl SysFsDirINode {
@@ -471,6 +490,8 @@ impl SysFsDirINode {
         match self {
             SysFsDirINode::Btrfs => &["features"],
             SysFsDirINode::BtrfsFeatures => btrfs::NAMES,
+            SysFsDirINode::Ext4 => &["features"],
+            SysFsDirINode::Ext4Features => EXT4_FEATURES,
         }
     }
 
@@ -478,6 +499,8 @@ impl SysFsDirINode {
         match self {
             SysFsDirINode::Btrfs => ino::FS_BTRFS,
             SysFsDirINode::BtrfsFeatures => ino::FS_BTRFS_FEATURES,
+            SysFsDirINode::Ext4 => ino::FS_EXT4,
+            SysFsDirINode::Ext4Features => ino::FS_EXT4_FEATURES,
         }
     }
 }
@@ -519,6 +542,19 @@ impl INode for SysFsDirINode {
                 Pseudo::new("0\n", FileType::File).numbered(ino::FS_BTRFS_VERITY),
             )),
             (BtrfsFeatures, n) => btrfs::feature(n).ok_or(FsError::EntryNotFound),
+            (Ext4, "..") => Ok(Arc::new(fs_dir::SysFsDir::Fs)),
+            (Ext4Features, "..") => Ok(Arc::new(Ext4)),
+            (Ext4, "features") => Ok(Arc::new(Ext4Features)),
+            (Ext4Features, n) => {
+                let at = EXT4_FEATURES
+                    .iter()
+                    .position(|f| *f == n)
+                    .ok_or(FsError::EntryNotFound)?;
+                Ok(Arc::new(
+                    Pseudo::new("supported\n", FileType::File)
+                        .numbered(ino::FS_EXT4_FEATURE + 1 + at),
+                ))
+            }
             _ => Err(FsError::EntryNotFound),
         }
     }

@@ -19,7 +19,7 @@ use fsverity::{
 };
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
-use linux_object::fs::{BtrfsVerity, File, FileLike};
+use linux_object::fs::{File, FileLike, VerityTarget};
 use linux_object::process::LinuxProcess;
 use rcore_fs::vfs::{FileType, INode};
 use zircon_object::task::Thread;
@@ -73,11 +73,15 @@ pub(super) async fn btrfs_ioctl(
     arg: usize,
 ) -> Option<LxResult<usize>> {
     let inode = file.inode();
-    let target = linux_object::fs::btrfs_verity_target(&inode)?;
+    let target = linux_object::fs::verity_target(&inode)?;
+    let target = &*target;
+    if let Err(e) = target.supported() {
+        return Some(Err(e));
+    }
     Some(match cmd {
-        FS_IOC_ENABLE_VERITY => enable(proc, thread, file, &inode, &target, arg).await,
-        FS_IOC_MEASURE_VERITY => measure(&target, arg),
-        FS_IOC_READ_VERITY_METADATA => read_metadata(&target, arg),
+        FS_IOC_ENABLE_VERITY => enable(proc, thread, file, &inode, target, arg).await,
+        FS_IOC_MEASURE_VERITY => measure(target, arg),
+        FS_IOC_READ_VERITY_METADATA => read_metadata(target, arg),
         _ => return None,
     })
 }
@@ -88,7 +92,7 @@ async fn enable(
     thread: &Arc<Thread>,
     file: &File,
     inode: &Arc<dyn INode>,
-    target: &BtrfsVerity,
+    target: &dyn VerityTarget,
     arg: usize,
 ) -> LxResult<usize> {
     let raw = UserInPtr::<u8>::from(arg).read_array(ENABLE_ARG_SIZE)?;
@@ -174,7 +178,7 @@ async fn enable(
 
 /// `build_merkle_tree`: every data block hashed, each tree block written as
 /// it fills.
-async fn build(thread: &Arc<Thread>, target: &BtrfsVerity, params: &Params) -> LxResult<[u8; 64]> {
+async fn build(thread: &Arc<Thread>, target: &dyn VerityTarget, params: &Params) -> LxResult<[u8; 64]> {
     let size = params.data_size();
     let bs = params.block_size;
     let mut builder = TreeBuilder::new(params.clone());
@@ -202,7 +206,7 @@ async fn build(thread: &Arc<Thread>, target: &BtrfsVerity, params: &Params) -> L
 }
 
 /// `fsverity_ioctl_measure`.
-fn measure(target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
+fn measure(target: &dyn VerityTarget, arg: usize) -> LxResult<usize> {
     let Some(file) = target.info()? else {
         return Err(LxError::ENODATA);
     };
@@ -214,7 +218,7 @@ fn measure(target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
 }
 
 /// `fsverity_ioctl_read_metadata`.
-fn read_metadata(target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
+fn read_metadata(target: &dyn VerityTarget, arg: usize) -> LxResult<usize> {
     let Some(file) = target.info()? else {
         return Err(LxError::ENODATA);
     };
