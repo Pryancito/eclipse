@@ -1779,7 +1779,8 @@ impl Syscall<'_> {
         // page is not thrown away, `EINVAL` (`MADV_DONTNEED_LOCKED` is the
         // one meant for them).
         self.refuse_sealed_discard(addr, len, advice)?;
-        if matches!(advice, 4 | 8 | 9)
+        // `MADV_COLD`/`MADV_PAGEOUT` too: `can_madv_lru_vma` refuses `VM_LOCKED`.
+        if matches!(advice, 4 | 8 | 9 | MADV_COLD | MADV_PAGEOUT)
             && self
                 .linux_process()
                 .with_mm_attrs(|a| a.locked.any_in(addr, addr + len))
@@ -1796,6 +1797,13 @@ impl Syscall<'_> {
             // the mapping and frames intact (an earlier unmap+decommit variant
             // turned the abort into a SIGSEGV).
             vmar.madv_dontneed(addr, len);
+        }
+        // Private anonymous pages to swap now, or first in line for it
+        // (`zircon_object::vm::VmAddressRegion::madv_pageout`).
+        match advice {
+            MADV_PAGEOUT => drop(vmar.madv_pageout(addr, len)),
+            MADV_COLD => vmar.madv_cold(addr, len),
+            _ => {}
         }
         if matches!(advice, MADV_DONTDUMP | MADV_DODUMP) {
             // `VM_DONTDUMP`, which `/proc/<pid>/smaps` shows as `dd`.
@@ -1952,6 +1960,10 @@ const MADV_DOFORK: usize = 11;
 const MADV_DONTDUMP: usize = 16;
 /// `MADV_DODUMP`: undoes [`MADV_DONTDUMP`].
 const MADV_DODUMP: usize = 17;
+/// `MADV_COLD`: the range goes to swap before other memory.
+const MADV_COLD: usize = 20;
+/// `MADV_PAGEOUT`: the range goes to swap now.
+const MADV_PAGEOUT: usize = 21;
 
 /// The advice values Linux knows and this kernel cannot honour, refused with
 /// `EINVAL` exactly as a kernel from before they existed would (`MADV_REMOVE`

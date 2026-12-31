@@ -23,6 +23,16 @@ const PAGE: usize = 4096;
 /// page cache, 0 to 200. Linux's default.
 pub static SWAPPINESS: AtomicUsize = AtomicUsize::new(60);
 
+/// `vm.swappiness` now.
+pub fn swappiness() -> usize {
+    SWAPPINESS.load(Ordering::Relaxed)
+}
+
+/// Write `vm.swappiness` (0 to 200, checked by the caller).
+pub fn set_swappiness(v: usize) {
+    SWAPPINESS.store(v.min(200), Ordering::Relaxed);
+}
+
 /// The process the next call starts from.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 

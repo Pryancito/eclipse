@@ -1,34 +1,7 @@
 //! Pages of anonymous memory out in swap and back (`swap.rs`).
 use super::*;
-use crate::vm::swap::{self as swap_store, ram::RamStore, SwapStore};
+use crate::vm::swap::{self as swap_store, ram::{install, RamStore}};
 use crate::vm::{VmAddressRegion, VmObject};
-use std::sync::{Mutex as StdMutex, MutexGuard as StdGuard};
-
-/// The store is one for the whole kernel: one test at a time installs it.
-static SERIAL: StdMutex<()> = StdMutex::new(());
-
-/// `store` installed until the guard goes.
-struct Installed {
-    store: Arc<RamStore>,
-    _serial: StdGuard<'static, ()>,
-}
-
-impl Drop for Installed {
-    fn drop(&mut self) {
-        swap_store::set_store(None);
-    }
-}
-
-fn install(store: RamStore) -> Installed {
-    let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let store = Arc::new(store);
-    swap_store::set_store(Some(store.clone() as Arc<dyn SwapStore>));
-    Installed {
-        store,
-        _serial: serial,
-    }
-}
-
 /// `mmap(MAP_PRIVATE | MAP_ANONYMOUS)` of `n` pages, page `i` holding
 /// `i + 1` in its first byte and `0xa5` in its last.
 fn anon(n: usize) -> Arc<VmObject> {
@@ -85,7 +58,7 @@ fn a_write_to_a_page_in_swap_keeps_the_rest_of_its_bytes() {
 #[test]
 fn nothing_leaves_without_a_store_or_once_it_is_full() {
     {
-        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = swap_store::ram::serial();
         let vmo = anon(2);
         assert_eq!(vmo.swap_out(0, 2).unwrap(), 0);
         assert!(vmo.committed_paddr(0).is_some());
@@ -142,18 +115,64 @@ fn a_dropped_object_lets_its_slots_go() {
     assert_eq!(swap_store::swapped_pages(), before - 3);
 }
 
-#[test]
-fn a_fork_brings_pages_back_into_both_sides() {
+/// Both sides of a `fork` read the pages it found out in swap from the
+/// same slots: nothing is read back for the fork, and a slot goes only
+/// when neither side needs it.
+fn fork_keeps_pages_in_swap(fork: fn(&Arc<VmObject>) -> Arc<VmObject>) {
     let swap = install(RamStore::default());
     let vmo = anon(3);
     vmo.swap_out(0, 3).unwrap();
-    let child = vmo.fork_copy().unwrap();
-    assert_eq!(swap.store.kept(), 0);
+    let child = fork(&vmo);
+    assert_eq!(swap.store.loads(), 0, "a fork read pages back");
+    assert_eq!(swap.store.kept(), 3, "slots doubled or went");
+    assert_eq!((vmo.swapped_pages(), child.swapped_pages()), (3, 3));
     vmo.test_write(1, 9);
     for page in 0..3 {
         assert_eq!(child.test_read(page), page as u8 + 1);
+        assert_eq!(last_byte(&child, page), 0xa5);
     }
-    assert_eq!(vmo.test_read(1), 9);
+    assert_eq!(vmo.test_read(1), 9, "the parent's write reached the child");
+    assert_eq!(child.swapped_pages(), 0);
+    assert_eq!(swap.store.kept(), 2, "pages 0 and 2 are the parent's still");
+    drop(vmo);
+    assert_eq!(swap.store.kept(), 0);
+}
+
+#[test]
+fn a_fork_copy_leaves_pages_in_swap_for_both_sides() {
+    fork_keeps_pages_in_swap(|v| v.fork_copy().unwrap());
+}
+
+#[test]
+fn a_flat_cow_fork_leaves_pages_in_swap_for_both_sides() {
+    fork_keeps_pages_in_swap(|v| v.fork_share().unwrap());
+}
+
+#[test]
+fn a_slot_a_fork_shares_stays_until_the_last_side_lets_go() {
+    let swap = install(RamStore::default());
+    let vmo = anon(1);
+    vmo.swap_out(0, 1).unwrap();
+    let child = vmo.fork_copy().unwrap();
+    drop(vmo);
+    assert_eq!(swap.store.kept(), 1, "the child's page went with the parent");
+    assert_eq!(child.test_read(0), 1);
+    assert_eq!(swap.store.kept(), 0);
+}
+
+#[test]
+fn a_fork_copy_over_many_turns_misses_no_page_in_swap() {
+    let _swap = install(RamStore::default());
+    let n = 3 * FORK_COPY_BATCH + 5;
+    let vmo = anon(n);
+    for page in (1..n).step_by(2) {
+        vmo.swap_out(page, page + 1).unwrap();
+    }
+    let child = vmo.fork_copy().unwrap();
+    assert_eq!(child.swapped_pages(), n / 2);
+    for page in 0..n {
+        assert_eq!(child.test_read(page), page as u8 + 1, "page {page}");
+    }
 }
 
 #[test]

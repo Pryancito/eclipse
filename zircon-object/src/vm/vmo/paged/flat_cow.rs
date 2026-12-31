@@ -174,7 +174,7 @@ impl VMObjectPagedInner {
                 source: self.source.clone(),
                 cache: self.cache.clone(),
                 shares_frames: true,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             None,
         );
@@ -208,12 +208,17 @@ impl VMObjectPaged {
         let mut inner = self.get_inner_mut();
         // Again: the lock was let go of (a `pin` may have come in).
         inner.may_fork_share()?;
-        // Shared frames only: pages out in swap come back first.
-        inner.swap_in_all()?;
-        let child = inner.share_frames();
+        let child = inner.share_frames()?;
+        // Pages out in swap stay there: the child gets the same entries.
+        if !inner.swapped.is_empty() {
+            let mut child_inner = child.get_inner_mut();
+            for (idx, entry) in inner.swapped.iter() {
+                child_inner.swapped.insert(idx, entry.dup());
+            }
+        }
         drop(inner);
         drop(guard);
-        child
+        Ok(child)
     }
 }
 

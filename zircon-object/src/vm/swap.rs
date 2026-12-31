@@ -12,7 +12,7 @@
 
 use {
     crate::ZxResult,
-    alloc::sync::Arc,
+    alloc::{collections::BTreeMap, sync::Arc},
     core::sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     kernel_hal::PhysAddr,
     lock::Mutex,
@@ -64,6 +64,12 @@ pub fn swap_counts() -> (u64, u64) {
     (OUTS.load(Ordering::Relaxed), INS.load(Ordering::Relaxed))
 }
 
+/// Slots held by more than one [`SwapEntry`] (a `fork` copied the page
+/// while it was out), by store and slot: how many entries beyond the
+/// first hold each. Only shared slots are here, so a page out in swap
+/// costs its entry alone (Linux's `swap_map` count, kept sparse).
+static SHARED: Mutex<BTreeMap<(usize, u64), usize>> = Mutex::new(BTreeMap::new());
+
 /// A page out in swap: its store and its slot there, let go of on drop.
 pub(crate) struct SwapEntry {
     store: Arc<dyn SwapStore>,
@@ -90,10 +96,34 @@ impl SwapEntry {
         INS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+
+    /// Another entry for the same slot: a `fork` child's copy of a page
+    /// out in swap. The slot goes with the last of them.
+    pub(crate) fn dup(&self) -> Self {
+        *SHARED.lock().entry(self.key()).or_insert(0) += 1;
+        SwapEntry {
+            store: self.store.clone(),
+            slot: self.slot,
+        }
+    }
+
+    fn key(&self) -> (usize, u64) {
+        (Arc::as_ptr(&self.store) as *const () as usize, self.slot)
+    }
 }
 
 impl Drop for SwapEntry {
     fn drop(&mut self) {
+        {
+            let mut shared = SHARED.lock();
+            if let Some(more) = shared.get_mut(&self.key()) {
+                *more -= 1;
+                if *more == 0 {
+                    shared.remove(&self.key());
+                }
+                return;
+            }
+        }
         self.store.free(self.slot);
         SWAPPED.fetch_sub(1, Ordering::Relaxed);
     }
@@ -106,6 +136,37 @@ pub(crate) mod ram {
     use super::*;
     use alloc::collections::BTreeMap;
     use kernel_hal::{mem::PhysFrame, PAGE_SIZE};
+
+    /// The store is one for the whole kernel: one test at a time installs
+    /// it, whichever module it is in.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `store` installed until the guard goes.
+    pub(crate) struct Installed {
+        pub(crate) store: Arc<RamStore>,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            set_store(None);
+        }
+    }
+
+    /// The turn of a test that needs no store installed.
+    pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn install(store: RamStore) -> Installed {
+        let serial = serial();
+        let store = Arc::new(store);
+        set_store(Some(store.clone() as Arc<dyn SwapStore>));
+        Installed {
+            store,
+            _serial: serial,
+        }
+    }
 
     #[derive(Default)]
     pub(crate) struct RamStore {

@@ -1,7 +1,7 @@
 use {
     super::*,
     crate::util::block_range::BlockIter,
-    alloc::collections::{BTreeMap, VecDeque},
+    alloc::collections::VecDeque,
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -655,7 +655,12 @@ struct VMObjectPagedInner {
     /// Pages moved out to the swap store (`swap`): never also in `frames`.
     /// Only a plain anonymous object holds any; every operation that would
     /// read the tree, share frames or copy them brings them back first.
-    swapped: BTreeMap<usize, SwapEntry>,
+    /// Pages out in swap. A `fork` of this object while a page was out
+    /// gives the child an entry for the same slot ([`SwapEntry::dup`]):
+    /// each side loads its own frame from it, and the slot goes with the
+    /// last of them. Kept in blocks like `frames`: about 24 bytes of kernel
+    /// heap a page out, where a `BTreeMap` of shared entries took ~90.
+    swapped: PageMap<SwapEntry>,
 }
 
 /// Page state in VMO.
@@ -754,7 +759,7 @@ impl VMObjectPaged {
                 source: None,
                 cache: None,
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             None,
         )
@@ -779,7 +784,7 @@ impl VMObjectPaged {
                 source: Some(source),
                 cache: None,
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             None,
         )
@@ -825,7 +830,7 @@ impl VMObjectPaged {
                 source: None,
                 cache: Some((cache, base, cache_len)),
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             None,
         )
@@ -895,18 +900,13 @@ impl VMObjectPaged {
             None
         };
         let mut frames = PageMap::new();
+        let mut swapped = PageMap::new();
         let mut next = 0;
         let (size, source, cache) = loop {
             let inner = self.get_inner();
             // Asked again every turn: a `pin` or a `create_child` may have
             // come in while the lock was down.
             may_copy(&inner)?;
-            // The child copies frames: pages out in swap come back first.
-            if !inner.swapped.is_empty() {
-                drop(inner);
-                self.get_inner_mut().swap_in_all()?;
-                continue;
-            }
             let mut more = None;
             for (copied, (idx, state)) in inner.frames.range(next..).enumerate() {
                 if copied == FORK_COPY_BATCH {
@@ -917,6 +917,14 @@ impl VMObjectPaged {
                 kernel_hal::mem::pmem_copy(frame.paddr(), state.frame.paddr(), PAGE_SIZE);
                 frames.insert(idx, PageState::new(frame));
             }
+            // The pages of this turn's span out in swap reach the child as
+            // the same entries, under the same lock as the frames beside
+            // them: a page is looked at once, wherever it is when the copy
+            // passes it, and nothing is read back for a fork.
+            let end = more.unwrap_or(usize::MAX);
+            for (idx, entry) in inner.swapped.range(next..end) {
+                swapped.insert(idx, entry.dup());
+            }
             match more {
                 Some(idx) => next = idx,
                 None => break (inner.size, inner.source.clone(), inner.cache.clone()),
@@ -925,6 +933,7 @@ impl VMObjectPaged {
         // A shrink between two turns left copies of pages the object no
         // longer has.
         drop(frames.split_off(&size.div_ceil(PAGE_SIZE)));
+        drop(swapped.split_off(&size.div_ceil(PAGE_SIZE)));
         Ok(VMObjectPaged::wrap(
             VMObjectPagedInner {
                 owner: new_owner_id(),
@@ -945,7 +954,7 @@ impl VMObjectPaged {
                 // `source` is carried for the demand-paged case.
                 cache,
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped,
             },
             None,
         ))
@@ -3154,7 +3163,7 @@ impl VMObjectPagedInner {
                 source: None,
                 cache: None,
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             Some(lock_ref.clone()),
         );
@@ -3181,7 +3190,7 @@ impl VMObjectPagedInner {
                 source: self.source.take(),
                 cache: None,
                 shares_frames: false,
-                swapped: BTreeMap::new(),
+                swapped: PageMap::new(),
             },
             Some(lock_ref.clone()),
         );
@@ -3590,7 +3599,7 @@ impl VMObjectPagedInner {
         graveyard: &mut Graveyard,
     ) {
         if new_size == 0 && new_size < self.size {
-            self.swapped.clear();
+            self.swapped = PageMap::new();
             graveyard.extend(
                 core::mem::take(&mut self.frames)
                     .into_iter()

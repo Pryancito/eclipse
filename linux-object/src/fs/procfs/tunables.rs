@@ -148,11 +148,12 @@ pub(super) fn overcommit_memory() -> Arc<dyn INode> {
 }
 
 /// The files this module adds to `/proc/sys/vm`, in listing order.
-pub(super) const VM_FILES: [&str; 4] = [
+pub(super) const VM_FILES: [&str; 5] = [
     "min_free_kbytes",
     "overcommit_kbytes",
     "overcommit_ratio",
     "panic_on_oom",
+    "swappiness",
 ];
 
 /// `/proc/sys/vm/<name>` for a name of [`VM_FILES`].
@@ -175,6 +176,17 @@ pub(super) fn vm(name: &str) -> Option<Arc<dyn INode>> {
             inode: FIRST_INODE + 7,
             generate: || String::from("0\n"),
         })),
+        // How readily reclaim sends anonymous memory to swap
+        // (`crate::swap_reclaim`): 0 to 200, as since Linux 5.8.
+        "swappiness" => knob(
+            13,
+            || format!("{}\n", crate::swap_reclaim::swappiness()),
+            |t| {
+                let v = sysctl::parse_int_in(t, 0, 200).map_err(|_| FsError::InvalidParam)?;
+                crate::swap_reclaim::set_swappiness(v as usize);
+                Ok(())
+            },
+        ),
         _ => return None,
     })
 }
@@ -273,6 +285,7 @@ mod tests {
         assert_eq!(read(&kernel("sched_rr_timeslice_ms").unwrap()), "100\n");
         assert_eq!(read(&vm("panic_on_oom").unwrap()), "0\n");
         assert_eq!(read(&vm("overcommit_ratio").unwrap()), "50\n");
+        assert_eq!(read(&vm("swappiness").unwrap()), "60\n");
         assert_eq!(read(&nr_open()), "1048576\n");
         assert_eq!(read(&pipe_max_size()), "1048576\n");
         assert_eq!(read(&inotify("max_user_instances").unwrap()), "128\n");
@@ -293,6 +306,8 @@ mod tests {
         assert!(pid_max().write_at(0, b"300").is_err());
         assert!(pipe_max_size().write_at(0, b"-1").is_err());
         assert!(vm("overcommit_ratio").unwrap().write_at(0, b"x").is_err());
+        assert!(vm("swappiness").unwrap().write_at(0, b"201").is_err());
+        assert!(vm("swappiness").unwrap().write_at(0, b"-1").is_err());
         assert!(kernel("printk").unwrap().write_at(0, b"1 2 3 4 5").is_err());
     }
 

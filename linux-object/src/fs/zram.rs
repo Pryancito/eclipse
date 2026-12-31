@@ -509,8 +509,29 @@ impl Slots {
     }
 }
 
+/// Whether the kernel heap is too short for another page out: `used` of
+/// `total` now, `limit` the most it can grow to (0 unknown). Each page out
+/// costs the heap about 32 bytes (its entry in the object, this device's
+/// table word, the pool's lists), so a full device of half the RAM costs
+/// some 0.4 % of RAM; but the heap does not grow on every machine (riscv64
+/// has a fixed 80 MiB). Its last eighth is the reserve the processes that
+/// must not stop are charged into (`kmem`): once room is down to that, the
+/// store takes nothing more and memory runs short as with no swap, where
+/// the OOM killer frees it, rather than the heap running out. Pure.
+fn heap_short(used: usize, total: usize, limit: usize) -> bool {
+    if total == 0 {
+        return false;
+    }
+    let reach = limit.max(total);
+    reach.saturating_sub(used) < reach / 8
+}
+
 impl SwapStore for ZramSwap {
     fn store(&self, src: PhysAddr) -> Option<u64> {
+        let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
+        if heap_short(used, total, kernel_hal::mem::kernel_heap_limit()) {
+            return None;
+        }
         let slot = self.slots.lock().take()?;
         if self.dev.store_phys(slot, src) {
             Some(slot as u64)

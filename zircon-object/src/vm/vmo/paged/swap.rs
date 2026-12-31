@@ -71,10 +71,12 @@ impl VMObjectPagedInner {
     /// Every page out in swap back in its frame: before the frames are
     /// shared, copied or moved into a tree.
     pub(super) fn swap_in_all(&mut self) -> ZxResult {
-        while let Some(&page_idx) = self.swapped.keys().next() {
+        loop {
+            let Some(page_idx) = self.swapped.iter().next().map(|(i, _)| i) else {
+                return Ok(());
+            };
             self.swap_in_page(page_idx, false)?;
         }
-        Ok(())
     }
 
     /// The pages of `range` out in swap are not wanted any more (a
@@ -83,10 +85,12 @@ impl VMObjectPagedInner {
         if self.swapped.is_empty() || range.is_empty() {
             return;
         }
-        let mut gone = self.swapped.split_off(&range.start);
-        let mut kept = gone.split_off(&range.end);
-        self.swapped.append(&mut kept);
-        drop(gone);
+        loop {
+            let Some(page_idx) = self.swapped.range(range.clone()).next().map(|(i, _)| i) else {
+                return;
+            };
+            self.swapped.remove(&page_idx);
+        }
     }
 
     /// Page counts of this object: out in swap.
