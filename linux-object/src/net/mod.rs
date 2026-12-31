@@ -1561,6 +1561,11 @@ fn net_ioctl_held(
                 } else {
                     None
                 };
+                // `ip6_route_add`: a prefix past 128 bits is EINVAL (and
+                // `Ipv6Cidr::new` would panic on it).
+                if rt.rtmsg_dst_len > 128 || rt.rtmsg_src_len > 128 {
+                    return Err(LxError::EINVAL);
+                }
                 let cidr = IpCidr::Ipv6(Ipv6Cidr::new(dst_addr, rt.rtmsg_dst_len as u8));
                 let iface = if rt.rtmsg_ifindex > 0 {
                     iface_by_linux_ifindex(rt.rtmsg_ifindex as u32)?
@@ -1623,6 +1628,11 @@ fn net_ioctl_held(
                 } else {
                     None
                 };
+                // `ip6_route_add`: a prefix past 128 bits is EINVAL (and
+                // `Ipv6Cidr::new` would panic on it).
+                if rt.rtmsg_dst_len > 128 || rt.rtmsg_src_len > 128 {
+                    return Err(LxError::EINVAL);
+                }
                 let cidr = IpCidr::Ipv6(Ipv6Cidr::new(dst_addr, rt.rtmsg_dst_len as u8));
                 let iface = if rt.rtmsg_ifindex > 0 {
                     iface_by_linux_ifindex(rt.rtmsg_ifindex as u32)?
