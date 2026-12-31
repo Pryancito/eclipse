@@ -746,6 +746,18 @@ impl BtrfsMountFs {
     }
 }
 
+/// `name` as the bytes of a directory entry: at most `BTRFS_NAME_LEN`
+/// (255) of them. A longer one is `ENAMETOOLONG`, as `btrfs_lookup` and
+/// every create answer; the driver refused it as invalid, which reached
+/// userspace as `EINVAL`.
+fn entry_name(name: &str) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+    let bytes = on_disk(name);
+    if bytes.len() > 255 {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(bytes)
+}
+
 /// Whether `fs`, a btrfs opened on a disk earlier, is still what the disk
 /// holds: a `mkfs` or a `btrfstune` since its last mount made the disk
 /// another volume, which a new mount must open afresh. Anything that is
@@ -1588,7 +1600,7 @@ impl INode for BtrfsMountINode {
                     let mut fs = self.fs.inner.lock();
                     self.fs.reap(&mut fs);
                     self.fs.up()?;
-                    fs.lookup(self.ino, &*on_disk(name)).map_err(map_err)?
+                    fs.lookup(self.ino, &*entry_name(name)?).map_err(map_err)?
                 };
                 Ok(self.fs.inode(ino))
             }
@@ -1635,7 +1647,7 @@ impl INode for BtrfsMountINode {
             // Flush any buffered file before mutating the namespace, so its data
             // is durable before another file/operation depends on it.
             self.fs.flush_any(&mut fs)?;
-            fs.create(self.ino, &*on_disk(name), kind, mode, data as u64)
+            fs.create(self.ino, &*entry_name(name)?, kind, mode, data as u64)
                 .map_err(map_err)?
         };
         self.fs.invalidate_dir(self.ino);
@@ -1655,7 +1667,7 @@ impl INode for BtrfsMountINode {
                 .seen_any()
                 .then(|| fs.lookup(self.ino, &*on_disk(name)).ok())
                 .flatten();
-            fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
+            fs.unlink(self.ino, &*entry_name(name)?).map_err(map_err)?;
             if let Some(child) = child {
                 if fs.stat(child).is_err() {
                     self.fs.verity.forget(child);
@@ -1680,7 +1692,7 @@ impl INode for BtrfsMountINode {
             self.fs.guard_dir(self.ino)?;
             self.fs.no_change(other.ino)?;
             self.fs.flush_any(&mut fs)?;
-            fs.link(self.ino, &*on_disk(name), other.ino)
+            fs.link(self.ino, &*entry_name(name)?, other.ino)
                 .map_err(map_err)?;
         }
         self.fs.invalidate_dir(self.ino);
@@ -1703,9 +1715,9 @@ impl INode for BtrfsMountINode {
             self.fs.flush_any(&mut fs)?;
             fs.exchange(
                 self.ino,
-                &*on_disk(name),
+                &*entry_name(name)?,
                 target.ino,
-                &*on_disk(target_name),
+                &*entry_name(target_name)?,
             )
             .map_err(map_err)?;
         }
@@ -1731,9 +1743,9 @@ impl INode for BtrfsMountINode {
             self.fs.flush_any(&mut fs)?;
             fs.rename(
                 self.ino,
-                &*on_disk(old_name),
+                &*entry_name(old_name)?,
                 target.ino,
-                &*on_disk(new_name),
+                &*entry_name(new_name)?,
             )
             .map_err(map_err)?;
         }
@@ -2805,6 +2817,9 @@ mod suite_regress_tests;
 
 #[cfg(test)]
 mod loop_grow_tests;
+
+#[cfg(test)]
+mod name_max_tests;
 
 #[cfg(test)]
 mod shutdown_dev_tests;
