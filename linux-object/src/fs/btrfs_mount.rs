@@ -2799,3 +2799,6 @@ pub(super) mod byte_name_tests {
         assert_eq!(root.get_entry(2).unwrap_err(), FsError::EntryNotFound);
     }
 }
+
+#[cfg(test)]
+mod suite_regress_tests;

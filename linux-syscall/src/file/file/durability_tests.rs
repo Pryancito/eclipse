@@ -44,6 +44,11 @@ struct Tally {
     data: AtomicUsize,
     fs: AtomicUsize,
     broken: AtomicBool,
+    /// Broken as a disk that lost the write (`EIO`), not as a full one.
+    eio: AtomicBool,
+    /// The `st_dev` of the file: a filesystem's write-back error is its
+    /// own, so a test that makes one keeps it off the others' device.
+    dev: AtomicUsize,
 }
 
 impl Tally {
@@ -59,7 +64,9 @@ impl Tally {
     /// to `ENOSPC`, which is what a real failing sync reports and what
     /// every caller tests for.
     fn answer(&self) -> rcore_fs::vfs::Result<()> {
-        if self.broken.load(Ordering::SeqCst) {
+        if self.eio.load(Ordering::SeqCst) {
+            Err(FsError::DeviceError)
+        } else if self.broken.load(Ordering::SeqCst) {
             Err(FsError::NoDeviceSpace)
         } else {
             Ok(())
@@ -94,7 +101,7 @@ impl rcore_fs::vfs::INode for Counted {
     /// `readahead` insists on.
     fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
         Ok(Metadata {
-            dev: 0,
+            dev: self.tally.dev.load(Ordering::SeqCst),
             inode: 1,
             size: 0,
             blk_size: 4096,
@@ -483,6 +490,35 @@ fn readahead_wants_a_readable_descriptor_on_something_with_a_page_cache() {
                 sys.sys_readahead(FileDesc::from(A_CLOSED_FD), 0, 4096),
                 Err(LxError::EBADF)
             );
+        })
+    });
+}
+
+#[test]
+fn syncfs_reports_a_lost_write_once_even_after_the_disk_recovers() {
+    // generic/484: an `fsync` that met a failing disk (`EIO`) marks the
+    // filesystem, and `syncfs` reports it once to the descriptor even
+    // after the disk works again; the next `syncfs` succeeds. syncfs used
+    // to answer 0 as soon as the device answered again, so a program that
+    // checks `syncfs` after its writes never learned they were lost.
+    let proc = a_process(45_907, "sync-lost", "sync_lost");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let (fd, tally) = a_counting_file(&lp, OpenFlags::RDWR);
+            tally.dev.store(0xe5e5_0484, Ordering::SeqCst);
+            let fd = FileDesc::from(fd);
+
+            tally.eio.store(true, Ordering::SeqCst);
+            assert_eq!(sys.sys_fsync(fd).await, Err(LxError::EIO));
+            tally.eio.store(false, Ordering::SeqCst);
+
+            assert_eq!(
+                sys.sys_syncfs(fd),
+                Err(LxError::EIO),
+                "syncfs hid the write fsync saw lost"
+            );
+            assert_eq!(sys.sys_syncfs(fd), Ok(0), "the same error twice");
         })
     });
 }

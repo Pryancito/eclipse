@@ -1990,6 +1990,8 @@ mod perf_event_wiring_tests;
 mod open_wiring_tests;
 
 #[cfg(test)]
+mod close_shared_table_tests;
+#[cfg(test)]
 mod fifo_tests;
 #[cfg(test)]
 mod memfd_seal_open_tests;
