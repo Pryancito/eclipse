@@ -1030,6 +1030,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
     }
 
+    /// When the own TCP next has something to do.
+    pub fn own_due(&self) -> Option<Instant> {
+        self.own.as_ref().and_then(|own| own.poll_at())
+    }
+
     /// How long until the stack has something to do that no frame and no
     /// message will remind it of: a neighbour to ask again, a segment to
     /// send again, a connection to give up on, a router to ask for. `None`

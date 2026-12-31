@@ -979,3 +979,26 @@ fn the_urgent_pointer_marks_the_byte_before_it() {
     c.input(&s, t(110));
     assert_eq!(c.take_urgent(), None);
 }
+
+#[test]
+fn the_final_fin_goes_whatever_the_congestion_window_says() {
+    let syn_opts = Options {
+        mss: Some(1000),
+        sack_perm: true,
+        wscale: Some(7),
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(10));
+    outs(&mut c, t(10));
+    c.send(&[0u8; 10000]);
+    assert_eq!(outs(&mut c, t(20)).len(), 10, "the whole initial window");
+    c.close();
+    let o = outs(&mut c, t(30));
+    assert_eq!(o.len(), 1);
+    assert_eq!(o[0].flags & wire::FIN, wire::FIN);
+    // The loss probe, 2 RTT and 2 ms after the FIN, sends it again.
+    assert_eq!(c.poll_at(), Some(t(52)));
+}

@@ -1879,7 +1879,9 @@ impl Conn {
         }
         // `tcp_add_write_queue_tail`: data to send keeps it busy.
         self.chrono_start(Chrono::Busy, now);
-        if !probe && self.book.in_flight() >= self.cwnd {
+        // `tcp_cwnd_test`: not strict about the window for the final FIN.
+        let lone_fin = unsent == 0;
+        if !probe && !lone_fin && self.book.in_flight() >= self.cwnd {
             self.book.is_cwnd_limited = true;
             self.chrono_stop(Chrono::RwndLimited, now);
             return None;
