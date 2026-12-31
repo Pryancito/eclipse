@@ -192,7 +192,7 @@ fn overlay_of(inode: &Arc<dyn INode>) -> Option<Arc<OvlFs>> {
 }
 
 /// Is `below` the directory `above` or under it? Walked up by `..`.
-fn is_under(below: &Arc<dyn INode>, above: &Arc<dyn INode>) -> bool {
+pub(super) fn is_under(below: &Arc<dyn INode>, above: &Arc<dyn INode>) -> bool {
     let Some(target) = above.node_identity() else {
         return false;
     };
