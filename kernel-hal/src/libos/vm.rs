@@ -242,8 +242,15 @@ impl GenericPageTable for PageTable {
         }
         debug_assert!(is_aligned(vaddr));
         MOCK_PHYS_MEM.munmap(vaddr as _, size);
+        // Only the pages that are there: a walk of every page of the range
+        // made a munmap of a sparse terabyte take seconds on the host (the
+        // bare-metal walker skips absent subtrees the same way).
         let mut mapped = MAPPED_PAGES.lock();
-        for page in (vaddr..vaddr + size).step_by(PAGE_SIZE) {
+        let pages: alloc::vec::Vec<VirtAddr> = mapped
+            .range(vaddr..vaddr.saturating_add(size))
+            .map(|(&page, _)| page)
+            .collect();
+        for page in pages {
             if let Some((_, f)) = mapped.remove(&page) {
                 if !f.contains(MMUFlags::SPECIAL) {
                     self.resident.sub(PAGE_SIZE);
