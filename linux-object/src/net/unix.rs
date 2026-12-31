@@ -365,6 +365,14 @@ struct UnixInner {
     /// that did not overwrote it, so a drain that made room for the first
     /// message woke nobody.
     msg_room_need: usize,
+    /// How much the queue held when a write into it was last refused
+    /// kernel memory (`crate::kmem`), 0 for none: until the reader takes
+    /// some of it the queue reads as full, so that the writer waits for that
+    /// read as it waits for room (`sock_alloc_send_pskb` waiting on
+    /// `sk_wmem_alloc`). A blocking `write` that met its quota with bytes
+    /// still queued answered `ENOMEM`, where Linux sleeps until the reader
+    /// gives them back (stress-ng `sockpair`, which fills a thousand pairs).
+    refused_at: usize,
 }
 
 /// How many datagram senders one full queue keeps a wake for. A sender left
@@ -438,6 +446,9 @@ fn note_room_need(queue: &mut UnixInner, need: usize) {
 impl UnixInner {
     /// Room left in this end's inbound queue.
     fn send_space(&self) -> usize {
+        if self.refused_at != 0 && self.buffer.len() >= self.refused_at {
+            return 0;
+        }
         self.queue_cap
             .min(UNIX_STREAM_BUF_MAX)
             .saturating_sub(self.buffer.len())
@@ -630,6 +641,7 @@ impl Default for UnixSocketState {
                 dgram_sources: VecDeque::new(),
                 peer_name: String::new(),
                 msg_room_need: 0,
+                refused_at: 0,
                 filter: None,
                 cookie: crate::bpf::new_socket_cookie(),
             })),
@@ -949,8 +961,22 @@ impl UnixSocketState {
             if pi.buffer.is_empty() && pi.buffer.capacity() > BUFFER_KEPT {
                 pi.buffer = VecDeque::new();
             }
-            return Err(e.into());
+            // With bytes of its still queued, the next read gives some back:
+            // the queue is full until then, as for a writer short of room.
+            // An empty queue has no read to wait for.
+            if pi.buffer.is_empty() {
+                return Err(e.into());
+            }
+            pi.refused_at = pi.buffer.len();
+            if message {
+                note_room_need(&mut pi, n.max(1));
+            }
+            let listed = full(&mut pi);
+            drop(pi);
+            self.wait_for_room(&peer, 1, listed);
+            return Err(LxError::EAGAIN);
         }
+        pi.refused_at = 0;
         let n_offset = pi.total_written;
         // Tag the batch with the offset of the message's FIRST byte: the
         // peer receives the fds on the recvmsg that reads past it (see
