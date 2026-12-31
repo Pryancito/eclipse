@@ -26,6 +26,15 @@ path = "src/bin/eclipse-ext4.rs"
 name = "eclipse-eclipsefs"
 path = "src/bin/eclipse-eclipsefs.rs"
 
+# `mkfs -t eclipsefs` and `fsck -t eclipsefs`, as mkfs.ext4 and fsck.ext4.
+[[bin]]
+name = "mkfs-eclipsefs"
+path = "src/bin/mkfs-eclipsefs.rs"
+
+[[bin]]
+name = "fsck-eclipsefs"
+path = "src/bin/fsck-eclipsefs.rs"
+
 [dependencies]
 libc = "0.2"
 # The system calls and the FIFO.

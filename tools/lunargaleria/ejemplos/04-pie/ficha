@@ -1,0 +1,10 @@
+# La ficha de Pie en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Pie
+grupo       = pagina
+fuente      = src/pagina/controles.rs
+descripcion = La fila de abajo de una página: las cuentas a la izquierda y los
+descripcion = botones a la derecha. Se queda quieta mientras lo de en medio se
+descripcion = desplaza, y tapa lo que pasa por debajo.
+descripcion.en = The bottom row of a page: counts on the left, buttons on the
+descripcion.en = right. It stays put while the middle scrolls, and covers what
+descripcion.en = passes under it.

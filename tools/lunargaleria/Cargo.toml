@@ -1,0 +1,48 @@
+[package]
+name = "lunargaleria"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: la galeria de LunUI, cada control con un ejemplo vivo y su codigo al lado"
+
+# Herramienta suelta, como `lunarpagina`: NO es miembro de ningun espacio de
+# trabajo. Va a x86_64-unknown-linux-musl, estatica.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lunargaleria"
+path = "src/main.rs"
+
+[dependencies]
+# Los controles en español, el lector de XAML y la recarga al guardar.
+lunui = { path = "../lunui", default-features = false }
+# Los ejemplos de ajustes son bloques de claves.d: se leen con el mismo
+# lector que el panel de control, y el aspecto con el mismo `Look`.
+lunarbar = { path = "../lunarbar" }
+
+[dev-dependencies]
+# El raton de verdad dentro de sway de las pruebas: el de LunUI
+# (`tools/lunui/tests/comun/raton.rs`), que pide estas dos.
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+# Lo mismo que LunUI: sin el parche, fontique arrastra fontconfig y la crate
+# no cruza a musl. Un parche solo cuenta en la crate que se compila.
+[patch.crates-io]
+fontique = { path = "../../vendor/fontique" }
+
+[profile.release]
+opt-level = 3
+# `lto = "thin"`, no `true`: con LTO entera rustc pasa de 6 GB en
+# `ferroui-base` (ver el LEEME de LunUI).
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = 1
+strip = false
+
+[profile.release.package."*"]
+codegen-units = 16
+debug = false

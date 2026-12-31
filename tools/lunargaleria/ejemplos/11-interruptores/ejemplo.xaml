@@ -1,0 +1,5 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Seccion Grupo="ejemplo">
+    <Interruptores Titulo="En la barra" Claves="barra.*"/>
+  </Seccion>
+</Pagina>

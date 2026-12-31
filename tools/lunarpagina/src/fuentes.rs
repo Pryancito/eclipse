@@ -39,6 +39,8 @@ pub fn de(
     match nombre {
         "dispositivos" => Some(Box::new(Dispositivos::nueva(datos, viva, copiar))),
         "claves" => Some(Box::new(super::claves::Claves::nueva(datos, viva))),
+        "servicios" => Some(Box::new(super::servicios::Servicios::nueva(datos, viva))),
+        "identidad" => Some(Box::new(super::identidad::Identidad::nueva(datos, viva))),
         "" => None,
         otro => {
             eprintln!("lunarpagina: no hay ninguna fuente de datos «{otro}»");

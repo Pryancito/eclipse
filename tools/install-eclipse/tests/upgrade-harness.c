@@ -358,7 +358,7 @@ int main(void) {
     }
 
     /* === 11. la tabla de rutas propias === */
-    assert(ECLIPSE_OWNED_COUNT == 10);
+    assert(ECLIPSE_OWNED_COUNT == 12);
     assert(ESP_LOADER_COUNT == 6);
 
     printf("TODO BIEN\n");

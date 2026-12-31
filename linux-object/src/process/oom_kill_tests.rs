@@ -407,6 +407,32 @@ fn a_group_member_stuck_past_the_grace_no_longer_holds_kills_back() {
     clear_dying();
 }
 
+/// A process stuck past its grace stays out of the ranking after the next
+/// kill, too. Remembering only the last kill, two processes no `SIGKILL`
+/// could end (VT shells whose program was never found) were killed turn
+/// about every grace for half a minute, while the stress test filling
+/// memory was never picked.
+#[test]
+fn a_victim_stuck_past_its_grace_is_never_picked_again_after_later_kills() {
+    let _g = DYING_TEST_LOCK.lock();
+    clear_dying();
+    mark_dying(vec![105], 0);
+    assert!(!still_dying([1, 105, 106], OOM_VICTIM_GRACE_MS));
+    mark_dying(vec![106], OOM_VICTIM_GRACE_MS);
+    assert!(!still_dying([1, 105, 106], 2 * OOM_VICTIM_GRACE_MS));
+    let skipped = dying_pids();
+    assert!(
+        skipped.contains(&105) && skipped.contains(&106),
+        "a stuck victim was forgotten by the next kill: {:?}",
+        skipped
+    );
+    // Gone from the census, its pid is free for a new process.
+    mark_dying(Vec::new(), 3 * OOM_VICTIM_GRACE_MS);
+    assert!(!still_dying([1, 106], 3 * OOM_VICTIM_GRACE_MS));
+    assert_eq!(dying_pids(), [106]);
+    clear_dying();
+}
+
 /// Every process the kill signalled is a victim to the fault path: a
 /// faulting thread of a member stops waiting for memory, as one of the
 /// victim does. The session leader and the rest of the machine are not.

@@ -11,19 +11,38 @@
 //!
 //! The thread object is kept until the process dies, or until an `execve`
 //! from another thread gives its pid to a new leader. It holds its process
-//! strongly, so both of those let it go.
+//! strongly, so both of those let it go. A leader whose process is already
+//! gone when it comes to be kept -- an `exit_group` from the leader runs the
+//! teardown before the leader's own exit files it -- is not kept at all.
 
 use super::*;
 use zircon_object::task::SchedSnapshot;
 
 /// The leader kept; see the module docs.
 #[derive(Default)]
-pub(super) struct ExitedLeader(Mutex<Option<Arc<Thread>>>);
+pub(super) struct ExitedLeader(Mutex<Option<Arc<Thread>>>, Mutex<bool>);
 
 impl LinuxProcess {
     /// Said by the leader's own `exit(2)` while other threads remain.
+    ///
+    /// Not once the process has died ([`Self::close_exited_leader`]): its
+    /// teardown, which lets the leader go, has already been, and a leader
+    /// kept after it would keep the process, which holds it, for good.
     pub fn keep_exited_leader(&self, leader: Arc<Thread>) {
+        let closed = self.exited_leader.1.lock();
+        if *closed {
+            drop(closed);
+            drop(leader);
+            return;
+        }
         *self.exited_leader.0.lock() = Some(leader);
+    }
+
+    /// Let it go for good: the process has died, and no leader is kept
+    /// from here on.
+    pub fn close_exited_leader(&self) -> Option<Arc<Thread>> {
+        *self.exited_leader.1.lock() = true;
+        self.release_exited_leader()
     }
 
     /// The leader, if it has exited while its process runs on.

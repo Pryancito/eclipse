@@ -1,0 +1,35 @@
+<!-- Los servicios de eclipse-init: lo que esta en marcha, lo que no, y lo
+     que arranca al iniciar. Ni medidas ni colores: los pone el tema. Los
+     datos los da la fuente «servicios» (lunarbar::servicios y sysmon, lo
+     mismo que el panel de control). -->
+<Pagina xmlns="https://github.com/ferroui"
+        Titulo="Servicios"
+        Datos="servicios">
+
+  <Fichas Valores="{Binding Filtros}" Valor="{Binding Filtro}"/>
+
+  <Tabla Filas="{Binding Servicios}" Elegida="{Binding Elegido}">
+    <Columna Titulo="Servicio" Texto="{Binding Nombre}"
+             Debajo="{Binding Descripcion}"/>
+    <Columna Titulo="Estado" Texto="{Binding Estado}"
+             Color="{Binding Tono}" Punto="si"/>
+    <Columna Titulo="Al arrancar" Fichas="{Binding AlArrancar}"
+             Opciones="si:sí no:no" Fijo="{Binding Esencial}"
+             Marca="{Binding Cambiado}"/>
+    <Columna Titulo="Desde" Texto="{Binding Desde}"/>
+  </Tabla>
+
+  <Detalle Titulo="{Binding Elegido.Titulo}"
+           Texto="{Binding Elegido.Ayuda}"/>
+
+  <Pie>
+    <Cuenta Valor="{Binding EnMarcha}" Texto="en marcha" Tono="bien"/>
+    <Cuenta Valor="{Binding Parados}" Texto="parados" Tono="aviso"/>
+    <Cuenta Valor="{Binding Abandonados}" Texto="abandonados" Tono="peligro"/>
+    <Cuenta Valor="{Binding SinAplicar}" Texto="sin aplicar" Tono="acento"/>
+    <Boton Texto="Ver registro" Orden="registro"/>
+    <Boton Texto="Reiniciar" Orden="reiniciar"/>
+    <Boton Texto="{Binding Elegido.Arrancar}" Orden="iniciar-o-parar"/>
+    <Boton Texto="Aplicar" Orden="aplicar" Principal="si"/>
+  </Pie>
+</Pagina>

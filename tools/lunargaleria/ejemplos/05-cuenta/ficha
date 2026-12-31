@@ -1,0 +1,16 @@
+# La ficha de Cuenta en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Cuenta
+grupo       = pagina
+fuente      = src/pagina/controles.rs
+descripcion = Un número y lo que cuenta, para el pie. El número lleva el color
+descripcion = de su tono; el texto, el normal. Cambia solo cuando cambia el
+descripcion = dato.
+descripcion.en = A number and what it counts, for the footer. The number takes its
+descripcion.en = tone colour; the text, the normal one. It changes by itself when
+descripcion.en = the data does.
+propiedad   = Valor | texto | el número; casi siempre un {Binding}
+propiedad   = Texto | texto | lo que cuenta
+propiedad   = Tono | texto | bien, aviso, peligro, tenue o acento
+propiedad.en = Valor | text | the number; almost always a {Binding}
+propiedad.en = Texto | text | what it counts
+propiedad.en = Tono | text | bien, aviso, peligro, tenue or acento

@@ -1,0 +1,10 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Seccion Grupo="ejemplo">
+    <Deslizador Clave="ej.fps"/>
+  </Seccion>
+  <Seccion Grupo="estados">
+    <Deslizador Clave="ej.reposo"/>
+    <Deslizador Clave="ej.cambiado"/>
+    <Deslizador Clave="ej.mal"/>
+  </Seccion>
+</Pagina>

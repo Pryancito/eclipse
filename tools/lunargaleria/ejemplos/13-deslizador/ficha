@@ -1,0 +1,20 @@
+# La ficha de Deslizador en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Deslizador
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Un riel que solo se para en los valores admitidos. Sirve para un
+descripcion = ajuste de tipo elegir con números, o de tipo numero con Min, Max y
+descripcion = Paso. El nombre, la ayuda y los valores salen del ajuste, no del
+descripcion = fichero.
+descripcion.en = A rail that only stops on allowed values. It fits a choose setting
+descripcion.en = with numbers, or a number setting with Min, Max and Step. Name,
+descripcion.en = help and values come from the setting, not from the file.
+propiedad   = Clave | texto | el ajuste que muestra; obligatoria
+propiedad.en = Clave | text | the setting it shows; required
+tecla       = ← → | un valor
+tecla       = Inicio Fin | los extremos
+tecla       = clic en el riel | el valor más cercano
+tecla.en    = ← → | one value
+tecla.en    = Home End | the ends
+tecla.en    = click on the rail | the nearest value
+sin-aplicar = ej.cambiado

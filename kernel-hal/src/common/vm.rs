@@ -203,6 +203,14 @@ pub trait GenericPageTable: Sync + Send {
     /// (libos, tests) whose `unmap`/`update` don't defer anything.
     fn remote_flush_all(&self) {}
 
+    /// [`remote_flush_all`](Self::remote_flush_all) for a change of the one
+    /// page of `vaddr`: an implementation may invalidate that page alone,
+    /// here and on the other CPUs, where the full flush reloads `CR3` and
+    /// empties the whole TLB. Defaults to the full flush.
+    fn remote_flush_page(&self, _vaddr: VirtAddr) {
+        self.remote_flush_all()
+    }
+
     /// Begin or end a *gather window* on this address space: while one is open,
     /// [`remote_flush_all`](Self::remote_flush_all) only records that a flush is
     /// owed instead of performing it, and closing the window performs at most

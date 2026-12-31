@@ -1,0 +1,37 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Otro grupo
+en = Another group
+
+[ej.reloj]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = reloj
+tipo = si-no
+valores = si no
+defecto = si
+es = Reloj
+en = Clock
+
+[ej.fecha]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = fecha
+tipo = si-no
+valores = si no
+defecto = si
+es = Fecha
+en = Date
+
+[ej.segundos]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = segundos
+tipo = si-no
+valores = si no
+defecto = no
+es = Segundos
+en = Seconds

@@ -305,3 +305,158 @@ fn an_idle_private_file_cache_is_kept() {
         "dropping the shared entries that WERE pruned took the library cache with them"
     );
 }
+
+/// One handle on a ramfs file, as a filesystem that makes a new one for
+/// each lookup (btrfs) hands out: two of them name the same file and the
+/// same cache.
+struct Handle(Arc<dyn INode>);
+
+impl INode for Handle {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
+        self.0.write_at(offset, buf)
+    }
+
+    fn poll(&self) -> Result<PollStatus, FsError> {
+        self.0.poll()
+    }
+
+    fn metadata(&self) -> Result<Metadata, FsError> {
+        self.0.metadata()
+    }
+
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        self.0.fs()
+    }
+
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// A file mapped, closed, opened again through a new handle and stored into
+/// through a mapping of that one: once both handles are closed, eviction
+/// still writes those stores to the file. The registry's weak handle names
+/// the latest opener's, which died at its close; the cache's own source
+/// still has the first one. Evicted with no writeback, the stores were lost
+/// and the file read back as it was before them (xfstests generic/074, the
+/// second round of `fstest -m` on btrfs).
+#[test]
+fn eviction_after_a_reopen_through_a_new_handle_still_writes_back() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    let fs = RamFS::new();
+    let node = fs
+        .root_inode()
+        .create("f", FileType::File, 0o644)
+        .expect("create failed");
+    node.write_at(0, b"old").expect("write failed");
+
+    let first: Arc<dyn INode> = Arc::new(Handle(node.clone()));
+    let vmo = inode_cache_vmo(&first, "h", 3, 0, PAGE_SIZE, true).expect("first mapping");
+    drop(vmo);
+    drop(first);
+
+    let again: Arc<dyn INode> = Arc::new(Handle(node.clone()));
+    let vmo = inode_cache_vmo(&again, "h", 3, 0, PAGE_SIZE, true).expect("second mapping");
+    vmo.write(0, b"NEW").expect("store through the mapping");
+    drop(vmo);
+    drop(again);
+
+    // Any later registry access prunes.
+    let (_other_node, other, _) = probe_file(b"x");
+    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
+
+    let key = (
+        Arc::as_ptr(&fs) as *const () as usize,
+        node.metadata().unwrap().inode,
+    );
+    assert!(
+        !SHARED_FILE_VMOS.lock().contains_key(&key),
+        "the cache was not evicted, so this proves nothing"
+    );
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"NEW", "the stores of the second mapping were lost");
+}
+
+/// A ramfs file that counts its reads.
+struct CountingHandle(Arc<dyn INode>, Arc<AtomicUsize>);
+
+impl INode for CountingHandle {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
+        self.0.write_at(offset, buf)
+    }
+
+    fn poll(&self) -> Result<PollStatus, FsError> {
+        self.0.poll()
+    }
+
+    fn metadata(&self) -> Result<Metadata, FsError> {
+        self.0.metadata()
+    }
+
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        self.0.fs()
+    }
+
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// Once a cache that was stored into through a mapping has been written
+/// back with nothing mapping it, a `stat` (or `fsync`) has nothing left to
+/// write and must not read the file to find that out: every `stat` read the
+/// whole file back to compare it with the cache, and `fsx`, which stats its
+/// file at every step, ran 8x slower than on Linux on a file it had mapped
+/// once (xfstests generic/127). A new mapping makes the cache a candidate
+/// again.
+#[test]
+fn a_cache_written_back_while_unmapped_is_not_compared_again() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    let fs = RamFS::new();
+    let node = fs
+        .root_inode()
+        .create("f", FileType::File, 0o644)
+        .expect("create failed");
+    node.write_at(0, &[b'o'; 3 * PAGE_SIZE])
+        .expect("write failed");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let file: Arc<dyn INode> = Arc::new(CountingHandle(node.clone(), reads.clone()));
+    let len = 3 * PAGE_SIZE;
+
+    let vmo = inode_cache_vmo(&file, "c", len, 0, len, true).expect("mapping");
+    vmo.write(0, b"NEW").expect("store through the mapping");
+    drop(vmo);
+    writeback::flush_inode(&file).expect("first flush");
+    let mut buf = [0u8; 3];
+    node.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf, b"NEW", "the first flush wrote the store");
+
+    let before = reads.load(Ordering::SeqCst);
+    for _ in 0..4 {
+        writeback::flush_inode(&file).expect("later flush");
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        before,
+        "a clean cache was compared with its file again"
+    );
+
+    let vmo = inode_cache_vmo(&file, "c", len, 0, len, true).expect("mapping again");
+    vmo.write(PAGE_SIZE, b"TWO")
+        .expect("store through the new mapping");
+    drop(vmo);
+    writeback::flush_inode(&file).expect("flush after the new mapping");
+    node.read_at(PAGE_SIZE, &mut buf).unwrap();
+    assert_eq!(&buf, b"TWO", "a store after a new mapping was not written");
+    drop(file);
+}

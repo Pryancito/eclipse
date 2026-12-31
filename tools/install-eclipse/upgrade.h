@@ -66,6 +66,10 @@ static const struct refresh_entry ECLIPSE_OWNED[] = {
     { "usr/local/bin", REFRESH_TREE, NULL },
     /* PID 1: va emparejado con el kernel que se acaba de copiar a la ESP. */
     { "sbin/eclipse-init", REFRESH_FILE, NULL },
+    /* Las herramientas de EclipseFS: un fsck viejo con un núcleo nuevo podría
+     * dar por dañado (o reparar mal) lo que el núcleo nuevo escribe. */
+    { "sbin/mkfs.eclipsefs", REFRESH_FILE, NULL },
+    { "sbin/fsck.eclipsefs", REFRESH_FILE, NULL },
     /* Las filas de servicios: describen los programas de la imagen. */
     { "etc/eclipse/services", REFRESH_SUFFIX, ".service" },
     /* Los manifiestos de los drivers: igual, describen los de la imagen. */

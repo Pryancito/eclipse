@@ -1,0 +1,16 @@
+# Muestra: dos llaves; solo la raiz se exporta y solo la de sesion se renueva.
+# «Llave» es la fila elegida: los Ver la leen.
+[Llaves]
+Nombre    = raíz
+Para      = firma las demás
+Estado    = guardada
+Tono      = bien
+Raiz      = si
+Renovable = no
+[Llaves]
+Nombre    = sesión
+Para      = cifra lo de cada día
+Estado    = caduca en 12 días
+Tono      = aviso
+Raiz      = no
+Renovable = si

@@ -1,0 +1,50 @@
+<!-- La identidad de esta maquina: su QR y su huella, sus tres llaves y las
+     maquinas Eclipse que el faro ha probado cerca. Los datos los da la
+     fuente «identidad» (lunarbar::identidad, llaves y faro, lo mismo que el
+     panel de control). Lo que no se deshace pide dos pulsaciones. -->
+<Pagina xmlns="https://github.com/ferroui"
+        Titulo="Identidad"
+        Datos="identidad">
+
+  <Cabecera Qr="{Binding Codigo}">
+    <Dato Titulo="Nombre" Texto="{Binding Nombre}" Tono="acento"
+          Debajo="{Binding SobreNombre}"/>
+    <Dato Titulo="Identidad" Texto="{Binding Huella}" Tono="acento"
+          Debajo="{Binding SobreHuella}"/>
+    <Dato Titulo="Firma" Firma="{Binding Bytes}"/>
+    <Dato Titulo="Visible en la red" Llave="{Binding Visible}"
+          Debajo="{Binding SobreRed}"/>
+  </Cabecera>
+
+  <Seccion Titulo="Llaves" Nota="{Binding Carpeta}">
+    <Tabla Filas="{Binding Llaves}" Elegida="{Binding Llave}">
+      <Columna Titulo="Llave" Texto="{Binding Nombre}" Debajo="{Binding Para}"/>
+      <Columna Titulo="Algoritmo" Texto="{Binding Algoritmo}"/>
+      <Columna Titulo="Huella" Texto="{Binding Huella}" Tono="acento"/>
+      <Columna Titulo="Estado" Texto="{Binding Estado}" Color="{Binding Tono}"
+               Barra="{Binding Vida}"/>
+    </Tabla>
+    <Botones>
+      <Boton Texto="Exportar" Orden="exportar" Ver="{Binding Llave.Raiz}"/>
+      <Boton Texto="Importar" Orden="importar" Ver="{Binding Llave.Raiz}"/>
+      <Boton Texto="Apartar" Orden="apartar" Ver="{Binding Llave.Raiz}"/>
+      <Boton Texto="{Binding Llave.Renovar}" Orden="renovar"
+             Ver="{Binding Llave.Renovable}"/>
+    </Botones>
+    <Campo Texto="{Binding Copia}" Ver="{Binding Importando}"
+           Pista="escribe el código de la copia (55 letras)"/>
+  </Seccion>
+
+  <Seccion Titulo="Máquinas cerca" Nota="{Binding Cuantas}">
+    <Tabla Filas="{Binding Cerca}" Elegida="{Binding Maquina}">
+      <Columna Titulo="Máquina" Firma="{Binding Bytes}" Texto="{Binding Nombre}"/>
+      <Columna Titulo="Huella" Texto="{Binding Huella}" Tono="acento"/>
+      <Columna Titulo="Dirección" Texto="{Binding Direccion}" Tono="tenue"/>
+      <Columna Titulo="Estado" Texto="{Binding Estado}" Color="{Binding Tono}"/>
+    </Tabla>
+    <Botones>
+      <Boton Texto="{Binding Maquina.Conocer}" Orden="conocida"/>
+      <Boton Texto="{Binding Maquina.Entrar}" Orden="entra"/>
+    </Botones>
+  </Seccion>
+</Pagina>

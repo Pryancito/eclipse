@@ -1,0 +1,11 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Cabecera Qr="{Binding Codigo}">
+    <Dato Titulo="Texto" Texto="{Binding Nombre}"/>
+    <Dato Titulo="Con tono" Texto="{Binding Huella}" Tono="acento"/>
+    <Dato Titulo="Con debajo" Texto="{Binding Estado}" Tono="aviso"
+          Debajo="{Binding SobreEstado}"/>
+    <Dato Titulo="Firma" Firma="{Binding Bytes}"/>
+    <Dato Titulo="Llave" Llave="{Binding Visible}"
+          Debajo="{Binding SobreRed}"/>
+  </Cabecera>
+</Pagina>

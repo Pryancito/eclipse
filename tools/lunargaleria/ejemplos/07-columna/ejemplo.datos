@@ -1,0 +1,50 @@
+# Muestra: cuatro servicios. «Fijo» deja quietas las fichas de lo esencial;
+# «Cambiado» pinta la raya de sin aplicar.
+[Servicios]
+Nombre      = eclipse-red
+Descripcion = la red cableada y la wifi
+Estado      = en marcha
+Tono        = bien
+Memoria     = 12 MiB
+Carga       = 0.2
+AlArrancar  = si
+Esencial    = si
+Cambiado    = no
+Huella      = 7f3a·91c2
+Bytes       = 7f3a91c2e04b55d8
+[Servicios]
+Nombre      = lunarbg
+Descripcion = el fondo de escritorio
+Estado      = en marcha
+Tono        = bien
+Memoria     = 48 MiB
+Carga       = 0.45
+AlArrancar  = si
+Esencial    = no
+Cambiado    = no
+Huella      = 0c88·d41e
+Bytes       = 0c88d41e7a2290f3
+[Servicios]
+Nombre      = impresoras
+Descripcion = la cola de impresión
+Estado      = parado
+Tono        = aviso
+Memoria     = 0 MiB
+Carga       = 0
+AlArrancar  = no
+Esencial    = no
+Cambiado    = si
+Huella      = b215·6e0a
+Bytes       = b2156e0a19cc4d77
+[Servicios]
+Nombre      = copias
+Descripcion = la copia de seguridad diaria
+Estado      = abandonado
+Tono        = peligro
+Memoria     = 310 MiB
+Carga       = 0.9
+AlArrancar  = si
+Esencial    = no
+Cambiado    = no
+Huella      = 4e09·a3b7
+Bytes       = 4e09a3b75f1c8826

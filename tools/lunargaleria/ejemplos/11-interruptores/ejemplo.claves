@@ -1,0 +1,97 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Estados
+en = States
+
+[barra.b0]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b0
+tipo = si-no
+valores = si no
+defecto = si
+es = Escritorios
+en = Desktops
+
+[barra.b1]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b1
+tipo = si-no
+valores = si no
+defecto = si
+es = Título de la ventana
+en = Window title
+
+[barra.b2]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b2
+tipo = si-no
+valores = si no
+defecto = si
+es = CPU
+en = CPU
+
+[barra.b3]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b3
+tipo = si-no
+valores = si no
+defecto = si
+es = Memoria
+en = Memory
+
+[barra.b4]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b4
+tipo = si-no
+valores = si no
+defecto = si
+es = Red
+en = Network
+
+[barra.b5]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b5
+tipo = si-no
+valores = si no
+defecto = si
+es = Temperatura
+en = Temperature
+
+[barra.b6]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b6
+tipo = si-no
+valores = si no
+defecto = no
+es = Batería
+en = Battery
+
+[barra.b7]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b7
+tipo = si-no
+valores = si no
+defecto = si
+es = Disco
+en = Disk
+
+[barra.b8]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = b8
+tipo = si-no
+valores = si no
+defecto = no
+es = Tiempo en marcha
+en = Uptime

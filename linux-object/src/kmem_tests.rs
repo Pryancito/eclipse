@@ -861,10 +861,66 @@ mod queues {
                 }
                 assert!(sent <= 64 * 1024, "the quota did not hold");
             };
-            assert_eq!(refused, crate::error::LxError::ENOMEM);
+            // Its bytes still queued: a full queue to the writer, which
+            // waits for the reader rather than failing.
+            assert_eq!(refused, crate::error::LxError::EAGAIN);
             assert_eq!(charged(acct), sent + RUN_COST);
             drop((a, b));
             assert_eq!(charged(acct), 0);
+        });
+    }
+
+    /// Over its quota with bytes of its still queued, a writer is told the
+    /// queue is full (`EAGAIN`, not writable) until the reader takes some,
+    /// and may write again after: Linux sleeps in `sock_alloc_send_pskb`
+    /// there. It answered `ENOMEM`, and stress-ng `sockpair` failed. With
+    /// nothing queued there is no read to wait for, and it is `ENOMEM`.
+    #[test]
+    fn a_unix_send_over_the_quota_waits_for_the_reader_like_a_full_queue() {
+        use crate::fs::FileLike;
+        as_a_process_limited_to(45_203, 64 * 1024, |_| {
+            let a = UnixSocketState::new();
+            let b = UnixSocketState::new();
+            UnixSocketState::connect_pair(&a, &b);
+            let chunk = alloc::vec![7u8; 16 * 1024];
+            let refused = loop {
+                if let Err(e) = Socket::write(&*a, &chunk, None) {
+                    break e;
+                }
+            };
+            assert_eq!(
+                refused,
+                crate::error::LxError::EAGAIN,
+                "a write over the quota with bytes queued failed instead of waiting"
+            );
+            assert!(
+                !FileLike::poll(&*a, crate::fs::PollEvents::OUT)
+                    .unwrap()
+                    .write,
+                "the writer is not told to wait for the reader"
+            );
+            let mut buf = alloc::vec![0u8; 16 * 1024];
+            async_std::task::block_on(Socket::read(&*b, &mut buf))
+                .0
+                .unwrap();
+            assert!(
+                FileLike::poll(&*a, crate::fs::PollEvents::OUT)
+                    .unwrap()
+                    .write
+            );
+            assert!(Socket::write(&*a, &chunk[..1024], None).is_ok());
+            drop((a, b));
+        });
+        as_a_process_limited_to(45_204, 1024, |_| {
+            let a = UnixSocketState::new();
+            let b = UnixSocketState::new();
+            UnixSocketState::connect_pair(&a, &b);
+            let chunk = alloc::vec![7u8; 16 * 1024];
+            assert_eq!(
+                Socket::write(&*a, &chunk, None).err(),
+                Some(crate::error::LxError::ENOMEM)
+            );
+            drop((a, b));
         });
     }
 

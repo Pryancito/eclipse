@@ -100,6 +100,13 @@ pub trait FrameFiller: Send + Sync {
     fn may_write(&self, _offset: usize) -> bool {
         true
     }
+
+    /// The source itself, for its owner to recognise: a page cache asks its
+    /// own source which file it reads, when every other handle on that file
+    /// is gone.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 /// Virtual Memory Object Trait
@@ -195,6 +202,11 @@ pub trait VMObjectTrait: Sync + Send {
     /// mapping's `madvise` and a read fault never maps the global zero page.
     fn is_file_backed(&self) -> bool {
         false
+    }
+
+    /// The source this object is demand-paged from, if it has one.
+    fn frame_source(&self) -> Option<Arc<dyn FrameFiller>> {
+        None
     }
 
     /// Whether any live mapping of this object passes `pred`. Objects that
@@ -1252,6 +1264,11 @@ impl VmObject {
     /// private snapshot of one).
     pub fn is_file_backed(&self) -> bool {
         self.trait_.is_file_backed()
+    }
+
+    /// See [`VMObjectTrait::frame_source`].
+    pub fn frame_source(&self) -> Option<Arc<dyn FrameFiller>> {
+        self.trait_.frame_source()
     }
 
     /// `is_file_backed() || is_borrower()`, in one question (see

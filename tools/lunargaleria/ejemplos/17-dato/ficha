@@ -1,0 +1,25 @@
+# La ficha de Dato en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Dato
+grupo       = datos
+fuente      = src/pagina/identidad.rs
+descripcion = Un título y su valor, dentro de una Cabecera. Los títulos son una
+descripcion = columna que mide lo que el más largo. El valor puede ser texto,
+descripcion = una firma (las barras de una huella) o una llave enlazada en los
+descripcion = dos sentidos.
+descripcion.en = A title and its value, inside a Cabecera. The titles are a column
+descripcion.en = as wide as the longest. The value can be text, a signature (the
+descripcion.en = bars of a fingerprint) or a switch bound both ways.
+propiedad   = Titulo | texto | lo de la izquierda
+propiedad   = Texto | {Binding} | el valor
+propiedad   = Tono | texto | su color: acento, aviso…
+propiedad   = Debajo | {Binding} | una segunda línea, tenue
+propiedad   = Firma | {Binding} | bytes en hexadecimal, en vez de texto
+propiedad   = Llave | {Binding} | un si-no, de ida y vuelta, en vez de texto
+propiedad.en = Titulo | text | what goes on the left
+propiedad.en = Texto | {Binding} | the value
+propiedad.en = Tono | text | its colour: acento, aviso…
+propiedad.en = Debajo | {Binding} | a second, dim line
+propiedad.en = Firma | {Binding} | bytes in hex, instead of text
+propiedad.en = Llave | {Binding} | a yes-no, both ways, instead of text
+tecla       = clic, espacio | cambia la llave
+tecla.en    = click, space | flips the switch

@@ -235,3 +235,25 @@ fn de_bin_solo_se_renuevan_los_programas_de_eclipse() {
         }
     }
 }
+
+/// `mkfs.eclipsefs` y `fsck.eclipsefs` van en `/sbin` (no tienen prefijo de
+/// `/bin`): cada uno se renueva por su nombre, y cada nombre con el que se
+/// compila es un `[[bin]]` del paquete que los construye. Si no, la imagen
+/// saldría sin ellos y nada lo diría: `mkfs -t eclipsefs` fallaría en la
+/// máquina del usuario.
+#[test]
+fn las_herramientas_de_eclipsefs_se_construyen_y_se_renuevan() {
+    let paths = owned_paths();
+    let manifest = fs::read_to_string(PROJECT_DIR.join("tools/eclipse-btrfs/Cargo.toml")).unwrap();
+    for (built_as, name) in udriver::ECLIPSEFS_PROGS {
+        assert!(
+            manifest.contains(&format!("name = \"{built_as}\"")),
+            "{built_as} no es un binario de tools/eclipse-btrfs"
+        );
+        let rel = format!("sbin/{name}");
+        assert!(
+            paths.iter().any(|(r, k)| *r == rel && k == "REFRESH_FILE"),
+            "la actualización no renueva /{rel}"
+        );
+    }
+}

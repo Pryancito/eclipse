@@ -69,12 +69,12 @@ const RELLENO_FICHA: f64 = 12.0;
 /// Lo que se separa una fila de ajuste de la siguiente, arriba y abajo.
 const RELLENO_FILA: f64 = 8.0;
 /// El alto de un control: dos em de la letra de LunUI.
-const ALTO_CONTROL: f64 = 32.0;
+pub(crate) const ALTO_CONTROL: f64 = 32.0;
 
 // ── leer los datos ──────────────────────────────────────────────────────────
 
 /// Los datos de la pagina que tiene encima un control.
-fn datos_de(control: &Control) -> Option<Datos> {
+pub(crate) fn datos_de(control: &Control) -> Option<Datos> {
     control
         .data_context()
         .and_then(|d| d.downcast_ref::<Datos>().cloned())
@@ -147,12 +147,12 @@ pub fn encaja(patron: &str, clave: &str) -> bool {
 }
 
 /// Un trazo de un pincel, de `grueso` px.
-fn trazo(pincel: &Rc<dyn IBrush>, grueso: f64) -> Rc<dyn IPen> {
+pub(crate) fn trazo(pincel: &Rc<dyn IBrush>, grueso: f64) -> Rc<dyn IPen> {
     Pen::with_brush(Some(pincel.clone()), grueso).into()
 }
 
 /// El radio de esquina del tema (4 en Corona y en tecno).
-fn radio(desde: &Control) -> f32 {
+pub(crate) fn radio(desde: &Control) -> f32 {
     desde
         .try_find_resource(
             &ferroui_base::controls::ResourceKey::String("ControlCornerRadius".into()),
@@ -164,7 +164,7 @@ fn radio(desde: &Control) -> f32 {
 }
 
 /// El anillo de foco de LunUI: 2 px en el color del texto, separado 1 px.
-fn pintar_foco(control: &Control, contexto: &mut DrawingContext, caja: Rect) {
+pub(crate) fn pintar_foco(control: &Control, contexto: &mut DrawingContext, caja: Rect) {
     if !control.is_focused() {
         return;
     }
@@ -418,10 +418,33 @@ pub struct Fichas {
     fichas: RefCell<Vec<(String, Ref<TextBlock>)>>,
     elegida: Cell<usize>,
     al_cambiar: AlCambiar,
+    /// Se ve, atenuada, pero no se cambia (un servicio esencial).
+    fijo: Cell<bool>,
 }
 
 ferro_class!(Fichas: Panel);
+ferro_class_info!(Fichas { new: Fichas::new });
 ferro_impl_classes!(Fichas: InteractiveImpl, ControlImpl, PanelImpl);
+
+ferro_properties! { impl Fichas {
+    /// Las fichas: `valor:Etiqueta` separadas por espacios, con `_` donde la
+    /// etiqueta lleva un espacio (`todos:Todos parados:Sin_arrancar`).
+    pub fn valores_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Fichas, _>("Valores", None)
+    }
+    pub fn valor_property() -> StyledProperty<Option<String>> {
+        // En los dos sentidos por defecto: la ficha elegida vuelve a los
+        // datos.
+        FerroProperty::register_with::<Fichas, _>(
+            "Valor",
+            StyledPropertyOptions::new(None).default_binding_mode(ferroui_base::data::BindingMode::TwoWay),
+        )
+    }
+    /// `Fijo="si"`: se ve pero no se cambia.
+    pub fn fijo_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Fichas, _>("Fijo", None)
+    }
+} }
 
 impl FerroObjectImpl for Fichas {
     fn constructed(this: &Self) {
@@ -431,11 +454,44 @@ impl FerroObjectImpl for Fichas {
             ferroui_base::media::Brushes::transparent() as Rc<dyn IBrush>
         ));
     }
+
+    fn on_property_changed(this: &Self, cambio: &FerroPropertyChangedEventArgs<'_>) {
+        Self::parent_on_property_changed(this, cambio);
+        let p = cambio.property();
+        if p == Self::valores_property().as_property() {
+            let texto = this.get_value(Self::valores_property()).unwrap_or_default();
+            this.poner_valores(&leer_valores(&texto));
+            if let Some(v) = this.get_value(Self::valor_property()) {
+                this.poner(&v);
+            }
+        } else if p == Self::valor_property().as_property() {
+            if let Some(v) = this.get_value(Self::valor_property()) {
+                this.poner(&v);
+            }
+        } else if p == Self::fijo_property().as_property() {
+            this.poner_fijo(this.get_value(Self::fijo_property()).as_deref() == Some("si"));
+        }
+    }
+}
+
+/// `valor:Etiqueta valor2:Etiqueta_larga` en pares; sin `:`, la etiqueta es
+/// el valor.
+pub(crate) fn leer_valores(texto: &str) -> Vec<(String, String)> {
+    texto
+        .split_whitespace()
+        .map(|par| {
+            let (v, e) = par.split_once(':').unwrap_or((par, par));
+            (v.to_string(), e.replace('_', " "))
+        })
+        .collect()
 }
 
 impl InputElementImpl for Fichas {
     fn on_pointer_pressed(this: &Self, e: &PointerPressedEventArgs) {
         Self::parent_on_pointer_pressed(this, e);
+        if this.fijo.get() {
+            return;
+        }
         this.focus();
         let x = e.get_position(Some(this)).x;
         let i = this.fichas.borrow().iter().position(|(_, t)| {
@@ -450,7 +506,7 @@ impl InputElementImpl for Fichas {
     fn on_key_down(this: &Self, e: &KeyEventArgs) {
         Self::parent_on_key_down(this, e);
         let n = this.fichas.borrow().len();
-        if n == 0 {
+        if n == 0 || this.fijo.get() {
             return;
         }
         let i = this.elegida.get();
@@ -546,6 +602,7 @@ impl Fichas {
             fichas: RefCell::new(Vec::new()),
             elegida: Cell::new(0),
             al_cambiar: RefCell::new(None),
+            fijo: Cell::new(false),
         }
     }
 
@@ -598,8 +655,30 @@ impl Fichas {
         self.pintar_textos();
         self.invalidate_visual();
         if cambia {
+            self.set_current_value(Self::valor_property(), Some(v.clone()));
             avisar_cambio(&self.al_cambiar, v);
         }
+    }
+
+    /// Fija o suelta: fija se ve atenuada y no admite cambios.
+    pub fn poner_fijo(&self, fijo: bool) {
+        self.fijo.set(fijo);
+        self.set_focusable(!fijo);
+        self.set_opacity(if fijo { 0.55 } else { 1.0 });
+        self.invalidate_visual();
+    }
+
+    pub fn es_fijo(&self) -> bool {
+        self.fijo.get()
+    }
+
+    /// Cuantas fichas tiene, y cual esta elegida.
+    pub fn numero(&self) -> usize {
+        self.fichas.borrow().len()
+    }
+
+    pub fn indice(&self) -> usize {
+        self.elegida.get()
     }
 
     fn pintar_textos(&self) {
@@ -1858,6 +1937,11 @@ ferro_properties! { impl Seccion {
     pub fn titulo_property() -> StyledProperty<Option<String>> {
         FerroProperty::register::<Seccion, _>("Titulo", None)
     }
+    /// Lo que se lee a la derecha de la cabecera en vez de la cuenta del
+    /// grupo (`Nota="{Binding Carpeta}"`).
+    pub fn nota_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Seccion, _>("Nota", None)
+    }
 } }
 
 impl FerroObjectImpl for Seccion {
@@ -1874,7 +1958,10 @@ impl FerroObjectImpl for Seccion {
     fn on_property_changed(this: &Self, cambio: &FerroPropertyChangedEventArgs<'_>) {
         Self::parent_on_property_changed(this, cambio);
         let p = cambio.property();
-        if p == Self::grupo_property().as_property() || p == Self::titulo_property().as_property() {
+        if p == Self::grupo_property().as_property()
+            || p == Self::titulo_property().as_property()
+            || p == Self::nota_property().as_property()
+        {
             this.rotular();
         }
     }
@@ -1908,11 +1995,13 @@ impl LayoutableImpl for Seccion {
         let mut alto = 0.0;
         let mut ancho: f64 = 0.0;
         let mut alguna = false;
-        for h in this.filas() {
+        let filas = this.filas();
+        for (i, h) in filas.iter().enumerate() {
             h.measure(Size::new(disponible.width, f64::INFINITY));
             let d = h.desired_size();
             if d.height > 0.0 {
                 alguna = true;
+                alto += hueco_antes(&filas, i);
             }
             alto += d.height;
             ancho = ancho.max(d.width);
@@ -1939,12 +2028,32 @@ impl LayoutableImpl for Seccion {
             }
             y = dn.height.max(dc.height) + HUECO;
         }
-        for h in this.filas() {
+        let filas = this.filas();
+        for (i, h) in filas.iter().enumerate() {
             let alto = h.desired_size().height;
+            if alto > 0.0 {
+                y += hueco_antes(&filas, i);
+            }
             h.arrange(Rect::new(0.0, y, tamaño.width, alto));
             y += alto;
         }
         tamaño
+    }
+}
+
+/// Las filas de ajustes van pegadas (cada una lleva su relleno); una tabla,
+/// una fila de botones o un campo se separan de lo de arriba un hueco.
+fn hueco_antes(filas: &[Ref<Control>], i: usize) -> f64 {
+    let suelta = |h: &Ref<Control>| {
+        h.cast::<super::controles::Tabla>().is_some()
+            || h.cast::<super::identidad::Botones>().is_some()
+            || h.cast::<Campo>().is_some()
+    };
+    let antes = filas[..i].iter().any(|h| h.desired_size().height > 0.0);
+    if antes && suelta(&filas[i]) {
+        HUECO
+    } else {
+        0.0
     }
 }
 
@@ -2026,7 +2135,10 @@ impl Seccion {
             .as_ref()
             .and_then(|n| n.texto("Total"))
             .and_then(|t| t.parse::<usize>().ok());
-        c.set_text(total.map(|t| format!("{t:02}")).as_deref());
+        match self.get_value(Self::nota_property()) {
+            Some(nota) => c.set_text(Some(nota.as_str())),
+            None => c.set_text(total.map(|t| format!("{t:02}")).as_deref()),
+        }
         c.set_foreground(pincel(self, "TextFillColorSecondaryBrush"));
     }
 }
@@ -2061,6 +2173,10 @@ ferro_properties! { impl Campo {
     }
     pub fn pista_property() -> StyledProperty<Option<String>> {
         FerroProperty::register::<Campo, _>("Pista", None)
+    }
+    /// `Ver="no"` lo quita de la pagina (sin dejar hueco).
+    pub fn ver_property() -> StyledProperty<Option<String>> {
+        FerroProperty::register::<Campo, _>("Ver", None)
     }
 } }
 
@@ -2105,6 +2221,8 @@ impl FerroObjectImpl for Campo {
         } else if cambio.property() == Self::pista_property().as_property() {
             let pista = this.get_value(Self::pista_property());
             caja.set_placeholder_text(pista.as_deref());
+        } else if cambio.property() == Self::ver_property().as_property() {
+            super::identidad::ver(this, this.get_value(Self::ver_property()));
         }
     }
 }

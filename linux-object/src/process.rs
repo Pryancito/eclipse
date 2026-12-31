@@ -399,7 +399,7 @@ impl ProcessExt for Process {
                         // holds this process too (`exited_leader`).
                         let dropped = {
                             let futexes = lp.release_mm();
-                            let leader = lp.release_exited_leader();
+                            let leader = lp.close_exited_leader();
                             let mut inner = lp.inner.lock();
                             let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.
@@ -806,7 +806,7 @@ impl NewChild for Process {
                         // holds this process too (`exited_leader`).
                         let dropped = {
                             let futexes = lp.release_mm();
-                            let leader = lp.release_exited_leader();
+                            let leader = lp.close_exited_leader();
                             let mut inner = lp.inner.lock();
                             let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.

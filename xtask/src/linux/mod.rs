@@ -3529,6 +3529,7 @@ impl LinuxRootfs {
         }
 
         self.install_lunarpagina(bin);
+        self.install_lunargaleria(bin);
         // lunarbar: the native status/task bar (Rust, static musl). A two-bar
         // panel over wlr-layer-shell + wlr-foreign-toplevel-management, replacing
         // waybar and its GTK/D-Bus/gdk-pixbuf/fontconfig dependency chain.

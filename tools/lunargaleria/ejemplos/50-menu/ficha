@@ -1,0 +1,11 @@
+# La ficha de Menu en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Menu
+grupo       = por-hacer
+descripcion = Un menú escrito en el fichero, con submenús y atajos. LunUI ya
+descripcion = sabe abrir menús como superficies propias (xdg_popup, en
+descripcion = src/emergente.rs) y los usa el Desplegable; falta la etiqueta para
+descripcion = escribirlos en una página.
+descripcion.en = A menu written in the file, with submenus and shortcuts. LunUI can
+descripcion.en = already open menus as surfaces of their own (xdg_popup, in
+descripcion.en = src/emergente.rs) and the Desplegable uses them; the tag to write
+descripcion.en = them in a page is missing.

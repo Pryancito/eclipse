@@ -1,0 +1,43 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Estados
+en = States
+
+[ej.fondo]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = fondo
+tipo = si-no
+valores = si no
+defecto = si
+es = Fondo animado
+en = Animated wallpaper
+ayuda = Quieto gasta menos
+ayuda.en = Still uses less
+
+[ej.reloj]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = reloj
+tipo = si-no
+valores = si no
+defecto = si
+es = Reloj en los anillos
+en = Clock on the rings
+ayuda = Las horas en el fondo
+ayuda.en = The hours on the wallpaper
+
+[ej.barra]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = barra
+tipo = si-no
+valores = si no
+defecto = no
+es = Barra transparente
+en = Transparent bar
+ayuda = Deja ver el fondo
+ayuda.en = Lets the wallpaper through

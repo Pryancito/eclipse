@@ -1,0 +1,7 @@
+# La ficha de Arbol en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Arbol
+grupo       = por-hacer
+descripcion = Filas que se pliegan y despliegan: carpetas, procesos con sus
+descripcion = hijos, grupos de servicios.
+descripcion.en = Rows that fold and unfold: folders, processes with their children,
+descripcion.en = groups of services.

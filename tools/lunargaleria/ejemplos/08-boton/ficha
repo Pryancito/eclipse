@@ -1,0 +1,23 @@
+# La ficha de Boton en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Boton
+grupo       = editar
+fuente      = src/pagina/controles.rs
+descripcion = Un botón del tema que da una orden al programa: la página no sabe
+descripcion = qué hace, solo le pasa el nombre de la orden. El principal va
+descripcion = relleno de acento. Púlsalos: la galería dice qué orden llegó.
+descripcion.en = A theme button that gives the program a command: the page does not
+descripcion.en = know what it does, it only passes on the command name. The main
+descripcion.en = one is filled with the accent. Press them: the gallery says which
+descripcion.en = command arrived.
+propiedad   = Texto | texto | lo que pone
+propiedad   = Orden | texto | lo que recibe el programa
+propiedad   = Principal | si | relleno de acento; uno por página
+propiedad   = Ver | {Binding} | con no, no se ve ni deja hueco
+propiedad.en = Texto | text | its label
+propiedad.en = Orden | text | what the program receives
+propiedad.en = Principal | si | filled with the accent; one per page
+propiedad.en = Ver | {Binding} | with no, hidden and leaves no gap
+tecla       = clic | da la orden
+tecla       = Espacio Intro | da la orden con el foco
+tecla.en    = click | gives the command
+tecla.en    = Space Enter | gives it when focused

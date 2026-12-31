@@ -1,0 +1,12 @@
+# La ficha de Cabecera en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Cabecera
+grupo       = datos
+fuente      = src/pagina/identidad.rs
+descripcion = Lo de arriba de una ficha: un código QR a la izquierda y sus Dato
+descripcion = al lado. El QR mide lo que sus módulos, con los cuatro de margen
+descripcion = que pide la norma para que un móvil lo lea en una pantalla oscura.
+descripcion.en = The top of a record: a QR code on the left and its Dato beside it.
+descripcion.en = The QR is as big as its modules, with the four of margin the
+descripcion.en = standard asks for so a phone reads it on a dark screen.
+propiedad   = Qr | {Binding} | el texto que lleva el código
+propiedad.en = Qr | {Binding} | the text the code carries

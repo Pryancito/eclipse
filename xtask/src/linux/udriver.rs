@@ -192,6 +192,14 @@ const HDA_CONTROLLERS: usize = 4;
 /// btrfs, EclipseFS and ext4 code.
 const BTRFS_PACKAGE: &str = "eclipse-btrfs";
 const BTRFS: [&str; 3] = ["eclipse-btrfs", "eclipse-eclipsefs", "eclipse-ext4"];
+/// `mkfs.eclipsefs` and `fsck.eclipsefs`, built in the same package (a
+/// binary's name in Cargo cannot hold a dot): what each is built as and
+/// what it is called in the image's `/sbin`, where `mkfs -t eclipsefs`,
+/// `fsck -t eclipsefs` and test suites such as xfstests look for them.
+pub(super) const ECLIPSEFS_PROGS: [(&str, &str); 2] = [
+    ("mkfs-eclipsefs", "mkfs.eclipsefs"),
+    ("fsck-eclipsefs", "fsck.eclipsefs"),
+];
 const BTRFS_USES: [&str; 6] = [
     "tools/eclipse-udrivers/src",
     "tools/eclipse-fatfs/src",
@@ -627,9 +635,26 @@ impl LinuxRootfs {
         for name in FATFS {
             put(&built.join(name), name);
         }
-        let built = self.rust_tools(BTRFS_PACKAGE, &BTRFS, &BTRFS_USES);
+        let btrfs_bins: Vec<&str> = BTRFS
+            .iter()
+            .copied()
+            .chain(ECLIPSEFS_PROGS.iter().map(|(built, _)| *built))
+            .collect();
+        let built = self.rust_tools(BTRFS_PACKAGE, &btrfs_bins, &BTRFS_USES);
         for name in BTRFS {
             put(&built.join(name), name);
+        }
+        if let Some(root) = bin.parent() {
+            let sbin = root.join("sbin");
+            let _ = fs::create_dir_all(&sbin);
+            for (built_as, name) in ECLIPSEFS_PROGS {
+                let src = built.join(built_as);
+                if src.is_file() {
+                    let dst = sbin.join(name);
+                    let _ = fs::remove_file(&dst);
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
         }
         let built = self.rust_tools(NFS_PACKAGE, &NFS, &NFS_USES);
         for name in NFS {
