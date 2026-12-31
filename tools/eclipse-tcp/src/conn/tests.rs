@@ -521,6 +521,8 @@ fn output_each_says_what_output_all_says() {
 
 #[path = "ecn_tests.rs"]
 mod ecn_tests;
+#[path = "mtup_tests.rs"]
+mod mtup_tests;
 #[path = "sack_tests.rs"]
 mod sack_tests;
 

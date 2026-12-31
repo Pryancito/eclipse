@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use async_trait::async_trait;
 
 // use kernel_hal::user::UserInOutPtr;
-use kernel_hal::{net::get_net_device, thread};
+use kernel_hal::net::get_net_device;
 use lazy_static::lazy_static;
 use lock::Mutex;
 use zcore_drivers::scheme::NetScheme;
@@ -128,6 +128,7 @@ fn register_fd(inner: &Arc<PacketSocketInner>, state: &Arc<PacketSocketState>) {
 }
 
 fn wake_readers(inner: &PacketSocketInner) {
+    inner.bus.lock().set(crate::sync::Event::READABLE);
     let mut fds = inner.fds.lock();
     fds.retain(|w| {
         if let Some(s) = w.upgrade() {
@@ -406,6 +407,9 @@ struct PacketSocketInner {
     fds: Mutex<Vec<Weak<PacketSocketState>>>,
     /// Its `SOL_PACKET` options.
     opts: Mutex<opts::PacketOpts>,
+    /// `READABLE` while the queue holds a frame: what a blocking read
+    /// waits on, so a frame is read when it comes, not at the next look.
+    bus: Arc<Mutex<crate::sync::EventBus>>,
 }
 
 impl PacketSocketState {
@@ -424,6 +428,7 @@ impl PacketSocketState {
             packet_queue: Mutex::new(VecDeque::new()),
             fds: Mutex::new(Vec::new()),
             opts: Mutex::new(opts::PacketOpts::default()),
+            bus: crate::sync::EventBus::new(),
         });
         let state = Arc::new(Self {
             base: KObjectBase::with_signal(Signal::WRITABLE),
@@ -550,14 +555,28 @@ impl Socket for PacketSocketState {
                 return (Err(e), endpoint);
             }
 
-            // Drain deferred jobs (IRQ -> iface.poll -> push_packet) and then sleep a short
-            // interval. On real hardware the NIC IRQ enqueues a deferred_job; draining here
-            // ensures we don't miss a packet that arrived just before we slept.
+            // Drain deferred jobs (IRQ -> iface.poll -> push_packet), then
+            // wait for a frame, looking again at least every 5 ms: on real
+            // hardware the NIC IRQ enqueues a deferred_job that only a
+            // drain turns into a frame. The wait used to be those 5 ms
+            // whatever came: packetdrill read what the stack sent 5 ms
+            // late, and the stack's loss probe went before its ACK.
             kernel_hal::deferred_job::drain_deferred_jobs();
-            thread::sleep_until(
-                kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5),
-            )
-            .await;
+            let bus = self.inner.bus.clone();
+            {
+                let queue = self.inner.packet_queue.lock();
+                if !queue.is_empty() {
+                    continue;
+                }
+                bus.lock().clear(crate::sync::Event::READABLE);
+            }
+            let look = kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5);
+            match crate::sync::wait_for_event_until(bus, crate::sync::Event::READABLE, Some(look))
+                .await
+            {
+                Ok(_) | Err(LxError::EAGAIN) => {}
+                Err(e) => return (Err(e), endpoint),
+            }
         }
     }
     fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
@@ -799,7 +818,17 @@ impl FileLike for PacketSocketState {
         // of RDNORM alone is still a readability wait — same trap tcp/udp/
         // icmp/unix already fixed.
         if events.wants_read() && !read && !error {
-            kernel_hal::net::NetRxOrTimeoutFuture::new(5).await;
+            let bus = self.inner.bus.clone();
+            {
+                let queue = self.inner.packet_queue.lock();
+                if queue.is_empty() {
+                    bus.lock().clear(crate::sync::Event::READABLE);
+                }
+            }
+            let look = kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5);
+            let _ =
+                crate::sync::wait_for_event_until(bus, crate::sync::Event::READABLE, Some(look))
+                    .await;
             kernel_hal::deferred_job::drain_deferred_jobs();
             let (read2, write2, error2) = Socket::poll(self, events);
             return Ok(PollStatus {
@@ -1050,5 +1079,43 @@ mod tests {
         let (n, _) = Socket::read(&*s, &mut buf).await;
         assert_eq!(n, Ok(16));
         assert_eq!(Socket::take_msg_flags(&*s), 0x20, "MSG_TRUNC");
+    }
+
+    /// A waker that counts its wakes.
+    struct Counter(core::sync::atomic::AtomicUsize);
+
+    impl alloc::task::Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A blocking read waiting on an empty queue is woken by the frame
+    /// that comes, not by its next look 5 ms later: packetdrill read what
+    /// the stack sent that late, and the stack's loss probe went out before
+    /// the script's ACK.
+    #[test]
+    fn a_waiting_read_is_woken_by_the_frame_that_comes() {
+        let s = PacketSocketState::new(SocketType::SOCK_RAW, 0x0800).unwrap();
+        let counter = Arc::new(Counter(core::sync::atomic::AtomicUsize::new(0)));
+        let waker = core::task::Waker::from(counter.clone());
+        let mut cx = core::task::Context::from_waker(&waker);
+        let mut buf = [0u8; 128];
+        let mut read = Socket::read(&*s, &mut buf);
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        let frame: PacketFrame = Arc::from(alloc::vec![0xAAu8; 64].into_boxed_slice());
+        s.inner
+            .packet_queue
+            .lock()
+            .push_back(QueuedFrame::test(frame));
+        wake_readers(&s.inner);
+        assert!(
+            counter.0.load(core::sync::atomic::Ordering::SeqCst) > 0,
+            "woken"
+        );
+        match read.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready((n, _)) => assert_eq!(n, Ok(64)),
+            core::task::Poll::Pending => panic!("the frame is read"),
+        }
     }
 }

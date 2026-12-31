@@ -842,6 +842,9 @@ impl Socket for NetlinkSocketState {
                             errno
                         }
                     };
+                    if errno == 0 {
+                        route_metrics::apply(data);
+                    }
                     push_ack(&mut buffer, header, reply_pid, errno);
                 }
                 NetlinkMessageType::GetRoute => {
@@ -3247,4 +3250,5 @@ mod connect_tests {
 mod dump_tests;
 mod genl;
 pub mod qdisc;
+mod route_metrics;
 mod tcp_metrics;

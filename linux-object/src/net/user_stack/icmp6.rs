@@ -298,7 +298,7 @@ impl StackLink {
     /// Whether `addr` is this machine: `::1`, or an address of the
     /// card's.
     pub(super) fn is_here6(&self, addr: &Ipv6Address) -> bool {
-        addr.is_loopback() || self.sixes.has(addr)
+        addr.is_loopback() || self.has6(addr)
     }
 
     /// An ICMPv6 message a program of this machine sent to this machine

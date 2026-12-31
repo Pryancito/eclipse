@@ -2429,3 +2429,27 @@ fn a_socket_of_ipv6_said_to_be_at_the_loopback_says_so() {
     assert_eq!(from.addr, six(0).addr);
     assert_eq!(ip(Socket::endpoint(&*s).unwrap()), six(1024));
 }
+
+/// An IPv6 address of a card that is not the stack's first (a TUN card a
+/// program made, as packetdrill's) is the machine's too: a socket binds
+/// to it (`inet6_bind` looks at every interface).
+#[test]
+fn an_ipv6_socket_binds_to_another_cards_address() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let six = |addr: &str| match at6(addr, 0).addr {
+        IpAddress::Ipv6(addr) => addr,
+        _ => unreachable!(),
+    };
+    let other = Ipv6Cidr::new(six("fd::1"), 48);
+    let mut said = six_message(None, &[other]);
+    said[8..16].copy_from_slice(&2u64.to_le_bytes());
+    stack.say(said);
+    let s = ServedTcpSocket::new(stack.link.clone(), true).unwrap();
+    assert_eq!(Socket::bind(&s, Endpoint::Ip(at6("fd::1", 8080))), Ok(0));
+    let s = ServedTcpSocket::new(stack.link.clone(), true).unwrap();
+    assert_eq!(
+        Socket::bind(&s, Endpoint::Ip(at6("fd::2", 8080))),
+        Err(LxError::EADDRNOTAVAIL)
+    );
+}

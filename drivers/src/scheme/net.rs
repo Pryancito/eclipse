@@ -29,6 +29,21 @@ pub struct Queue {
     pub fair: bool,
 }
 
+/// What a route says of the way to its machines (`RTA_METRICS` of `ip
+/// route ... mtu lock N advmss N initcwnd N`): each 0 when it says
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RouteMetrics {
+    /// The path MTU (`RTAX_MTU`), and whether it is locked: not to be
+    /// learned from ICMP.
+    pub mtu: u32,
+    pub mtu_locked: bool,
+    /// The MSS to say in a SYN (`RTAX_ADVMSS`).
+    pub advmss: u32,
+    /// The first congestion window (`RTAX_INITCWND`).
+    pub initcwnd: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteInfo {
     pub dst: IpCidr,
@@ -135,6 +150,11 @@ pub trait NetScheme: Scheme {
     /// What the card's root queueing discipline does to the frames that
     /// leave (`tc qdisc`): for the stack that sends on it.
     fn set_queue(&self, _queue: Queue) -> DeviceResult {
+        Err(DeviceError::NotSupported)
+    }
+    /// What the route to `dst` says of the way (`ip route ... mtu`),
+    /// for the stack that sends there.
+    fn set_route_metrics(&self, _dst: IpCidr, _metrics: RouteMetrics) -> DeviceResult {
         Err(DeviceError::NotSupported)
     }
     /// Set the MTU (`SIOCSIFMTU`, `IFLA_MTU`).

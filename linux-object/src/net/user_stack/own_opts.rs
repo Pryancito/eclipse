@@ -104,3 +104,48 @@ pub fn queue_message(card: u64, queue: zcore_drivers::scheme::Queue) -> alloc::v
     m.extend_from_slice(&[queue.fair as u8, 0, 0, 0]);
     m
 }
+
+/// `ROUTE_METRICS` (the header's socket is the card): what the route to
+/// a network says of the way, `16 u8 family (4 or 6)  17 u8 prefix
+/// 18 [u8; 16] address  34 u32 mtu  38 u8 mtu locked  39 u32 advmss
+/// 43 u32 initcwnd` ([`route_message`]), each 0 when it says nothing.
+pub const OP_ROUTE_METRICS: u32 = 48;
+
+/// `ROUTE_METRICS` of the card `card`.
+pub fn route_message(
+    card: u64,
+    dst: zcore_drivers::wire::IpCidr,
+    m: zcore_drivers::scheme::RouteMetrics,
+) -> alloc::vec::Vec<u8> {
+    use zcore_drivers::wire::IpCidr;
+    let mut m_ = super::header(OP_ROUTE_METRICS, card, 31);
+    let mut addr = [0u8; 16];
+    let family = match dst {
+        IpCidr::Ipv4(c) => {
+            addr[..4].copy_from_slice(c.address().as_bytes());
+            4
+        }
+        IpCidr::Ipv6(c) => {
+            addr.copy_from_slice(c.address().as_bytes());
+            6
+        }
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    };
+    m_.extend_from_slice(&[family, dst.prefix_len()]);
+    m_.extend_from_slice(&addr);
+    m_.extend_from_slice(&m.mtu.to_le_bytes());
+    m_.push(m.mtu_locked as u8);
+    m_.extend_from_slice(&m.advmss.to_le_bytes());
+    m_.extend_from_slice(&m.initcwnd.to_le_bytes());
+    m_
+}
+
+/// The states of a [`Listed`](super::Listed).
+pub const TCP_ESTABLISHED: u8 = 1;
+pub const TCP_SYN_SENT: u8 = 2;
+pub const TCP_FIN_WAIT2: u8 = 5;
+pub const TCP_CLOSE: u8 = 7;
+pub const TCP_CLOSE_WAIT: u8 = 8;
+pub const TCP_LAST_ACK: u8 = 9;
+pub const TCP_LISTEN: u8 = 10;
