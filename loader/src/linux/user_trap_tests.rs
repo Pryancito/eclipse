@@ -614,3 +614,123 @@ fn the_report_does_not_read_the_code_at_an_address_nobody_mapped() {
 #[cfg(target_arch = "x86_64")]
 #[path = "seccomp_tests.rs"]
 mod seccomp_tests;
+
+// ---- `rseq` on the way into a signal ----------------------------------
+
+/// A `struct rseq` whose `rseq_cs` points past the user half, so that the
+/// next look at it fails as an unmapped one does (`rseq_get_rseq_cs` ->
+/// `-EINVAL`, `force_sigsegv`). The area itself is readable host memory,
+/// because on the host every address passes the user-range check.
+fn register_a_broken_rseq(ct: &CurrentThread) {
+    let area: &'static mut [u64; 8] = Box::leak(Box::new([0; 8]));
+    area[1] = u64::MAX;
+    ct.inner().lock_linux().rseq = Some(linux_object::thread::rseq::RseqArea {
+        addr: area.as_ptr() as usize,
+        len: 32,
+        sig: 0x5305_3053,
+    });
+}
+
+/// The signal step of the run loop, as `run_user` makes it: take what is
+/// pending, then `rseq`, before the handler or the default action.
+fn deliver_with_rseq(ct: &CurrentThread) -> (Signal, bool) {
+    let taken = ct.inner().lock_linux().handle_signal();
+    let (signal, _, _) = taken.expect("a signal was pending");
+    let mut ctx = UserContext::new();
+    (signal, rseq_on_delivery(ct, &mut ctx, signal))
+}
+
+/// stress-ng `vm-segv`: a child unmaps its whole address space, glibc's
+/// `struct rseq` with it, and faults. Its `SIGSEGV` has the default action,
+/// and taking it must end the process. It went to `rseq` first, failed,
+/// queued a fresh `SIGSEGV` and the next pass did the same, for ever: one
+/// CPU spinning on a process that never died, a parent waiting on it.
+#[test]
+fn a_default_sigsegv_kills_even_when_the_rseq_area_is_gone() {
+    fn body(ct: CurrentThread) -> ThreadFuture {
+        register_a_broken_rseq(&ct);
+        force_fault_signal(
+            &ct,
+            Signal::SIGSEGV,
+            SigInfo::fault(Signal::SIGSEGV, SignalCode::SEGV_MAPERR, 0x40_1a05),
+        );
+        let (signal, goes_on) = deliver_with_rseq(&ct);
+        assert_eq!(signal, Signal::SIGSEGV);
+        assert!(
+            goes_on,
+            "a default action builds no frame: rseq is not asked"
+        );
+        assert!(
+            !pending(&ct, Signal::SIGSEGV),
+            "no second SIGSEGV may be queued behind the one being taken"
+        );
+        assert!(coredump::takes(&ct, signal));
+        answered(coredump::dump(
+            &ct,
+            Box::new(UserContext::new()),
+            signal,
+            SigInfo::from_kernel(signal),
+        ));
+        assert_eq!(
+            ct.proc().exit_code(),
+            Some(linux_object::process::exit_code_killed_by(
+                Signal::SIGSEGV as u8
+            ))
+        );
+        done(ct)
+    }
+    with_a_linux_thread(body);
+}
+
+/// The area fails while `SIGSEGV` itself is on its way to a handler:
+/// `force_sigsegv` makes that one fatal, so the next pass dies of it instead
+/// of asking `rseq` again.
+#[test]
+fn a_sigsegv_handler_that_rseq_cannot_reach_dies_of_it() {
+    fn body(ct: CurrentThread) -> ThreadFuture {
+        install(&ct, Signal::SIGSEGV, a_handler());
+        register_a_broken_rseq(&ct);
+        force_fault_signal(
+            &ct,
+            Signal::SIGSEGV,
+            SigInfo::fault(Signal::SIGSEGV, SignalCode::SEGV_MAPERR, 0),
+        );
+        let (_, goes_on) = deliver_with_rseq(&ct);
+        assert!(!goes_on, "the handler is not entered");
+        assert_eq!(
+            ct.proc().linux().signal_action(Signal::SIGSEGV).handler,
+            SIG_DFL,
+            "the forced SIGSEGV is fatal"
+        );
+        next_pass_dies(&ct);
+        assert_eq!(
+            ct.proc().exit_code(),
+            Some(linux_object::process::exit_code_killed_by(
+                Signal::SIGSEGV as u8
+            ))
+        );
+        done(ct)
+    }
+    with_a_linux_thread(body);
+}
+
+/// Any other handler: `SIGSEGV` instead of it, and its own disposition left
+/// as it was.
+#[test]
+fn another_handler_that_rseq_cannot_reach_gets_sigsegv_instead() {
+    fn body(ct: CurrentThread) -> ThreadFuture {
+        install(&ct, Signal::SIGUSR1, a_handler());
+        register_a_broken_rseq(&ct);
+        ct.inner().lock_linux().queue_signal(Signal::SIGUSR1, None);
+        let (signal, goes_on) = deliver_with_rseq(&ct);
+        assert_eq!(signal, Signal::SIGUSR1);
+        assert!(!goes_on);
+        assert!(pending(&ct, Signal::SIGSEGV));
+        assert_eq!(
+            ct.proc().linux().signal_action(Signal::SIGUSR1).handler,
+            a_handler().handler
+        );
+        done(ct)
+    }
+    with_a_linux_thread(body);
+}

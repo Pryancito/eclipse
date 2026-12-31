@@ -1701,10 +1701,7 @@ async fn run_user(thread: CurrentThread) {
                     // `rseq_signal_deliver`: a signal ends a critical
                     // section, and the frame saves the abort handler as
                     // where it was.
-                    if let Some(ext) = thread.inner().linux_ext() {
-                        ext.rseq_kick();
-                    }
-                    if !rseq_resume(&thread, &mut ctx) {
+                    if !rseq_on_delivery(&thread, &mut ctx, signal) {
                         thread.put_context(ctx);
                         continue;
                     }
@@ -1894,31 +1891,6 @@ async fn run_user(thread: CurrentThread) {
     // something still held kept its user's `RLIMIT_SIGPENDING` spent.
     thread.inner().lock_linux().flush_pending();
     kernel_hal::thread::set_current_thread(None);
-}
-
-/// What a thread with an `rseq` registration needs before it resumes at
-/// `ctx` (see [`linux_syscall::rseq_before_user`]): `false` when it gets
-/// `SIGSEGV` for a broken registration or critical section instead
-/// (`force_sigsegv`), which the next pass of the run loop delivers.
-fn rseq_resume(thread: &CurrentThread, ctx: &mut UserContext) -> bool {
-    let ip = ctx.get_field(UserContextField::InstrPointer);
-    match linux_syscall::rseq_before_user(thread, ip) {
-        linux_syscall::RseqResume::Continue => true,
-        linux_syscall::RseqResume::At(to) => {
-            ctx.set_field(UserContextField::InstrPointer, to);
-            true
-        }
-        linux_syscall::RseqResume::Segv => {
-            // Not going out: the ports armed for this trip are not used.
-            kernel_hal::ioport::disarm();
-            force_fault_signal(
-                thread,
-                Signal::SIGSEGV,
-                SigInfo::from_kernel(Signal::SIGSEGV),
-            );
-            false
-        }
-    }
 }
 
 /// `handle_signal` is done with a signal it ran no handler for: the ones it
@@ -3858,6 +3830,9 @@ mod netns_stack;
 mod syncobj_serve;
 #[cfg(feature = "zircon-gateway")]
 mod usb_announce;
+
+mod rseq_step;
+use rseq_step::{rseq_on_delivery, rseq_resume};
 
 #[cfg(test)]
 mod user_trap_tests;
