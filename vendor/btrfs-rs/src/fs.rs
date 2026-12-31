@@ -278,7 +278,11 @@ impl Btrfs {
         };
         fs.alloc.nodesize = fs.vol.nodesize as u64;
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
-        fs.alloc.meta_reserve = GLOBAL_RESERVE_BLOCKS * fs.vol.nodesize as u64;
+        // Data in a mixed group leaves what the next operation must find
+        // free, not only the global reserve: else a volume filled with data
+        // refuses every later write, and a remount that writes (generic/735).
+        fs.alloc.meta_reserve =
+            (OP_RESERVE_BLOCKS + GLOBAL_RESERVE_BLOCKS) * fs.vol.nodesize as u64;
         fs.load_space_info()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
         if !read_only {
