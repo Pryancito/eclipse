@@ -812,6 +812,17 @@ pub(crate) fn poison_bound(base: usize, size: usize) -> usize {
     }
 }
 
+/// How much of `[base, base + size)` the quarantine write-protects, in
+/// bytes from the top: what [`poison_bound`] says was written, and one page
+/// below it, for a frame that goes a little deeper than any before it.
+pub(crate) fn quarantine_len(base: usize, size: usize) -> usize {
+    let bound = poison_bound(base, size);
+    if bound == size {
+        return size;
+    }
+    (bound + PAGE_SIZE).min(size)
+}
+
 /// Envenenar lo que haga falta de la zona utilizable, que es lo que paga cada
 /// preempcion a mitad de poll. Ver el bloque de arriba.
 ///
@@ -1260,7 +1271,9 @@ struct RetiredStack {
     alloc_base: usize,
     hard_guard_bottom: bool,
     hard_guard_top: bool,
-    protected: bool,
+    /// Bytes write-protected at the top of the usable stack (the
+    /// quarantine), 0 for none: what the reclaim gives write back to.
+    protected: usize,
     pending_cpus: u64,
 }
 
@@ -1269,7 +1282,7 @@ impl RetiredStack {
         alloc_base: 0,
         hard_guard_bottom: false,
         hard_guard_top: false,
-        protected: false,
+        protected: 0,
         pending_cpus: 0,
     };
 }
@@ -1425,13 +1438,14 @@ fn reclaim_retired_stack(slot: &mut RetiredStack) {
     if retired.alloc_base == 0 {
         return;
     }
-    if retired.protected {
+    if retired.protected != 0 {
         // Copied out before the call, for the reason `Executor::new` copies
         // its guard hook: an `if let` on `*lock()` would hold the lock
         // through the shootdown.
         let unprotect = *STACK_QUAR_UNPROTECT.lock();
         if let Some(unprotect) = unprotect {
-            unprotect(retired.alloc_base + GUARD_SIZE, STACK_SIZE);
+            let len = retired.protected;
+            unprotect(retired.alloc_base + GUARD_SIZE + STACK_SIZE - len, len);
         }
     }
     // Never return a coroutine stack block to the shared buddy arena (`Global`):
@@ -1815,7 +1829,7 @@ fn retire_stack_after_grace(
     alloc_base: usize,
     hard_guard_bottom: bool,
     hard_guard_top: bool,
-    protected: bool,
+    protected: usize,
 ) {
     use core::sync::atomic::Ordering;
 
@@ -3827,10 +3841,20 @@ impl Drop for Executor {
         let quarantine_always = protect.is_some();
         let want_quarantine =
             quarantine_always || QUARANTINE_ENABLED.load(core::sync::atomic::Ordering::Relaxed);
-        let mut protected = false;
+        let mut protected = 0;
         if want_quarantine && !on_this_stack {
             if let Some(protect) = protect {
-                protected = protect(self.stack_base, STACK_SIZE);
+                // Only what was ever written of the stack, from its top: a
+                // parked frame that writes late writes where it stood, in
+                // what it wrote then. Protecting all 2.5 MiB edited 640
+                // page-table entries and read them back, then again to give
+                // them back, at every preemption mid-poll: a sixth of the
+                // kernel's instructions under four fsstress writers
+                // (generic/476), for a stack of a few dozen KiB.
+                let len = quarantine_len(self.stack_base, STACK_SIZE);
+                if len != 0 && protect(self.stack_base + STACK_SIZE - len, len) {
+                    protected = len;
+                }
             }
         }
         retire_stack_after_grace(
@@ -4128,7 +4152,7 @@ mod grace_period_tests {
     }
 
     fn retire(base: usize) {
-        retire_stack_after_grace(base, true, true, false);
+        retire_stack_after_grace(base, true, true, 0);
     }
 
     #[test]
@@ -4238,7 +4262,7 @@ mod grace_period_tests {
             alloc_base: base,
             hard_guard_bottom: true,
             hard_guard_top: true,
-            protected: false,
+            protected: 0,
             pending_cpus,
         };
     }
@@ -4279,7 +4303,7 @@ mod grace_period_tests {
         park_as(0x7800_0000, 0b0010);
         for slot in RETIRED_STACKS.lock().iter_mut() {
             if slot.alloc_base == 0x7800_0000 {
-                slot.protected = true;
+                slot.protected = STACK_SIZE;
             }
         }
         note_cpu_quiescent(1);
@@ -4320,8 +4344,8 @@ mod grace_period_tests {
         // aliasing the pool exists to prevent — so the only remaining option
         // is to leak it. What matters here is that it does not reach the pool.
         let _f = fresh(0b0001);
-        retire_stack_after_grace(0x7000_0000, true, false, false);
-        retire_stack_after_grace(0x7100_0000, false, true, false);
+        retire_stack_after_grace(0x7000_0000, true, false, 0);
+        retire_stack_after_grace(0x7100_0000, false, true, 0);
         assert!(!pooled(0x7000_0000));
         assert!(!pooled(0x7100_0000));
         assert_eq!(
@@ -4344,7 +4368,7 @@ mod grace_period_tests {
         // SAFETY: the recorder touches no page tables; this is the host.
         unsafe { set_stack_quarantine_hooks(|_, _| true, record) };
 
-        retire_stack_after_grace(0x8000_0000, true, true, true);
+        retire_stack_after_grace(0x8000_0000, true, true, STACK_SIZE);
         assert_eq!(
             UNPROTECTED.load(Ordering::SeqCst),
             0,
@@ -4360,6 +4384,62 @@ mod grace_period_tests {
 
         *STACK_QUAR_PROTECT.lock() = None;
         *STACK_QUAR_UNPROTECT.lock() = None;
+    }
+
+    /// A stack quarantined only at its top is given back write access to
+    /// that same range, not to the whole stack nor from its bottom.
+    #[test]
+    fn a_quarantine_of_the_top_is_unprotected_where_it_was_protected() {
+        use core::sync::atomic::AtomicUsize;
+        static BASE: AtomicUsize = AtomicUsize::new(0);
+        static LEN: AtomicUsize = AtomicUsize::new(0);
+        fn record(usable_base: usize, size: usize) {
+            BASE.store(usable_base, Ordering::SeqCst);
+            LEN.store(size, Ordering::SeqCst);
+        }
+        let _f = fresh(0b0011);
+        // SAFETY: the recorder touches no page tables; this is the host.
+        unsafe { set_stack_quarantine_hooks(|_, _| true, record) };
+
+        retire_stack_after_grace(0x8800_0000, true, true, 3 * PAGE_SIZE);
+        note_cpu_quiescent(1);
+        assert_eq!(
+            (BASE.load(Ordering::SeqCst), LEN.load(Ordering::SeqCst)),
+            (
+                0x8800_0000 + GUARD_SIZE + STACK_SIZE - 3 * PAGE_SIZE,
+                3 * PAGE_SIZE
+            )
+        );
+        assert!(pooled(0x8800_0000));
+
+        *STACK_QUAR_PROTECT.lock() = None;
+        *STACK_QUAR_UNPROTECT.lock() = None;
+    }
+
+    /// The quarantine covers what was written and a page more, the whole
+    /// stack when nothing says what was written, and never more than it.
+    #[test]
+    fn the_quarantine_covers_what_was_written_and_a_page_more() {
+        fn two_pages(_: usize, _: usize) -> Option<usize> {
+            Some(2 * PAGE_SIZE - 100)
+        }
+        fn all_but_a_page(_: usize, size: usize) -> Option<usize> {
+            Some(size - PAGE_SIZE + 1)
+        }
+        fn unknown(_: usize, _: usize) -> Option<usize> {
+            None
+        }
+        let _g = with_dirty_depth_hook(Some(two_pages));
+        assert_eq!(quarantine_len(0x1000_0000, STACK_SIZE), 3 * PAGE_SIZE);
+        drop(_g);
+        let _g = with_dirty_depth_hook(Some(all_but_a_page));
+        assert_eq!(quarantine_len(0x1000_0000, STACK_SIZE), STACK_SIZE);
+        drop(_g);
+        let _g = with_dirty_depth_hook(Some(unknown));
+        assert_eq!(quarantine_len(0x1000_0000, STACK_SIZE), STACK_SIZE);
+        drop(_g);
+        let _g = with_dirty_depth_hook(None);
+        assert_eq!(quarantine_len(0x1000_0000, STACK_SIZE), STACK_SIZE);
     }
 
     /// El anillo de diagnostico, que es lo que `Drop for Executor` usa para
