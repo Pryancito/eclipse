@@ -44,6 +44,12 @@ pub(super) type Key = (usize, usize);
 pub(in crate::fs) struct Registry {
     map: SharedVmoMap,
     shared: BTreeSet<Key>,
+    /// Shared entries known to hold what their file holds: written back
+    /// whole while nothing mapped them, and not handed out since. Only a
+    /// store through a mapping makes a cache differ from its file
+    /// (`read(2)` and `write(2)` go to the file and are mirrored), so a
+    /// `stat` or `fsync` of one has nothing to write.
+    clean: BTreeSet<Key>,
 }
 
 impl Registry {
@@ -51,11 +57,13 @@ impl Registry {
         Self {
             map: SharedVmoMap::new(),
             shared: BTreeSet::new(),
+            clean: BTreeSet::new(),
         }
     }
 
     /// `key`'s entry was handed out `MAP_SHARED`.
     pub(super) fn mark_shared(&mut self, key: Key) {
+        self.clean.remove(&key);
         if let Some((_, _, ever_shared)) = self.map.get_mut(&key) {
             *ever_shared = true;
             if self.shared.insert(key) {
@@ -63,6 +71,24 @@ impl Registry {
                 SHARED_BITS[bit(key) / 64].fetch_or(1 << (bit(key) % 64), Ordering::Release);
             }
         }
+    }
+
+    /// `key`'s entry is `vmo`, just written back whole: clean, unless
+    /// something maps it (beyond the registry and the caller, it has more
+    /// owners), which could store into it again at any moment.
+    pub(super) fn mark_clean_if_unmapped(&mut self, key: Key, vmo: &Arc<VmObject>) {
+        let ours = self
+            .map
+            .get(&key)
+            .is_some_and(|(v, _, _)| Arc::ptr_eq(v, vmo));
+        if ours && Arc::strong_count(vmo) <= 2 {
+            self.clean.insert(key);
+        }
+    }
+
+    /// Whether `key`'s entry is known to hold what its file holds.
+    pub(super) fn is_clean(&self, key: &Key) -> bool {
+        self.clean.contains(key)
     }
 
     /// The keys of the entries ever handed out `MAP_SHARED`.
@@ -73,6 +99,7 @@ impl Registry {
     /// Take `key`'s entry out. The caller drops it with the lock down.
     pub(super) fn take(&mut self, key: &Key) -> Option<super::SharedVmoEntry> {
         let entry = self.map.remove(key)?;
+        self.clean.remove(key);
         if self.shared.remove(key) {
             SHARED_KEYS.store(self.shared.len(), Ordering::Release);
             // Every word is written whole from the keys still shared, so a
@@ -587,17 +614,26 @@ pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {
     }
     let vmo = {
         let registry = SHARED_FILE_VMOS.lock();
-        match registry.shared.contains(&key) {
+        match registry.shared.contains(&key) && !registry.is_clean(&key) {
             true => registry.get(&key).map(|(vmo, _, _)| vmo.clone()),
             false => None,
         }
     };
-    match vmo {
-        Some(vmo) => {
-            writeback_shared_vmo(key, &vmo, inode, WriteBack::Changed).map_err(LxError::from)
-        }
-        None => Ok(()),
-    }
+    let Some(vmo) = vmo else {
+        return Ok(());
+    };
+    writeback_clean(key, &vmo, inode)
+}
+
+/// [`writeback_shared_vmo`] of every changed page, and the entry marked
+/// clean if that wrote it all and nothing maps it: every later `stat` of
+/// the file compared each cached page with the file's (one filesystem read
+/// a page), and `fsx` stats its file at every step (generic/127 ran 8x
+/// slower than on Linux on a file that had been mapped once).
+fn writeback_clean(key: Key, vmo: &Arc<VmObject>, inode: &Arc<dyn INode>) -> LxResult {
+    writeback_shared_vmo(key, vmo, inode, WriteBack::Changed).map_err(LxError::from)?;
+    SHARED_FILE_VMOS.lock().mark_clean_if_unmapped(key, vmo);
+    Ok(())
 }
 
 /// Write back every shared entry `pick` takes whose file is still linked
@@ -613,7 +649,8 @@ fn flush_where(pick: &dyn Fn(&Key) -> bool) -> LxResult {
     let mut todo = Vec::with_capacity(room);
     {
         let registry = SHARED_FILE_VMOS.lock();
-        for key in registry.shared.iter().filter(|k| pick(k)).take(room) {
+        let dirty = |k: &&Key| pick(k) && !registry.is_clean(k);
+        for key in registry.shared.iter().filter(dirty).take(room) {
             if let Some((vmo, inode_weak, _)) = registry.get(key) {
                 todo.push((*key, vmo.clone(), inode_weak.clone()));
             }
@@ -627,9 +664,9 @@ fn flush_where(pick: &dyn Fn(&Key) -> bool) -> LxResult {
         if inode.metadata().map_or(true, |m| m.nlinks == 0) {
             continue;
         }
-        if let Err(e) = writeback_shared_vmo(key, &vmo, &inode, WriteBack::Changed) {
+        if let Err(e) = writeback_clean(key, &vmo, &inode) {
             if result.is_ok() {
-                result = Err(LxError::from(e));
+                result = Err(e);
             }
         }
     }
