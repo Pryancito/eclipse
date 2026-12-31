@@ -110,3 +110,32 @@ fn what_the_kept_leader_was_given_is_what_its_zombie_keeps() {
     );
     assert!(leader.upgrade().is_none());
 }
+
+/// `exit_group` from the leader while a worker still runs: the process is
+/// torn down (its termination work runs) before the leader's own exit files
+/// it as the leader that left first. The teardown that would let it go has
+/// already been, so the leader must not be kept: it holds the process, and
+/// the two kept each other for good. Every xfs_io -i under xfstests (an
+/// idle thread beside the main one) left its process and a thread in the
+/// kernel heap this way, until generic/027 ran the heap out.
+#[test]
+fn a_leader_kept_after_its_group_exit_does_not_keep_the_process() {
+    let proc = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 46_915).unwrap();
+    let leader = Thread::create_linux(&proc).unwrap();
+    let worker = Thread::create_linux(&proc).unwrap();
+    let kept_proc = Arc::downgrade(&proc);
+    let kept_leader = Arc::downgrade(&leader);
+
+    // `sys_exit_group`: the status is on file and the termination work runs
+    // at once, with the worker still on its way out.
+    proc.exit_from(leader.id(), 0);
+    // Then the leader's `exit_linux`, which sees two threads and keeps
+    // itself as the leader that left first.
+    proc.linux().keep_exited_leader(leader.clone());
+    leader.terminate_abandoned();
+    worker.terminate_abandoned();
+    drop((proc, leader, worker));
+
+    assert!(kept_leader.upgrade().is_none(), "the leader was kept");
+    assert!(kept_proc.upgrade().is_none(), "the process was kept");
+}
