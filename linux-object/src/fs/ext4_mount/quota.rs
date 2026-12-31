@@ -37,6 +37,27 @@ pub(super) fn may_pass_limits() -> bool {
     }
 }
 
+/// Whether the caller may take the blocks the volume keeps back
+/// (`ext4_has_free_clusters`): it is `resuid`, acts as group `resgid`, or
+/// has `CAP_SYS_RESOURCE`.
+pub(super) fn may_use_reserve(resuid: u32, resgid: u32) -> bool {
+    let Some(arc) = kernel_hal::thread::get_current_thread() else {
+        return true;
+    };
+    let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() else {
+        return true;
+    };
+    let proc = thread.proc();
+    match proc.try_linux() {
+        Some(lp) => {
+            lp.fsuid() == resuid
+                || lp.in_group(resgid)
+                || lp.capable(crate::process::CAP_SYS_RESOURCE)
+        }
+        None => true,
+    }
+}
+
 fn err(e: ext4::Error) -> LxError {
     LxError::from_errno(e.errno())
 }
@@ -52,9 +73,13 @@ pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxRes
         return Ok(());
     };
     let mut opts = 0u8;
+    let mut df = None;
     for w in data.split(',').map(str::trim) {
         let key = w.split('=').next().unwrap_or("");
         match key {
+            // What `statfs` counts: every block, or less the metadata.
+            "minixdf" => df = Some(true),
+            "bsddf" => df = Some(false),
             "usrquota" | "quota" => opts |= OPT_QUOTA | OPT_TYPE[0],
             "grpquota" => opts |= OPT_QUOTA | OPT_TYPE[1],
             "prjquota" => opts |= OPT_QUOTA | OPT_TYPE[2],
@@ -62,6 +87,9 @@ pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxRes
             "noquota" => opts = 0,
             _ => {}
         }
+    }
+    if let Some(minix) = df {
+        e.locked().set_minixdf(minix);
     }
     if opts == 0 {
         return Ok(());
@@ -257,6 +285,71 @@ impl QuotaOps for Ext4Quota {
             .quota_set(t, id, d.fieldmask, &new)
             .map_err(err)
     }
+}
+
+/// `fallocate(2)` of `[offset, offset + len)` on an ext4 file mapped by
+/// indirect blocks (a volume without extents): its blocks are zeroed
+/// instead of unwritten, so none may be kept past the end
+/// (`FALLOC_FL_KEEP_SIZE`): `EOPNOTSUPP`, as Linux answers any fallocate
+/// there. Other files, any filesystem's: `Ok`.
+pub fn ext4_fallocate_check(
+    inode: &Arc<dyn INode>,
+    offset: u64,
+    len: u64,
+    keep_size: bool,
+) -> LxResult<()> {
+    let Some(node) = inode.downcast_ref::<Ext4MountINode>() else {
+        return Ok(());
+    };
+    let mut fs = node.lock()?;
+    if keep_size && fs.is_indirect(node.ino).map_err(err)? {
+        let size = fs.stat(node.ino).map_err(err)?.size;
+        if offset.saturating_add(len) > size {
+            return Err(LxError::EOPNOTSUPP);
+        }
+    }
+    Ok(())
+}
+
+/// Whether `inode` is a file of a mounted ext4.
+pub fn is_ext4_inode(inode: &Arc<dyn INode>) -> bool {
+    inode.downcast_ref::<Ext4MountINode>().is_some()
+}
+
+/// `FALLOC_FL_ZERO_RANGE` on an ext4 file: whole blocks of the range
+/// become unwritten (FIEMAP says so, ext4/001), the ends are zeroed. The
+/// file was already grown by the caller where it grows. `None` when
+/// `file` is not ext4's.
+pub fn ext4_zero_range(file: &crate::fs::File, offset: u64, len: u64) -> Option<LxResult<()>> {
+    let inode = file.inode();
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    use crate::fs::file::{cache_flush, cache_reload};
+    Some((|| {
+        cache_flush(&inode, offset as usize, len as usize);
+        node.lock()?
+            .zero_range(node.ino, offset, len, true)
+            .map_err(err)?;
+        cache_reload(&inode, offset as usize, len as usize);
+        Ok(())
+    })())
+}
+
+/// `EXT4_IOC_RESIZE_FS`: the volume of `inode` grows to `new_blocks`
+/// blocks while mounted (`resize2fs` of a mounted ext4). `None` when
+/// `inode` is not ext4's.
+pub fn ext4_resize_fs(inode: &Arc<dyn INode>, new_blocks: u64) -> Option<LxResult<()>> {
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    let mut fs = match node.lock() {
+        Ok(fs) => fs,
+        Err(e) => return Some(Err(e.into())),
+    };
+    Some(fs.grow(new_blocks).map_err(|e| match e {
+        ext4::Error::Unsupported(m) => {
+            warn!("ext4: online resize: {}", m);
+            LxError::EOPNOTSUPP
+        }
+        e => err(e),
+    }))
 }
 
 /// The project of `inode` when it is ext4's (`fsx_projid` of

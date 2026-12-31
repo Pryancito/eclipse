@@ -362,7 +362,11 @@ pub fn commit_limit(total: usize) -> usize {
 }
 
 /// `__vm_enough_memory` for a private writable mapping of `len` bytes, with
-/// `used` of `total` bytes of RAM in use and no swap.
+/// `used` of `total` bytes of RAM in use, and the swap areas that are on
+/// (`swapon`) counted with the RAM, as Linux counts `total_swap_pages` in
+/// both the heuristic and the commit limit. Without that a `fork` of a
+/// process bigger than RAM was `ENOMEM` with swap on: the child's copy
+/// would have gone to swap.
 ///
 /// * `OVERCOMMIT_ALWAYS`: yes.
 /// * `OVERCOMMIT_GUESS`: no only for a single request larger than all of RAM
@@ -375,13 +379,19 @@ pub fn commit_limit(total: usize) -> usize {
 ///
 /// `ENOMEM` for a no, as `mmap` answers.
 pub fn enough_memory(len: usize, used: usize, total: usize) -> LxResult<()> {
+    let swap = crate::fs::swap::counted_kb().0.saturating_mul(1024);
+    enough_memory_with(len, used, total, swap)
+}
+
+/// [`enough_memory`] with `swap` bytes of swap areas on. Pure.
+pub fn enough_memory_with(len: usize, used: usize, total: usize, swap: usize) -> LxResult<()> {
     if total == 0 {
         return Ok(());
     }
     let ok = match overcommit_memory() {
         OVERCOMMIT_ALWAYS => true,
-        OVERCOMMIT_NEVER => used.saturating_add(len) <= commit_limit(total),
-        _ => len <= total,
+        OVERCOMMIT_NEVER => used.saturating_add(len) <= commit_limit(total).saturating_add(swap),
+        _ => len <= total.saturating_add(swap),
     };
     if ok {
         Ok(())
@@ -440,5 +450,12 @@ mod tests {
         assert_eq!(enough_memory(5 * G, 0, 4 * G), Err(LxError::ENOMEM));
         // A commit limit of half of RAM, as `overcommit_ratio` 50 sets.
         assert_eq!(commit_limit(4 * G), 2 * G);
+        // Swap that is on counts with the RAM: a fork of 5 GiB on 4 GiB
+        // of RAM and 2 GiB of zram goes, as on Linux.
+        assert_eq!(enough_memory_with(5 * G, 0, 4 * G, 2 * G), Ok(()));
+        assert_eq!(
+            enough_memory_with(7 * G, 0, 4 * G, 2 * G),
+            Err(LxError::ENOMEM)
+        );
     }
 }

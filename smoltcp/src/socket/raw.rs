@@ -15,11 +15,33 @@ use crate::wire::{Ipv4Packet, Ipv4Repr};
 #[cfg(feature = "proto-ipv6")]
 use crate::wire::{Ipv6Packet, Ipv6Repr};
 
-/// A UDP packet metadata.
-pub type RawPacketMetadata = PacketMetadata<()>;
+/// A UDP packet metadata: of a received packet, the tag of the frame it
+/// came in ([`set_rx_tag`]).
+pub type RawPacketMetadata = PacketMetadata<u16>;
 
 /// A UDP packet ring buffer.
-pub type RawSocketBuffer<'a> = PacketBuffer<'a, ()>;
+pub type RawSocketBuffer<'a> = PacketBuffer<'a, u16>;
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static RX_TAG: core::cell::Cell<u16> = const { core::cell::Cell::new(0) };
+}
+
+/// What the device says of the frame this thread hands the interface now
+/// (Eclipse: the GSO segment size of a GRO packet), kept with each packet
+/// a raw socket takes from it ([`RawSocket::recv_tagged`]). 0 for none.
+#[cfg(feature = "std")]
+pub fn set_rx_tag(tag: u16) {
+    RX_TAG.with(|t| t.set(tag));
+}
+
+/// The tag [`set_rx_tag`] last gave on this thread.
+pub fn rx_tag() -> u16 {
+    #[cfg(feature = "std")]
+    return RX_TAG.with(|t| t.get());
+    #[cfg(not(feature = "std"))]
+    0
+}
 
 /// A raw IP socket.
 ///
@@ -177,7 +199,7 @@ impl<'a> RawSocket<'a> {
     /// **Note:** The IP header is parsed and reserialized, and may not match
     /// the header actually transmitted bit for bit.
     pub fn send(&mut self, size: usize) -> Result<&mut [u8]> {
-        let packet_buf = self.tx_buffer.enqueue(size, ())?;
+        let packet_buf = self.tx_buffer.enqueue(size, 0)?;
 
         net_trace!(
             "{}:{}:{}: buffer to send {} octets",
@@ -204,7 +226,13 @@ impl<'a> RawSocket<'a> {
     /// **Note:** The IP header is parsed and reserialized, and may not match
     /// the header actually received bit for bit.
     pub fn recv(&mut self) -> Result<&[u8]> {
-        let ((), packet_buf) = self.rx_buffer.dequeue()?;
+        self.recv_tagged().map(|(_, packet)| packet)
+    }
+
+    /// [`recv`](Self::recv), with the tag of the frame the packet came in
+    /// ([`set_rx_tag`]).
+    pub fn recv_tagged(&mut self) -> Result<(u16, &[u8])> {
+        let (tag, packet_buf) = self.rx_buffer.dequeue()?;
 
         net_trace!(
             "{}:{}:{}: receive {} buffered octets",
@@ -213,7 +241,7 @@ impl<'a> RawSocket<'a> {
             self.ip_protocol,
             packet_buf.len()
         );
-        Ok(packet_buf)
+        Ok((tag, &*packet_buf))
     }
 
     /// Dequeue a packet, and copy the payload into the given slice.
@@ -242,7 +270,7 @@ impl<'a> RawSocket<'a> {
 
         let header_len = ip_repr.buffer_len();
         let total_len = header_len + payload.len();
-        let packet_buf = self.rx_buffer.enqueue(total_len, ())?;
+        let packet_buf = self.rx_buffer.enqueue(total_len, rx_tag())?;
         ip_repr.emit(&mut packet_buf[..header_len], &cx.caps.checksum);
         packet_buf[header_len..].copy_from_slice(payload);
 
@@ -305,7 +333,7 @@ impl<'a> RawSocket<'a> {
         let handle = self.meta.handle;
         let ip_protocol = self.ip_protocol;
         let ip_version = self.ip_version;
-        self.tx_buffer.dequeue_with(|&mut (), packet_buf| {
+        self.tx_buffer.dequeue_with(|&mut _, packet_buf| {
             match prepare(ip_protocol, packet_buf, &cx.caps.checksum) {
                 Ok((ip_repr, raw_packet, tos)) => {
                     net_trace!(
@@ -568,6 +596,21 @@ mod test {
             assert_eq!(socket.send_slice(&wrong_protocol[..]), Ok(()));
             assert_eq!(socket.dispatch(&Context::DUMMY, |_| unreachable!()), Ok(()));
         }
+    }
+
+    /// A packet keeps the tag its frame had when it arrived, and the next
+    /// one the tag of its own.
+    #[test]
+    #[cfg(all(feature = "proto-ipv4", feature = "std"))]
+    fn test_recv_tagged() {
+        let mut socket = ipv4_locals::socket(buffer(2), buffer(0));
+        let (hdr, payload) = (&ipv4_locals::HEADER_REPR, &ipv4_locals::PACKET_PAYLOAD);
+        set_rx_tag(1000);
+        assert_eq!(socket.process(&Context::DUMMY, hdr, payload), Ok(()));
+        set_rx_tag(0);
+        assert_eq!(socket.process(&Context::DUMMY, hdr, payload), Ok(()));
+        assert_eq!(socket.recv_tagged().map(|(t, _)| t), Ok(1000));
+        assert_eq!(socket.recv_tagged().map(|(t, _)| t), Ok(0));
     }
 
     #[test]

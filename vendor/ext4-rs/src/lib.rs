@@ -24,8 +24,10 @@ mod dir;
 mod extent;
 mod fs;
 pub mod layout;
+mod mmp;
 mod ops;
 pub mod quota;
+mod resize;
 pub mod verity;
 pub mod xattr;
 

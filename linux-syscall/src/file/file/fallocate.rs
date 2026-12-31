@@ -123,6 +123,7 @@ pub(super) fn shift(
 /// A zeroing the filesystem does itself, as preallocated room (the
 /// kernel's btrfs mount): `None` to write zeros.
 pub(super) fn zero_on_fs(file: &File, offset: usize, len: usize) -> Option<LxResult<usize>> {
-    let res = linux_object::fs::btrfs_zero(file, offset as u64, len as u64)?;
+    let res = linux_object::fs::btrfs_zero(file, offset as u64, len as u64)
+        .or_else(|| linux_object::fs::ext4_zero_range(file, offset as u64, len as u64))?;
     Some(res.map(|()| 0))
 }

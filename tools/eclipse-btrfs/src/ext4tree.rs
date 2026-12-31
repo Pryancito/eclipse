@@ -46,6 +46,11 @@ impl Tree for Ext4 {
         if fs.has_quota_feature() {
             return Err(String::from("volume with quota: the kernel mounts it"));
         }
+        // The kernel's mount marks the MMP block clean at its unmount.
+        if fs.has_feature_mmp() {
+            let _ = fs.unmount();
+            return Err(String::from("volume with mmp: the kernel mounts it"));
+        }
         fs.set_clock(wall_clock);
         Ok(fs)
     }
@@ -216,7 +221,8 @@ impl Tree for Ext4 {
             XattrRequest::Set { name, value, flags } => {
                 let (i, rest) = split(name).ok_or(libc::EOPNOTSUPP)?;
                 let flags = flags & (XATTR_CREATE | XATTR_REPLACE);
-                self.xattr_set(ino, i, &rest, Some(value), flags).map_err(errno)?;
+                self.xattr_set(ino, i, &rest, Some(value), flags)
+                    .map_err(errno)?;
                 XattrReply::Done
             }
             XattrRequest::Remove(name) => {

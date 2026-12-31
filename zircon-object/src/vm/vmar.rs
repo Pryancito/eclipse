@@ -5,6 +5,8 @@ mod discard;
 mod free_area;
 #[path = "vmar/mapping_query.rs"]
 mod mapping_query;
+#[path = "vmar/pageout.rs"]
+mod pageout;
 #[path = "vmar/remap.rs"]
 mod remap;
 #[path = "vmar/stack_gap.rs"]

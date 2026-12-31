@@ -175,3 +175,16 @@ fn swapon_of_zram_takes_pages_counts_them_and_gives_them_back_at_swapoff() {
     assert_eq!(d.stats().pages, 1, "swapped pages stayed in the device");
     d.reset().unwrap();
 }
+
+#[test]
+fn the_store_stops_before_the_kernel_heap_runs_short() {
+    const M: usize = 1 << 20;
+    // An 80 MiB heap that cannot grow: its last 10 MiB are kept.
+    assert!(!heap_short(60 * M, 80 * M, 0));
+    assert!(heap_short(71 * M, 80 * M, 80 * M));
+    // One that can grow to 2 GiB is judged by what it can reach.
+    assert!(!heap_short(500 * M, 512 * M, 2048 * M));
+    assert!(heap_short(1800 * M, 2000 * M, 2048 * M));
+    // A heap of unknown size stops nothing.
+    assert!(!heap_short(10, 0, 0));
+}

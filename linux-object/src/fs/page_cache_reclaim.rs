@@ -93,6 +93,11 @@ fn may_evict(inode_weak: &Weak<dyn INode>, ever_shared: bool) -> bool {
         // to the inode. Nothing to write back, nothing to lose.
         return true;
     }
+    if unreachable(inode_weak) {
+        // Nothing can read these pages again: no name, no open file, no
+        // mapping. On Linux they went with the inode at its last `fput`.
+        return true;
+    }
     match inode_weak.upgrade() {
         // A live, still-linked file: `finish_eviction` writes the dirty pages
         // back to it before the frames go.
@@ -106,6 +111,46 @@ fn may_evict(inode_weak: &Weak<dyn INode>, ever_shared: bool) -> bool {
         // that guessed would be guessing about a filesystem write.
         None => false,
     }
+}
+
+/// Whether the file of an entry nothing maps can never be reached again: it
+/// has no name, and no open file holds it -- the one strong reference left is
+/// the cache's own page source (the cycle `take_prunable` is written around).
+///
+/// A memfd, an unlinked shm pool or `O_TMPFILE` whose last descriptor went:
+/// its pages were the file, and they are garbage now. They were kept as "the
+/// only copy" until the next `mmap` anywhere happened to prune them, and the
+/// reclaimer refused them: stress-ng `memfd`, its two workers killed by the
+/// OOM killer for 153 MiB each, left that RAM in caches for ~0.7 s, so the
+/// killer, finding no memory back and its victims gone, took the shell, the
+/// `timeout` and a server one after the other, 20 ms apart.
+fn unreachable(inode_weak: &Weak<dyn INode>) -> bool {
+    if inode_weak.strong_count() > 1 {
+        return false;
+    }
+    inode_weak
+        .upgrade()
+        .is_some_and(|inode| inode.metadata().is_ok_and(|m| m.nlinks == 0))
+}
+
+/// Drop the shared caches whose file nothing can reach any more (see
+/// [`unreachable`]); the bytes they gave back. Nothing is written: they have
+/// no file to go to. For the OOM path, before it kills: a dead memfd's pages
+/// are memory nobody needs, and its victim's are only that once it is gone.
+pub fn drop_unreachable() -> usize {
+    let mut sizes = Vec::new();
+    let mut drop_these: EvictedVmos = Vec::new();
+    for (key, vmo, inode_weak, ever_shared) in candidates() {
+        if ever_shared && unreachable(&inode_weak) {
+            sizes.push((key, committed_bytes(&vmo)));
+            drop_these.push((key, vmo));
+        }
+    }
+    if drop_these.is_empty() {
+        return 0;
+    }
+    let removed = finish_eviction(drop_these);
+    freed_bytes(&sizes, &removed)
 }
 
 /// Bytes the page cache could give back right now.
@@ -218,6 +263,9 @@ pub(super) fn sweep() {
     let mut drop_these: EvictedVmos = Vec::new();
     for (key, vmo, inode_weak, ever_shared) in candidates() {
         if ever_shared {
+            if unreachable(&inode_weak) {
+                drop_these.push((key, vmo));
+            }
             continue;
         }
         let unreachable = committed_bytes(&vmo) == 0

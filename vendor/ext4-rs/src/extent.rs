@@ -63,6 +63,47 @@ pub(crate) struct ExtMap {
     pub indirect: Option<Vec<u64>>,
 }
 
+/// The pointer blocks an indirect map of `list` takes: the single tree's
+/// block, and the nodes of the double and triple trees its blocks fall in.
+/// `list` is sorted, so the nodes come in order and each is counted once.
+fn indirect_nodes(list: &[Extent], per: u64) -> u64 {
+    let d0 = 12 + per;
+    let t0 = d0 + per * per;
+    // The last node counted, by kind: single, double top, double leaf,
+    // triple top, triple middle, triple leaf.
+    let mut last = [u64::MAX; 6];
+    let mut n = 0u64;
+    let mut count = |slot: usize, lo: u64, hi: u64, n: &mut u64| {
+        let lo = if last[slot] != u64::MAX && lo <= last[slot] {
+            last[slot] + 1
+        } else {
+            lo
+        };
+        if lo <= hi {
+            *n += hi - lo + 1;
+            last[slot] = hi;
+        }
+    };
+    for e in list {
+        let (s, end) = (e.lblk as u64, e.end());
+        if s < d0 && end > 12 {
+            count(0, 0, 0, &mut n);
+        }
+        if s < t0 && end > d0 {
+            let (a, b) = (s.max(d0) - d0, end.min(t0) - 1 - d0);
+            count(1, 0, 0, &mut n);
+            count(2, a / per, b / per, &mut n);
+        }
+        if end > t0 {
+            let (a, b) = (s.max(t0) - t0, end - 1 - t0);
+            count(3, 0, 0, &mut n);
+            count(4, a / (per * per), b / (per * per), &mut n);
+            count(5, a / per, b / per, &mut n);
+        }
+    }
+    n
+}
+
 impl ExtMap {
     pub fn empty() -> Self {
         ExtMap {
@@ -260,6 +301,25 @@ impl ExtMap {
     }
 }
 
+impl Ext4 {
+    /// `ext4_extent_block_csum_verify`: a tree block read from the disk
+    /// carries, past its `eh_max` entries, the checksum of what precedes it
+    /// (seeded by its inode); one that does not match is corrupt, and the
+    /// file is not changed through it (ext4/015).
+    fn check_extent_block(&mut self, b: u64, blk: &[u8], seed: u32) -> Result<()> {
+        if !self.csum || self.csum_ok.contains(&b) {
+            return Ok(());
+        }
+        let (_, max, _) = parse_header(blk)?;
+        let tail = 12 + max as usize * 12;
+        if tail + 4 > blk.len() || crc32c(seed, &blk[..tail]) != le::u32(blk, tail) {
+            return Err(Error::Corrupt("extent block checksum"));
+        }
+        self.csum_ok.insert(b);
+        Ok(())
+    }
+}
+
 fn parse_header(b: &[u8]) -> Result<(u16, u16, u16)> {
     if le::u16(b, 0) != EXT_MAGIC {
         return Err(Error::Corrupt("extent header"));
@@ -291,7 +351,9 @@ impl Ext4 {
             if depth > MAX_DEPTH {
                 return Err(Error::Corrupt("extent depth"));
             }
-            self.load_node(iblock, depth, &mut m)?;
+            let gen = le::u32(&raw, I_GENERATION);
+            let seed = self.inode_csum_seed(ino, gen);
+            self.load_node(iblock, depth, &mut m, seed)?;
         } else {
             let kind = mode & S_IFMT;
             let fast_symlink = kind == S_IFLNK && crate::ops::is_fast_symlink(&raw, self.bs);
@@ -308,7 +370,7 @@ impl Ext4 {
         Ok(m)
     }
 
-    fn load_node(&mut self, node: &[u8], depth: u16, m: &mut ExtMap) -> Result<()> {
+    fn load_node(&mut self, node: &[u8], depth: u16, m: &mut ExtMap, seed: u32) -> Result<()> {
         let (entries, _, d) = parse_header(node)?;
         if d != depth {
             return Err(Error::Corrupt("extent depth"));
@@ -338,9 +400,13 @@ impl Ext4 {
                 });
             } else {
                 let child = (le::u16(e, 8) as u64) << 32 | le::u32(e, 4) as u64;
+                if child < self.first_data_block || child >= self.blocks_count {
+                    return Err(Error::Corrupt("extent index"));
+                }
                 m.tree.push(child);
                 let blk = self.block(child)?.to_vec();
-                self.load_node(&blk, depth - 1, m)?;
+                self.check_extent_block(child, &blk, seed)?;
+                self.load_node(&blk, depth - 1, m, seed)?;
             }
         }
         Ok(())
@@ -425,8 +491,193 @@ impl Ext4 {
         Ok(())
     }
 
+    /// Whether inode `ino`'s blocks are written by indirect blocks: a
+    /// file without the extent flag on a volume without extents.
+    pub(crate) fn maps_indirect(&mut self, ino: u32) -> Result<bool> {
+        if self.has_extents {
+            return Ok(false);
+        }
+        Ok(le::u32(&self.node(ino)?.raw, I_FLAGS) & FL_EXTENTS == 0)
+    }
+
+    /// Whether file `ino` keeps its blocks in indirect blocks: there,
+    /// preallocation writes zeros and cannot go past the end of the file.
+    pub fn is_indirect(&mut self, ino: u64) -> Result<bool> {
+        let i = self.ino32(ino)?;
+        self.maps_indirect(i)
+    }
+
+    /// Map `n` new blocks from `p` at `lblk` of `ino`. A file mapped by
+    /// indirect blocks takes the pointer blocks they need now, as ext2
+    /// does, so a volume the data filled still has them when the map is
+    /// written; without room the blocks are not mapped but given back, and
+    /// the error returned.
+    pub(crate) fn map_insert(
+        &mut self,
+        ino: u32,
+        lblk: u64,
+        p: u64,
+        n: u32,
+        unwritten: bool,
+    ) -> Result<()> {
+        self.map(ino)?.insert(lblk, p, n, unwritten);
+        if !self.maps_indirect(ino)? {
+            return Ok(());
+        }
+        let per = (self.bs / 4) as u64;
+        let (need, have) = {
+            let m = self.map(ino)?;
+            let have = m.indirect.as_ref().map_or(0, |v| v.len()) + m.tree.len();
+            (indirect_nodes(&m.list, per), have as u64)
+        };
+        let mut taken = Vec::new();
+        while have + (taken.len() as u64) < need {
+            let want = (need - have - taken.len() as u64) as u32;
+            match self.alloc_blocks(p, want) {
+                Ok((b, k)) => taken.extend(b..b + k as u64),
+                Err(e) => {
+                    for b in taken {
+                        self.free_blocks(b, 1)?;
+                    }
+                    for (q, k) in self.map(ino)?.remove(lblk, lblk + n as u64) {
+                        self.free_blocks(q, k)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let k = taken.len() as i64;
+        self.map(ino)?
+            .indirect
+            .get_or_insert_with(Vec::new)
+            .extend(taken);
+        self.add_blocks(ino, k)
+    }
+
+    /// The blocks a file mapped by indirect blocks can reach.
+    pub(crate) fn indirect_span(&self) -> u64 {
+        let p = (self.bs / 4) as u64;
+        12 + p + p * p + p * p * p
+    }
+
+    /// Write inode `ino`'s block map as ext2/ext3 keep it: twelve direct
+    /// blocks, then a single, a double and a triple indirect tree. The
+    /// tree's blocks are those it had where enough, else new ones by the
+    /// data they point at.
+    fn flush_indirect(&mut self, ino: u32) -> Result<()> {
+        let bs = self.bs;
+        let per = (bs / 4) as u64;
+        let (list, old_tree, indirect, accounted) = {
+            let m = self.map(ino)?;
+            (
+                m.list.clone(),
+                core::mem::take(&mut m.tree),
+                m.indirect.take().unwrap_or_default(),
+                m.accounted,
+            )
+        };
+        if list
+            .iter()
+            .any(|e| e.unwritten || e.pblk + e.len as u64 > 1 << 32)
+            || list.last().is_some_and(|e| e.end() > self.indirect_span())
+        {
+            // Never made here: fallocate is refused, the volume is 32-bit.
+            return Err(Error::Corrupt("block map past indirect reach"));
+        }
+        // Every pointer block, as (level, first logical block it covers),
+        // in the order the tree is walked, and what each holds.
+        let mut ptrs: Vec<((u32, u64), Vec<u32>)> = Vec::new();
+        let mut root = [0u32; 15];
+        let span = |level: u32| per.pow(level);
+        let starts = [12u64, 12 + per, 12 + per + per * per];
+        let mut index: alloc::collections::BTreeMap<(u32, u64), usize> = Default::default();
+        for e in &list {
+            for k in 0..e.len as u64 {
+                let (l, p) = (e.lblk as u64 + k, (e.pblk + k) as u32);
+                if l < 12 {
+                    root[l as usize] = p;
+                    continue;
+                }
+                let top = (1..=3u32)
+                    .rev()
+                    .find(|&t| l >= starts[t as usize - 1])
+                    .unwrap();
+                // From the top node down to the one that holds `p`.
+                let mut base = starts[top as usize - 1];
+                for level in (1..=top).rev() {
+                    let first = base + (l - base) / span(level) * span(level);
+                    let key = (level, first);
+                    if let alloc::collections::btree_map::Entry::Vacant(v) = index.entry(key) {
+                        v.insert(ptrs.len());
+                        ptrs.push((key, vec![0u32; per as usize]));
+                    }
+                    base = first;
+                }
+                let leaf = index[&(1, base)];
+                ptrs[leaf].1[(l - base) as usize] = p;
+            }
+        }
+        // Blocks for them: the old ones first.
+        let need = ptrs.len();
+        // Counted in i_blocks now: the pointer blocks read and the tree's.
+        let counted = indirect.len() as i64 + accounted as i64;
+        let mut blocks: Vec<u64> = indirect.into_iter().chain(old_tree).collect();
+        let goal = list
+            .first()
+            .map_or(self.inode_table_of((ino - 1) / self.ipg), |e| e.pblk);
+        while blocks.len() < need {
+            let (b, n) = self.alloc_blocks(goal, (need - blocks.len()) as u32)?;
+            for k in 0..n as u64 {
+                blocks.push(b + k);
+            }
+        }
+        for &b in &blocks[need..] {
+            self.free_blocks(b, 1)?;
+        }
+        blocks.truncate(need);
+        // Each node's place in its parent, or in the inode for a top one.
+        for (k, &((level, first), _)) in ptrs.clone().iter().enumerate() {
+            let b = blocks[k] as u32;
+            let top = (1..=3u32)
+                .find(|&t| {
+                    first >= starts[t as usize - 1] && (t == 3 || first < starts[t as usize])
+                })
+                .unwrap();
+            if level == top {
+                root[11 + top as usize] = b;
+            } else {
+                let pfirst = starts[top as usize - 1]
+                    + (first - starts[top as usize - 1]) / span(level + 1) * span(level + 1);
+                let parent = index[&(level + 1, pfirst)];
+                ptrs[parent].1[((first - pfirst) / span(level)) as usize] = b;
+            }
+        }
+        for (k, (_, ents)) in ptrs.iter().enumerate() {
+            let data = self.block_new(blocks[k])?;
+            for (j, &v) in ents.iter().enumerate() {
+                le::put32(data, j * 4, v);
+            }
+        }
+        self.add_blocks(ino, need as i64 - counted)?;
+        {
+            let m = self.map(ino)?;
+            m.indirect = Some(blocks);
+            m.accounted = 0;
+            m.dirty = false;
+        }
+        let n = self.node(ino)?;
+        for (k, v) in root.iter().enumerate() {
+            le::put32(&mut n.raw, I_BLOCK + k * 4, *v);
+        }
+        n.dirty = true;
+        Ok(())
+    }
+
     /// Write inode `ino`'s block map as a packed extent tree.
     pub(crate) fn flush_map(&mut self, ino: u32) -> Result<()> {
+        if self.maps_indirect(ino)? {
+            return self.flush_indirect(ino);
+        }
         let bs = self.bs;
         let per = (bs - 12) / 12;
         let (list, old_tree, indirect) = {

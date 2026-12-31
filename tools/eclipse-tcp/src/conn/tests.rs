@@ -1004,3 +1004,18 @@ fn the_final_fin_goes_whatever_the_congestion_window_says() {
     // The loss probe, 2 RTT and 2 ms after the FIN, sends it again.
     assert_eq!(c.poll_at(), Some(t(52)));
 }
+
+/// packetdrill's gro/gro-mss-option.pkt: a GRO packet of ten segments of
+/// 1000 bytes is one segment, acknowledged once, and the MSS it says the
+/// peer sends is 1000 (`tcpi_rcv_mss`), not its whole length.
+#[test]
+fn a_gro_packet_says_the_mss_of_the_segments_it_joined() {
+    let mut c = established(false);
+    let data = [7u8; 10000];
+    let gro = seg(1, ACK, ISS + 1, 257, Options::default(), &data);
+    c.input_gro(&gro, 1000, t(60));
+    let acks = outs(&mut c, t(60));
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].ack, Seq(1 + 10000));
+    assert_eq!(c.info(t(60)).rcv_mss, 1000);
+}

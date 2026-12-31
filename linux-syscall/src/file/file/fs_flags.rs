@@ -52,6 +52,25 @@ pub(super) fn fs_flags_ioctl(
             return Some(r);
         }
     }
+    // `EXT4_IOC_RESIZE_FS` (`_IOW('f', 16, __u64)`): a mounted ext4 grows,
+    // for `CAP_SYS_RESOURCE` on a writable mount.
+    if cmd == 0x4008_6610 {
+        let inode = file.inode();
+        if !linux_object::fs::is_ext4_inode(&inode) {
+            return None;
+        }
+        if !proc.capable(linux_object::process::CAP_SYS_RESOURCE) {
+            return Some(Err(LxError::EPERM));
+        }
+        if linux_object::fs::path_is_read_only(file.path()) {
+            return Some(Err(LxError::EROFS));
+        }
+        let blocks = match UserInPtr::<u64>::from(arg).read() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e.into())),
+        };
+        return linux_object::fs::ext4_resize_fs(&inode, blocks).map(|r| r.map(|()| 0));
+    }
     // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
     if cmd == 0x8004_587d {
         return Some(shutdown(proc, file, arg));

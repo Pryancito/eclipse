@@ -44,6 +44,13 @@ pub trait FrameTaker: Send + Sync {
     /// A frame the card received: an Ethernet frame as the wire had it,
     /// without the checksum.
     fn take(&self, frame: Vec<u8>);
+    /// A frame that joins segments of `gso` bytes each into one (a GRO
+    /// packet: what a program wrote into a TUN card with a virtio header
+    /// that says `gso_size`). A taker that does not tell takes it whole.
+    fn take_gro(&self, frame: Vec<u8>, gso: u16) {
+        let _ = gso;
+        self.take(frame);
+    }
     /// The driver is through with what brought it, an interrupt or a poll:
     /// the frames given since the last call are all there are for now, and
     /// a card that had no room for a frame to send may have it again.

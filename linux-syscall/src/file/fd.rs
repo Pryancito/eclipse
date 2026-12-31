@@ -1146,6 +1146,16 @@ impl Syscall<'_> {
                     device,
                 )?
             };
+            // `O_EXCL` of a block device is an exclusive open of the disk,
+            // which a mount or swap of it holds: mkfs, e2fsck and resize2fs
+            // learn so that it is in use, and do not write under it.
+            if flags.contains(OpenFlags::EXCLUSIVE)
+                && !created
+                && metadata.type_ == FileType::BlockDevice
+                && linux_object::fs::disk_held_exclusively(&inode)
+            {
+                return Err(LxError::EBUSY);
+            }
             let truncated = truncates_on_open(flags, metadata.type_, created);
             if truncated {
                 if let Some(g) = landlock_allowed.as_ref() {

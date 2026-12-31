@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 
 use smoltcp::phy::{self, DeviceCapabilities};
 use smoltcp::time::Instant;
-use udrivers::net::{Msg, BUF_SIZE, FRAME_MAX, OP_RX, OP_RX_PART, OP_TX, TX_HEADROOM};
+use udrivers::net::{Msg, BUF_SIZE, FRAME_MAX, OP_RX, OP_RX_GRO, OP_RX_PART, OP_TX, TX_HEADROOM};
 
 use crate::counts::Counts;
 
@@ -54,7 +54,10 @@ enum Rx {
 
 struct State {
     /// Frames the card delivered that the stack has not read.
-    incoming: VecDeque<Rx>,
+    /// With each, the GSO size of its segments when it is a GRO packet.
+    incoming: VecDeque<(Rx, u16)>,
+    /// The GSO size an `OP_RX_GRO` said of the next frame.
+    next_gro: u16,
     /// The parts of a long frame whose last part has not come yet.
     parts: Vec<Piece>,
     /// What to tell the driver on the next turn: receive slots it can have
@@ -122,6 +125,7 @@ impl Port {
             tx_slots,
             state: RefCell::new(State {
                 incoming: VecDeque::new(),
+                next_gro: 0,
                 parts: Vec::new(),
                 outgoing: Vec::new(),
                 tx_free: ((1u64 << tx_slots) - 1) as u32,
@@ -176,6 +180,8 @@ impl Port {
                 state.give_back(m.slot);
                 state.drop_parts();
             }
+            // The next frame is a GRO packet of segments of this size.
+            OP_RX_GRO => state.next_gro = m.len.min(u16::MAX as u32) as u16,
             OP_RX_PART => match rx_place(m, self.rx_slots) {
                 Some(at) => state.parts.push((at, m.len as usize, m.slot)),
                 None => {
@@ -188,13 +194,15 @@ impl Port {
                 Some(at) => {
                     let piece = (at, m.len as usize, m.slot);
                     if state.parts.is_empty() {
-                        state.incoming.push_back(Rx::One(piece));
+                        let gro = core::mem::take(&mut state.next_gro);
+                        state.incoming.push_back((Rx::One(piece), gro));
                         state.counts.received(m.len as usize);
                     } else {
                         let mut parts = core::mem::take(&mut state.parts);
                         parts.push(piece);
                         let len = parts.iter().map(|p| p.1).sum();
-                        state.incoming.push_back(Rx::Long(parts));
+                        let gro = core::mem::take(&mut state.next_gro);
+                        state.incoming.push_back((Rx::Long(parts), gro));
                         state.counts.received(len);
                     }
                 }
@@ -277,6 +285,8 @@ unsafe impl Send for Port {}
 /// A frame that arrived, where the card left it.
 pub struct RxToken<'a> {
     frame: &'a mut [u8],
+    /// The GSO size of a GRO packet's segments, 0 for none.
+    gro: u16,
 }
 
 /// Leave to send one frame.
@@ -342,7 +352,8 @@ impl<'a> phy::Device<'a> for Port {
         if state.tx_free == 0 {
             return None;
         }
-        let frame: &'a mut [u8] = match state.incoming.pop_front()? {
+        let (rx, gro) = state.incoming.pop_front()?;
+        let frame: &'a mut [u8] = match rx {
             Rx::One((at, len, slot)) => {
                 // The slot goes back with this turn's messages, which leave
                 // when the stack has finished with every frame of the turn.
@@ -377,7 +388,7 @@ impl<'a> phy::Device<'a> for Port {
             state.heard.push_back(frame.to_vec());
         }
         drop(state);
-        Some((RxToken { frame }, TxToken { port }))
+        Some((RxToken { frame, gro }, TxToken { port }))
     }
 
     fn transmit(&'a mut self) -> Option<TxToken<'a>> {
@@ -400,7 +411,12 @@ impl phy::RxToken for RxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> smoltcp::Result<R>,
     {
-        f(self.frame)
+        // What a raw socket takes from it keeps the GSO size, which the
+        // own TCP measures the peer's MSS by (`tcp_measure_rcv_mss`).
+        smoltcp::socket::set_rx_tag(self.gro);
+        let result = f(self.frame);
+        smoltcp::socket::set_rx_tag(0);
+        result
     }
 }
 
@@ -1137,6 +1153,31 @@ mod tests {
         assert_eq!(got, frame);
         let back: Vec<u32> = bench.turn().iter().map(|m| m.slot).collect();
         assert_eq!(back, [3, 2, 0]);
+    }
+
+    /// A frame said to be a GRO packet hands its GSO size to whatever a
+    /// raw socket takes from it; the next frame has none.
+    #[test]
+    fn a_gro_frame_tells_its_segment_size() {
+        use smoltcp::phy::{Device, RxToken as _};
+        let mut bench = Bench::new();
+        let port = bench.iface.device();
+        assert!(port.take(&Msg {
+            op: OP_RX_GRO,
+            slot: 0,
+            len: 1000,
+            off: 0,
+        }));
+        bench.window.deliver_as(port, OP_RX, 0, &[1; 60]);
+        bench.window.deliver_as(port, OP_RX, 1, &[2; 60]);
+        let mut tags = Vec::new();
+        for _ in 0..2 {
+            let (rx, _) = bench.iface.device_mut().receive().unwrap();
+            // What smoltcp's raw socket keeps, read while it runs.
+            let tag = rx.consume(Instant::from_millis(1), |_| Ok(smoltcp::socket::rx_tag()));
+            tags.push(tag.unwrap());
+        }
+        assert_eq!(tags, [1000, 0]);
     }
 
     #[test]

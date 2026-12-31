@@ -40,6 +40,8 @@ pub(crate) use self::waker::WakerRegistration;
 
 #[cfg(feature = "socket-raw")]
 pub use self::raw::{RawPacketMetadata, RawSocket, RawSocketBuffer};
+#[cfg(all(feature = "socket-raw", feature = "std"))]
+pub use self::raw::{rx_tag, set_rx_tag};
 
 #[cfg(all(
     feature = "socket-icmp",

@@ -642,6 +642,7 @@ impl NewChild for Process {
                         vm_attrs::fork_commit_ok(&a.accounted, &a.dontfork, used, total)
                     })
                     .map_err(|_| ZxError::NO_MEMORY)?;
+                crate::swap_reclaim::make_room_for_fork(&parent.vmar());
                 let new_proc =
                     Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep

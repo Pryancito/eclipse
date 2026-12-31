@@ -423,6 +423,9 @@ pub struct Conn {
     unacked_segs: u32,
     /// The receive MSS as `tcp_measure_rcv_mss` guesses it.
     rcv_mss: u16,
+    /// The GSO segment size of the segment being taken in, when it is a
+    /// GRO packet ([`input_gro`](Self::input_gro)); 0 otherwise.
+    rx_gso: u16,
     pingpong: bool,
     /// When data last arrived (`icsk_ack.lrcvtime`).
     lrcvtime: Option<Instant>,
@@ -539,6 +542,7 @@ impl Conn {
             quickacks: QUICKACKS_MAX,
             unacked_segs: 0,
             rcv_mss: MSS_DEFAULT.min(cfg.mss),
+            rx_gso: 0,
             pingpong: false,
             lrcvtime: None,
             last_ack_sent: Seq(0),
@@ -1136,6 +1140,15 @@ impl Conn {
         self.rto_at = Some(now + self.backed_off_rto());
     }
 
+    /// A GRO packet of segments of `gso` bytes (the `gso_size` the card
+    /// said; 0 for an ordinary segment) arrived at `now`: taken in as one
+    /// segment, whose MSS is the size of the ones it joined.
+    pub fn input_gro(&mut self, seg: &Segment, gso: u16, now: Instant) {
+        self.rx_gso = gso;
+        self.input(seg, now);
+        self.rx_gso = 0;
+    }
+
     /// A segment for this connection arrived at `now`.
     pub fn input(&mut self, seg: &Segment, now: Instant) {
         let (nxt, una) = (self.rcv_nxt, self.snd_una);
@@ -1646,7 +1659,11 @@ impl Conn {
 
     /// `tcp_measure_rcv_mss`.
     fn measure_rcv_mss(&mut self, len: usize) {
-        let len = len.min(u16::MAX as usize) as u16;
+        // `skb_shinfo(skb)->gso_size ?: skb->len`.
+        let len = match self.rx_gso {
+            0 => len.min(u16::MAX as usize) as u16,
+            gso => gso,
+        };
         if len >= self.rcv_mss {
             self.rcv_mss = len.min(self.cfg.mss.max(len));
         }

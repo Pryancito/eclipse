@@ -102,6 +102,11 @@ pub const OP_TX: u32 = 2;
 /// a receive slot as an [`OP_RX`] frame is; the `OP_RX` that follows them
 /// holds its last part.
 pub const OP_RX_PART: u32 = 3;
+/// To the stack, from the kernel only, just before the frame it is of
+/// (its `OP_RX`, or its first `OP_RX_PART`): the frame is a GRO packet of
+/// segments of `len` bytes each (the `gso_size` of a TUN card's virtio
+/// header). No slot.
+pub const OP_RX_GRO: u32 = 4;
 /// Messages the FIFO holds each way: one per slot, and room.
 pub const FIFO_DEPTH: usize = 128;
 /// The slots of the window, which is the most messages there can be at
