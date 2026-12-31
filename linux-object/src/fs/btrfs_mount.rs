@@ -450,6 +450,9 @@ fn stable_dev(fsid: [u8; 16]) -> usize {
     d
 }
 
+/// Bytes of one piece of a long clone (whole sectors).
+const CLONE_PIECE: u64 = 1 << 20;
+
 impl BtrfsMountFs {
     /// `ino`'s flags changed: [`Self::last_flags`] no longer holds them.
     pub(super) fn forget_flags(&self, ino: u64) {
@@ -787,11 +790,41 @@ impl BtrfsMountFs {
         self.flush_inode(&mut fs, src)?;
         self.flush_inode(&mut fs, dst)?;
         if dedupe {
-            fs.dedupe_range(src, src_off, dst, dst_off, len)
-        } else {
-            fs.clone_range(src, src_off, dst, dst_off, len).map(Some)
+            return fs
+                .dedupe_range(src, src_off, dst, dst_off, len)
+                .map_err(map_err);
         }
-        .map_err(map_err)
+        // A long clone goes in pieces, the volume let go between them: a
+        // read of the source (or of anything else here) does not wait for
+        // the whole clone, as on Linux, whose clone holds the source shared
+        // (generic/733). The whole range is checked first.
+        let total = fs
+            .clone_len(src, src_off, dst, dst_off, len)
+            .map_err(map_err)?;
+        if total <= CLONE_PIECE {
+            return fs
+                .clone_range(src, src_off, dst, dst_off, len)
+                .map(Some)
+                .map_err(map_err);
+        }
+        let mut done = 0;
+        while done < total {
+            let piece = if total - done > CLONE_PIECE {
+                CLONE_PIECE
+            } else {
+                total - done
+            };
+            done += fs
+                .clone_range(src, src_off + done, dst, dst_off + done, piece)
+                .map_err(map_err)?;
+            if done < total {
+                drop(fs);
+                kernel_hal::thread::SyncWait::new().yield_now();
+                fs = self.inner.lock();
+                self.reap(&mut fs);
+            }
+        }
+        Ok(Some(done))
     }
 
     /// `BTRFS_IOC_ENCODED_READ` of file `ino` at `pos` (see
