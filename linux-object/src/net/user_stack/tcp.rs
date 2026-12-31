@@ -60,6 +60,10 @@ struct Inner {
     /// `MSG_ZEROCOPY`: the number of the next send, and what the error
     /// queue holds: ranges of sends the peer has, oldest first.
     zckey: u32,
+    /// The stream bytes taken off the queue, urgent ones too, and where
+    /// the urgent byte is among them (`urg_seq`, `EV_URG`).
+    taken: u32,
+    urg: Option<u32>,
     errq: VecDeque<tstamp::ErrItem>,
     /// `SO_TIMESTAMPING`.
     stamping: tstamp::Stamping,
@@ -202,6 +206,8 @@ impl Inner {
             phase,
             info: None,
             zckey: 0,
+            taken: 0,
+            urg: None,
             errq: VecDeque::new(),
             stamping: tstamp::Stamping::default(),
             syn_took: None,
@@ -261,6 +267,35 @@ impl Inner {
         }
     }
 
+    /// How many queued bytes come before the urgent one, if it is
+    /// among them or still to come.
+    fn before_urgent(&self) -> Option<usize> {
+        let ahead = self.urg?.wrapping_sub(self.taken);
+        (ahead < 1 << 31).then_some(ahead as usize)
+    }
+
+    /// [`copy_out`](Self::copy_out) as `tcp_recvmsg` reads with
+    /// `SO_OOBINLINE` off: up to the urgent byte, which a taking read at
+    /// it steps over. How many, or `None` when the urgent byte was all
+    /// there was.
+    fn read_out(&mut self, data: &mut [u8], take: bool) -> Option<usize> {
+        let mut data = data;
+        match self.before_urgent() {
+            Some(0) => {
+                let mut byte = [0u8];
+                self.copy_out(&mut byte, true);
+                self.unsaid += 1;
+                self.urg = None;
+                if self.queued == 0 {
+                    return None;
+                }
+            }
+            Some(ahead) if ahead < data.len() => data = &mut data[..ahead],
+            _ => {}
+        }
+        Some(self.copy_out(data, take))
+    }
+
     /// Copy the first unread bytes into `data`, and take them off the
     /// queue when `take` says so. How many.
     fn copy_out(&mut self, data: &mut [u8], take: bool) -> usize {
@@ -293,6 +328,7 @@ impl Inner {
                 }
             }
             self.queued -= done;
+            self.taken = self.taken.wrapping_add(done as u32);
         }
         done
     }
@@ -743,6 +779,7 @@ impl StackLink {
                     }
                     stream.sync(&inner, Event::ERROR);
                 }
+                (own_opts::EV_URG, _) => inner.urg = Some(number),
                 (own_opts::EV_TSTAMP, _) => {
                     let kind = bytes.first().copied().unwrap_or(0) as u32;
                     let at = crate::time::TimeSpec::now();
@@ -1647,7 +1684,9 @@ impl ServedTcpSocket {
                     if data.is_empty() {
                         return Ok(0);
                     }
-                    let n = inner.copy_out(data, take);
+                    let Some(n) = inner.read_out(data, take) else {
+                        continue;
+                    };
                     // Room is news for who still sends: the stack that
                     // carries the connection, not the one after it.
                     let say = if take && inner.phase == Phase::Open {
@@ -2541,6 +2580,10 @@ impl Socket for ServedTcpSocket {
             inq = 1;
         }
         alloc::vec![(SOL_TCP, TCP_CM_INQ, inq)]
+    }
+
+    fn at_urgent_mark(&self) -> bool {
+        self.stream.inner.lock().before_urgent() == Some(0)
     }
 
     fn zerocopy_frags(&self) -> bool {

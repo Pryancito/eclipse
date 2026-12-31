@@ -25,6 +25,8 @@ pub const SOCKOPT_TSTAMP: u32 = 0x7e10;
 /// A stamp of `SO_TIMESTAMPING`: `number` is its key, `0 u8` its
 /// `SCM_TSTAMP_*`.
 pub const EV_TSTAMP: u16 = 15;
+/// Urgent data: `number` stream bytes come before the urgent byte.
+pub const EV_URG: u16 = 16;
 
 /// The peer has every byte of the `MSG_ZEROCOPY` send `number`.
 pub const EV_ZEROCOPY: u16 = 12;

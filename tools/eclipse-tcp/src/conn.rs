@@ -43,6 +43,7 @@ mod probe;
 mod rxsack;
 mod sender;
 mod sndbuf;
+mod urgent;
 pub use fastopen::SynAck;
 use sender::{Book, Flags, Timer};
 
@@ -318,6 +319,9 @@ pub struct Conn {
     /// An ACK came: what is pending goes with the socket's own Nagle,
     /// not the `MSG_MORE` of the write (`tcp_data_snd_check`).
     acked_push: bool,
+    /// The peer's last urgent byte, and a mark not said yet.
+    urg_seq: Option<Seq>,
+    urg_said: Option<u32>,
     /// What a push takes out whatever the cork (`TCP_NAGLE_PUSH`): the
     /// bytes written before it.
     push_through: Option<Seq>,
@@ -495,6 +499,8 @@ impl Conn {
             wstamp: Instant::from_millis(0),
             pace_at: None,
             acked_push: false,
+            urg_seq: None,
+            urg_said: None,
             run_open: false,
             sndbuf: cfg.wmem[1],
             sndbuf_locked: false,
@@ -1502,6 +1508,7 @@ impl Conn {
             }
             return;
         }
+        self.urgent_in(seg);
         let mut payload = seg.payload;
         let mut seq = seg.seq;
         if seg.has(SYN) {

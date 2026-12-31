@@ -2018,6 +2018,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn zerocopy_frags(&self) -> bool {
         false
     }
+    /// `tcp_read_sock`: the next byte is the urgent one, where a
+    /// `splice` from the socket stops with nothing.
+    fn at_urgent_mark(&self) -> bool {
+        false
+    }
     /// The oldest of the error queue, for `MSG_ERRQUEUE`: the level, the
     /// type and the bytes of its control message (a `sock_extended_err`
     /// and the offender's address). `None` when it is empty.

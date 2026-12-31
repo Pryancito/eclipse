@@ -183,6 +183,9 @@ pub const EV_ROOM: u16 = 13;
 /// A stamp of `SO_TIMESTAMPING`: `number` its key, `0 u8` its
 /// `SCM_TSTAMP_*` (the kernel's `own_opts`).
 pub const EV_TSTAMP: u16 = 15;
+/// Urgent data: `number` is how many bytes of the stream come before the
+/// urgent byte (`tcp_check_urg`), said before the byte itself.
+pub const EV_URG: u16 = 16;
 /// The counters of `/proc/net/netstat` and `snmp` the stack keeps, of
 /// socket 0: each its name's length (`u8`), the name, its value (`u64`).
 pub const EV_MIB: u16 = 14;

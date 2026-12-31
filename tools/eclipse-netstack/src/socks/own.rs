@@ -34,7 +34,7 @@ use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACH
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
 use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
-    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_TSTAMP, EV_ZEROCOPY,
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_TSTAMP, EV_URG, EV_ZEROCOPY,
     HEADER_LEN, MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
 };
 use std::collections::VecDeque;
@@ -1659,6 +1659,14 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     _ => Vec::new(),
                 };
                 push_event(m, sock, EV_CONNECTED, link.credit as u32, &from);
+            }
+            // A new urgent mark, ahead of the bytes it is among.
+            if let Some(at) = link.conn.take_urgent() {
+                if !fits(m, 0) {
+                    more = true;
+                    break;
+                }
+                push_event(m, sock, EV_URG, at, &[]);
             }
             // What arrived, as far as the kernel has room.
             while link.window > 0 && link.conn.recv_queue() > 0 {

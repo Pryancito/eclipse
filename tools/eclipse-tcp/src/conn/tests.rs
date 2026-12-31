@@ -965,3 +965,17 @@ fn a_small_send_buffer_takes_three_skbs() {
     c.set_sndbuf(Some(2000));
     assert_eq!(c.write_room(10000).0, 3000);
 }
+
+#[test]
+fn the_urgent_pointer_marks_the_byte_before_it() {
+    use crate::wire::URG;
+    let mut c = established(false);
+    let mut s = seg(1, ACK | URG, ISS + 1, 257, Options::default(), &[1u8; 100]);
+    s.urgent = 100;
+    c.input(&s, t(100));
+    assert_eq!(c.take_urgent(), Some(99), "the last byte is the urgent one");
+    assert_eq!(c.take_urgent(), None, "said once");
+    // The same pointer again is no new mark; one behind it neither.
+    c.input(&s, t(110));
+    assert_eq!(c.take_urgent(), None);
+}
