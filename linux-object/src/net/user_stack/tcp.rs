@@ -2863,6 +2863,9 @@ mod loopback_window_tests;
 mod loss_tests;
 #[cfg(test)]
 mod poll_tests;
+/// `TCP_SYNCNT` kept and read back as Linux does.
+#[cfg(test)]
+mod syncnt_tests;
 
 #[cfg(test)]
 mod tests;

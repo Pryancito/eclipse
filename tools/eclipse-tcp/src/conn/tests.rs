@@ -19,7 +19,7 @@ fn t(ms: u64) -> Instant {
 }
 
 /// A segment from the peer: `seq` and `ack` relative to the starts.
-fn seg<'a>(
+pub(super) fn seg<'a>(
     seq: u32,
     flags: u16,
     ack: u32,
@@ -46,7 +46,7 @@ fn outs(c: &mut Conn, now: Instant) -> Vec<Out> {
     v
 }
 
-const ISS: u32 = 1_000_000;
+pub(super) const ISS: u32 = 1_000_000;
 
 #[test]
 fn close_local_close_then_remote_fin() {
@@ -186,7 +186,7 @@ fn a_reset_to_a_syn_is_a_refusal() {
     assert_eq!(c.state(), State::Closed);
 }
 
-fn established(peer_ts: bool) -> Conn {
+pub(super) fn established(peer_ts: bool) -> Conn {
     let syn_opts = Options {
         mss: Some(1460),
         wscale: Some(7),

@@ -666,6 +666,11 @@ jobs:
           # hand: a connect and a listener's connections, the bytes each
           # side said it takes and no more, a reset, both ways of closing.
           cargo test --manifest-path tools/eclipse-netstack/Cargo.toml
+          # eclipse-tcp, the Linux-like TCP the stack process runs
+          # (ECLIPSE_TCP=own): a library of its own, which the netstack job
+          # above builds but whose tests it does not run. They drive a
+          # connection segment by segment as packetdrill drives Linux.
+          cargo test --manifest-path tools/eclipse-tcp/Cargo.toml
           # eclipse-fatfs, the FAT filesystem that runs as a process: one
           # more standalone package built best-effort for the image, which
           # takes the drivers' library by path. The tests make a FAT volume

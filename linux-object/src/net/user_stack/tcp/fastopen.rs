@@ -499,6 +499,24 @@ mod tests {
         );
     }
 
+    /// `tcp_send_syn_data`: the data of a SYN is sized by the MSS the
+    /// cache kept, but never past the path's own (packetdrill's
+    /// fastopen/client/syn-data-mss.pkt: a cached 9000 on Ethernet).
+    #[test]
+    fn a_syn_carries_no_more_than_the_path_takes_whatever_the_cache_says() {
+        let server = IpAddress::Ipv4(Ipv4Address::new(192, 0, 2, 77));
+        heard(server, 9000, &[0, 0, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(plan(server, 20_000, false, None).take, 1460 - OPTION_SPACE);
+        // A smaller cached MSS is the one followed.
+        heard(server, 1000, &[0, 0]);
+        assert_eq!(plan(server, 20_000, false, None).take, 1000 - OPTION_SPACE);
+        let six = IpAddress::Ipv6(Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 77));
+        heard(six, 9000, &[0, 0, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(plan(six, 20_000, false, None).take, 1440 - OPTION_SPACE);
+        forget(server);
+        forget(six);
+    }
+
     #[test]
     fn keys_read_and_say_as_the_knob() {
         let b = key_bytes("a1a1a1a1-b2b2b2b2-c3c3c3c3-d4d4d4d4").unwrap();
