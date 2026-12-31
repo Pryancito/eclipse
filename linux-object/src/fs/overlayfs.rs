@@ -351,7 +351,7 @@ impl OvlFs {
                 work,
                 index,
                 depth,
-                dev: rcore_fs::vfs::anon_dev(),
+                dev: stable_dev(&layers),
                 samefs,
                 fsids,
                 xino,
@@ -701,6 +701,38 @@ pub fn fsid_of(inode: &Arc<dyn INode>) -> Option<(i32, i32)> {
     }
     let real = ovl.root.top().metadata().ok()?;
     Some(crate::fs::fanotify::fsid_of(real.dev))
+}
+
+/// The device numbers given to overlays, by the identity of their top
+/// layer (upper, else topmost lower) and of their lower ones.
+static DEVS: Mutex<BTreeMap<Vec<(usize, usize)>, usize>> = Mutex::new(BTreeMap::new());
+
+/// The device number of a new overlay of `layers`: the one an earlier
+/// mount of the same layers had, when no overlay mounted now has it, so
+/// that what was recorded of its objects (an origin in an overlay above
+/// it, a file handle) still names them after a remount. Linux records
+/// file handles and the overlay's uuid instead of numbers.
+fn stable_dev(layers: &Layers) -> usize {
+    let key: Vec<(usize, usize)> = layers
+        .upper
+        .iter()
+        .chain(layers.lowers.iter())
+        .filter_map(|l| l.node_identity())
+        .collect();
+    let mut devs = DEVS.lock();
+    if let Some(&d) = devs.get(&key) {
+        let live = OVERLAYS
+            .read()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|o| o.dev == d);
+        if !live {
+            return d;
+        }
+    }
+    let d = rcore_fs::vfs::anon_dev();
+    devs.insert(key, d);
+    d
 }
 
 /// Every overlay there is (see [`real_identity`]).

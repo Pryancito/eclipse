@@ -107,6 +107,7 @@ impl Look {
         &mut self,
         dirs: &[Arc<dyn INode>],
         roots: &dyn Fn() -> Vec<Arc<dyn INode>>,
+        redirect_of: &dyn Fn(&Arc<dyn INode>) -> Option<String>,
     ) -> Result<Option<Found>> {
         match self {
             Look::Dirs { at, name } => {
@@ -129,16 +130,47 @@ impl Look {
                     let mut at = roots[k].clone();
                     let mut parent = at.clone();
                     let mut there = true;
-                    for p in path.split('/').filter(|p| !p.is_empty()) {
+                    let parts: Vec<String> = path
+                        .split('/')
+                        .filter(|p| !p.is_empty())
+                        .map(String::from)
+                        .collect();
+                    // `ovl_lookup_single` on the way: a directory of the
+                    // path that was moved there says where the rest of the
+                    // path is in the layers below this one.
+                    let mut moved: Vec<String> = Vec::new();
+                    let mut redirected = false;
+                    for (i, p) in parts.iter().enumerate() {
                         match at.find(p) {
                             Ok(c) => {
                                 parent = core::mem::replace(&mut at, c);
                             }
                             Err(_) => {
+                                // The rest of the path is asked below.
+                                moved.extend(parts[i..].iter().cloned());
                                 there = false;
                                 break;
                             }
                         }
+                        let r = (i + 1 < parts.len()).then(|| redirect_of(&at)).flatten();
+                        match r {
+                            Some(r) if r.starts_with('/') => {
+                                moved = r
+                                    .split('/')
+                                    .filter(|p| !p.is_empty())
+                                    .map(String::from)
+                                    .collect();
+                                redirected = true;
+                            }
+                            Some(r) => {
+                                moved.push(r);
+                                redirected = true;
+                            }
+                            None => moved.push(p.clone()),
+                        }
+                    }
+                    if redirected {
+                        *path = alloc::format!("/{}", moved.join("/"));
                     }
                     if there {
                         return Ok(Some((parent, at)));
@@ -391,7 +423,15 @@ impl OvlNode {
         let mut found_at = 0;
         if goes_on {
             loop {
-                let Some((parent, c)) = look.next(&dirs, &roots)? else {
+                let redirect_of = |d: &Arc<dyn INode>| {
+                    fs.redirect
+                        .follows()
+                        .then(|| fs.get_mark(d, "redirect"))
+                        .flatten()
+                        .and_then(|v| String::from_utf8(v).ok())
+                        .filter(|r| !r.is_empty())
+                };
+                let Some((parent, c)) = look.next(&dirs, &roots, &redirect_of)? else {
                     break;
                 };
                 let m = c.metadata()?;

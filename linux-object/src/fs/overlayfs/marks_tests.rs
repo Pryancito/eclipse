@@ -751,3 +751,87 @@ fn a_handle_of_a_lower_directory_copies_up_its_connectable_ancestor() {
     assert!(ovl.root_inode().find_by_ino(n).unwrap().is_ok());
     drop(f);
 }
+
+#[test]
+fn a_redirect_on_the_way_of_an_absolute_one_is_followed() {
+    // The layers after a rotation: the middle one moved a/dir104 into
+    // a/empty104, the bottom one has what it holds.
+    let base = RamFS::new();
+    let root = base.root_inode();
+    let mid = root.create("mid", FileType::Dir, 0o755).unwrap();
+    let low = root.create("low", FileType::Dir, 0o755).unwrap();
+    let upper = root.create("u", FileType::Dir, 0o755).unwrap();
+    let work = root.create("w", FileType::Dir, 0o755).unwrap();
+    let la = low.create("a", FileType::Dir, 0o755).unwrap();
+    la.create("empty104", FileType::Dir, 0o755).unwrap();
+    let pop = la
+        .create("dir104", FileType::Dir, 0o755)
+        .unwrap()
+        .create("pop", FileType::Dir, 0o755)
+        .unwrap();
+    pop.create("b", FileType::File, 0o644).unwrap();
+    let ma = mid.create("a", FileType::Dir, 0o755).unwrap();
+    let moved = ma
+        .create("empty104", FileType::Dir, 0o755)
+        .unwrap()
+        .create("dir104", FileType::Dir, 0o755)
+        .unwrap();
+    let mut o = parse("lowerdir=/m:/l,upperdir=/u,workdir=/w,redirect_dir=on").unwrap();
+    o.lowers.truncate(2);
+    let ovl = OvlFs::new(
+        Layers {
+            upper: Some(upper.clone()),
+            work: Some(work),
+            lowers: alloc::vec![mid.clone(), low.clone()],
+            data: alloc::vec::Vec::new(),
+        },
+        &o,
+        (0, 0),
+    )
+    .unwrap();
+    ovl.set_mark(&moved, "redirect", b"/a/dir104").unwrap();
+    // a whiteout for the old name is in the middle layer too
+    let r = ovl.root_inode();
+    let e = r.find("a").unwrap().find("empty104").unwrap();
+    let d = e.find("dir104").unwrap();
+    assert!(d.find("pop").unwrap().find("b").is_ok());
+    d.move_("pop", &e, "pop").unwrap();
+    assert!(e.find("pop").unwrap().find("b").is_ok());
+    drop((r, e, d));
+    drop_kept();
+    let again = OvlFs::new(
+        Layers {
+            upper: Some(upper),
+            work: Some(root.find("w").unwrap()),
+            lowers: alloc::vec![mid, low],
+            data: alloc::vec::Vec::new(),
+        },
+        &o,
+        (0, 0),
+    )
+    .unwrap();
+    let up = again
+        .upper
+        .clone()
+        .unwrap()
+        .find("a")
+        .unwrap()
+        .find("empty104")
+        .unwrap()
+        .find("pop")
+        .unwrap();
+    let mark = again
+        .get_mark(&up, "redirect")
+        .map(|v| String::from_utf8(v).unwrap());
+    let e = again
+        .root_inode()
+        .find("a")
+        .unwrap()
+        .find("empty104")
+        .unwrap();
+    assert!(
+        e.find("pop").unwrap().find("b").is_ok(),
+        "after a remount too: {:?}",
+        mark
+    );
+}
