@@ -23,7 +23,7 @@ pub(super) fn proc_pid_maps(proc: &Arc<Process>) -> Result<String> {
     }
     let mm = layout::Mm::of(proc);
     let mut last = None;
-    for m in proc.vmar().try_mappings_dump().ok_or(FsError::NoMemory)? {
+    for m in rows_of(proc)? {
         let r = if m.flags.contains(MMUFlags::READ) {
             'r'
         } else {
@@ -83,3 +83,59 @@ const MAPS_NAME_COLUMN: usize = 73;
 
 pub(super) const MAPS_ROW_FIXED: usize =
     MAPS_NAME_COLUMN + 16 + 1 + 16 + 1 + 4 + 1 + 16 + 1 + 8 + 1 + 8 + 1 + 20 + 1 + 1;
+
+/// The rows of `proc`'s address space, as `maps` and `smaps` list them:
+/// one per uniform run, and cut where a seal starts or ends.
+pub(super) fn rows_of(proc: &Arc<Process>) -> Result<Vec<zircon_object::vm::MappingDump>> {
+    let rows = proc.vmar().try_mappings_dump().ok_or(FsError::NoMemory)?;
+    let sealed = proc
+        .try_linux()
+        .map(|lp| lp.with_mm_attrs(|a| a.sealed.pieces(0, usize::MAX)))
+        .unwrap_or_default();
+    if sealed.is_empty() {
+        return Ok(rows);
+    }
+    let mut edges = Vec::new();
+    edges
+        .try_reserve(sealed.len() * 2)
+        .map_err(|_| FsError::NoMemory)?;
+    for (s, e, ()) in sealed {
+        edges.push(s);
+        edges.push(e);
+    }
+    split_at(rows, &edges)
+}
+
+/// `rows` cut at every one of `edges` (sorted) that falls inside one, each
+/// piece with its offsets moved on. A sealed part of a VMA is a VMA of its
+/// own (`mseal_apply` splits it, `VM_SEALED` being a VMA flag), so `maps`
+/// shows it as its own row: a row that ran across the seal made a sealed
+/// page look like part of the unsealed mapping before it (kselftest
+/// `mseal_test`, `get_vma_size` of the sealed page).
+pub(super) fn split_at(
+    rows: Vec<zircon_object::vm::MappingDump>,
+    edges: &[usize],
+) -> Result<Vec<zircon_object::vm::MappingDump>> {
+    let mut out = Vec::new();
+    out.try_reserve(rows.len() + edges.len())
+        .map_err(|_| FsError::NoMemory)?;
+    for row in rows {
+        let first = edges.partition_point(|&e| e <= row.start);
+        let mut piece = row.clone();
+        for &edge in edges[first..].iter().take_while(|&&e| e < row.end) {
+            let mut rest = piece.clone();
+            piece.end = edge;
+            let moved = edge - rest.start;
+            rest.start = edge;
+            rest.vmo_offset += moved;
+            rest.file_offset += moved;
+            out.push(core::mem::replace(&mut piece, rest));
+        }
+        out.push(piece);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "maps_seal_tests.rs"]
+mod maps_seal_tests;

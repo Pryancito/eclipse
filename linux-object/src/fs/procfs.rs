@@ -3255,7 +3255,7 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
     let mut last = None;
     let vmar = proc.vmar();
     let lp = proc.try_linux();
-    for m in vmar.try_mappings_dump().ok_or(FsError::NoMemory)? {
+    for m in maps::rows_of(proc)? {
         let flag = |f: MMUFlags, c: char| if m.flags.contains(f) { c } else { '-' };
         let p = if m.shared { 's' } else { 'p' };
         let name = layout::row_name(&m, mm.as_ref());
