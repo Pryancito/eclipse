@@ -55,10 +55,7 @@ fn grow(name: &str, args: &[&str], bs: u64, blocks: u64, to: u64) {
     }
     let p = std::env::temp_dir().join(format!("ext4-grow-{}-{name}.img", std::process::id()));
     let img = Img(p);
-    fs::File::create(&img.0)
-        .unwrap()
-        .set_len(to * bs)
-        .unwrap();
+    fs::File::create(&img.0).unwrap().set_len(to * bs).unwrap();
     let out = Command::new("mkfs.ext4")
         .args(["-q", "-F", "-r", "1", "-b", &bs.to_string()])
         .args(args)
@@ -106,7 +103,10 @@ fn grow(name: &str, args: &[&str], bs: u64, blocks: u64, to: u64) {
             }
         }
         after = fill(&mut fs, b, 0);
-        assert!(after > (to - blocks) * bs / 2, "only {after} bytes in the new room");
+        assert!(
+            after > (to - blocks) * bs / 2,
+            "only {after} bytes in the new room"
+        );
         fs.sync().unwrap();
     }
     check(&img.0);

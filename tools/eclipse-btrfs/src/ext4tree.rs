@@ -221,7 +221,8 @@ impl Tree for Ext4 {
             XattrRequest::Set { name, value, flags } => {
                 let (i, rest) = split(name).ok_or(libc::EOPNOTSUPP)?;
                 let flags = flags & (XATTR_CREATE | XATTR_REPLACE);
-                self.xattr_set(ino, i, &rest, Some(value), flags).map_err(errno)?;
+                self.xattr_set(ino, i, &rest, Some(value), flags)
+                    .map_err(errno)?;
                 XattrReply::Done
             }
             XattrRequest::Remove(name) => {

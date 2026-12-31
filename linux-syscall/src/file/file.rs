@@ -188,8 +188,8 @@ pub(super) fn btrfs_uring_cmd(
 }
 mod btrfs_send;
 mod fs_flags;
-mod quotactl;
 mod landlock_ioctl;
+mod quotactl;
 mod verity;
 mod wb_err;
 use fs_flags::fs_flags_ioctl;
@@ -1302,7 +1302,12 @@ impl Syscall<'_> {
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
         if matches!(op, FallocateOp::Allocate { .. }) && resizable {
-            linux_object::fs::ext4_fallocate_check(&file.inode(), offset as u64, len as u64, keep_size)?;
+            linux_object::fs::ext4_fallocate_check(
+                &file.inode(),
+                offset as u64,
+                len as u64,
+                keep_size,
+            )?;
             if let Some(res) = file.inode().preallocate(offset, len) {
                 res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }

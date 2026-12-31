@@ -221,7 +221,11 @@ fn small_block_groups_mount() {
     fs.write(f, 0, &vec![1u8; 20 << 20]).unwrap();
     fs.sync().unwrap();
     drop(fs);
-    let out = Command::new("e2fsck").arg("-fn").arg(&img.0).output().unwrap();
+    let out = Command::new("e2fsck")
+        .arg("-fn")
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -247,11 +251,26 @@ fn the_mmp_block_is_claimed_released_and_checked() {
             .unwrap();
         fs.unmount().unwrap();
     }
-    let out = Command::new("e2fsck").arg("-fn").arg(&img.0).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = Command::new("e2fsck")
+        .arg("-fn")
+        .arg(&img.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     poke(&img.0, blk * 4096 + 16, b"bbbbbbbb");
-    assert!(mount(&img.0).is_err(), "a corrupt MMP block refuses the mount");
-    let fix = Command::new("e2fsck").arg("-fy").arg(&img.0).output().unwrap();
+    assert!(
+        mount(&img.0).is_err(),
+        "a corrupt MMP block refuses the mount"
+    );
+    let fix = Command::new("e2fsck")
+        .arg("-fy")
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(fix.status.code().unwrap_or(8) < 4);
     assert!(mount(&img.0).is_ok(), "repaired, it mounts");
 }

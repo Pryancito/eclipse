@@ -23,7 +23,10 @@ impl Ext4 {
             return Err(Error::FileTooBig);
         }
         let bs = self.bs as u64;
-        if new_blocks.checked_mul(bs).is_none_or(|b| b > self.dev.size()) {
+        if new_blocks
+            .checked_mul(bs)
+            .is_none_or(|b| b > self.dev.size())
+        {
             return Err(Error::Invalid);
         }
         let itable_blocks = (self.ipg as u64 * self.isz as u64).div_ceil(bs);
@@ -61,10 +64,12 @@ impl Ext4 {
         let new_groups = groups_for(new_blocks, self);
         if (new_groups as u64 * self.desc_size as u64).div_ceil(bs) > gdt_blocks {
             // More descriptor blocks: taken from the reserved ones in Linux.
-            return Err(Error::Unsupported("online resize past the descriptor blocks"));
+            return Err(Error::Unsupported(
+                "online resize past the descriptor blocks",
+            ));
         }
-        let inodes =
-            le::u32(&self.sb, S_INODES_COUNT) as u64 + (new_groups - old_groups) as u64 * self.ipg as u64;
+        let inodes = le::u32(&self.sb, S_INODES_COUNT) as u64
+            + (new_groups - old_groups) as u64 * self.ipg as u64;
         if inodes > u32::MAX as u64 {
             return Err(Error::FileTooBig);
         }
@@ -110,7 +115,8 @@ impl Ext4 {
             let mut k = 0;
             while k < itable_blocks {
                 let n = (itable_blocks - k).min(64);
-                self.dev.write_at((it + k) * bs, &zeros[..(n * bs) as usize])?;
+                self.dev
+                    .write_at((it + k) * bs, &zeros[..(n * bs) as usize])?;
                 k += n;
             }
             if lazy {

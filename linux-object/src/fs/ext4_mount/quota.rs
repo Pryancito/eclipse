@@ -11,11 +11,11 @@ use ext4::quota::{Dqblk, MAXQUOTAS};
 use rcore_fs::vfs::{FileSystem, INode};
 
 use super::{Ext4MountFs, Ext4MountINode};
-use crate::process::ProcessExt;
 use crate::error::{LxError, LxResult};
 use crate::fs::quota::{
     QcDqblk, QuotaOps, TypeState, FS_QUOTA_GDQ_ACCT, FS_QUOTA_PDQ_ACCT, FS_QUOTA_UDQ_ACCT,
 };
+use crate::process::ProcessExt;
 
 /// The mount's quota options (`EXT4_MOUNT_QUOTA` and the per-type ones).
 pub(super) const OPT_QUOTA: u8 = 1;
@@ -66,7 +66,10 @@ fn err(e: ext4::Error) -> LxError {
 /// journaled-quota names of `mount(2)`'s `data`. On a volume with hidden
 /// quota files a type's option turns its limits on (`ext4_enable_quotas`).
 pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxResult<()> {
-    let Some(e) = fs.as_any_ref().and_then(|a| a.downcast_ref::<Ext4MountFs>()) else {
+    let Some(e) = fs
+        .as_any_ref()
+        .and_then(|a| a.downcast_ref::<Ext4MountFs>())
+    else {
         return Ok(());
     };
     let mut opts = 0u8;
@@ -114,7 +117,14 @@ pub(crate) fn kept_quota_words(old_line: &str, data: &str) -> Option<alloc::stri
     let is_quota = |w: &str| {
         matches!(
             w.split('=').next().unwrap_or(""),
-            "usrquota" | "grpquota" | "prjquota" | "quota" | "noquota" | "usrjquota" | "grpjquota" | "jqfmt"
+            "usrquota"
+                | "grpquota"
+                | "prjquota"
+                | "quota"
+                | "noquota"
+                | "usrjquota"
+                | "grpjquota"
+                | "jqfmt"
         )
     };
     if data.split(',').any(|w| is_quota(w.trim())) {
@@ -306,6 +316,24 @@ pub fn is_ext4_inode(inode: &Arc<dyn INode>) -> bool {
     inode.downcast_ref::<Ext4MountINode>().is_some()
 }
 
+/// `FALLOC_FL_ZERO_RANGE` on an ext4 file: whole blocks of the range
+/// become unwritten (FIEMAP says so, ext4/001), the ends are zeroed. The
+/// file was already grown by the caller where it grows. `None` when
+/// `file` is not ext4's.
+pub fn ext4_zero_range(file: &crate::fs::File, offset: u64, len: u64) -> Option<LxResult<()>> {
+    let inode = file.inode();
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    use crate::fs::file::{cache_flush, cache_reload};
+    Some((|| {
+        cache_flush(&inode, offset as usize, len as usize);
+        node.lock()?
+            .zero_range(node.ino, offset, len, true)
+            .map_err(err)?;
+        cache_reload(&inode, offset as usize, len as usize);
+        Ok(())
+    })())
+}
+
 /// `EXT4_IOC_RESIZE_FS`: the volume of `inode` grows to `new_blocks`
 /// blocks while mounted (`resize2fs` of a mounted ext4). `None` when
 /// `inode` is not ext4's.
@@ -357,13 +385,17 @@ pub fn ext4_statfs_project(inode: &Arc<dyn INode>, info: &mut rcore_fs::vfs::FsI
         return;
     };
     let mut fs = node.fs.locked();
-    if fs.inode_flags(node.ino).map_or(true, |f| f & FL_PROJINHERIT == 0)
+    if fs
+        .inode_flags(node.ino)
+        .map_or(true, |f| f & FL_PROJINHERIT == 0)
         || !fs.quota_state(PRJQUOTA).is_some_and(|s| s.limits)
     {
         return;
     }
     let Ok(st) = fs.stat(node.ino) else { return };
-    let Ok(d) = fs.quota_get(PRJQUOTA, st.projid) else { return };
+    let Ok(d) = fs.quota_get(PRJQUOTA, st.projid) else {
+        return;
+    };
     let least = |soft: u64, hard: u64| match (soft, hard) {
         (0, h) => h,
         (s, h) if h != 0 && s > h => h,

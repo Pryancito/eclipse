@@ -537,7 +537,8 @@ impl Ext4 {
     /// with `meta_bg` those before `s_first_meta_bg`.
     fn contiguous_gdt_blocks(&self) -> u64 {
         if self.incompat() & INCOMPAT_META_BG != 0 {
-            self.gdt_blocks().min(le::u32(&self.sb, S_FIRST_META_BG) as u64)
+            self.gdt_blocks()
+                .min(le::u32(&self.sb, S_FIRST_META_BG) as u64)
         } else {
             self.gdt_blocks()
         }
@@ -1150,6 +1151,9 @@ impl Ext4 {
             .map(|(&i, _)| i)
             .collect();
         for ino in dirty {
+            // Best effort, as Linux: an inode that cannot grow is written
+            // as it is.
+            let _ = self.expand_extra_isize(ino);
             self.store_inode(ino)?;
         }
         let groups: Vec<u32> = self.dirty_groups.iter().copied().collect();

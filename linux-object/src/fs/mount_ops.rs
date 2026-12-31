@@ -2170,7 +2170,9 @@ mod tests {
         use crate::fs::eclipsefs_mount::testdisk::RamDisk;
         use alloc::sync::Arc;
         use rcore_fs::vfs::{FileSystem, INode};
-        let disk = Arc::new(RamDisk { bytes: lock::Mutex::new(alloc::vec![0u8; 4096]) });
+        let disk = Arc::new(RamDisk {
+            bytes: lock::Mutex::new(alloc::vec![0u8; 4096]),
+        });
         let node: Arc<dyn INode> = Arc::new(BlockDev::new(9, disk, String::from("sdx-excl")));
         assert!(!super::disk_held_exclusively(&node));
         let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
