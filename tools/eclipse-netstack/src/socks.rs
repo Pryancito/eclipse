@@ -180,6 +180,9 @@ pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
 /// byte written `0 u64`; `8 u8` whether `poll` says writable. A `number`
 /// of `u32::MAX` says there is no mark any more.
 pub const EV_ROOM: u16 = 13;
+/// A stamp of `SO_TIMESTAMPING`: `number` its key, `0 u8` its
+/// `SCM_TSTAMP_*` (the kernel's `own_opts`).
+pub const EV_TSTAMP: u16 = 15;
 /// The counters of `/proc/net/netstat` and `snmp` the stack keeps, of
 /// socket 0: each its name's length (`u8`), the name, its value (`u64`).
 pub const EV_MIB: u16 = 14;
