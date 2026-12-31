@@ -2019,6 +2019,12 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn recv_err(&self) -> Option<(i32, i32, alloc::vec::Vec<u8>)> {
         None
     }
+    /// [`recv_err`](Self::recv_err) with all the control messages of the
+    /// entry, and whether its packet was cut (`MSG_TRUNC`).
+    #[allow(clippy::type_complexity)]
+    fn recv_err_all(&self) -> Option<(alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>, bool)> {
+        self.recv_err().map(|m| (alloc::vec![m], false))
+    }
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
     /// of its own, and `POLLOUT` is the answer.

@@ -16,6 +16,15 @@ pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
 /// for all it had (`SOCK_NOSPACE`), which the stack answers with
 /// `EV_ROOM`s until a third of the send buffer is free.
 pub const SOCKOPT_NOSPACE: u32 = 0x7e04;
+/// `SOCKOPT` of the stack's own, at `SOL_TCP`, or'd with the stamps
+/// (bit 0 `SCHED`, 1 `SND`, 2 `ACK`): the last byte written so far is
+/// stamped (`SO_TIMESTAMPING`) with the key that is the value, which the
+/// stack says (`EV_TSTAMP`) when it is sent and when it is acknowledged.
+pub const SOCKOPT_TSTAMP: u32 = 0x7e10;
+
+/// A stamp of `SO_TIMESTAMPING`: `number` is its key, `0 u8` its
+/// `SCM_TSTAMP_*`.
+pub const EV_TSTAMP: u16 = 15;
 
 /// The peer has every byte of the `MSG_ZEROCOPY` send `number`.
 pub const EV_ZEROCOPY: u16 = 12;
@@ -36,6 +45,10 @@ pub struct Room {
     pub at: u64,
     pub take: u32,
     pub writable: bool,
+    /// `TCP_NOTSENT_LOWAT` is in force (`8 u8` bit 1): a write since says
+    /// not writable until the stack says again. Without it, the send
+    /// buffer alone: writable while room is left.
+    pub strict: bool,
 }
 
 impl Room {
@@ -49,7 +62,8 @@ impl Room {
         Some(Room {
             at,
             take: number,
-            writable: bytes[8] != 0,
+            writable: bytes[8] & 1 != 0,
+            strict: bytes[8] & 2 != 0,
         })
     }
 
@@ -68,7 +82,11 @@ impl Room {
     /// Whether `poll` says writable: as the stack said, of what it has
     /// seen written; a write since says no until it says again.
     pub fn writable(room: Option<Room>, written: u64) -> bool {
-        room.is_none_or(|r| r.writable && r.at == written)
+        room.is_none_or(|r| {
+            r.writable
+                && (r.at == written
+                    || (!r.strict && (r.take as u64) > written.saturating_sub(r.at)))
+        })
     }
 }
 

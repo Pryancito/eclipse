@@ -604,6 +604,16 @@ impl Conn {
     }
 
     /// Where the first byte of `tx` goes: after the SYN.
+    /// Of the bytes written and not acknowledged, how many were sent.
+    pub fn sent_ahead(&self) -> usize {
+        let start = self.data_start();
+        if self.snd_max.after(start) {
+            ((self.snd_max - start) as usize).min(self.tx.len())
+        } else {
+            0
+        }
+    }
+
     fn data_start(&self) -> Seq {
         self.snd_una + (self.snd_una == self.iss) as u32
     }

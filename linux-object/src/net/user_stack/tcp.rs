@@ -9,6 +9,7 @@
 use super::*;
 
 mod fastopen;
+mod tstamp;
 pub use fastopen::key_text as fastopen_key_text;
 pub use fastopen::{forget as forget_fastopen_cookie, kept as fastopen_kept};
 pub use fastopen::{forget_all as forget_fastopen_cookies, key_bytes as fastopen_key_bytes};
@@ -59,7 +60,9 @@ struct Inner {
     /// `MSG_ZEROCOPY`: the number of the next send, and what the error
     /// queue holds: ranges of sends the peer has, oldest first.
     zckey: u32,
-    errq: VecDeque<(u32, u32)>,
+    errq: VecDeque<tstamp::ErrItem>,
+    /// `SO_TIMESTAMPING`.
+    stamping: tstamp::Stamping,
     /// What the SYN of a blocking `TCP_FASTOPEN_CONNECT` write took: the
     /// write waits for the connection, and is that much once it is made,
     /// or the error it ended with (`blocking-connect-bypass-errno.pkt`).
@@ -200,6 +203,7 @@ impl Inner {
             info: None,
             zckey: 0,
             errq: VecDeque::new(),
+            stamping: tstamp::Stamping::default(),
             syn_took: None,
             infos: 0,
             chunks: VecDeque::new(),
@@ -730,9 +734,23 @@ impl StackLink {
                 }
                 (EV_ZEROCOPY, _) => {
                     match inner.errq.back_mut() {
-                        Some(last) if last.1.wrapping_add(1) == number => last.1 = number,
-                        _ => inner.errq.push_back((number, number)),
+                        Some(tstamp::ErrItem::Zerocopy(_, hi)) if hi.wrapping_add(1) == number => {
+                            *hi = number
+                        }
+                        _ => inner
+                            .errq
+                            .push_back(tstamp::ErrItem::Zerocopy(number, number)),
                     }
+                    stream.sync(&inner, Event::ERROR);
+                }
+                (own_opts::EV_TSTAMP, _) => {
+                    let kind = bytes.first().copied().unwrap_or(0) as u32;
+                    let at = crate::time::TimeSpec::now();
+                    inner.errq.push_back(tstamp::ErrItem::Stamp {
+                        key: number,
+                        kind,
+                        at,
+                    });
                     stream.sync(&inner, Event::ERROR);
                 }
                 (EV_INFO, _) => {
@@ -1533,6 +1551,22 @@ impl ServedTcpSocket {
         }
     }
 
+    /// The stamps the last byte written gets (`SO_TIMESTAMPING`), to the
+    /// stack.
+    fn tell_stamp(&self) {
+        let of = {
+            let inner = self.stream.inner.lock();
+            inner.stamping.of_write(inner.written)
+        };
+        if let Some((bits, key)) = of {
+            if self.link.joined(self.sock).is_none() {
+                let name = own_opts::SOCKOPT_TSTAMP | bits;
+                let m = sockopt_message(self.sock, SOL_TCP_LEVEL, name, key as i32);
+                let _ = self.link.tell(m, true);
+            }
+        }
+    }
+
     /// `SOCK_NOSPACE`, to the stack (not of a joined connection).
     fn tell_nospace(&self) {
         if self.link.joined(self.sock).is_none() {
@@ -1849,6 +1883,7 @@ impl Socket for ServedTcpSocket {
         if cut {
             self.tell_nospace();
         }
+        self.tell_stamp();
         Ok(n)
     }
 
@@ -2248,6 +2283,27 @@ impl Socket for ServedTcpSocket {
             self.opts.lock().zerocopy = on;
             return Ok(0);
         }
+        // `SO_TIMESTAMPING` (`sock_set_timestamping`).
+        if level == SOL_SOCKET
+            && matches!(
+                opt,
+                tstamp::SO_TIMESTAMPING_OLD | tstamp::SO_TIMESTAMPING_NEW
+            )
+        {
+            let flags = data
+                .get(..4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or(LxError::EINVAL)?;
+            let mut inner = self.stream.inner.lock();
+            let open = matches!(inner.phase, Phase::Connecting | Phase::Open);
+            let (written, acked) = (inner.written, inner.written - inner.outq as u64);
+            let new = opt == tstamp::SO_TIMESTAMPING_NEW;
+            inner
+                .stamping
+                .set(flags, new, written, acked, open)
+                .ok_or(LxError::EINVAL)?;
+            return Ok(0);
+        }
         // `SO_REUSEADDR`: what the socket takes its port with.
         if level == SOL_SOCKET && opt == SO_REUSEADDR {
             self.stream.inner.lock().reuse = icmp6::flag(data)?;
@@ -2505,13 +2561,25 @@ impl Socket for ServedTcpSocket {
     /// copied (`SO_EE_CODE_ZEROCOPY_COPIED`: the stack copies), and no
     /// offender.
     fn recv_err(&self) -> Option<(i32, i32, Vec<u8>)> {
+        self.recv_err_all().and_then(|(mut m, _)| m.pop())
+    }
+
+    /// `ip_recv_error`: a `MSG_ZEROCOPY` notice, or a stamp of
+    /// `SO_TIMESTAMPING` ([`tstamp`]).
+    fn recv_err_all(&self) -> Option<(Vec<(i32, i32, Vec<u8>)>, bool)> {
         const SO_EE_ORIGIN_ZEROCOPY: u8 = 5;
         const SO_EE_CODE_ZEROCOPY_COPIED: u8 = 1;
-        let (lo, hi) = {
+        let (item, stamping) = {
             let mut inner = self.stream.inner.lock();
-            let range = inner.errq.pop_front()?;
+            let item = inner.errq.pop_front()?;
             self.stream.sync(&inner, Event::empty());
-            range
+            (item, inner.stamping)
+        };
+        let (lo, hi) = match item {
+            tstamp::ErrItem::Zerocopy(lo, hi) => (lo, hi),
+            tstamp::ErrItem::Stamp { key, kind, at } => {
+                return Some(stamping.messages(key, kind, at, self.v6));
+            }
         };
         let mut bytes = Vec::with_capacity(16 + 28);
         bytes.extend_from_slice(&0u32.to_ne_bytes());
@@ -2520,11 +2588,12 @@ impl Socket for ServedTcpSocket {
         bytes.extend_from_slice(&hi.to_ne_bytes());
         // `struct sockaddr_in` or `sockaddr_in6`, of nobody.
         bytes.resize(16 + if self.v6 { 28 } else { 16 }, 0);
-        Some(if self.v6 {
+        let m = if self.v6 {
             (41, 25, bytes) // SOL_IPV6, IPV6_RECVERR
         } else {
             (0, 11, bytes) // SOL_IP, IP_RECVERR
-        })
+        };
+        Some((alloc::vec![m], false))
     }
 
     fn send_eor(&self) {

@@ -103,7 +103,7 @@ impl Syscall<'_> {
         cmsg: CmsgLayout,
         rec: &mut [usize; 3],
     ) -> SysResult {
-        let Some((level, typ, bytes)) = socket.recv_err() else {
+        let Some((messages, cut)) = socket.recv_err_all() else {
             return Err(LxError::EAGAIN);
         };
         let room = if hdr.msg_control.is_null() {
@@ -112,12 +112,16 @@ impl Syscall<'_> {
             hdr.msg_controllen
         };
         let mut ctl = RecvControl::new(cmsg, room);
-        ctl.put(level, typ, &bytes);
+        for (level, typ, bytes) in &messages {
+            ctl.put(*level, *typ, bytes);
+        }
         if !ctl.buf.is_empty() {
             hdr.msg_control.write_array(&ctl.buf)?;
         }
         let ctrunc = if ctl.ctrunc { MSG_CTRUNC } else { 0 };
-        let msg_flags = MSG_ERRQUEUE as i32 | ctrunc;
+        // The packet a stamp came with is not read (`MSG_TRUNC`).
+        let trunc = if cut { 0x20 } else { 0 };
+        let msg_flags = MSG_ERRQUEUE as i32 | ctrunc | trunc;
         (rec[1], rec[2]) = (ctl.used, msg_flags as usize);
         if let Some(m) = msg_addr {
             self.write_msg_controllen(m, ctl.used)?;

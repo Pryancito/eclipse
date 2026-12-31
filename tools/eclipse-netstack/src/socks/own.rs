@@ -34,8 +34,8 @@ use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACH
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
 use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
-    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_ZEROCOPY, HEADER_LEN,
-    MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_MIB, EV_ROOM, EV_TSTAMP, EV_ZEROCOPY,
+    HEADER_LEN, MESSAGE_MAX, RECORD_LEN, SOCKOPT_ZEROCOPY,
 };
 use std::collections::VecDeque;
 
@@ -356,6 +356,10 @@ struct Link {
     written: u64,
     taken: u64,
     zerocopy: VecDeque<(u64, u32)>,
+    /// `SO_TIMESTAMPING` of the last byte of writes: where it ends (in
+    /// what was written), its key, what it is stamped at (bit 0 `SCHED`,
+    /// 1 `SND`, 2 `ACK`), and whether it was sent.
+    stamps: VecDeque<(u64, u32, u32, bool)>,
     /// The last [`EV_ROOM`] said: as of which byte written, what a write
     /// may take, whether it is writable.
     room_said: Option<(u64, u32, bool)>,
@@ -402,6 +406,7 @@ impl Link {
             written: 0,
             taken: 0,
             zerocopy: VecDeque::new(),
+            stamps: VecDeque::new(),
             room_said: None,
             room_key: None,
         }
@@ -1203,6 +1208,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 _ => {}
             }
         }
+        if level == 6 && (0x7e10..=0x7e17).contains(&opt) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                link.stamps
+                    .push_back((link.written, value as u32, opt & 7, false));
+            }
+            return Ok(true);
+        }
         if (level, opt) == (6, SOCKOPT_ZEROCOPY) {
             if let Some(link) = own.conns.get_mut(&sock) {
                 link.zerocopy.push_back((link.written, value as u32));
@@ -1677,6 +1689,48 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 push_event(m, sock, EV_EOF, 0, &[]);
                 link.eof_said = true;
             }
+            // `SO_TIMESTAMPING`: a stamped byte handed to the device
+            // (`SCM_TSTAMP_SCHED`, then `SND`), and acknowledged (`ACK`).
+            let sent = link.taken + link.conn.sent_ahead() as u64;
+            for stamp in link.stamps.iter_mut() {
+                let (end, key, bits, ref mut out) = *stamp;
+                if *out {
+                    continue;
+                }
+                if sent < end {
+                    break;
+                }
+                if !fits(m, 2 * (RECORD_LEN + 1)) {
+                    more = true;
+                    break;
+                }
+                if bits & 1 != 0 {
+                    push_event(m, sock, EV_TSTAMP, key, &[1]);
+                }
+                if bits & 2 != 0 {
+                    push_event(m, sock, EV_TSTAMP, key, &[0]);
+                }
+                *out = true;
+            }
+            while let Some(&(end, key, bits, out)) = link.stamps.front() {
+                if more || !out {
+                    break;
+                }
+                if bits & 4 != 0 {
+                    if link.taken < end {
+                        break;
+                    }
+                    if !fits(m, 1) {
+                        more = true;
+                        break;
+                    }
+                    push_event(m, sock, EV_TSTAMP, key, &[2]);
+                }
+                link.stamps.pop_front();
+            }
+            if more {
+                break;
+            }
             // The `MSG_ZEROCOPY` sends the peer has whole.
             while let Some(&(end, id)) = link.zerocopy.front() {
                 if link.taken < end {
@@ -1755,7 +1809,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     }
                     let mut said = [0u8; 9];
                     said[..8].copy_from_slice(&now.0.to_le_bytes());
-                    said[8] = now.2 as u8;
+                    // Bit 1: the mark is in force, and a write since is not
+                    // writable until said again.
+                    let strict = link.conn.notsent_lowat() != u32::MAX;
+                    said[8] = now.2 as u8 | (strict as u8) << 1;
                     push_event(m, sock, EV_ROOM, now.1, &said);
                     link.room_said = (!gone).then_some(now);
                 }
