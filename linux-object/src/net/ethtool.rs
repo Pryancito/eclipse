@@ -352,6 +352,38 @@ mod tests {
         assert_eq!(DEFAULT_ON & !CHANGEABLE, 0);
     }
 
+    /// `ETHTOOL_SFEATURES` of as many blocks as `ETHTOOL_GFEATURES` said
+    /// (`ethtool -K`): each block's valid and requested words are read, and
+    /// no more, whatever that number is. 29 features fit one block; reading
+    /// a second one past the caller's structure was a panic.
+    #[test]
+    fn set_features_reads_the_blocks_it_was_told_and_no_more() {
+        let _plugged =
+            crate::net::test_card::plug(alloc::vec![crate::net::test_card::Card::ether(
+                "eth-sf0",
+                [2, 0, 0, 0, 0, 9],
+            )]);
+        assert_eq!(FEATURE_WORDS, 1, "one block holds them all");
+        let request = |sfeatures: &mut [u32]| {
+            let mut ifr = [0u8; 40];
+            ifr[..7].copy_from_slice(b"eth-sf0");
+            let data = sfeatures.as_mut_ptr() as usize;
+            ifr[16..24].copy_from_slice(&data.to_ne_bytes());
+            ioctl(ifr.as_ptr() as usize)
+        };
+        // Turn TSO off, exactly as large as the structure must be: cmd,
+        // size, then one block of valid and requested.
+        let mut off = [ETHTOOL_SFEATURES, 1, TSO as u32, 0];
+        assert_eq!(request(&mut off), Ok(0));
+        assert_eq!(wanted("eth-sf0") & TSO, 0);
+        let mut on = [ETHTOOL_SFEATURES, 1, TSO as u32, TSO as u32];
+        assert_eq!(request(&mut on), Ok(0));
+        assert_eq!(wanted("eth-sf0") & TSO, TSO);
+        // A count of blocks that is not the card's is refused.
+        let mut two = [ETHTOOL_SFEATURES, 2, 0, 0, 0, 0];
+        assert_eq!(request(&mut two), Err(LxError::EINVAL));
+    }
+
     #[test]
     fn a_feature_turned_off_stays_off_and_fixed_ones_stay_on() {
         set_wanted("eth-test-k", DEFAULT_ON & !TSO);

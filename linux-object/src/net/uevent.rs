@@ -519,3 +519,7 @@ pub fn udevice_event(line: &str) -> (String, Vec<(&'static str, String)>) {
 
 #[cfg(test)]
 mod tests;
+
+/// What a TUN interface says when it is made and taken away (LTP uevent02).
+#[cfg(test)]
+mod tun_tests;

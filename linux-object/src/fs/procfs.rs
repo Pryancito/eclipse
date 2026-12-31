@@ -2048,11 +2048,11 @@ impl INode for ProcNetDirINode {
             "tcp6" => Ok(PROC_NET_TCP6.clone()),
             "udp6" => Ok(PROC_NET_UDP6.clone()),
             "netstat" => Ok(Arc::new(ProcSeqINode {
-                inode: 194,
+                inode: 196,
                 generate: crate::net::mib::netstat,
             })),
             "snmp" => Ok(Arc::new(ProcSeqINode {
-                inode: 195,
+                inode: 197,
                 generate: crate::net::mib::snmp,
             })),
             _ => Err(FsError::EntryNotFound),
