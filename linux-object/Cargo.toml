@@ -42,6 +42,7 @@ rsa = { version = "0.10.0", default-features = false, features = ["encoding"] }
 eclipsefs = { path = "../vendor/eclipsefs-rs" }
 # ext4 as Linux lays it out (`vendor/ext4-rs`), mounted by `ext4_mount`.
 ext4 = { path = "../vendor/ext4-rs" }
+fscrypt = { path = "../vendor/fscrypt-rs" }
 # The key retention service (`process::keys`): AES-256-CBC and HMAC-SHA256
 # of `encrypted` keys, and the hashes of the KEYCTL_DH_COMPUTE KDF. The same
 # software crates EclipseFS encryption already pulls in.

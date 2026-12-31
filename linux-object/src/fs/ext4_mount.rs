@@ -18,6 +18,10 @@ use lock::Mutex;
 use super::block_mount::{backend_size, device_from_backend, MountBackend};
 use super::btrfs_mount::DevAdapter;
 use super::yielding::YieldingMutex;
+
+mod crypt;
+use crypt::with_blocks;
+pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{
     AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result,
     Timespec, XattrCall, XattrOut,
@@ -100,6 +104,8 @@ pub struct Ext4MountFs {
     /// reads into the registry permission checks consult.
     acl_load: Mutex<Vec<u64>>,
     down: AtomicBool,
+    /// fscrypt: the master keys, and the inodes unlocked.
+    crypt: crypt::CryptState,
 }
 
 impl Ext4MountFs {
@@ -118,8 +124,12 @@ impl Ext4MountFs {
             let_go: Mutex::new(Vec::new()),
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
+            crypt: Default::default(),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
+        if arc.inner.lock().has_feature_encrypt() {
+            note_encrypting(arc.dev);
+        }
         Ok(arc)
     }
 
@@ -147,7 +157,10 @@ impl Ext4MountFs {
         for ino in fresh {
             for (name, index) in [
                 (super::acl::ACL_ACCESS, ext4::xattr::INDEX_POSIX_ACL_ACCESS),
-                (super::acl::ACL_DEFAULT, ext4::xattr::INDEX_POSIX_ACL_DEFAULT),
+                (
+                    super::acl::ACL_DEFAULT,
+                    ext4::xattr::INDEX_POSIX_ACL_DEFAULT,
+                ),
             ] {
                 if let Ok(v) = fs.xattr_get(ino, index, b"") {
                     if let Ok(v) = ext4::acl::from_disk(&v) {
@@ -159,7 +172,15 @@ impl Ext4MountFs {
         }
         let gone = core::mem::take(&mut *self.let_go.lock());
         for ino in gone {
-            if self.live.lock().contains_key(&ino) || self.is_shut_down() {
+            if self.live.lock().contains_key(&ino) {
+                continue;
+            }
+            if fs.stat(ino).map_or(true, |st| st.nlink == 0) {
+                // Unlinked: freed below, and its number free for another.
+                self.forget_unlocked(ino);
+            }
+            self.crypt_release(ino);
+            if self.is_shut_down() {
                 continue;
             }
             if let Err(e) = fs.set_open(ino, false) {
@@ -169,6 +190,25 @@ impl Ext4MountFs {
     }
 
     fn inode(&self, fs: &mut Ext4, ino: u64) -> Arc<Ext4MountINode> {
+        self.inode_pinned(fs, ino, None)
+    }
+
+    /// `ino`, found in directory `dir`: holding the directory too when it
+    /// is encrypted.
+    fn inode_in(&self, fs: &mut Ext4, ino: u64, dir: u64) -> Arc<Ext4MountINode> {
+        let pin = match fs.is_encrypted(dir) {
+            Ok(true) if dir != ino => Some(self.inode(fs, dir)),
+            _ => None,
+        };
+        self.inode_pinned(fs, ino, pin)
+    }
+
+    fn inode_pinned(
+        &self,
+        fs: &mut Ext4,
+        ino: u64,
+        pin: Option<Arc<Ext4MountINode>>,
+    ) -> Arc<Ext4MountINode> {
         let first = {
             let mut live = self.live.lock();
             let n = live.entry(ino).or_insert(0);
@@ -183,6 +223,7 @@ impl Ext4MountFs {
             fs: self.arc(),
             ino,
             kind: Mutex::new(None),
+            _pin: pin,
         })
     }
 
@@ -199,9 +240,9 @@ impl Ext4MountFs {
     }
 
     /// `EPERM` for taking `name` out of `dir`.
-    fn guard_name(fs: &mut Ext4, dir: u64, name: &str) -> Result<()> {
+    fn guard_name(fs: &mut Ext4, dir: u64, name: &[u8]) -> Result<()> {
         Self::no_change(fs, dir)?;
-        match fs.lookup(dir, &*on_disk(name)) {
+        match fs.lookup(dir, name) {
             Ok(ino) => Self::no_change(fs, ino),
             Err(_) => Ok(()),
         }
@@ -290,6 +331,10 @@ pub(super) struct Ext4MountINode {
     fs: Arc<Ext4MountFs>,
     ino: u64,
     kind: Mutex<Option<FileKind>>,
+    /// In an encrypted directory, the directory it was found in, held as
+    /// a dentry holds its parent: the directory keeps its key while this
+    /// inode does (a key removed with files busy still names them).
+    _pin: Option<Arc<Ext4MountINode>>,
 }
 
 impl Drop for Ext4MountINode {
@@ -383,8 +428,17 @@ impl INode for Ext4MountINode {
             FileKind::Dir => Err(FsError::IsDir),
             FileKind::Symlink => {
                 let target = fs.read_link(self.ino).map_err(map_err)?;
+                let target = self.shown_target(&mut fs, &target)?;
                 Ok(read_from(&target, offset, buf))
             }
+            FileKind::Regular => match self.crypt(&mut fs)?.need_key()? {
+                None => fs.read(self.ino, offset as u64, buf).map_err(map_err),
+                Some(u) => {
+                    let bb = fs.block_size().trailing_zeros() as u8;
+                    with_blocks(&u, bb, |c| fs.read_crypt(self.ino, offset as u64, buf, c))
+                        .map_err(map_err)
+                }
+            },
             _ => fs.read(self.ino, offset as u64, buf).map_err(map_err),
         }
     }
@@ -433,9 +487,22 @@ impl INode for Ext4MountINode {
         }
         match kind {
             FileKind::Dir => Err(FsError::IsDir),
-            FileKind::Symlink => fs
-                .write_symlink(self.ino, offset as u64, buf)
-                .map_err(map_err),
+            FileKind::Symlink => {
+                // Encrypted, the target is written whole, as `symlink(2)`
+                // gives it.
+                let target = self.disk_target(&mut fs, buf)?;
+                fs.write_symlink(self.ino, offset as u64, &target)
+                    .map_err(map_err)?;
+                Ok(buf.len())
+            }
+            FileKind::Regular => match self.crypt(&mut fs)?.need_key()? {
+                None => fs.write(self.ino, offset as u64, buf).map_err(map_err),
+                Some(u) => {
+                    let bb = fs.block_size().trailing_zeros() as u8;
+                    with_blocks(&u, bb, |c| fs.write_crypt(self.ino, offset as u64, buf, c))
+                        .map_err(map_err)
+                }
+            },
             _ => fs.write(self.ino, offset as u64, buf).map_err(map_err),
         }
     }
@@ -455,7 +522,16 @@ impl INode for Ext4MountINode {
         let mut fs = self.fs.locked();
         let st = fs.stat(self.ino).map_err(map_err)?;
         let bs = fs.block_size();
-        Ok(self.fs.metadata_of(&st, bs))
+        let mut m = self.fs.metadata_of(&st, bs);
+        // `fscrypt_symlink_getattr`: an encrypted symlink's size is that of
+        // the target `readlink` gives.
+        if st.kind == FileKind::Symlink && st.flags & ext4::layout::FL_ENCRYPT != 0 {
+            let disk = fs.read_link(self.ino).map_err(map_err)?;
+            if let Ok(t) = self.shown_target(&mut fs, &disk) {
+                m.size = t.len();
+            }
+        }
+        Ok(m)
     }
 
     fn set_metadata(&self, m: &Metadata) -> Result<()> {
@@ -489,13 +565,49 @@ impl INode for Ext4MountINode {
         let ino = match name {
             "." | "" => self.ino,
             ".." => fs.parent(self.ino).map_err(map_err)?,
-            name => fs.lookup(self.ino, &*on_disk(name)).map_err(map_err)?,
+            name => {
+                let disk = self.disk_name(&mut fs, &on_disk(name), false)?;
+                let ino = fs.lookup(self.ino, &disk).map_err(map_err)?;
+                return Ok(self.fs.inode_in(&mut fs, ino, self.ino));
+            }
         };
         Ok(self.fs.inode(&mut fs, ino))
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
         Ok(self.get_entry_with_metadata(id)?.1)
+    }
+
+    /// The whole listing, read once: `d_ino` and `d_type` are in the
+    /// directory's own entries, and an entry asked by number read the
+    /// directory again each time.
+    fn entries(&self) -> Option<Result<Arc<dyn rcore_fs::vfs::ListedEntries>>> {
+        Some((|| {
+            let mut fs = self.lock()?;
+            let parent = fs.parent(self.ino).map_err(map_err)?;
+            let entries = fs.readdir(self.ino).map_err(map_err)?;
+            let mut out = Vec::with_capacity(entries.len() + 2);
+            out.push(rcore_fs::vfs::ListedEntry {
+                inode: self.ino as usize,
+                type_: FileType::Dir,
+                name: String::from("."),
+            });
+            out.push(rcore_fs::vfs::ListedEntry {
+                inode: parent as usize,
+                type_: FileType::Dir,
+                name: String::from(".."),
+            });
+            let shown_name = self.namer(&mut fs)?;
+            for e in entries {
+                let shown = shown_name(&e.name_bytes);
+                out.push(rcore_fs::vfs::ListedEntry {
+                    inode: e.ino as usize,
+                    type_: vfs_type(e.kind),
+                    name: bytes_to_path(&shown).into_owned(),
+                });
+            }
+            Ok(Arc::new(out) as Arc<dyn rcore_fs::vfs::ListedEntries>)
+        })())
     }
 
     fn get_entry_with_metadata(&self, id: usize) -> Result<(Metadata, String)> {
@@ -508,27 +620,44 @@ impl INode for Ext4MountINode {
                 let e = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
                 let st = fs.stat(e.ino).map_err(map_err)?;
                 let bs = fs.block_size();
+                let shown = self.shown_name(&mut fs, &e.name_bytes)?;
                 Ok((
                     self.fs.metadata_of(&st, bs),
-                    bytes_to_path(&e.name_bytes).into_owned(),
+                    bytes_to_path(&shown).into_owned(),
                 ))
             }
         }
     }
 
-    fn create2(&self, name: &str, type_: FileType, mode: u32, data: usize) -> Result<Arc<dyn INode>> {
+    fn create2(
+        &self,
+        name: &str,
+        type_: FileType,
+        mode: u32,
+        data: usize,
+    ) -> Result<Arc<dyn INode>> {
         let mut fs = self.lock()?;
         Ext4MountFs::guard_dir(&mut fs, self.ino)?;
+        let dir_crypt = self.crypt(&mut fs)?;
+        let disk = self.disk_name(&mut fs, &on_disk(name), true)?;
+        let kind = ext4_kind(type_);
         let ino = fs
-            .create(self.ino, &*on_disk(name), ext4_kind(type_), mode, data as u64)
+            .create(self.ino, &disk, kind, mode, data as u64)
             .map_err(map_err)?;
-        Ok(self.fs.inode(&mut fs, ino))
+        if !dir_crypt.is_plain() {
+            if let Err(e) = self.inherit(&mut fs, &dir_crypt, ino, kind) {
+                let _ = fs.unlink(self.ino, &disk);
+                return Err(e);
+            }
+        }
+        Ok(self.fs.inode_in(&mut fs, ino, self.ino))
     }
 
     fn unlink(&self, name: &str) -> Result<()> {
         let mut fs = self.lock()?;
-        Ext4MountFs::guard_name(&mut fs, self.ino, name)?;
-        fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)
+        let disk = self.disk_name(&mut fs, &on_disk(name), false)?;
+        Ext4MountFs::guard_name(&mut fs, self.ino, &disk)?;
+        fs.unlink(self.ino, &disk).map_err(map_err)
     }
 
     fn link(&self, name: &str, other: &Arc<dyn INode>) -> Result<()> {
@@ -541,7 +670,11 @@ impl INode for Ext4MountINode {
         let mut fs = self.lock()?;
         Ext4MountFs::guard_dir(&mut fs, self.ino)?;
         Ext4MountFs::no_change(&mut fs, other.ino)?;
-        fs.link(self.ino, &*on_disk(name), other.ino).map_err(map_err)
+        // `fscrypt_prepare_link`.
+        self.crypt(&mut fs)?.need_key()?;
+        self.permits(&mut fs, other.ino)?;
+        let disk = self.disk_name(&mut fs, &on_disk(name), true)?;
+        fs.link(self.ino, &disk, other.ino).map_err(map_err)
     }
 
     fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
@@ -552,10 +685,20 @@ impl INode for Ext4MountINode {
             return Err(FsError::NotSameFs);
         }
         let mut fs = self.lock()?;
-        Ext4MountFs::guard_name(&mut fs, self.ino, name)?;
-        Ext4MountFs::guard_name(&mut fs, target.ino, target_name)?;
-        fs.exchange(self.ino, &*on_disk(name), target.ino, &*on_disk(target_name))
-            .map_err(map_err)
+        // `fscrypt_prepare_rename` with `RENAME_EXCHANGE`.
+        self.crypt(&mut fs)?.need_key()?;
+        target.crypt(&mut fs)?.need_key()?;
+        let a = self.disk_name(&mut fs, &on_disk(name), false)?;
+        let b = target.disk_name(&mut fs, &on_disk(target_name), false)?;
+        Ext4MountFs::guard_name(&mut fs, self.ino, &a)?;
+        Ext4MountFs::guard_name(&mut fs, target.ino, &b)?;
+        if self.ino != target.ino {
+            let ia = fs.lookup(self.ino, &a).map_err(map_err)?;
+            let ib = fs.lookup(target.ino, &b).map_err(map_err)?;
+            target.permits(&mut fs, ia)?;
+            self.permits(&mut fs, ib)?;
+        }
+        fs.exchange(self.ino, &a, target.ino, &b).map_err(map_err)
     }
 
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
@@ -566,17 +709,32 @@ impl INode for Ext4MountINode {
             return Err(FsError::NotSameFs);
         }
         let mut fs = self.lock()?;
-        Ext4MountFs::guard_name(&mut fs, self.ino, old_name)?;
+        // `fscrypt_prepare_rename`.
+        self.crypt(&mut fs)?.need_key()?;
+        target.crypt(&mut fs)?.need_key()?;
+        let a = self.disk_name(&mut fs, &on_disk(old_name), false)?;
+        let b = target.disk_name(&mut fs, &on_disk(new_name), true)?;
+        Ext4MountFs::guard_name(&mut fs, self.ino, &a)?;
         Ext4MountFs::guard_dir(&mut fs, target.ino)?;
-        Ext4MountFs::guard_name(&mut fs, target.ino, new_name)?;
-        fs.rename(self.ino, &*on_disk(old_name), target.ino, &*on_disk(new_name))
-            .map_err(map_err)
+        Ext4MountFs::guard_name(&mut fs, target.ino, &b)?;
+        if self.ino != target.ino {
+            let ia = fs.lookup(self.ino, &a).map_err(map_err)?;
+            target.permits(&mut fs, ia)?;
+        }
+        fs.rename(self.ino, &a, target.ino, &b).map_err(map_err)
     }
 
     fn resize(&self, len: usize) -> Result<()> {
         let mut fs = self.lock()?;
         Ext4MountFs::no_change(&mut fs, self.ino)?;
-        fs.truncate(self.ino, len as u64).map_err(map_err)
+        // `fscrypt_prepare_setattr`: a size change needs the key.
+        match self.crypt(&mut fs)?.need_key()? {
+            None => fs.truncate(self.ino, len as u64).map_err(map_err),
+            Some(u) => {
+                let bb = fs.block_size().trailing_zeros() as u8;
+                with_blocks(&u, bb, |c| fs.truncate_crypt(self.ino, len as u64, c)).map_err(map_err)
+            }
+        }
     }
 
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
@@ -636,7 +794,29 @@ impl INode for Ext4MountINode {
         if let Err(e) = Ext4MountFs::no_change(&mut fs, self.ino) {
             return Some(Err(e));
         }
-        Some(fs.punch_hole(self.ino, offset as u64, len as u64).map_err(map_err))
+        // An encrypted file's partial blocks are zeroed in plaintext first.
+        match self.crypt(&mut fs).and_then(|c| c.need_key()) {
+            Err(e) => return Some(Err(e)),
+            Ok(None) => {}
+            Ok(Some(u)) => {
+                let bb = fs.block_size().trailing_zeros() as u8;
+                let bs = 1u64 << bb;
+                let (from, to) = (offset as u64, offset as u64 + len as u64);
+                let head = (from, to.min(from.div_ceil(bs) * bs));
+                let tail = ((to / bs * bs).max(from), to);
+                for (a, b) in [head, tail] {
+                    if a < b {
+                        if let Err(e) = with_blocks(&u, bb, |c| fs.zero_crypt(self.ino, a, b, c)) {
+                            return Some(Err(map_err(e)));
+                        }
+                    }
+                }
+            }
+        }
+        Some(
+            fs.punch_hole(self.ino, offset as u64, len as u64)
+                .map_err(map_err),
+        )
     }
 
     fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
@@ -734,6 +914,62 @@ impl INode for Ext4MountINode {
 /// volume's lock across the device command).
 pub(super) fn owns(inode: &dyn INode) -> bool {
     inode.downcast_ref::<Ext4MountINode>().is_some()
+}
+
+/// The ext4 mounts (by `st_dev`) whose volume has the `encrypt` feature.
+static ENCRYPTING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Whether the mount with `st_dev` `dev` is an ext4 that encrypts.
+pub(super) fn encrypts(dev: usize) -> bool {
+    if !ANY_ENCRYPTING.load(Ordering::Relaxed) {
+        return false;
+    }
+    ENCRYPTING.lock().contains(&dev)
+}
+
+/// Whether [`ENCRYPTING`] ever had one: the path cache asks at every walk.
+static ANY_ENCRYPTING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_encrypting(dev: usize) {
+    let mut e = ENCRYPTING.lock();
+    if !e.contains(&dev) {
+        e.push(dev);
+    }
+    ANY_ENCRYPTING.store(true, Ordering::Relaxed);
+}
+
+/// `fscrypt_file_open`: `ENOKEY` for an encrypted regular file of an ext4
+/// whose key is absent.
+pub fn fscrypt_file_open(inode: &Arc<dyn INode>) -> crate::error::LxResult<()> {
+    let Some(node) = inode.downcast_ref::<Ext4MountINode>() else {
+        return Ok(());
+    };
+    let mut fs = node.fs.locked();
+    if node.kind(&mut fs)? != FileKind::Regular {
+        return Ok(());
+    }
+    node.crypt(&mut fs)?.need_key()?;
+    Ok(())
+}
+
+/// The extents of an ext4 file in `[start, end)`, as FIEMAP reports
+/// them: (logical, physical, length, unwritten), bytes.
+pub(super) fn ext4_extents(
+    inode: &Arc<dyn INode>,
+    start: u64,
+    end: u64,
+) -> Option<Result<Vec<(u64, u64, u64, bool)>>> {
+    let node = inode.downcast_ref::<Ext4MountINode>()?;
+    let mut fs = node.fs.locked();
+    Some(
+        fs.file_extents(node.ino, start, end)
+            .map(|v| {
+                v.iter()
+                    .map(|e| (e.logical, e.physical, e.length, e.unwritten))
+                    .collect()
+            })
+            .map_err(map_err),
+    )
 }
 
 pub fn open_ext4(backend: &MountBackend, read_only: bool) -> Result<Arc<dyn FileSystem>> {

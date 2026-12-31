@@ -1075,6 +1075,7 @@ dependencies = [
 name = "ext4"
 version = "0.1.0"
 dependencies = [
+ "fscrypt",
  "log",
 ]
 
@@ -1690,6 +1691,7 @@ dependencies = [
  "ebpf",
  "eclipsefs",
  "ext4",
+ "fscrypt",
  "fsverity",
  "futures",
  "hashbrown 0.9.1",

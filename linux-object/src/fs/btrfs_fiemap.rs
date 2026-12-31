@@ -44,7 +44,10 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
         return None;
     }
     let inode = file.inode();
-    let node = btrfs_inode_of(&inode)?;
+    let node = btrfs_inode_of(&inode);
+    if node.is_none() && super::ext4_mount::ext4_extents(&inode, 0, 0).is_none() {
+        return None;
+    }
     Some((|| {
         let mut head = UserInPtr::<u8>::from(arg).read_array(HEADER)?;
         let start = get64(&head, 0);
@@ -68,6 +71,17 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
             cache_flush(&inode, 0, m.size);
         }
         let end = start.saturating_add(len);
+        let Some(node) = node else {
+            // ext4: the volume's byte addresses, unwritten extents flagged.
+            let found = super::ext4_mount::ext4_extents(&inode, start, end)
+                .unwrap_or(Ok(Vec::new()))
+                .map_err(LxError::from)?;
+            let extents: Vec<(u64, u64, u64, u32)> = found
+                .into_iter()
+                .map(|(l, p, n, u)| (l, p, n, if u { FIEMAP_EXTENT_UNWRITTEN } else { 0 }))
+                .collect();
+            return reply(&mut head, arg, &inode, extents, count, end);
+        };
         let (on_disk, delalloc) = node.mapped_extents(start, end, flags & FIEMAP_FLAG_SYNC != 0)?;
         // (logical, physical, length, flags) of each extent of the map.
         let mut extents: Vec<(u64, u64, u64, u32)> = on_disk
@@ -96,32 +110,44 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
             let f = FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_UNKNOWN;
             extents.insert(at, (from, 0, to - from, f));
         }
-        let size = inode.metadata()?.size as u64;
-        if count == 0 {
-            put32(&mut head, 20, extents.len() as u32);
-            UserOutPtr::<u8>::from(arg).write_array(&head)?;
-            return Ok(0);
-        }
-        let n = extents.len().min(count);
-        let mut out = Vec::new();
-        out.try_reserve_exact(HEADER + n * EXTENT)
-            .map_err(|_| LxError::ENOMEM)?;
-        out.extend_from_slice(&head);
-        out.resize(HEADER + n * EXTENT, 0);
-        for (i, &(logical, physical, length, mut f)) in extents.iter().take(n).enumerate() {
-            let o = HEADER + i * EXTENT;
-            if logical + length >= size || (i + 1 == extents.len() && end >= size) {
-                f |= FIEMAP_EXTENT_LAST;
-            }
-            put64(&mut out, o, logical);
-            put64(&mut out, o + 8, physical);
-            put64(&mut out, o + 16, length);
-            put32(&mut out, o + 40, f);
-        }
-        put32(&mut out, 20, n as u32);
-        UserOutPtr::<u8>::from(arg).write_array(&out)?;
-        Ok(0)
+        reply(&mut head, arg, &inode, extents, count, end)
     })())
+}
+
+/// Write the extents found back to the caller's `struct fiemap`.
+fn reply(
+    head: &mut [u8],
+    arg: usize,
+    inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
+    extents: Vec<(u64, u64, u64, u32)>,
+    count: usize,
+    end: u64,
+) -> LxResult<usize> {
+    let size = inode.metadata()?.size as u64;
+    if count == 0 {
+        put32(head, 20, extents.len() as u32);
+        UserOutPtr::<u8>::from(arg).write_array(head)?;
+        return Ok(0);
+    }
+    let n = extents.len().min(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(HEADER + n * EXTENT)
+        .map_err(|_| LxError::ENOMEM)?;
+    out.extend_from_slice(head);
+    out.resize(HEADER + n * EXTENT, 0);
+    for (i, &(logical, physical, length, mut f)) in extents.iter().take(n).enumerate() {
+        let o = HEADER + i * EXTENT;
+        if logical + length >= size || (i + 1 == extents.len() && end >= size) {
+            f |= FIEMAP_EXTENT_LAST;
+        }
+        put64(&mut out, o, logical);
+        put64(&mut out, o + 8, physical);
+        put64(&mut out, o + 16, length);
+        put32(&mut out, o + 40, f);
+    }
+    put32(&mut out, 20, n as u32);
+    UserOutPtr::<u8>::from(arg).write_array(&out)?;
+    Ok(0)
 }
 
 /// `FITRIM` on `file`'s filesystem when it is btrfs, else `None`:

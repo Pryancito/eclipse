@@ -870,25 +870,43 @@ pub(crate) fn key_users() -> Vec<(u32, usize, i32, i32, usize, usize)> {
         .collect()
 }
 
-/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0)
-/// and the collector's delay. Linux's defaults until that directory is
-/// writable.
-pub fn quota_limits(uid: u32) -> (usize, usize) {
-    if uid == 0 {
-        (1_000_000, 25_000_000)
-    } else {
-        (200, 20_000)
+/// Bytes charged to a user's key quota for something that is not a key
+/// of the store but counts as one, as an fscrypt master key's user claim
+/// does (`key_type_fscrypt_user`): given back when dropped.
+pub struct QuotaCharge {
+    owner: Arc<KeyUser>,
+    bytes: usize,
+}
+
+impl Drop for QuotaCharge {
+    fn drop(&mut self) {
+        self.owner.uncharge(self.bytes);
+        self.owner.nkeys.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Charge `uid` one key of `bytes`: `EDQUOT` past its quota.
+pub fn charge_quota(uid: u32, bytes: usize) -> LxResult<QuotaCharge> {
+    let owner = key_user(uid);
+    owner.charge(bytes, false)?;
+    owner.nkeys.fetch_add(1, Ordering::Relaxed);
+    Ok(QuotaCharge { owner, bytes })
+}
+
+/// `/proc/sys/kernel/keys`: the ceilings of `uid` (root's own for uid 0)
+/// and the collector's delay, as written there.
+pub fn quota_limits(uid: u32) -> (usize, usize) {
+    crate::sysctl::keys_quota(uid)
 }
 
 /// `key_gc_delay`, seconds.
 pub fn gc_delay() -> u64 {
-    300
+    crate::sysctl::keys_gc_delay_secs()
 }
 
 /// `persistent_keyring_expiry`, seconds.
 pub fn persistent_keyring_expiry() -> u64 {
-    3 * 24 * 3600
+    crate::sysctl::keys_persistent_keyring_expiry_secs()
 }
 
 // --- making keys -----------------------------------------------------------
