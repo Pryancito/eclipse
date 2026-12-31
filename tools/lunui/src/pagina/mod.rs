@@ -4,11 +4,18 @@
 //! - [`datos`]: lo que leen sus `{Binding ...}`.
 //! - [`viva`]: la pagina leida de un fichero, que se rehace al guardarlo.
 //! - [`controles`]: `Pagina`, `Tabla`, `Columna`, `Detalle`, `Pie`, `Cuenta`, `Boton`.
+//! - [`ajustes`]: los de editar: `Interruptor`, `Desplegable`, `Opciones`,
+//!   `Deslizador`, `Interruptores`, `Seccion` y `Campo`.
 
+pub mod ajustes;
 pub mod controles;
 pub mod datos;
 pub mod viva;
 
+pub use ajustes::{
+    Campo, Deslizador, Desplegable, Fichas, Interruptor, Interruptores, Llave, Opciones, Riel,
+    Seccion,
+};
 pub use controles::{registrar, Boton, Columna, Cuenta, Detalle, Pagina, Pie, Tabla, XMLNS};
 pub use datos::{AccesoADatos, Datos, Lista, Valor};
 pub use viva::{leer, PaginaViva};

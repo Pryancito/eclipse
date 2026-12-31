@@ -130,6 +130,9 @@ pub trait ActionContext<T: EventListener> {
     fn explicar_con_ia(&mut self) {}
     /// **Lo de Eclipse**: abre el cajetin para pedirle una orden a gemma4.
     fn proponer_con_ia(&mut self) {}
+    /// **Lo de Eclipse**: abre el cajetin para que gemma4 averigue algo en
+    /// varios pasos.
+    fn averiguar_con_ia(&mut self) {}
     /// **Lo de Eclipse**: si el cajetin se queda las teclas, que entonces no
     /// llegan a la pty.
     fn cajetin_se_queda_las_teclas(&self) -> bool {
@@ -205,6 +208,7 @@ impl<T: EventListener> Execute<T> for Action {
             // **Lo de Eclipse**: el cajetin de gemma4.
             Action::ExplicarConIa => ctx.explicar_con_ia(),
             Action::ProponerConIa => ctx.proponer_con_ia(),
+            Action::AveriguarConIa => ctx.averiguar_con_ia(),
             Action::EnfocarBarraIa => ctx.enfocar_la_barra_de_ia(),
             action @ (Action::ViMotion(_) | Action::Vi(_))
                 if !ctx.terminal().mode().contains(TermMode::VI) =>

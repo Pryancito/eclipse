@@ -103,6 +103,9 @@ mod refusal_tests;
 #[cfg(test)]
 mod byte_name_tests;
 
+#[cfg(test)]
+mod name_max_tests;
+
 impl Syscall<'_> {
     /// return a null-terminated string containing an absolute pathname
     /// that is the current working directory of the calling process.
@@ -210,7 +213,11 @@ impl Syscall<'_> {
         // The name is there from here on, whatever happens next: a remembered
         // miss of it goes now, not only once the rest succeeds.
         linux_object::fs::dcache_invalidate_name(&inode, file_name);
-        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, true)?;
+        undo_create_on_err(
+            &inode,
+            file_name,
+            proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, true),
+        )?;
         Ok(0)
     }
 
@@ -285,7 +292,11 @@ impl Syscall<'_> {
             .map_err(no_such_dir_op)?;
         // As in `sys_mkdirat`: the name exists now, even if what follows fails.
         linux_object::fs::dcache_invalidate_name(&inode, file_name);
-        proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, false)?;
+        undo_create_on_err(
+            &inode,
+            file_name,
+            proc.initialize_created_metadata(&created, Some(&dir_metadata), create_mode, false),
+        )?;
         Ok(0)
     }
 
@@ -973,11 +984,20 @@ impl Syscall<'_> {
             .map_err(no_such_dir_op)?;
         // As in `sys_mkdirat`: the name exists now, even if what follows fails.
         linux_object::fs::dcache_invalidate_name(&inode, file_name);
-        proc.initialize_created_metadata(&symlink_inode, Some(&dir_metadata), mode, false)?;
-        // The target is kept as the bytes the caller gave (`page_symlink`),
-        // not as the escapes it was carried in: `readlink` hands back exactly
+        // The owner (whose quota may be full: `EDQUOT`) and then the target
+        // (`EDQUOT`, `ENOSPC`): either failing fails the whole `symlink`, as
+        // on Linux, and no empty link is left behind (generic/233). The
+        // target is kept as the bytes the caller gave (`page_symlink`), not
+        // as the escapes it was carried in: `readlink` hands back exactly
         // what is stored.
-        symlink_inode.write_at(0, &kernel_hal::user_path::path_to_bytes(target))?;
+        let made = proc
+            .initialize_created_metadata(&symlink_inode, Some(&dir_metadata), mode, false)
+            .and_then(|()| {
+                symlink_inode
+                    .write_at(0, &kernel_hal::user_path::path_to_bytes(target))
+                    .map_err(LxError::from)
+            });
+        undo_create_on_err(&inode, file_name, made.map(|_| ()))?;
         Ok(0)
     }
 
@@ -3282,4 +3302,46 @@ fn parent_of_walk(proc: &LinuxProcess, dirfd: FileDesc, path: &str, by_fd: bool)
     };
     let (dir, _) = linux_object::fs::split_path(&full);
     String::from(if dir.is_empty() { "/" } else { dir })
+}
+
+/// A name just made whose owner could not be set (the new owner's quota is
+/// full: `EDQUOT`) or whose content could not be written goes again: on
+/// Linux the inode is charged to its owner as it is made, and a create that
+/// fails leaves nothing behind (generic/233 found empty symlinks).
+pub(crate) fn undo_create_on_err(
+    dir: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>,
+    name: &str,
+    r: LxResult<()>,
+) -> LxResult<()> {
+    if r.is_err() {
+        let _ = dir.unlink(name);
+        linux_object::fs::dcache_invalidate_name(dir, name);
+    }
+    r
+}
+
+#[cfg(test)]
+mod undo_create_tests {
+    use super::*;
+    use rcore_fs::vfs::{FileSystem, FileType};
+    use rcore_fs_ramfs::RamFS;
+
+    /// A create whose owner could not be set (`EDQUOT`) leaves no name;
+    /// one that went through keeps it.
+    #[test]
+    fn a_failed_create_leaves_nothing_behind() {
+        let root = RamFS::new().root_inode();
+        root.create("kept", FileType::File, 0o644).unwrap();
+        assert_eq!(undo_create_on_err(&root, "kept", Ok(())), Ok(()));
+        assert!(root.find("kept").is_ok());
+        root.create("link", FileType::SymLink, 0o777).unwrap();
+        root.create("dir", FileType::Dir, 0o755).unwrap();
+        for name in ["link", "dir"] {
+            assert_eq!(
+                undo_create_on_err(&root, name, Err(LxError::EDQUOT)),
+                Err(LxError::EDQUOT)
+            );
+            assert!(root.find(name).is_err(), "{} is still there", name);
+        }
+    }
 }

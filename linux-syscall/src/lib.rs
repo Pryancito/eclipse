@@ -431,6 +431,10 @@ mod cuda_failures;
 mod dispatch_args_tests;
 #[cfg(test)]
 mod dispatch_tests;
+
+/// Sizes, numbers and flags at their edges, by number.
+#[cfg(test)]
+mod edge_sizes_tests;
 mod file;
 mod heap_room;
 mod intarg;
@@ -1069,12 +1073,10 @@ impl Syscall<'_> {
             // fine; the loud per-call ERROR line was pure log noise.
             Sys::NAME_TO_HANDLE_AT => self.sys_name_to_handle_at(a0.into(), a1.into(), a2, a3, a4),
             Sys::OPEN_BY_HANDLE_AT => self.sys_open_by_handle_at(a0.into(), a1, a2),
-            // Disk quotas are not compiled in. udisks, PAM and util-linux
-            // probe `quotactl` once per mount and read ENOSYS as "this kernel
-            // has no quotas" — the answer Linux gives with `CONFIG_QUOTA`
-            // off. The unknown-syscall path logged that probe at error level
-            // through a desktop start.
-            Sys::QUOTACTL => Err(LxError::ENOSYS),
+            // Disk quotas: see `file/file/quotactl.rs`. udisks, PAM and
+            // util-linux probe it once per mount; a filesystem without quota
+            // answers as Linux's does (`ENOSYS`, `ESRCH`).
+            Sys::QUOTACTL => self.sys_quotactl(a0 as u32, a1.into(), a2 as u32, a3),
             // No namespaces in this kernel, and `sys_unshare` answers ENOSYS
             // to every call that asks for one. That ENOSYS is LOAD-BEARING, not
             // a placeholder: bubblewrap turns it into

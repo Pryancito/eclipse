@@ -37,6 +37,7 @@ mod chrono;
 mod ecn;
 mod fastopen;
 mod lowat;
+mod mtup;
 mod pacing;
 mod pmtu;
 mod probe;
@@ -45,6 +46,7 @@ mod sender;
 mod sndbuf;
 mod urgent;
 pub use fastopen::SynAck;
+pub use mtup::RouteMetrics;
 use sender::{Book, Flags, Timer};
 
 use crate::cc::{Algo, Cc, CubicParams};
@@ -113,6 +115,17 @@ pub struct Config {
     pub ecn: u8,
     /// `tcp_notsent_lowat`: `u32::MAX` for none.
     pub notsent_lowat: u32,
+    /// The MTU the route to the peer says (`ip route ... mtu`): 0 for a
+    /// route that says none, whose connections keep [`mss`](Self::mss).
+    pub path_mtu: u32,
+    /// The IP header's bytes: 20, or 40 for IPv6.
+    pub net_header: u32,
+    /// `tcp_mtu_probing`, `tcp_base_mss`, `tcp_probe_threshold`.
+    pub mtu_probing: u8,
+    pub base_mss: u32,
+    pub probe_threshold: u32,
+    /// `TCP_MAXSEG`: 0 for none.
+    pub user_mss: u16,
 }
 
 impl Default for Config {
@@ -140,6 +153,12 @@ impl Default for Config {
             notsent_lowat: u32::MAX,
             slow_start_after_idle: true,
             ecn: 2,
+            path_mtu: 0,
+            net_header: 20,
+            mtu_probing: 0,
+            base_mss: 1024,
+            probe_threshold: 8,
+            user_mss: 0,
         }
     }
 }
@@ -430,6 +449,8 @@ pub struct Conn {
     lsndtime: Instant,
     /// The SACK blocks said to the peer, newest first, and a D-SACK.
     rx_sacks: Vec<(Seq, Seq)>,
+    /// The route's MTU, and probing for a larger one ([`mtup`]).
+    mtup: mtup::Mtup,
     rx_dsack: Option<(Seq, Seq)>,
     ecn: ecn::Ecn,
     /// Fast Open, of either side ([`fastopen`]).
@@ -443,8 +464,11 @@ impl Conn {
         } else {
             0
         };
-        let rcv_ssthresh = initial_window(&cfg);
-        let rcv_space = cfg.rcv_space.max(rcv_ssthresh);
+        let space = initial_window(&cfg);
+        let rcv_space = cfg.rcv_space.max(space);
+        // `tcp_select_initial_window`: the first window is what 16 bits
+        // say at most, and grows from there (`tcp_grow_window`).
+        let rcv_ssthresh = space.min(u16::MAX as u32);
         Conn {
             iss,
             snd_una: iss,
@@ -541,6 +565,7 @@ impl Conn {
             probe0_due: false,
             lsndtime: now,
             rx_sacks: Vec::new(),
+            mtup: Default::default(),
             rx_dsack: None,
             ecn: ecn::Ecn::default(),
             cfg,
@@ -578,7 +603,11 @@ impl Conn {
     /// The MSS segments go out with: the peer's and ours, less the
     /// timestamps when they go in every segment (`tcp_current_mss`).
     pub fn send_mss(&self) -> u32 {
-        let mss = self.peer_mss.min(self.cfg.mss).min(self.pmtu_mss);
+        let mss = match self.mtup.mss_cache {
+            0 => self.peer_mss.min(self.cfg.mss),
+            cache => cache,
+        }
+        .min(self.pmtu_mss);
         let opts = if self.ts_ok { TS_LEN } else { 0 };
         mss.saturating_sub(opts).max(1) as u32
     }
@@ -684,6 +713,7 @@ impl Conn {
     /// whether it ends a run, which gets the PSH. A run is as long as
     /// Linux's GSO packet would be ([`gso_cap_at`](Self::gso_cap_at)).
     pub fn output_each(&mut self, now: Instant, mut f: impl FnMut(&Conn, &Out)) {
+        self.mtup_refresh();
         let mss = self.send_mss() as usize;
         let mut pending: Option<Out> = None;
         let (mut run, mut bytes, mut made, mut cap) = (0usize, 0usize, 0usize, 1usize);
@@ -705,6 +735,7 @@ impl Conn {
             let out = self.output(now);
             self.run_open = false;
             let Some(out) = out else { break };
+            self.mtup_sent();
             // Only new data goes in GSO packets that say PSH: a segment
             // sent again says what it said (`tcp_retransmit_skb`).
             let fresh = !out.seq.before(max_before);
@@ -1094,6 +1125,7 @@ impl Conn {
         }
         // `tcp_retransmit_timer`.
         self.stats.total_rto += 1;
+        self.mtup_timed_out();
         self.enter_loss(now);
         self.backoff += 1;
         self.arm_rto(now);
@@ -1210,6 +1242,7 @@ impl Conn {
                 self.sample_ts(ecr, now);
             }
             self.state = State::Established;
+            self.mtup_made(true);
             self.sndbuf_expand();
             self.snd_wl2 = seg.ack;
             // `tcp_finish_connect` takes the SYN-ACK as the last that
@@ -1365,6 +1398,7 @@ impl Conn {
                 return;
             }
             self.state = State::Established;
+            self.mtup_made(false);
             self.sndbuf_expand();
             // `tcp_rcv_state_process`: the time of the last send starts
             // with the connection.
@@ -1668,12 +1702,18 @@ impl Conn {
             return self.window_now().min(65535) as u16;
         }
         let mut wnd = self.window_now();
+        let shift = self.rcv_wscale as u32;
+        let free = self.rcv_space.saturating_sub(self.rx.len() as u32);
+        if shift > 0 && free >= self.rcv_space / 2 {
+            // `__tcp_select_window`: enough that the scale does not take
+            // it away, rounded up.
+            wnd = wnd.next_multiple_of(1 << shift);
+        }
         let edge = self.rcv_nxt + wnd;
         if self.rcv_adv.after(edge) {
             wnd = self.rcv_adv - self.rcv_nxt;
         }
         // Rounded down to what the scale can say.
-        let shift = self.rcv_wscale as u32;
         let field = (wnd >> shift).min(65535);
         self.rcv_adv = self.rcv_adv.max(self.rcv_nxt + (field << shift));
         field as u16
@@ -1838,6 +1878,11 @@ impl Conn {
                 return Some(out);
             }
         }
+        match self.mtu_probe_out(now) {
+            mtup::Probe::Sent(out) => return Some(out),
+            mtup::Probe::Wait => return self.probe0_out(now),
+            mtup::Probe::None => {}
+        }
         if let Some(out) = self.new_data_out(now, false, false) {
             return Some(out);
         }
@@ -1892,7 +1937,7 @@ impl Conn {
         } else {
             0
         };
-        let mut len = unsent.min(mss as usize);
+        let mut len = unsent.min(self.mtup.probe_len.unwrap_or(mss as usize));
         if !self.eor_at.is_empty() {
             len = len.min(self.to_eor());
         }
@@ -2152,7 +2197,9 @@ impl Conn {
             last_data_sent: since(st.last_data_sent),
             last_data_recv: since(st.last_data_recv),
             last_ack_recv: since(st.last_ack_recv),
-            pmtu: self.cfg.mss.min(self.pmtu_mss) as u32 + 40,
+            pmtu: self
+                .mtup_pmtu()
+                .unwrap_or(self.cfg.mss.min(self.pmtu_mss) as u32 + 40),
             rcv_ssthresh: self.rcv_ssthresh,
             rtt: (self.rtt.srtt8 >> 3) as u32,
             rttvar: (self.rtt.mdev4 >> 2) as u32,

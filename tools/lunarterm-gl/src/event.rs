@@ -55,7 +55,7 @@ use crate::clipboard::Clipboard;
 use crate::config::ui_config::{HintAction, HintInternalAction};
 use crate::config::{self, UiConfig};
 #[cfg(not(windows))]
-use crate::daemon::foreground_process_path;
+pub use crate::daemon::foreground_process_path;
 use crate::daemon::spawn_daemon;
 use crate::display::color::Rgb;
 use crate::display::hint::HintMatch;
@@ -1224,6 +1224,12 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         self.atender_al_cajetin(hacer, None);
     }
 
+    /// **Lo de Eclipse**: abre el cajetin para averiguar algo en varios pasos.
+    fn averiguar_con_ia(&mut self) {
+        let hacer = self.cajetin.averiguar();
+        self.atender_al_cajetin(hacer, None);
+    }
+
     fn cajetin_se_queda_las_teclas(&self) -> bool {
         self.cajetin.se_queda_las_teclas()
     }
@@ -1569,6 +1575,53 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     }
 }
 
+/// **Lo de Eclipse**: hace lo que el cajetin pida.
+///
+/// Esta suelta y no en `ActionContext` porque la llaman **dos** sitios: el de
+/// las teclas y el del pintado. El del pintado hace falta porque una
+/// investigacion avanza sola, paso a paso, sin que nadie toque una tecla.
+///
+/// Es la unica puerta por la que una respuesta del modelo toca la pty, y de que
+/// nivel es la orden lo ha decidido ya `permiso::de_la_orden`, **nunca el
+/// modelo**: lo unico que diferencia enseñar de ejecutar es el retorno de carro
+/// que llevan esos bytes.
+pub fn atender_al_cajetin_con<N: Notify>(
+    cajetin: &mut crate::cajetin::Cajetin,
+    notifier: &N,
+    registro: &Arc<FairMutex<Registro>>,
+    despertar: impl Fn() + Send + Clone + 'static,
+    directorio: Option<String>,
+    hacer: Hacer,
+    bloque: Option<crate::bloques::Bloque>,
+) {
+    match hacer {
+        Hacer::Nada => {},
+        Hacer::Preguntar { que, frase, pasos } => {
+            let canal = crate::cajetin::preguntar_en_otro_hilo(
+                helios::ollama::Config::default(),
+                que,
+                bloque,
+                frase,
+                pasos,
+                directorio,
+                despertar,
+            );
+            cajetin.escuchar(canal);
+        },
+        Hacer::Ejecutar(bytes) => {
+            notifier.notify(bytes);
+            // **Si eso era un paso de una investigacion, hay que apuntar por
+            // donde empieza su bloque** para saber luego cual es su salida. Se
+            // hace aqui porque este es el unico sitio que ve el registro en el
+            // instante de lanzarla.
+            if cajetin.espera_un_paso() {
+                let desde = registro.lock().donde_ira_la_orden();
+                cajetin.paso_lanzado(desde);
+            }
+        },
+    }
+}
+
 impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
     /// **Lo de Eclipse**: hace lo que el cajetin pida y repinta.
     ///
@@ -1576,39 +1629,28 @@ impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
     /// que escribe son los bytes de `Propuesta::teclear`: **la orden sin salto
     /// de linea**. La ejecuta el Enter de Moebius.
     fn atender_al_cajetin(&mut self, hacer: Hacer, bloque: Option<crate::bloques::Bloque>) {
-        match hacer {
-            Hacer::Nada => {},
-            Hacer::Preguntar { que, frase } => {
-                // El directorio del programa de dentro: sin el, «borra los .tmp
-                // de este directorio» le falta un dato al modelo.
-                #[cfg(not(windows))]
-                let directorio = foreground_process_path(self.master_fd, self.shell_pid)
-                    .ok()
-                    .map(|ruta| ruta.display().to_string());
-                #[cfg(windows)]
-                let directorio = None;
-                let proxy = self.event_proxy.clone();
-                let ventana = self.display.window.id();
-                let canal = crate::cajetin::preguntar_en_otro_hilo(
-                    helios::ollama::Config::default(),
-                    que,
-                    bloque,
-                    frase,
-                    directorio,
-                    move || {
-                        let _ = proxy.send_event(Event::new(
-                            EventType::Terminal(TerminalEvent::Wakeup),
-                            ventana,
-                        ));
-                    },
-                );
-                self.cajetin.escuchar(canal);
+        // El directorio del programa de dentro: sin el, «borra los .tmp de este
+        // directorio» le falta un dato al modelo.
+        #[cfg(not(windows))]
+        let directorio = foreground_process_path(self.master_fd, self.shell_pid)
+            .ok()
+            .map(|ruta| ruta.display().to_string());
+        #[cfg(windows)]
+        let directorio = None;
+        let proxy = self.event_proxy.clone();
+        let ventana = self.display.window.id();
+        atender_al_cajetin_con(
+            self.cajetin,
+            self.notifier,
+            self.registro,
+            move || {
+                let _ = proxy
+                    .send_event(Event::new(EventType::Terminal(TerminalEvent::Wakeup), ventana));
             },
-            // **Lo unico que diferencia enseñar de ejecutar es el retorno de
-            // carro que llevan estos bytes**, y de que nivel es la orden lo ha
-            // decidido ya `permiso::de_la_orden`, nunca el modelo.
-            Hacer::Ejecutar(bytes) => self.notifier.notify(bytes),
-        }
+            directorio,
+            hacer,
+            bloque,
+        );
         *self.dirty = true;
     }
 

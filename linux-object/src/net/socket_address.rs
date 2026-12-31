@@ -409,6 +409,11 @@ impl SockAddr {
                 (nul + 1).min(sun_path.len())
             };
             Ok(SUN_PATH_OFF + path_len)
+        } else if AddressFamily::from(unsafe { self.family }) == AddressFamily::Internet6 {
+            // What is given back is the whole `sockaddr_in6`, with its
+            // `sin6_scope_id` (`inet6_getname`): the 24 is only the least
+            // a caller may give.
+            Ok(size_of::<SockAddrIn6>())
         } else {
             self.len()
         }
@@ -1104,6 +1109,15 @@ mod sockaddr_tests {
     /// tells the two apart is the 24 a program written to RFC 2133 sends,
     /// and refusing that is a `connect` that fails for no reason the
     /// program can see.
+    /// What `accept`, `getsockname` and `getpeername` give back of an
+    /// IPv6 address is the whole struct, 28 bytes: packetdrill asserts it.
+    #[test]
+    fn an_ipv6_name_given_back_is_the_whole_struct() {
+        let v6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let name = SockName::of(Endpoint::Ip(IpEndpoint::new(IpAddress::Ipv6(v6), 443))).unwrap();
+        assert_eq!(name.len(), 28);
+    }
+
     #[test]
     fn an_ipv6_address_without_its_scope_is_long_enough() {
         let v6 = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);

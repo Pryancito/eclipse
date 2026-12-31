@@ -250,6 +250,47 @@ pub trait VMObjectTrait: Sync + Send {
         false
     }
 
+    /// Take `WRITE` out of every page-table entry that maps this object,
+    /// keeping each mapping's own permission: the next store through any of
+    /// them faults again and is asked [`fault_write_refused`](Self::fault_write_refused).
+    /// What `swapon` needs of a file's shared mappings, made writable before
+    /// the file became swap.
+    fn remove_write_all(&self) {}
+
+    /// Move the committed pages of `first..end` that nothing pins out to the
+    /// swap store ([`crate::vm::swap`]), taking them out of every mapping:
+    /// how many went. The next touch brings each back. Only a plain
+    /// anonymous object has pages to give; the rest answer 0.
+    fn swap_out(&self, _first: usize, _end: usize) -> ZxResult<usize> {
+        Ok(0)
+    }
+
+    /// Pages of this object out in swap.
+    fn swapped_pages(&self) -> usize {
+        0
+    }
+
+    /// Every page of this object out in swap back in memory: `NO_MEMORY`
+    /// when one found no frame (those before it are back).
+    fn swap_in_all(&self) -> ZxResult {
+        Ok(())
+    }
+
+    /// Pages of this object in memory: [`Self::committed_pages_in_range`]
+    /// over the whole object, in one step where it can be counted so.
+    fn resident_pages(&self) -> usize {
+        self.committed_pages_in_range(0, self.len() / PAGE_SIZE)
+    }
+
+    /// Up to `want` pages that no mapping touched since the last sweep out
+    /// to swap, sweeping on from where the last one stopped: (pages that
+    /// went, pages looked at). A page touched since is left, and looks idle
+    /// to the next sweep unless touched again (a clock, Linux's
+    /// second chance on the inactive list).
+    fn swap_out_idle(&self, _want: usize) -> ZxResult<(usize, usize)> {
+        Ok((0, 0))
+    }
+
     /// The file this object caches is now `len` bytes long (a truncate).
     fn note_eof(&self, _len: usize) {}
 
@@ -1135,6 +1176,55 @@ impl VmObject {
     /// object maps (no room for the store): `SIGBUS`.
     pub fn fault_write_refused(&self, page_idx: usize) -> bool {
         self.trait_.fault_write_refused(page_idx)
+    }
+
+    /// Every mapping of this object loses `WRITE` from its page-table
+    /// entries (not from its permission): see [`VMObjectTrait::remove_write_all`].
+    pub fn remove_write_all(&self) {
+        self.trait_.remove_write_all()
+    }
+
+    /// Move pages `first..end` of private anonymous memory out to the swap
+    /// store: see [`VMObjectTrait::swap_out`]. Anything else (a file's
+    /// cache, memory shared with other processes, a zircon clone's parent,
+    /// contiguous or physical memory) keeps its pages: 0.
+    pub fn swap_out(&self, first: usize, end: usize) -> ZxResult<usize> {
+        if !self.may_swap() {
+            return Ok(0);
+        }
+        self.trait_.swap_out(first, end)
+    }
+
+    /// [`VMObjectTrait::swap_out_idle`], for private anonymous memory only
+    /// (what [`Self::swap_out`] moves).
+    pub fn swap_out_idle(&self, want: usize) -> ZxResult<(usize, usize)> {
+        if !self.may_swap() {
+            return Ok((0, 0));
+        }
+        self.trait_.swap_out_idle(want)
+    }
+
+    /// Whether this object's pages may go to swap at all.
+    fn may_swap(&self) -> bool {
+        self.anon_private
+            .load(core::sync::atomic::Ordering::Relaxed)
+            && !self.is_shared_object()
+            && !self
+                .inner
+                .lock()
+                .children
+                .iter()
+                .any(|c| c.strong_count() != 0)
+    }
+
+    /// Every page of this object out in swap back: `swapoff`.
+    pub fn swap_in_all(&self) -> ZxResult {
+        self.trait_.swap_in_all()
+    }
+
+    /// Pages of this object out in swap (`VmSwap`).
+    pub fn swapped_pages(&self) -> usize {
+        self.trait_.swapped_pages()
     }
 
     /// The file this object caches was cut or grown to `len` bytes.

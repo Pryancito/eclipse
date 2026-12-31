@@ -542,6 +542,18 @@ impl StackLink {
         kept.values().find_map(|kept| find(&kept.more))
     }
 
+    /// Whether the IPv6 `addr` is an address of a card that is not the
+    /// first (a TUN card a program made, say).
+    pub(super) fn is_another6(&self, addr: &Ipv6Address) -> bool {
+        let kept = self.others.kept.lock();
+        kept.values().any(|kept| kept.sixes.has(addr))
+    }
+
+    /// Whether the IPv6 `addr` is an address of any card's.
+    pub(super) fn has6(&self, addr: &Ipv6Address) -> bool {
+        self.sixes.has(addr) || self.is_another6(addr)
+    }
+
     /// Whether `addr` is the address of a card that is not the first.
     pub(super) fn is_another(&self, addr: Ipv4Address) -> bool {
         let now = self.others.now.lock();

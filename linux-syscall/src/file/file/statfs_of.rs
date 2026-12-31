@@ -72,7 +72,11 @@ pub(super) fn statfs_at(inode: &Arc<dyn INode>, path: &str) -> StatFs {
         // A FUSE mount's numbers are its server's (`STATFS`).
         ..match linux_object::fs::fuse::statfs(inode) {
             Some(Ok(info)) => info.into(),
-            _ => inode.fs().info().into(),
+            _ => {
+                let mut info = inode.fs().info();
+                linux_object::fs::ext4_statfs_project(inode, &mut info);
+                info.into()
+            }
         }
     }
 }

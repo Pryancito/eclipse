@@ -14,6 +14,17 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rcore_fs::vfs::*;
 use spin::{Mutex, RwLock, RwLockWriteGuard};
 
+/// tmpfs's `NAME_MAX`: a name of more than 255 bytes (as userspace wrote
+/// them, an escaped non-UTF-8 byte being one) is `ENAMETOOLONG` for a
+/// lookup and for every call that makes one (`simple_lookup`). Such names
+/// were made, and kept a file no `NAME_MAX` buffer can name.
+fn name_fits(name: &str) -> Result<()> {
+    match rcore_fs::path_bytes::path_byte_len(name) > 255 {
+        true => Err(FsError::NameTooLong),
+        false => Ok(()),
+    }
+}
+
 /// Size of a storage block. File content is kept as a list of independently
 /// allocated blocks instead of one contiguous `Vec<u8>`, so that growing a
 /// file (the common sequential-write case) only appends a block rather than
@@ -1229,6 +1240,7 @@ impl INode for LockedINode {
         mode: u32,
         data: usize,
     ) -> Result<Arc<dyn INode>> {
+        name_fits(name)?;
         let mut file = self.0.write();
         if file.extra.type_ == FileType::Dir {
             if name == "." || name == ".." {
@@ -1293,6 +1305,7 @@ impl INode for LockedINode {
     }
 
     fn link(&self, name: &str, other: &Arc<dyn INode>) -> Result<()> {
+        name_fits(name)?;
         let other = other
             .downcast_ref::<LockedINode>()
             .ok_or(FsError::NotSameFs)?;
@@ -1386,6 +1399,7 @@ impl INode for LockedINode {
     }
 
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
+        name_fits(new_name)?;
         let elem = self.find(old_name)?;
         // `may_delete` of both names and `may_create` in the target.
         {
@@ -1567,6 +1581,7 @@ impl INode for LockedINode {
             "." => Ok(file.this.upgrade().ok_or(FsError::EntryNotFound)?),
             ".." => Ok(file.parent.upgrade().ok_or(FsError::EntryNotFound)?),
             name => {
+                name_fits(name)?;
                 let s = file.children.get(name).ok_or(FsError::EntryNotFound)?;
                 Ok(Arc::clone(s) as Arc<dyn INode>)
             }

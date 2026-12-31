@@ -153,6 +153,20 @@ impl Registro {
         self.bloques.last().expect("el registro siempre tiene un bloque abierto")
     }
 
+    /// **En que bloque va a caer la orden siguiente**, por indice absoluto.
+    ///
+    /// Es el abierto, si hay uno sin terminar (el indicador ya abre bloque en
+    /// cuanto bash lo pinta), y si no el que se abrira. Hace falta para la
+    /// investigacion de varios pasos: ahi se manda una orden y hay que saber
+    /// **cual de los bloques traera su salida**, porque mirar el ultimo
+    /// terminado leeria el de antes.
+    pub fn donde_ira_la_orden(&self) -> usize {
+        match self.bloques.last() {
+            Some(b) if b.fase != Fase::Terminado => self.tirados + self.bloques.len() - 1,
+            _ => self.tirados + self.bloques.len(),
+        }
+    }
+
     /// Cuantos bloques se han tirado por el tope.
     pub fn tirados(&self) -> usize {
         self.tirados
@@ -472,6 +486,25 @@ pub fn llanar(bytes: &[u8], destino: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **El bloque donde cae la orden siguiente es el que ya esta abierto.**
+    ///
+    /// El indicador abre bloque en cuanto el interprete lo pinta, asi que contar
+    /// «los que hay mas uno» apunta al de despues: un paso de la IA se quedaria
+    /// esperando una salida que no llega nunca.
+    #[test]
+    fn la_orden_siguiente_cae_en_el_bloque_que_ya_esta_abierto() {
+        let mut r = Registro::nuevo();
+        // Recien nacido ya tiene su bloque abierto.
+        assert_eq!(r.donde_ira_la_orden(), 0);
+        r.marca(Marca::Indicador, Some(0), Some(0));
+        r.marca(Marca::Orden, Some(0), Some(0));
+        assert_eq!(r.donde_ira_la_orden(), 0, "el abierto es el de la orden");
+        r.empujar_datos(b"ls\r\n");
+        r.marca(Marca::Salida, Some(0), Some(1));
+        r.marca(Marca::Fin(Some(0)), Some(0), Some(2));
+        assert_eq!(r.donde_ira_la_orden(), 1, "cerrado el de antes, la siguiente abre otro");
+    }
 
     fn llano(bytes: &[u8]) -> String {
         let mut s = String::new();

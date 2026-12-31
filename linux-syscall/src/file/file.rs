@@ -189,6 +189,7 @@ pub(super) fn btrfs_uring_cmd(
 mod btrfs_send;
 mod fs_flags;
 mod landlock_ioctl;
+mod quotactl;
 mod verity;
 mod wb_err;
 use fs_flags::fs_flags_ioctl;
@@ -1084,6 +1085,8 @@ impl Syscall<'_> {
         {
             return Err(LxError::EPERM);
         }
+        // `notify_change` of the size: a swap area keeps its own.
+        linux_object::fs::swap::deny_change(&*inode)?;
         linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
         linux_object::fs::resize_cached(&inode, len)
             .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
@@ -1225,6 +1228,11 @@ impl Syscall<'_> {
             return Err(LxError::EBADF);
         }
         let zeroing = matches!(op, FallocateOp::ZeroRange { .. });
+        // `vfs_fallocate`: nothing is allocated in, punched out of or
+        // zeroed in a swap area (`IS_SWAPFILE`), after the access mode.
+        if let Some(file) = file_like.downcast_ref::<linux_object::fs::File>() {
+            linux_object::fs::swap::deny_change(&*file.inode())?;
+        }
         // `vfs_fallocate`'s `EPERM` for a punch is about an append-only
         // INODE (`IS_APPEND`, `chattr +a`), which nothing here can set; a
         // descriptor opened `O_APPEND` punches like any other.

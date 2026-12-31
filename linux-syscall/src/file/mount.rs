@@ -209,6 +209,8 @@ mod clone_tree_tests;
 /// A descriptor of `fsmount(2)` used as a directory.
 #[cfg(test)]
 mod fsmount_dir_tests;
+#[cfg(test)]
+mod move_propagation_tests;
 /// Mount namespaces and `pivot_root`, by bubblewrap's sequence.
 #[cfg(test)]
 mod ns_tests;

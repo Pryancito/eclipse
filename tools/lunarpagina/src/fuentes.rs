@@ -21,6 +21,12 @@ pub trait Fuente {
     fn refrescar(&mut self);
     /// Un `<Boton Orden="...">` de la pagina.
     fn ordenar(&mut self, orden: &str);
+    /// Si la pagina tiene que abrirse otra vez (se aplico el aspecto o el
+    /// idioma, y la ventana tiene que vestirse con el nuevo). Lo dice una
+    /// vez.
+    fn reabrir(&mut self) -> bool {
+        false
+    }
 }
 
 /// La fuente que pide la pagina, o ninguna si no la conocemos.
@@ -32,6 +38,7 @@ pub fn de(
 ) -> Option<Box<dyn Fuente>> {
     match nombre {
         "dispositivos" => Some(Box::new(Dispositivos::nueva(datos, viva, copiar))),
+        "claves" => Some(Box::new(super::claves::Claves::nueva(datos, viva))),
         "" => None,
         otro => {
             eprintln!("lunarpagina: no hay ninguna fuente de datos «{otro}»");

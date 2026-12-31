@@ -55,8 +55,10 @@ pub enum Estado {
     /// No se ve.
     #[default]
     Oculto,
-    /// Pidiendo la frase: lo que se lleva escrito.
-    Escribiendo(String),
+    /// Pidiendo la frase: lo que se lleva escrito, y **que se va a preguntar
+    /// con ella**. Lo segundo hace falta porque la misma pantalla sirve para
+    /// pedir una orden suelta y para empezar una investigacion de varios pasos.
+    Escribiendo { frase: String, que: Pregunta },
     /// Esperando al modelo.
     Pensando { que: Pregunta, fichas: u32, de: u32 },
     /// Lo que contesto.
@@ -76,8 +78,9 @@ pub enum Estado {
 pub enum Hacer {
     /// Nada.
     Nada,
-    /// Preguntar al modelo esto, en otro hilo.
-    Preguntar { que: Pregunta, frase: String },
+    /// Preguntar al modelo esto, en otro hilo. `pasos` son los de una
+    /// investigacion en marcha, y van vacios en una pregunta suelta.
+    Preguntar { que: Pregunta, frase: String, pasos: Vec<crate::pasos::Paso> },
     /// **Ejecutar la orden**: los mismos bytes con un retorno detras.
     ///
     /// Solo sale de aqui cuando [`crate::permiso::de_la_orden`] ha dicho de que
@@ -138,6 +141,24 @@ impl Linea {
 #[derive(Debug, Default)]
 pub struct Cajetin {
     estado: Estado,
+    /// La investigacion en marcha, si la hay: lo que se pidio averiguar y los
+    /// pasos dados. La cuenta y el tope los lleva ella.
+    investigacion: Option<crate::pasos::Investigacion>,
+    /// **La orden del paso que se acaba de mandar, y para que la pidio el
+    /// modelo.**
+    ///
+    /// Se apunta **al mandarla**, no al leer su bloque: el bloque trae el
+    /// indicador pegado delante de la orden (asi lo pinta bash), y ademas con
+    /// una orden que cambia algo el cajetin ya se ha cerrado cuando llega su
+    /// salida.
+    paso_en_curso: Option<(String, String)>,
+    /// **El paso lanzado del que se espera la salida**: a partir de que bloque
+    /// (indice absoluto) hay que mirar.
+    ///
+    /// Por indice absoluto y no por el texto de la orden: si Moebius acaba de
+    /// escribir a mano la misma orden, el bloque de antes valdria y el paso
+    /// leeria una salida que no es la suya.
+    esperando: Option<usize>,
     /// Por donde llegan las noticias del hilo del modelo.
     canal: Option<Receiver<Noticia>>,
     /// Cuando empezo a pensar, para poder decir cuanto lleva.
@@ -179,7 +200,7 @@ impl Cajetin {
         self.canal = None;
         self.desde = Some(Instant::now());
         self.estado = Estado::Pensando { que: Pregunta::Explicar, fichas: 0, de: 0 };
-        Hacer::Preguntar { que: Pregunta::Explicar, frase: String::new() }
+        Hacer::Preguntar { que: Pregunta::Explicar, frase: String::new(), pasos: Vec::new() }
     }
 
     /// Abre el cajetin para pedir una orden: primero hay que escribir que se
@@ -187,7 +208,7 @@ impl Cajetin {
     pub fn proponer(&mut self) -> Hacer {
         self.canal = None;
         self.desde = None;
-        self.estado = Estado::Escribiendo(String::new());
+        self.estado = Estado::Escribiendo { frase: String::new(), que: Pregunta::Proponer };
         Hacer::Nada
     }
 
@@ -205,14 +226,172 @@ impl Cajetin {
         self.canal = None;
         self.desde = Some(Instant::now());
         self.estado = Estado::Pensando { que: Pregunta::Proponer, fichas: 0, de: 0 };
-        Hacer::Preguntar { que: Pregunta::Proponer, frase }
+        Hacer::Preguntar { que: Pregunta::Proponer, frase, pasos: Vec::new() }
     }
 
-    /// Lo cierra.
+    /// Lo cierra, **y para la investigacion si habia una**: Esc es la tecla de
+    /// parar que pidio Moebius, y vale tambien mientras el modelo piensa.
     pub fn cerrar(&mut self) {
+        if let Some(i) = &mut self.investigacion {
+            i.parar();
+        }
+        self.investigacion = None;
+        self.esperando = None;
+        self.paso_en_curso = None;
         self.estado = Estado::Oculto;
         self.canal = None;
         self.desde = None;
+    }
+
+    /// **Esconde el cajetin sin tocar la investigacion.**
+    ///
+    /// Es lo que hace falta al aceptar un paso que cambia algo: las teclas
+    /// vuelven al terminal mientras la orden corre, pero el lazo sigue, y lo que
+    /// la para es Esc. Si esto cerrara, aceptar un paso del segundo nivel
+    /// **cortaria la investigacion** y nadie lo veria.
+    fn soltar(&mut self) {
+        self.estado = Estado::Oculto;
+        self.canal = None;
+        self.desde = None;
+    }
+
+    /// Cierra o suelta, segun haya o no una investigacion en marcha.
+    fn cerrar_o_soltar(&mut self) {
+        if self.espera_un_paso() {
+            self.soltar();
+        } else {
+            self.cerrar();
+        }
+    }
+
+    /// Apunta la orden del paso que se va a mandar, si esto es un paso.
+    fn apuntar_el_paso(&mut self, p: &Propuesta) {
+        if self.espera_un_paso() {
+            self.paso_en_curso = Some((p.orden.trim().to_string(), p.que_hace.trim().to_string()));
+        }
+    }
+
+    /// **Abre el cajetin para averiguar algo en varios pasos**: primero hay que
+    /// escribir que.
+    pub fn averiguar(&mut self) -> Hacer {
+        self.canal = None;
+        self.desde = None;
+        self.investigacion = None;
+        self.esperando = None;
+        self.estado = Estado::Escribiendo { frase: String::new(), que: Pregunta::Investigar };
+        Hacer::Nada
+    }
+
+    /// **Empieza a averiguar esto**, sin pasar por el estado de escribir.
+    ///
+    /// El primer paso se le pregunta con la gramatica de [`Pregunta::Investigar`],
+    /// que **no le deja concluir**: sin haber mirado nada, concluir es lo barato.
+    pub fn investigar(&mut self, encargo: impl Into<String>) -> Hacer {
+        let encargo = encargo.into().trim().to_string();
+        if encargo.is_empty() {
+            return Hacer::Nada;
+        }
+        let i = crate::pasos::Investigacion::nueva(&encargo);
+        let que = i.que_toca();
+        self.investigacion = Some(i);
+        self.esperando = None;
+        self.canal = None;
+        self.desde = Some(Instant::now());
+        self.estado = Estado::Pensando { que, fichas: 0, de: 0 };
+        Hacer::Preguntar { que, frase: encargo, pasos: Vec::new() }
+    }
+
+    /// La investigacion en marcha, si la hay.
+    pub fn investigacion(&self) -> Option<&crate::pasos::Investigacion> {
+        self.investigacion.as_ref()
+    }
+
+    /// Si lo que se ejecute ahora es **un paso de una investigacion**, y por
+    /// tanto hay que apuntar por donde empieza su bloque.
+    pub fn espera_un_paso(&self) -> bool {
+        self.investigacion.as_ref().is_some_and(crate::pasos::Investigacion::en_marcha)
+    }
+
+    /// Si hay que mirar los bloques en este fotograma, porque se espera la
+    /// salida de un paso ya lanzado.
+    pub fn mira_los_bloques(&self) -> bool {
+        self.esperando.is_some()
+    }
+
+    /// **Apunta por donde empieza el bloque del paso que se acaba de lanzar.**
+    ///
+    /// Lo dice quien ejecuta, que es el unico que ve el registro en ese
+    /// instante: lo que viene a partir de ahi es la salida del paso.
+    pub fn paso_lanzado(&mut self, desde_absoluto: usize) {
+        if self.investigacion.as_ref().is_some_and(crate::pasos::Investigacion::en_marcha) {
+            self.esperando = Some(desde_absoluto);
+        }
+    }
+
+    /// **La salida del paso, cuando su bloque ha terminado.**
+    ///
+    /// Se le dan los bloques del registro y cuantos ha tirado ya, para contar
+    /// por indice absoluto. Devuelve lo que hay que hacer: preguntar el paso
+    /// siguiente, o nada si el bloque todavia no ha acabado.
+    #[must_use = "de aqui sale la pregunta del paso siguiente"]
+    pub fn paso_terminado(&mut self, bloques: &[Bloque], tirados: usize) -> Hacer {
+        let Some(desde) = self.esperando else {
+            return Hacer::Nada;
+        };
+        let Some(i) = &mut self.investigacion else {
+            self.esperando = None;
+            return Hacer::Nada;
+        };
+        if !i.en_marcha() {
+            self.esperando = None;
+            return Hacer::Nada;
+        }
+        // El primer bloque **a partir de donde se lanzo** que ya haya acabado.
+        let encontrado = bloques
+            .iter()
+            .enumerate()
+            .find(|(n, b)| tirados + n >= desde && b.fase == crate::bloques::Fase::Terminado);
+        let Some((_, bloque)) = encontrado else {
+            return Hacer::Nada;
+        };
+        self.esperando = None;
+        // **La orden es la que se mando**, no la del bloque: ahi bash deja el
+        // indicador pegado delante («root@casa:~# cat x»), y eso en la pregunta
+        // siguiente es ruido que el modelo lee como parte de la orden.
+        let (orden, que_hace) = self
+            .paso_en_curso
+            .take()
+            .unwrap_or_else(|| (bloque.orden.trim().to_string(), "mirar algo".into()));
+        let paso = crate::pasos::Paso {
+            orden,
+            que_hace: if que_hace.is_empty() { "mirar algo".into() } else { que_hace },
+            salida: bloque.salida.clone(),
+            codigo: bloque.codigo,
+        };
+        let Some(i) = &mut self.investigacion else {
+            return Hacer::Nada;
+        };
+        if !i.apuntar(paso) {
+            // Se acabo por el tope: lo que hay apuntado es lo que hay.
+            self.estado = Estado::Oculto;
+            if let Some(i) = &self.investigacion {
+                self.estado = Estado::Contesto(Box::new(Respuesta::YaLoSe {
+                    conclusion: format!(
+                        "no he llegado a una conclusion en {} pasos; lo ultimo que mire fue «{}»",
+                        i.dados(),
+                        i.pasos().last().map(|p| p.orden.as_str()).unwrap_or("nada")
+                    ),
+                }));
+            }
+            return Hacer::Nada;
+        }
+        let (que, frase, pasos) = {
+            let i = self.investigacion.as_ref().expect("sigue ahi");
+            (i.que_toca(), i.encargo().to_string(), i.pasos().to_vec())
+        };
+        self.desde = Some(Instant::now());
+        self.estado = Estado::Pensando { que, fichas: 0, de: 0 };
+        Hacer::Preguntar { que, frase, pasos }
     }
 
     /// Lo abre diciendo que algo no se pudo hacer.
@@ -250,11 +429,26 @@ impl Cajetin {
                 },
                 Ok(Noticia::Contesto(r)) => {
                     self.canal = None;
+                    // **El final de una investigacion**, o lo que la corta.
+                    // Esto va antes que nada: una conclusion no trae orden.
+                    if let Some(i) = &mut self.investigacion {
+                        match r.as_ref() {
+                            Respuesta::YaLoSe { conclusion } => i.concluir(conclusion),
+                            Respuesta::NoPuedo { dicho, .. } => i.fallar(dicho),
+                            _ => {},
+                        }
+                    }
                     // Lo que solo mira se ejecuta solo. La propuesta se deja
-                    // enseñada igual, para que se vea QUE se ejecuto.
-                    let sola = propuesta_de(&r)
+                    // enseñada igual, para que se vea QUE se ejecuto. **Los tres
+                    // niveles valen igual en cada paso de una investigacion**:
+                    // un lazo de pasos no afloja ninguno.
+                    let suya = propuesta_de(&r)
                         .filter(|p| permiso::de_la_orden(&p.orden) == Permiso::SoloMira)
-                        .and_then(Propuesta::ejecutar);
+                        .cloned();
+                    if let Some(p) = &suya {
+                        self.apuntar_el_paso(p);
+                    }
+                    let sola = suya.as_ref().and_then(Propuesta::ejecutar);
                     self.estado = Estado::Contesto(r);
                     return sola.map_or(Hacer::Nada, Hacer::Ejecutar);
                 },
@@ -289,7 +483,7 @@ impl Cajetin {
             Pulsacion::Entrar => self.aceptar(),
             Pulsacion::Retroceso => {
                 match &mut self.estado {
-                    Estado::Escribiendo(frase) => {
+                    Estado::Escribiendo { frase, .. } => {
                         frase.pop();
                     },
                     Estado::Confirmando { escrito, .. } => {
@@ -303,7 +497,7 @@ impl Cajetin {
             // sobre una respuesta no la cambia.
             Pulsacion::Texto(t) => {
                 let donde = match &mut self.estado {
-                    Estado::Escribiendo(frase) => Some(frase),
+                    Estado::Escribiendo { frase, .. } => Some(frase),
                     Estado::Confirmando { escrito, .. } => Some(escrito),
                     _ => None,
                 };
@@ -325,14 +519,17 @@ impl Cajetin {
     /// siguiente tecla vaya al terminal: la que ejecuta es la de Moebius.
     fn aceptar(&mut self) -> Hacer {
         match &self.estado {
-            Estado::Escribiendo(frase) => {
-                let frase = frase.trim().to_string();
+            Estado::Escribiendo { frase, que } => {
+                let (frase, que) = (frase.trim().to_string(), *que);
                 if frase.is_empty() {
                     return Hacer::Nada;
                 }
+                if que == Pregunta::Investigar {
+                    return self.investigar(frase);
+                }
                 self.desde = Some(Instant::now());
-                self.estado = Estado::Pensando { que: Pregunta::Proponer, fichas: 0, de: 0 };
-                Hacer::Preguntar { que: Pregunta::Proponer, frase }
+                self.estado = Estado::Pensando { que, fichas: 0, de: 0 };
+                Hacer::Preguntar { que, frase, pasos: Vec::new() }
             },
             Estado::Contesto(respuesta) => {
                 let Some(propuesta) = propuesta_de(respuesta).cloned() else {
@@ -343,17 +540,18 @@ impl Cajetin {
                 match permiso::de_la_orden(&propuesta.orden) {
                     // Ya se ejecuto sola al llegar: Enter solo cierra.
                     Permiso::SoloMira => {
-                        self.cerrar();
+                        self.cerrar_o_soltar();
                         Hacer::Nada
                     },
                     // **Lo que cambia algo esperaba este Enter.**
                     Permiso::Cambia => match propuesta.ejecutar() {
                         Some(bytes) => {
-                            self.cerrar();
+                            self.apuntar_el_paso(&propuesta);
+                            self.cerrar_o_soltar();
                             Hacer::Ejecutar(bytes)
                         },
                         None => {
-                            self.cerrar();
+                            self.cerrar_o_soltar();
                             Hacer::Nada
                         },
                     },
@@ -373,8 +571,10 @@ impl Cajetin {
                     // Ni se ejecuta ni se cierra: lo escrito no es la palabra.
                     return Hacer::Nada;
                 }
+                let propuesta = propuesta.clone();
                 let bytes = propuesta.ejecutar();
-                self.cerrar();
+                self.apuntar_el_paso(&propuesta);
+                self.cerrar_o_soltar();
                 bytes.map_or(Hacer::Nada, Hacer::Ejecutar)
             },
             _ => Hacer::Nada,
@@ -385,7 +585,15 @@ impl Cajetin {
     pub fn lineas(&self) -> Vec<Linea> {
         match &self.estado {
             Estado::Oculto => Vec::new(),
-            Estado::Escribiendo(frase) => vec![
+            Estado::Escribiendo { frase, que: Pregunta::Investigar } => vec![
+                Linea::titulo("Que hay que averiguar"),
+                Linea::llana(format!("> {frase}_")),
+                Linea::tenue(format!(
+                    "Enter lo averigua en hasta {} pasos · Esc cierra",
+                    crate::pasos::TOPE
+                )),
+            ],
+            Estado::Escribiendo { frase, .. } => vec![
                 Linea::titulo("Pedir una orden a gemma4"),
                 // El guion bajo del final es el cursor, y ademas dice que el
                 // cajetin tiene las teclas: sin el no se sabe donde se escribe.
@@ -396,15 +604,32 @@ impl Cajetin {
                 let cual = match que {
                     Pregunta::Explicar => "Explicando el ultimo fallo",
                     Pregunta::Proponer => "Pensando la orden",
+                    Pregunta::Investigar => "Pensando por donde empezar a mirar",
+                    Pregunta::Seguir => "Pensando el paso siguiente",
                 };
                 let cuanto = match (fichas, de) {
                     (0, _) => "pensando...".to_string(),
                     (f, 0) => format!("{f} fichas"),
                     (f, d) => format!("{f} de {d} fichas"),
                 };
-                vec![Linea::titulo(cual), Linea::tenue(cuanto)]
+                let mut lineas = vec![Linea::titulo(cual), Linea::tenue(cuanto)];
+                // **Por que paso va, y con que tecla se para**: lo pidio
+                // Moebius, y un lazo que anda solo tiene que decir por donde va.
+                if let Some(i) = self.investigacion.as_ref().filter(|i| i.en_marcha()) {
+                    lineas.push(Linea::tenue(format!("{} · Esc la para", i.dicho())));
+                }
+                lineas
             },
             Estado::Contesto(respuesta) => match respuesta.as_ref() {
+                // El final de una investigacion: lo que concluyo, y **de donde
+                // lo saco**, que es lo que la instruccion le pide decir.
+                Respuesta::YaLoSe { conclusion } => {
+                    let cuantos = self.investigacion.as_ref().map_or_else(
+                        || "Esc cierra".into(),
+                        |i| format!("{} · Esc cierra", i.dicho()),
+                    );
+                    vec![Linea::titulo("Ya lo se"), Linea::llana(conclusion), Linea::tenue(cuantos)]
+                },
                 Respuesta::Explicacion { causa, arreglo, propuesta } => {
                     let mut lineas = vec![Linea::titulo("Esto es lo que paso")];
                     lineas.push(Linea::llana(causa));
@@ -455,7 +680,7 @@ fn propuesta_de(respuesta: &Respuesta) -> Option<&Propuesta> {
     match respuesta {
         Respuesta::Orden(p) => Some(p),
         Respuesta::Explicacion { propuesta, .. } => propuesta.as_ref(),
-        Respuesta::NoPuedo { .. } => None,
+        Respuesta::NoPuedo { .. } | Respuesta::YaLoSe { .. } => None,
     }
 }
 
@@ -505,6 +730,7 @@ pub fn preguntar_en_otro_hilo(
     que: Pregunta,
     bloque: Option<Bloque>,
     frase: String,
+    pasos: Vec<crate::pasos::Paso>,
     directorio: Option<String>,
     despertar: impl Fn() + Send + Clone + 'static,
 ) -> Receiver<Noticia> {
@@ -521,8 +747,15 @@ pub fn preguntar_en_otro_hilo(
             // hasta que algo mas mueva la ventana.
             despierta();
         };
-        let salida =
-            ia::preguntar_en(&cfg, que, bloque.as_ref(), &frase, directorio.as_deref(), &mut avisa);
+        let salida = ia::preguntar_de_pasos(
+            &cfg,
+            que,
+            bloque.as_ref(),
+            &frase,
+            &pasos,
+            directorio.as_deref(),
+            &mut avisa,
+        );
         let _ = match salida {
             Ok(r) => manda.send(Noticia::Contesto(Box::new(r))),
             Err(f) => manda.send(Noticia::Fallo(f)),
@@ -555,6 +788,250 @@ mod tests {
         }
     }
 
+    /// **El indicador de bash abre bloque en cuanto se pinta**, antes de que se
+    /// teclee nada: eso es lo que hace que el bloque de un paso sea el que ya
+    /// esta abierto y no el siguiente.
+    fn abrir_indicador(r: &mut crate::bloques::Registro, fila: usize) {
+        r.marca(crate::marcas::Marca::Indicador, Some(fila), Some(0));
+        r.empujar_datos(b"casa# ");
+        r.marca(crate::marcas::Marca::Orden, Some(fila), Some(0));
+    }
+
+    /// Y lo cierra, con su orden tecleada, su salida y su codigo.
+    fn cerrar_bloque(
+        r: &mut crate::bloques::Registro,
+        fila: usize,
+        orden: &str,
+        salida: &str,
+        codigo: i32,
+    ) {
+        r.empujar_datos(format!("{orden}\r\n").as_bytes());
+        r.marca(crate::marcas::Marca::Salida, Some(fila), Some(1));
+        r.empujar_datos(format!("{salida}\r\n").as_bytes());
+        r.marca(crate::marcas::Marca::Fin(Some(codigo)), Some(fila), Some(30));
+    }
+
+    /// Un registro con unas ordenes ya terminadas y el indicador abierto detras,
+    /// como esta de verdad cuando se manda un paso.
+    fn registro_con(ordenes: &[(&str, &str, i32)]) -> crate::bloques::Registro {
+        let mut r = crate::bloques::Registro::nuevo();
+        for (fila, (orden, salida, codigo)) in ordenes.iter().enumerate() {
+            abrir_indicador(&mut r, fila * 3);
+            cerrar_bloque(&mut r, fila * 3, orden, salida, *codigo);
+        }
+        abrir_indicador(&mut r, ordenes.len() * 3);
+        r
+    }
+
+    /// Le da al cajetin lo que contesto el modelo, como lo daria el hilo.
+    fn contesta(c: &mut Cajetin, r: Respuesta) -> Hacer {
+        let (manda, recibe) = std::sync::mpsc::channel();
+        c.escuchar(recibe);
+        manda.send(Noticia::Contesto(Box::new(r))).unwrap();
+        c.atender()
+    }
+
+    /// **El lazo entero**: pide una orden, la ejecuta, lee lo que saco y con eso
+    /// pide la siguiente, hasta que dice que ya lo sabe.
+    #[test]
+    fn una_investigacion_va_paso_a_paso_con_lo_que_saco_el_anterior() {
+        let mut c = Cajetin::nuevo();
+        let hacer = c.investigar("por que no arranca el servicio");
+        // El primer paso se pregunta **sin la rama de concluir**.
+        assert_eq!(hacer, Hacer::Preguntar {
+            que: Pregunta::Investigar,
+            frase: "por que no arranca el servicio".into(),
+            pasos: Vec::new(),
+        });
+
+        // Paso 1: una orden que solo mira, asi que se ejecuta sola.
+        let Hacer::Ejecutar(bytes) = contesta(&mut c, propuesta("cat /etc/eclipse/x")) else {
+            panic!("un paso que solo mira se ejecuta solo; estado: {:?}", c.estado());
+        };
+        assert_eq!(bytes, b"cat /etc/eclipse/x\r".to_vec());
+
+        // Quien ejecuta apunta **en que bloque va a caer la orden**, que es el
+        // que bash ya tiene abierto con su indicador. Pedirle el ultimo
+        // terminado leeria el bloque de antes, que no es el del paso.
+        assert!(c.espera_un_paso());
+        let mut r = crate::bloques::Registro::nuevo();
+        abrir_indicador(&mut r, 0);
+        c.paso_lanzado(r.donde_ira_la_orden());
+        assert!(c.mira_los_bloques());
+        assert_eq!(
+            c.paso_terminado(r.bloques(), r.tirados()),
+            Hacer::Nada,
+            "mientras su bloque no acabe no se pregunta nada"
+        );
+
+        // Con su bloque acabado, **la salida del paso entra en la pregunta
+        // siguiente**, que ya es la que puede concluir.
+        cerrar_bloque(&mut r, 0, "cat /etc/eclipse/x", "falta la clave arranque=", 0);
+        let hacer = c.paso_terminado(r.bloques(), r.tirados());
+        let Hacer::Preguntar { que, frase, pasos } = hacer else {
+            panic!("tenia que preguntar el paso siguiente: {hacer:?}");
+        };
+        assert_eq!(que, Pregunta::Seguir);
+        assert_eq!(frase, "por que no arranca el servicio");
+        assert_eq!(pasos.len(), 1);
+        assert_eq!(pasos[0].orden, "cat /etc/eclipse/x");
+        assert!(pasos[0].salida.contains("falta la clave arranque="), "{:?}", pasos[0].salida);
+        assert_eq!(c.investigacion().map(crate::pasos::Investigacion::dados), Some(1));
+
+        // Y el final: dice que ya lo sabe, y se enseña.
+        assert_eq!(
+            contesta(&mut c, Respuesta::YaLoSe { conclusion: "le falta arranque=".into() }),
+            Hacer::Nada,
+            "una conclusion no ejecuta nada"
+        );
+        assert!(visto(&c).contains("le falta arranque="), "{}", visto(&c));
+        assert_eq!(
+            c.investigacion().and_then(crate::pasos::Investigacion::final_),
+            Some(&crate::pasos::Final::YaLoSabe("le falta arranque=".into()))
+        );
+        assert!(!c.espera_un_paso(), "y ya no hay paso que esperar");
+    }
+
+    /// **Los tres niveles valen en cada paso**: un lazo de pasos no afloja
+    /// ninguno. Si el paso cambia algo, espera el Enter igual.
+    #[test]
+    fn un_paso_que_cambia_algo_espera_el_enter_como_cualquier_orden() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("arregla el servicio");
+        assert_eq!(
+            contesta(&mut c, propuesta("touch /etc/eclipse/x")),
+            Hacer::Nada,
+            "esto no se ejecuta solo ni dentro de una investigacion"
+        );
+        let Hacer::Ejecutar(bytes) = c.tecla(&Pulsacion::Entrar) else {
+            panic!("el Enter lo ejecuta; estado: {:?}", c.estado());
+        };
+        assert_eq!(bytes, b"touch /etc/eclipse/x\r".to_vec());
+
+        // Y lo que borra sigue pidiendo la palabra, tambien dentro del lazo.
+        let mut c = Cajetin::nuevo();
+        c.investigar("limpia el servicio");
+        assert_eq!(contesta(&mut c, propuesta("rm -rf /etc/eclipse/x")), Hacer::Nada);
+        assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada, "el Enter solo pide confirmacion");
+        assert!(matches!(c.estado(), Estado::Confirmando { .. }), "{:?}", c.estado());
+    }
+
+    /// **Aceptar un paso que cambia algo no puede cortar la investigacion.**
+    ///
+    /// El cajetin tiene que esconderse para que las teclas vuelvan al terminal
+    /// mientras la orden corre, pero el lazo sigue: lo que lo para es Esc. Con
+    /// un `cerrar()` ahi, el lazo se quedaba en ese paso y nadie lo veia.
+    #[test]
+    fn aceptar_un_paso_que_cambia_algo_no_corta_la_investigacion() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("arregla el servicio");
+        assert_eq!(contesta(&mut c, propuesta("touch /etc/eclipse/x")), Hacer::Nada);
+        let Hacer::Ejecutar(_) = c.tecla(&Pulsacion::Entrar) else {
+            panic!("el Enter lo ejecuta; estado: {:?}", c.estado());
+        };
+        assert!(!c.se_ve(), "el cajetin suelta las teclas mientras la orden corre");
+        assert!(c.investigacion().is_some_and(crate::pasos::Investigacion::en_marcha));
+        assert!(c.espera_un_paso(), "y eso era un paso, no una orden suelta");
+
+        // Y cuando su bloque acaba, el lazo pide el paso siguiente **con la
+        // orden que se mando**, no con el indicador que bash deja delante.
+        let mut r = crate::bloques::Registro::nuevo();
+        abrir_indicador(&mut r, 0);
+        c.paso_lanzado(r.donde_ira_la_orden());
+        cerrar_bloque(&mut r, 0, "touch /etc/eclipse/x", "", 0);
+        let hacer = c.paso_terminado(r.bloques(), r.tirados());
+        let Hacer::Preguntar { pasos, .. } = hacer else {
+            panic!("tenia que seguir: {hacer:?}");
+        };
+        assert_eq!(pasos[0].orden, "touch /etc/eclipse/x", "sin el indicador pegado delante");
+    }
+
+    /// El tope lo lleva `pasos`, y cuando llega **no se pregunta otro paso**.
+    #[test]
+    fn al_llegar_al_tope_el_lazo_se_para_solo() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("averigua algo");
+        let mut r = crate::bloques::Registro::nuevo();
+        for n in 0..crate::pasos::TOPE {
+            let orden = format!("ls /paso{n}");
+            let Hacer::Ejecutar(_) = contesta(&mut c, propuesta(&orden)) else {
+                panic!("el paso {n} tenia que ejecutarse solo; estado: {:?}", c.estado());
+            };
+            abrir_indicador(&mut r, n * 3);
+            c.paso_lanzado(r.donde_ira_la_orden());
+            cerrar_bloque(&mut r, n * 3, &orden, "nada", 0);
+            let hacer = c.paso_terminado(r.bloques(), r.tirados());
+            if n + 1 < crate::pasos::TOPE {
+                assert!(
+                    matches!(hacer, Hacer::Preguntar { que: Pregunta::Seguir, .. }),
+                    "el paso {n} tenia que pedir otro: {hacer:?}"
+                );
+            } else {
+                // **El del tope no pide otro**, y lo dice.
+                assert_eq!(hacer, Hacer::Nada, "el paso del tope no pide otro");
+                assert_eq!(
+                    c.investigacion().and_then(crate::pasos::Investigacion::final_),
+                    Some(&crate::pasos::Final::AlTope)
+                );
+                assert!(visto(&c).contains("no he llegado a una conclusion"), "{}", visto(&c));
+            }
+        }
+    }
+
+    /// Esc la para, que es la tecla de parar que pidio Moebius, y lo que llegue
+    /// despues ya no abre ningun paso.
+    #[test]
+    fn escape_para_la_investigacion_y_lo_que_llegue_tarde_no_abre_otro_paso() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("averigua algo");
+        contesta(&mut c, propuesta("ls /tmp"));
+        c.paso_lanzado(0);
+        assert_eq!(c.tecla(&Pulsacion::Escape), Hacer::Nada);
+        assert!(!c.se_ve(), "Esc lo cierra");
+        assert!(c.investigacion().is_none(), "y suelta la investigacion");
+        assert!(!c.mira_los_bloques(), "y deja de mirar los bloques");
+        let r = registro_con(&[("ls /tmp", "x", 0)]);
+        assert_eq!(c.paso_terminado(r.bloques(), 0), Hacer::Nada, "lo que llega tarde no sigue");
+    }
+
+    /// Un bloque **de antes** del paso no vale como su salida: si Moebius acaba
+    /// de escribir a mano la misma orden, la salida que se leeria no es la suya.
+    #[test]
+    fn un_bloque_anterior_al_paso_no_es_la_salida_del_paso() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("averigua algo");
+        contesta(&mut c, propuesta("ls /tmp"));
+        // El paso empieza en el bloque 1: el 0 es el que escribio Moebius.
+        c.paso_lanzado(1);
+        let r = registro_con(&[("ls /tmp", "lo de antes", 0)]);
+        assert_eq!(
+            c.paso_terminado(r.bloques(), 0),
+            Hacer::Nada,
+            "el bloque de antes no es el del paso"
+        );
+        let r = registro_con(&[("ls /tmp", "lo de antes", 0), ("ls /tmp", "lo del paso", 0)]);
+        let hacer = c.paso_terminado(r.bloques(), 0);
+        let Hacer::Preguntar { pasos, .. } = hacer else {
+            panic!("el segundo bloque si es el del paso: {hacer:?}");
+        };
+        assert!(pasos[0].salida.contains("lo del paso"), "{:?}", pasos[0].salida);
+    }
+
+    /// Si el modelo dice que no puede, la investigacion se acaba ahi.
+    #[test]
+    fn un_no_puedo_acaba_la_investigacion() {
+        let mut c = Cajetin::nuevo();
+        c.investigar("averigua algo");
+        contesta(&mut c, Respuesta::NoPuedo {
+            dicho: "no se mira eso con una orden".into(),
+            motivo: None,
+        });
+        assert!(matches!(
+            c.investigacion().and_then(crate::pasos::Investigacion::final_),
+            Some(crate::pasos::Final::Fallo(_))
+        ));
+    }
+
     #[test]
     fn uno_nuevo_no_se_ve_y_no_se_queda_las_teclas() {
         let c = Cajetin::nuevo();
@@ -568,13 +1045,14 @@ mod tests {
         let mut c = Cajetin::nuevo();
         assert_eq!(c.explicar(), Hacer::Preguntar {
             que: Pregunta::Explicar,
-            frase: String::new()
+            frase: String::new(),
+            pasos: Vec::new()
         });
         assert!(matches!(c.estado(), Estado::Pensando { .. }));
 
         let mut c = Cajetin::nuevo();
         assert_eq!(c.proponer(), Hacer::Nada);
-        assert!(matches!(c.estado(), Estado::Escribiendo(_)));
+        assert!(matches!(c.estado(), Estado::Escribiendo { .. }));
     }
 
     #[test]
@@ -586,7 +1064,8 @@ mod tests {
         assert!(visto(&c).contains("borra los .tmp"), "lo que enseña: {}", visto(&c));
         assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Preguntar {
             que: Pregunta::Proponer,
-            frase: "borra los .tmp".into()
+            frase: "borra los .tmp".into(),
+            pasos: Vec::new()
         });
         assert!(matches!(c.estado(), Estado::Pensando { .. }));
     }
@@ -598,7 +1077,7 @@ mod tests {
         assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada);
         escribir(&mut c, "   ");
         assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada, "espacios tampoco");
-        assert!(matches!(c.estado(), Estado::Escribiendo(_)), "y sigue abierto");
+        assert!(matches!(c.estado(), Estado::Escribiendo { .. }), "y sigue abierto");
     }
 
     #[test]

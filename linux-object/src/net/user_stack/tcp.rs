@@ -1324,7 +1324,7 @@ impl ServedTcpSocket {
         // address of the card's own is this machine in IPv6 too.
         let here = match peer.addr {
             IpAddress::Ipv4(addr) => self.link.is_here(addr),
-            IpAddress::Ipv6(addr) => self.link.sixes().has(&addr),
+            IpAddress::Ipv6(addr) => self.link.has6(&addr),
             _ => return Err(LxError::EAFNOSUPPORT),
         };
         // `tcp_v6_connect`: nobody to connect to at a group's address, and
@@ -1981,7 +1981,7 @@ impl Socket for ServedTcpSocket {
             // An address of a card's, its first or another: heard at like
             // every address, and what the socket connects from.
             IpAddress::Ipv4(addr) if self.link.is_here(addr) => {}
-            IpAddress::Ipv6(addr) if self.link.sixes().has(&addr) => {}
+            IpAddress::Ipv6(addr) if self.link.has6(&addr) => {}
             IpAddress::Ipv4(_) | IpAddress::Ipv6(_) => return Err(LxError::EADDRNOTAVAIL),
             _ => return Err(LxError::EAFNOSUPPORT),
         }
@@ -2866,5 +2866,8 @@ mod poll_tests;
 #[cfg(test)]
 mod syncnt_tests;
 
+/// A full connection on `lo` soaked both ways: no byte lost, half closes end.
+#[cfg(test)]
+mod loopback_soak_tests;
 #[cfg(test)]
 mod tests;

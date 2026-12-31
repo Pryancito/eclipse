@@ -917,11 +917,15 @@ impl Syscall<'_> {
                             // (`CREATE` carries the mode and the caller's
                             // ids): nothing to set after.
                             if !linux_object::fs::fuse::is_fuse_inode(&inode) {
-                                proc.initialize_created_metadata(
-                                    &inode,
-                                    Some(&dir_metadata),
-                                    create_mode,
-                                    false,
+                                super::dir::undo_create_on_err(
+                                    &dir_inode,
+                                    file_name,
+                                    proc.initialize_created_metadata(
+                                        &inode,
+                                        Some(&dir_metadata),
+                                        create_mode,
+                                        false,
+                                    ),
                                 )?;
                             }
                             walked.enter(String::from(file_name));
@@ -1162,6 +1166,7 @@ impl Syscall<'_> {
                 if !linux_object::fs::memfd_resize_allowed(&inode, 0) {
                     return Err(LxError::EPERM);
                 }
+                linux_object::fs::swap::deny_change(&*inode)?;
                 linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
                 linux_object::fs::resize_cached(&inode, 0)?;
             }

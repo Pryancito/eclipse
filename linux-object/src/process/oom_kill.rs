@@ -408,6 +408,11 @@ pub enum FaultOom {
     GiveUp,
 }
 
+/// What a page fault that found no frame moves out to swap before it asks
+/// the killer: Linux's `SWAP_CLUSTER_MAX` of 32 pages, times four for the
+/// frames the fault and its neighbours are about to want.
+const FAULT_SWAP_BYTES: usize = 128 * 4096;
+
 /// How many times a faulting thread waits for the killer before giving up.
 /// With the 20 ms the loader waits between tries, about 4 s: an exit that
 /// takes longer than that is stuck, and the thread is better off failing.
@@ -425,6 +430,11 @@ pub const FAULT_OOM_RETRIES: u32 = 200;
 pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     if attempt >= FAULT_OOM_RETRIES {
         return FaultOom::GiveUp;
+    }
+    // Idle anonymous memory goes to swap before anyone dies, as Linux's
+    // direct reclaim does before `out_of_memory`.
+    if crate::swap_reclaim::reclaim(FAULT_SWAP_BYTES) > 0 {
+        return FaultOom::Retry;
     }
     match locked_kill("page fault: out of memory", Need::Ram) {
         Some(outcome) => fault_oom_after(outcome),

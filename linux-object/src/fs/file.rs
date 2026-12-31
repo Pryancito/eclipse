@@ -364,6 +364,7 @@ impl Drop for File {
         }
         super::loopdev::closed(&*self.inner.get_mut().inode);
         super::ublk::closed(&*self.inner.get_mut().inode);
+        drop_unmapped_disk_cache(&self.inner.get_mut().inode);
     }
 }
 
@@ -1129,6 +1130,36 @@ pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
     drop(forgotten);
 }
 
+/// `kill_bdev` at the close of a disk's node: once nothing maps the
+/// node's page cache, what was stored through a mapping goes to the disk
+/// and the cache goes. A filesystem mounted on the disk reads and writes
+/// it under the node, and a cache kept past the last mapping showed the
+/// next reader of the node what the disk held before (a btrfs superblock
+/// mapped by generic/570 was what `btrfs check` read after the next test).
+fn drop_unmapped_disk_cache(inode: &Arc<dyn INode>) {
+    if inode.downcast_ref::<super::devfs::BlockDev>().is_none() {
+        return;
+    }
+    let key = cache_key(inode);
+    let Some(vmo) = SHARED_FILE_VMOS.lock().get(&key).map(|e| e.0.clone()) else {
+        return;
+    };
+    // The registry's and this one: nothing else maps it.
+    if Arc::strong_count(&vmo) > 2 {
+        return;
+    }
+    let _ = writeback::writeback_shared_vmo(key, &vmo, inode, writeback::WriteBack::Changed);
+    drop(vmo);
+    let taken = {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        match registry.get(&key) {
+            Some((vmo, _, _)) if Arc::strong_count(vmo) <= 1 => registry.take(&key),
+            _ => None,
+        }
+    };
+    drop(taken);
+}
+
 /// Entries picked for eviction: each one's key and a clone of its VMO.
 ///
 /// They are still IN the registry. [`finish_eviction`] writes their dirty
@@ -1389,8 +1420,12 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     }
 
     fn may_write(&self, offset: usize) -> bool {
-        self.inode
-            .may_write_page(self.file_offset.saturating_add(offset))
+        // A store into a swap area through a mapping made writable before
+        // it was one: `SIGBUS` (`swapon` took `WRITE` out of its entries).
+        !super::swap::is_swap(&*self.inode)
+            && self
+                .inode
+                .may_write_page(self.file_offset.saturating_add(offset))
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
@@ -1481,6 +1516,9 @@ fn write_to_inode(
     if !flags.writable() {
         return Err(LxError::EBADF);
     }
+    // `generic_write_checks`: a swap area is not written, not even
+    // nothing (`IS_SWAPFILE`, before the count is looked at).
+    super::swap::deny_change(&**inode)?;
     let buf = if limited {
         &buf[..fsize::fsize_room(inode, offset, buf.len())?]
     } else {
@@ -1842,6 +1880,7 @@ impl File {
         if !flags.writable() {
             return Err(LxError::EBADF);
         }
+        super::swap::deny_change(&*inode)?;
         resize_cached(&inode, len as usize).map_err(|e| fs_grow_error(&inode, e))
     }
 
@@ -2107,6 +2146,9 @@ impl File {
         let dev = inode.downcast_ref::<super::devfs::BlockDev>()?;
         if dev.read_only() && flags.writable() {
             return Some(Err(LxError::EPERM));
+        }
+        if let Err(e) = super::swap::deny_change(&*inode) {
+            return Some(Err(e));
         }
         // Whole sectors in one transfer; anything else (a GPT header, an odd
         // `dd bs`) as the read-modify-write, asleep all the same: the
@@ -2787,7 +2829,9 @@ impl FileLike for File {
             return Err(LxError::ENODEV);
         }
         match inode.metadata()?.type_ {
-            FileType::File => {
+            // A disk maps as a file of its size does (`blkdev_mmap` is
+            // `generic_file_mmap`), through the page cache of its node.
+            FileType::File | FileType::BlockDevice => {
                 // Back the file mapping with a *paged* (non-contiguous) VMO that
                 // is demand-paged from the file: each page is read in on the
                 // page fault that first touches it, instead of reading the whole
@@ -2897,7 +2941,10 @@ impl FileLike for File {
     fn get_vmo_shared(&self, offset: usize, len: usize) -> LxResult<(Arc<VmObject>, usize)> {
         // With the file's lock let go, as in `get_vmo`.
         let inode = self.inner.read().inode.clone();
-        if inode.metadata()?.type_ != FileType::File {
+        if !matches!(
+            inode.metadata()?.type_,
+            FileType::File | FileType::BlockDevice
+        ) {
             // A semaphore pool of /dev/nvidia-uvm is the one device mapping
             // only MAP_SHARED reaches.
             #[cfg(target_arch = "x86_64")]

@@ -3034,6 +3034,17 @@ impl Btrfs {
             _ => return Err(Error::Invalid),
         }
         if new_size == inode.size {
+            // A truncate to the size it has still gives back what is
+            // mapped past the end: preallocated room (`fallocate -k`) and
+            // speculative room, as Linux's truncate does (generic/092).
+            let sector = self.vol.sectorsize as u64;
+            let keep = new_size.div_ceil(sector) * sector;
+            let end = self.mapped_end(ino)?;
+            if end > keep {
+                self.unmap_range(ino, &mut inode, keep, end)?;
+                self.write_inode(ino, &inode)?;
+                self.commit(false)?;
+            }
             return Ok(());
         }
         // A cut inside a sector keeps that sector's extent, and with it the

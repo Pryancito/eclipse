@@ -588,6 +588,13 @@ impl Syscall<'_> {
         } else {
             let file_like = self.linux_process().get_open_file_like(fd)?;
             mmap_file_access(shared, want_write, file_like.flags())?;
+            // `do_mmap`: a writable shared mapping of a swap area is
+            // `ETXTBSY`, right after the open-mode check.
+            if shared && want_write {
+                if let Some(file) = file_like.downcast_ref::<linux_object::fs::File>() {
+                    linux_object::fs::swap::deny_change(&*file.inode())?;
+                }
+            }
             if let Ok(meta) = file_like.metadata() {
                 file_mmap_ok(meta.type_, offset, len)?;
             }
@@ -3913,6 +3920,14 @@ mod mmap_file_tests;
 /// Anonymous mappings of whole huge pages start on a huge page.
 #[cfg(test)]
 mod thp_align_tests;
+
+/// Lengths and addresses at the edges of the address space.
+#[cfg(test)]
+mod edge_lengths_tests;
+
+/// A huge sparse mapping forks and goes without a walk of its pages.
+#[cfg(test)]
+mod sparse_fork_tests;
 
 /// The 32-bit address-space ceiling, which only x86_64 has: `TASK_SIZE_32`
 /// is defined for that target alone, because it is the only one this kernel
