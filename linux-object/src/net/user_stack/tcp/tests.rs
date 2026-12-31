@@ -251,6 +251,16 @@ fn a_write_carries_what_the_stack_takes_and_no_more() {
     assert_eq!(stack.told(), None);
     assert_eq!(Socket::write(&s, b"0123456789abcdef", None), Ok(10));
     assert_eq!(stack.told(), Some(write_message(sock, b"0123456789")));
+    // The stack is told the write found no room for all (`SOCK_NOSPACE`).
+    assert_eq!(
+        stack.told(),
+        Some(sockopt_message(
+            sock,
+            SOL_TCP_LEVEL,
+            own_opts::SOCKOPT_NOSPACE,
+            1
+        ))
+    );
     // Full: not writable, and the write says to wait.
     assert!(!status(&s).write);
     assert_eq!(Socket::write(&s, b"abcdef", None), Err(LxError::EAGAIN));
