@@ -527,7 +527,13 @@ impl Btrfs {
         {
             return Ok(false);
         }
-        Ok(match self.extents_in_range(ino, at, at + sector)?.first() {
+        // The lookup may also give the extent that ends right at `at`.
+        let extents = self.extents_in_range(ino, at, at + sector)?;
+        let found = extents.iter().find(|(fo, ext, _)| match ext {
+            FileExtent::Regular { num_bytes, .. } => *fo <= at && at < fo + num_bytes,
+            FileExtent::Inline { .. } => false,
+        });
+        Ok(match found {
             Some((
                 fo,
                 FileExtent::Regular {

@@ -2603,6 +2603,11 @@ impl Btrfs {
         let mut target = end.div_ceil(sector) * sector;
         // Current coverage: end of the last extent.
         let mut covered = 0u64;
+        // Where on disk the last real extent's mapping ends: a file that
+        // grows goes on right there when that space is free, so its data
+        // stays one run (generic/302 counts the clone's extents against
+        // its blocks: a last partial sector placed elsewhere is one more).
+        let mut disk_next = None;
         let mut inline = None;
         {
             // Scan backward past any hole extents (disk_bytenr == 0) to find
@@ -2624,6 +2629,8 @@ impl Btrfs {
                             Some(FileExtent::Regular {
                                 num_bytes,
                                 disk_bytenr,
+                                offset,
+                                compression,
                                 ..
                             }) => {
                                 if disk_bytenr != 0 {
@@ -2631,6 +2638,9 @@ impl Btrfs {
                                         .offset
                                         .checked_add(num_bytes)
                                         .ok_or(Error::Corrupt("file extent end"))?;
+                                    if compression == 0 {
+                                        disk_next = Some(disk_bytenr + offset + num_bytes);
+                                    }
                                     break;
                                 }
                                 // Hole extent (disk_bytenr == 0): keep scanning
@@ -2747,7 +2757,17 @@ impl Btrfs {
         let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
         let mut pos = from;
         while pos < alloc_target {
-            match self.alloc.alloc_data(alloc_target - pos) {
+            let got = match disk_next.take() {
+                Some(at) if pos == covered && target >= eof => {
+                    let slack = alloc_target.min(MAX_PREALLOC);
+                    // Room for the next growth too, in a new chunk if need
+                    // be, as Linux's allocator takes one rather than split.
+                    let _ = self.ensure_data_space(alloc_target - pos + slack);
+                    self.alloc.alloc_data_growing(at, alloc_target - pos, slack)
+                }
+                _ => self.alloc.alloc_data(alloc_target - pos),
+            };
+            match got {
                 Ok((bytenr, got)) => {
                     // Hole items there (a grow by truncate, a clone of a
                     // hole) give way, cut where they reach past it.

@@ -789,16 +789,21 @@ fn random_overwrites_of_a_clone_stay_few_extents() {
                 let n = (1u64 << 20).min(size - off) as usize;
                 fs.write(a, off, &vec![0x61; n]).unwrap();
             }
+            if seed % 2 == 1 {
+                fs.sync().unwrap();
+            }
             let b = fs
                 .create(root, &format!("b{seed}"), FileKind::Regular, 0o644, 0)
                 .unwrap();
             fs.clone_range(a, 0, b, 0, 0).unwrap();
             let mut rng = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1;
+            // xfs_io never picks the last whole block; the other seeds do.
+            let blocks = 2048 - seed / 2 % 2;
             for _ in 0..8 * 2048 {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
-                fs.write(b, (rng % 2048) * 4096, &[0x63; 4096]).unwrap();
+                fs.write(b, (rng % blocks) * 4096, &[0x63; 4096]).unwrap();
             }
             let n = fs.file_extents(b, 0, u64::MAX).unwrap().len();
             eprintln!("COW302 seed {seed}: {n} extents");
