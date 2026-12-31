@@ -38,9 +38,10 @@ pub(crate) async fn recv_buf_ok(
 const MSG_ERRQUEUE: usize = 0x2000;
 
 impl Syscall<'_> {
-    /// After a `setsockopt` of TCP: the socket's `tcp_settle`.
+    /// After a `setsockopt` of TCP, or of `SO_SNDBUF`: the socket's
+    /// `tcp_settle`.
     pub async fn tcp_settle(&self, sockfd: usize, level: usize, optname: usize) {
-        if level != 6 {
+        if level != 6 && (level, optname) != (1, 7) {
             return;
         }
         let Ok(file_like) = self.linux_process().get_file_like(sockfd.into()) else {
