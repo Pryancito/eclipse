@@ -1682,6 +1682,11 @@ impl INode for BtrfsMountINode {
         fs.truncate(self.ino, len as u64).map_err(map_err)
     }
 
+    fn write_out(&self) -> Result<()> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.flush_inode(&mut fs, self.ino)
+    }
+
     fn sync_all(&self) -> Result<()> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);

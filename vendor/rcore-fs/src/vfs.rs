@@ -37,6 +37,14 @@ pub trait INode: Any + Sync + Send {
         self.write_at(offset, buf)
     }
 
+    /// Put on the device what a write left in a buffer of the
+    /// filesystem's own (btrfs keeps the last write of a file to join it
+    /// with the next), without committing metadata: an `O_DIRECT` write
+    /// is on the disk when it returns, and sees the disk's `EIO`.
+    fn write_out(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Poll the events, return a bitmap of events.
     fn poll(&self) -> Result<PollStatus>;
 

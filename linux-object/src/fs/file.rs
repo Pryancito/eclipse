@@ -1524,6 +1524,10 @@ fn write_to_inode(
     // shuts the filesystem down right after one).
     // An inode with `FS_SYNC_FL` (`chattr +S`, `IS_SYNC`) is written as
     // with `O_SYNC` (generic/629).
+    // `O_DIRECT`: past any buffer of the filesystem's, onto the disk.
+    if written > 0 && flags.contains(OpenFlags::DIRECT) {
+        inode.write_out()?;
+    }
     let sync_inode = || inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
     if written > 0 && (flags.contains(OpenFlags::DSYNC) || sync_inode()) {
         writeback::flush_inode(inode)?;
