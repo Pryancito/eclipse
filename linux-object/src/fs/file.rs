@@ -1245,6 +1245,29 @@ fn take_prunable(registry: &writeback::Registry) -> EvictedVmos {
         .collect()
 }
 
+/// The file a page cache reads its pages from, which its source holds.
+///
+/// The registry's `Weak` names the latest opener's handle, and a filesystem
+/// that makes a new handle for each lookup (btrfs) drops that one at its
+/// `close`: a cache stored into through a mapping of a file opened again
+/// was then evicted with no file to write to, and those stores were lost
+/// (xfstests generic/074: the second round of `fstest -m` read back zeros).
+fn cache_source_inode(vmo: &Arc<VmObject>) -> Option<Arc<dyn INode>> {
+    let source = vmo.frame_source()?;
+    let filler = source.as_any()?.downcast_ref::<FileFrameFiller>()?;
+    (filler.file_offset == 0).then(|| filler.inode.clone())
+}
+
+/// The file of a registry entry: its latest opener's handle, or the one its
+/// pages are read through (see [`cache_source_inode`]). Never under the
+/// registry lock: it takes the cache's own.
+fn entry_inode(
+    inode_weak: &alloc::sync::Weak<dyn INode>,
+    vmo: &Arc<VmObject>,
+) -> Option<Arc<dyn INode>> {
+    inode_weak.upgrade().or_else(|| cache_source_inode(vmo))
+}
+
 /// One entry [`finish_eviction`] is writing back: its key, its VMO, its
 /// file, whether it had been shared out, and whether its pages reached the
 /// file (`None`: no writeback was tried, `Some(false)`: it failed).
@@ -1330,7 +1353,7 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
         // + one heap 4KiB block per page) and was the desktop-start OOM
         // (`4096B x ~99000`, leaktrace -> `PagedBytes::write_at`).
         if *was_shared {
-            if let Some(inode) = inode_weak.upgrade() {
+            if let Some(inode) = entry_inode(inode_weak, vmo) {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
                     let ok = writeback::writeback_shared_vmo(
@@ -1408,6 +1431,10 @@ fn forget_exec_image(md: Option<&Metadata>) {
 }
 
 impl zircon_object::vm::FrameFiller for FileFrameFiller {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn source_len(&self) -> usize {
         let size = self.inode.metadata().map(|m| m.size).unwrap_or(0);
         size.saturating_sub(self.file_offset).min(self.max_len)

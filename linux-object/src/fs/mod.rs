@@ -3463,8 +3463,14 @@ impl LinuxProcess {
             walked.set(&format!("/proc/{}/{}", pid, rest));
             pid
         };
+        // The shortcuts to the kernel's own `/proc`, `/sys` and `/dev` (the
+        // special paths below and the fast path) are what the machine's root
+        // has there. A chrooted process sees what its root has: Chromium's
+        // sandbox chroots into an emptied `/proc/self/fdinfo/` and then
+        // checks that `/proc` is gone, and the shortcut found it anyway.
+        let shortcuts = virtual_fs_top(path).is_some() && !self.chrooted();
         // hard code special path
-        if path == "/proc/self/exe" {
+        if shortcuts && path == "/proc/self/exe" {
             if follow {
                 let exe = self.execute_path();
                 // Recursion guard: if execute_path is itself the magic link
@@ -3498,7 +3504,7 @@ impl LinuxProcess {
                 &self.execute_path(),
             )));
         }
-        if path == "/proc/self/fd" || path == "/proc/self/fd/" {
+        if shortcuts && (path == "/proc/self/fd" || path == "/proc/self/fd/") {
             // "/proc/self" is the CALLING process. This used to take the Linux
             // parent's Process (via a misnamed helper that did
             // `parent.upgrade().unwrap()`). So readdir("/proc/self/fd") listed
@@ -3528,7 +3534,7 @@ impl LinuxProcess {
             }));
         }
         let (fd_dir_path, fd_name) = split_path(path);
-        if fd_dir_path == "/proc/self/fd" {
+        if shortcuts && fd_dir_path == "/proc/self/fd" {
             // A name that is no open descriptor is not in the directory:
             // `ENOENT`, as its listing and Linux say, not `EBADF` or `EINVAL`.
             // `05` and `+5` are no names there either (`name_to_int`).
@@ -3563,7 +3569,7 @@ impl LinuxProcess {
             // `/dev`, which are what the initial mount namespace has there.
             // Another one has whatever its own tree has (a sandbox's tmpfs
             // `/dev` with four nodes bound in it), and walks to it.
-            let fast = if self.in_own_mnt_ns() {
+            let fast = if self.in_own_mnt_ns() || !shortcuts {
                 None
             } else {
                 lookup_virtual_fs(path, follow_max_depth, walked)

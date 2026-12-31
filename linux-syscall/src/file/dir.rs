@@ -146,7 +146,15 @@ impl Syscall<'_> {
         info!("chroot: path={:?}", path);
 
         let proc = self.linux_process();
-        if !proc.capable(linux_object::process::CAP_SYS_CHROOT) {
+        // `ns_capable(current_user_ns(), CAP_SYS_CHROOT)` (fs/open.c): the
+        // capability in the caller's OWN user namespace. Chromium's sandbox
+        // chroots into an emptied /proc/self/fdinfo/ from inside the user
+        // namespace it just made; the initial namespace's capability
+        // refused it, and the zygote died on that `Check failed`.
+        if !proc
+            .credentials()
+            .own_capable(linux_object::process::CAP_SYS_CHROOT)
+        {
             return Err(LxError::EPERM);
         }
 
