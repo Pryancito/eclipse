@@ -73,7 +73,7 @@ const DATA_CHUNK_SIZE: u64 = 256 * 1024 * 1024;
 const META_CHUNK_SIZE: u64 = 64 * 1024 * 1024;
 const SYS_CHUNK_SIZE: u64 = 32 * 1024 * 1024;
 const MIN_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
-const SUPERBLOCK_COMMIT_INTERVAL: u32 = 32;
+const SUPERBLOCK_COMMIT_INTERVAL: u32 = 256;
 
 /// Directory entry returned by [`Btrfs::readdir`].
 #[derive(Debug, Clone)]
