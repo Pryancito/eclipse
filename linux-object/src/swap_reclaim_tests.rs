@@ -90,3 +90,12 @@ fn swappiness_weighs_anonymous_memory_against_the_page_cache() {
     assert_eq!(weigh(PAGE, 0), 0);
     assert_eq!(weigh(100 * PAGE, 100), 100 * PAGE);
 }
+
+#[test]
+fn a_fork_copy_that_fits_asks_nothing_and_one_that_does_not_asks_the_difference() {
+    const M: usize = 1 << 20;
+    assert_eq!(room_short(100 * M, 500 * M), None);
+    assert_eq!(room_short(1000 * M, 500 * M), Some(516 * M));
+    // The margin is room the copy needs too.
+    assert_eq!(room_short(490 * M, 500 * M), Some(6 * M));
+}

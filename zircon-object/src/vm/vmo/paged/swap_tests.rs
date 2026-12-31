@@ -269,3 +269,24 @@ fn a_sweep_takes_idle_pages_from_its_hand_on_and_wraps_round() {
         assert_eq!(vmo.test_read(page), page as u8 + 1);
     }
 }
+
+#[test]
+fn every_slot_goes_when_both_sides_of_a_fork_go_unread() {
+    let swap = install(RamStore::default());
+    for parent_first in [false, true] {
+        let before = swap_store::swapped_pages();
+        let vmo = anon(4);
+        vmo.swap_out(0, 4).unwrap();
+        let child = vmo.fork_copy().unwrap();
+        assert_eq!(swap_store::swapped_pages(), before + 4, "a fork counted twice");
+        if parent_first {
+            drop(vmo);
+            drop(child);
+        } else {
+            drop(child);
+            drop(vmo);
+        }
+        assert_eq!(swap.store.kept(), 0, "parent first: {parent_first}");
+        assert_eq!(swap_store::swapped_pages(), before);
+    }
+}

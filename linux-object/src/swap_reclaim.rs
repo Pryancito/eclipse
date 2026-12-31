@@ -60,6 +60,41 @@ pub fn reclaim(want: usize) -> usize {
     reclaim_from(&objects(), want)
 }
 
+/// Room for a `fork` of `vmar` to copy its private anonymous memory in.
+///
+/// The copy takes a frame for every page of it in RAM (`VmObject::fork_copy`;
+/// Linux shares them copy-on-write instead and needs none). With swap on and
+/// too few frames free, idle pages go out first, the parent's among them,
+/// which then reach the child as entries for the same slots and take no
+/// frame. Without this a process bigger than half the RAM could not fork
+/// with swap on, though the copy would have fitted in it.
+pub fn make_room_for_fork(vmar: &zircon_object::vm::VmAddressRegion) {
+    if swap::store().is_none() {
+        return;
+    }
+    let mut objects = Vec::new();
+    if vmar.anon_objects(&mut objects).is_err() {
+        return;
+    }
+    let need = objects.iter().map(|v| v.resident_pages()).sum::<usize>() * PAGE;
+    let (used, total) = kernel_hal::mem::memory_usage();
+    let free = total
+        .saturating_sub(used)
+        .saturating_sub(kernel_hal::mem::memory_reserve());
+    if let Some(short) = room_short(need, free) {
+        reclaim(short);
+    }
+}
+
+/// How much more than `free` a copy of `need` bytes takes, with a margin
+/// for the page tables and the faults of the next moments: `None` when it
+/// fits. Pure.
+fn room_short(need: usize, free: usize) -> Option<usize> {
+    const MARGIN: usize = 16 << 20;
+    let want = need.saturating_add(MARGIN);
+    (want > free).then(|| want - free)
+}
+
 /// [`reclaim`] over `objects`, taken in turn from [`NEXT`].
 fn reclaim_from(objects: &[Arc<VmObject>], want: usize) -> usize {
     if objects.is_empty() {
