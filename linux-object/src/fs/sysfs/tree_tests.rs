@@ -518,11 +518,11 @@ fn a_disk_is_the_same_disk_from_both_places_that_show_it() {
     let _disks = test_bus::disks(&_bus, &["nvme0", "ahci0"], 2048);
 
     let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
-    // The disks, then the loop devices (other tests make some).
+    // The disks, then the loop devices (other tests make some) and zram0.
     let disks = |dir: &Arc<dyn INode>| -> Vec<String> {
         listing(dir)
             .into_iter()
-            .filter(|n| !n.starts_with("loop"))
+            .filter(|n| !n.starts_with("loop") && !n.starts_with("zram"))
             .collect()
     };
     assert_eq!(

@@ -105,6 +105,14 @@ pub trait GenericPageTable: Sync + Send {
     /// Query the physical address which the page of `vaddr` maps to.
     fn query(&self, vaddr: VirtAddr) -> PagingResult<(PhysAddr, MMUFlags, PageSize)>;
 
+    /// Whether the 4 KiB page of `vaddr` was touched since this was last
+    /// asked, forgetting it (the accessed bit, Linux's "young"). `None` when
+    /// no such page is mapped or the format keeps no such bit: reclaim then
+    /// knows nothing of how recently the page was used.
+    fn take_accessed(&mut self, _vaddr: VirtAddr) -> Option<bool> {
+        None
+    }
+
     /// Like [`unmap`](Self::unmap), but the implementation may DEFER the
     /// cross-CPU TLB shootdown, leaving only the local flush. Callers looping
     /// over a range use this and then issue ONE

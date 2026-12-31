@@ -212,6 +212,9 @@ mod ino {
     pub const FS_BTRFS_FEATURE: usize = 0x28000;
     /// Plus one and the place of the file in `/sys/fs/ext4/features`.
     pub const FS_EXT4_FEATURE: usize = 0x28100;
+    /// Plus 32 times the zram device's index (`/sys/block/zramN`, its
+    /// `queue/`, then its attributes).
+    pub const ZRAM_DEV: usize = 0x28400;
 }
 
 /// What `/sys/fs/btrfs/features` lists besides `verity`.
@@ -224,6 +227,8 @@ mod ext4;
 mod hugepages;
 /// `/sys/block/loopN`.
 mod loopdev;
+/// `/sys/block/zramN`.
+mod zram;
 
 /// `/sys/fs`.
 mod fs_dir;
@@ -812,7 +817,10 @@ impl INode for SysBlockDirINode {
             _ => {
                 if let Some(index) = block_index_by_name(name) {
                     Ok(Arc::new(SysBlockDevINode { index }))
-                } else if let Some(dir) = loopdev::find(name).or_else(|| dm::find(name)) {
+                } else if let Some(dir) = loopdev::find(name)
+                    .or_else(|| dm::find(name))
+                    .or_else(|| zram::find(name))
+                {
                     Ok(dir)
                 } else {
                     Err(FsError::EntryNotFound)
@@ -1029,6 +1037,7 @@ impl INode for SysClassBlockDirINode {
                 if block_index_by_name(name).is_some()
                     || loopdev::find(name).is_some()
                     || dm::find(name).is_some()
+                    || zram::find(name).is_some()
                 {
                     Ok(Arc::new(Pseudo::new(
                         &format!("../../block/{}", name),
@@ -1051,6 +1060,7 @@ fn block_and_loop_names() -> Vec<String> {
     let mut names = list_block_devices();
     names.extend(loopdev::names());
     names.extend(dm::names());
+    names.extend(zram::names());
     names
 }
 

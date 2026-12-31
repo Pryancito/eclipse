@@ -47,6 +47,10 @@ pub const S_FLAGS: usize = 0x160;
 pub const S_LOG_GROUPS_PER_FLEX: usize = 0x174;
 pub const S_CHECKSUM_TYPE: usize = 0x175;
 pub const S_KBYTES_WRITTEN: usize = 0x178;
+/// The hidden quota files (`quota` feature): user, group, project.
+pub const S_USR_QUOTA_INUM: usize = 0x240;
+pub const S_GRP_QUOTA_INUM: usize = 0x244;
+pub const S_PRJ_QUOTA_INUM: usize = 0x26C;
 pub const S_ENCRYPT_ALGOS: usize = 0x254;
 pub const S_ENCRYPT_PW_SALT: usize = 0x258;
 pub const S_CHECKSUM_SEED: usize = 0x270;
@@ -116,6 +120,7 @@ pub const RO_COMPAT_KNOWN: u32 = RO_COMPAT_SPARSE_SUPER
     | RO_COMPAT_EXTRA_ISIZE
     | RO_COMPAT_METADATA_CSUM
     | RO_COMPAT_PROJECT
+    | RO_COMPAT_QUOTA
     | RO_COMPAT_VERITY;
 
 // Group descriptor fields.

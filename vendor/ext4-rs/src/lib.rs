@@ -25,6 +25,7 @@ mod extent;
 mod fs;
 pub mod layout;
 mod ops;
+pub mod quota;
 pub mod verity;
 pub mod xattr;
 
@@ -58,6 +59,16 @@ pub enum Error {
     NoData,
     Range,
     NotPermitted,
+    /// A disk quota would be passed (`EDQUOT`).
+    QuotaExceeded,
+    /// Not across these two (`EXDEV`): another project.
+    CrossDevice,
+    /// In use (`EBUSY`).
+    Busy,
+    /// `EACCES`.
+    Access,
+    /// No quota of that type is on, or no such format (`ESRCH`).
+    NoQuota,
 }
 
 impl Error {
@@ -80,6 +91,11 @@ impl Error {
             Error::NoData => 61,
             Error::Range => 34,
             Error::NotPermitted => 1,
+            Error::QuotaExceeded => 122,
+            Error::CrossDevice => 18,
+            Error::Busy => 16,
+            Error::Access => 13,
+            Error::NoQuota => 3,
         }
     }
 }

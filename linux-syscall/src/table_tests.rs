@@ -212,26 +212,27 @@ fn epoll_pwait2_waits_under_the_mask_it_is_given() {
 }
 
 /// `quotactl` is in the table on every architecture. A desktop start probes
-/// it once per mount (udisks, PAM, util-linux). Leaving the call to
-/// `unknown_syscall` logged an error each time and still answered `ENOSYS`,
-/// which is the answer Linux gives when quotas are not compiled in. The
-/// answer stays that; the log line does not.
+/// it once per mount (udisks, PAM, util-linux). With no device named, only
+/// `Q_SYNC` means something (every filesystem with quota): anything else is
+/// `ENODEV`, as Linux answers.
 #[test]
-fn quotactl_answers_that_this_kernel_has_no_quotas() {
+fn quotactl_without_a_device_syncs_or_is_enodev() {
     let proc = a_process(46_517, "tq");
     let got = on_a_thread(&proc, |sys| {
         Box::pin(async move {
             // `Q_GETFMT` for user quota: the probe those callers actually make.
-            let q_getfmt: usize = 0x800004;
-            by_number(sys, Sys::QUOTACTL as u32, [q_getfmt, 0, 0, 0, 0, 0]).await
+            let q_getfmt: usize = 0x800004 << 8;
+            let q_sync: usize = 0x800001 << 8;
+            (
+                by_number(sys, Sys::QUOTACTL as u32, [q_getfmt, 0, 0, 0, 0, 0]).await,
+                by_number(sys, Sys::QUOTACTL as u32, [q_sync, 0, 0, 0, 0, 0]).await,
+                by_number(sys, Sys::QUOTACTL as u32, [q_sync | 3, 0, 0, 0, 0, 0]).await,
+            )
         })
     });
-    assert_eq!(got, -(LxError::ENOSYS as isize));
-    // `unknown_syscall` answers the same errno, so the call above cannot see
-    // a fall-through. The fall-through is the error line on the console.
-    assert!(
-        include_str!("lib.rs").contains("Sys::QUOTACTL => Err(LxError::ENOSYS)"),
-        "quotactl fell through to unknown_syscall again"
+    assert_eq!(
+        got,
+        (-(LxError::ENODEV as isize), 0, -(LxError::EINVAL as isize))
     );
 }
 
