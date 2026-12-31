@@ -578,3 +578,20 @@ fn room_kept_past_the_end_survives_a_write_and_a_remount() {
         want(fs);
     });
 }
+
+#[test]
+fn a_map_past_the_end_shows_nothing_of_the_room_before_it() {
+    // generic/225: the room a write lays past the end is cut at the end; a
+    // query of a block past the end does not get the stretch before it.
+    each_layout("fmpast", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+        for i in 0..3u64 {
+            fs.write(a, i * 4096, &[7u8; 4096]).unwrap();
+        }
+        let past = fs.file_extents(a, 3 * 4096, 4 * 4096).unwrap();
+        assert!(past.is_empty(), "{past:x?}");
+        let last = fs.file_extents(a, 2 * 4096, 3 * 4096).unwrap();
+        assert_eq!(last.len(), 1);
+    });
+}

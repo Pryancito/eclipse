@@ -1870,6 +1870,12 @@ impl Btrfs {
             } else {
                 len.min(eof - file_off)
             };
+            // Cut at the end, it may no longer reach the range asked for: a
+            // one-block query past the end got the block before it
+            // (generic/225, fiemap-tester).
+            if file_off + len <= start {
+                continue;
+            }
             match out.last_mut() {
                 Some(MappedExtent {
                     logical,
