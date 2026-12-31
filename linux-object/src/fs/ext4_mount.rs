@@ -20,12 +20,14 @@ use super::btrfs_mount::DevAdapter;
 use super::yielding::YieldingMutex;
 
 mod crypt;
+mod defrag;
 mod quota;
 #[cfg(test)]
 mod tests;
 mod verity;
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
+pub use defrag::ext4_move_extents;
 pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
 pub use quota::{
     ext4_fallocate_check, ext4_projid, ext4_resize_fs, ext4_set_projid, ext4_statfs_project,

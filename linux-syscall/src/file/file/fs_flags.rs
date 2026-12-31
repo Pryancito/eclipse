@@ -71,6 +71,13 @@ pub(super) fn fs_flags_ioctl(
         };
         return linux_object::fs::ext4_resize_fs(&inode, blocks).map(|r| r.map(|()| 0));
     }
+    // `EXT4_IOC_MOVE_EXT` (`_IOWR('f', 15, struct move_extent)`, e4defrag).
+    if cmd == 0xc028_660f {
+        if !linux_object::fs::is_ext4_inode(&file.inode()) {
+            return None;
+        }
+        return Some(move_ext(proc, file, arg));
+    }
     // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
     if cmd == 0x8004_587d {
         return Some(shutdown(proc, file, arg));
@@ -273,3 +280,47 @@ fn shutdown(proc: &LinuxProcess, file: &File, arg: usize) -> LxResult<usize> {
 
 #[cfg(test)]
 mod trim_tests;
+
+/// `struct move_extent`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MoveExtent {
+    reserved: u32,
+    donor_fd: u32,
+    orig_start: u64,
+    donor_start: u64,
+    len: u64,
+    moved_len: u64,
+}
+
+/// `EXT4_IOC_MOVE_EXT`: `file` must be open to read and write, the donor
+/// to write, on a writable mount; the blocks moved go back to the caller
+/// even when the move stops on an error.
+fn move_ext(proc: &LinuxProcess, file: &File, arg: usize) -> LxResult<usize> {
+    use linux_object::fs::FileLike;
+    if !file.flags().readable() || !file.flags().writable() {
+        return Err(LxError::EBADF);
+    }
+    let mut me = UserInPtr::<MoveExtent>::from(arg).read()?;
+    me.moved_len = 0;
+    let donor = proc
+        .get_file(linux_object::fs::FileDesc::from(me.donor_fd as i32))
+        .map_err(|_| LxError::EBADF)?;
+    if !donor.flags().writable() {
+        return Err(LxError::EBADF);
+    }
+    if linux_object::fs::path_is_read_only(file.path()) {
+        return Err(LxError::EROFS);
+    }
+    let (moved, r) = linux_object::fs::ext4_move_extents(
+        &file.inode(),
+        &donor.inode(),
+        me.orig_start,
+        me.donor_start,
+        me.len,
+    )
+    .unwrap_or((0, Err(LxError::ENOTTY)));
+    me.moved_len = moved;
+    UserOutPtr::<MoveExtent>::from(arg).write(me)?;
+    r.map(|()| 0)
+}
