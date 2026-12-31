@@ -2802,3 +2802,6 @@ pub(super) mod byte_name_tests {
 
 #[cfg(test)]
 mod suite_regress_tests;
+
+#[cfg(test)]
+mod shutdown_dev_tests;

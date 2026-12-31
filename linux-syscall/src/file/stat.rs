@@ -682,6 +682,8 @@ mod devpts_tests;
 #[cfg(test)]
 mod empty_path_tests;
 #[cfg(test)]
+mod attr_tests;
+#[cfg(test)]
 mod fdinfo_tests;
 #[cfg(test)]
 mod magic_link_tests;
