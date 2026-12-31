@@ -306,7 +306,12 @@ impl Syscall<'_> {
         // `mm_populate`: a locked mapping (not `MCL_ONFAULT`) and a
         // `MAP_POPULATE` one are faulted in now, what cannot be ignored.
         if lock == Some(LockKind::Locked) || flags & MAP_POPULATE != 0 {
-            let _ = populate(&self.zircon_process().vmar(), at, end);
+            // A private writable mapping is faulted for write, which takes
+            // its private copies now (`populate_vma_page_range`'s
+            // `FOLL_WRITE`): read-faulted, it went on showing the file's
+            // later stores until its own first write.
+            let private_write = flags & MAP_TYPE == MAP_PRIVATE && prot & 0x2 != 0;
+            let _ = populate_for(&self.zircon_process().vmar(), at, end, private_write);
         }
         Ok(at)
     }
@@ -2759,13 +2764,25 @@ fn prefix_by(
 /// `EFAULT` of `get_user_pages` is in `__mlock_posix_error_return`; the pages
 /// before it stay in.
 fn populate(vmar: &Arc<VmAddressRegion>, start: usize, end: usize) -> LxResult<()> {
+    populate_for(vmar, start, end, false)
+}
+
+/// [`populate`], every writable page faulted for write when `write` is set.
+fn populate_for(
+    vmar: &Arc<VmAddressRegion>,
+    start: usize,
+    end: usize,
+    write: bool,
+) -> LxResult<()> {
     let mut page = start;
     while page < end {
         let flags = vmar
             .find_mapping(page)
             .and_then(|m| m.get_flags(page).ok())
             .ok_or(LxError::ENOMEM)?;
-        let access = if flags.contains(MMUFlags::READ) {
+        let access = if write && flags.contains(MMUFlags::WRITE) {
+            MMUFlags::WRITE
+        } else if flags.contains(MMUFlags::READ) {
             MMUFlags::READ
         } else if flags.contains(MMUFlags::WRITE) {
             MMUFlags::WRITE
