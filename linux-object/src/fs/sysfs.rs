@@ -214,12 +214,12 @@ mod ino {
     pub const FS_EXT4_FEATURE: usize = 0x28100;
 }
 
-/// `/sys/fs/ext4/features`.
-mod ext4;
 /// What `/sys/fs/btrfs/features` lists besides `verity`.
 mod btrfs;
 /// `/sys/block/dm-N`.
 mod dm;
+/// `/sys/fs/ext4/features`.
+mod ext4;
 /// `/sys/kernel/mm/hugepages`.
 mod hugepages;
 /// `/sys/block/loopN`.

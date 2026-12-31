@@ -113,10 +113,10 @@ impl Ext4 {
         let first = pos / bs;
         let last = end.div_ceil(bs);
         let mut all = vec![0u8; ((last - first) * bs) as usize];
-        if pos % bs != 0 {
+        if !pos.is_multiple_of(bs) {
             self.meta_blocks(i, first, &mut all[..bs as usize], Some(c))?;
         }
-        if end % bs != 0 && (last - 1 > first || pos % bs == 0) {
+        if end % bs != 0 && (last - 1 > first || pos.is_multiple_of(bs)) {
             let at = ((last - 1 - first) * bs) as usize;
             self.meta_blocks(i, last - 1, &mut all[at..at + bs as usize], Some(c))?;
         }

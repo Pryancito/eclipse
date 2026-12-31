@@ -49,6 +49,7 @@ static TABLES: [[u32; 256]; 8] = make_tables();
 /// Eight bytes a step (slicing-by-8): every tree block a commit writes is
 /// summed whole, and the byte-at-a-time loop was a quarter of an
 /// fsync-heavy workload once each commit copies the blocks it changes.
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn crc32c_update(seed: u32, data: &[u8]) -> u32 {
     let t = &TABLES;
     let mut crc = seed;

@@ -170,6 +170,10 @@ pub struct SendStream {
     ops: VecDeque<Op>,
 }
 
+/// Where an extent's bytes are: (in the parent?, inode, file offset,
+/// offset in the extent, length, file size).
+type ExtentAt = (bool, u64, u64, u64, u64, u64);
+
 /// Where a data extent can be cloned from on the receiving side, as
 /// Linux's `find_extent_clone`: a file of this stream whose data went out
 /// before, or a file of the parent snapshot.
@@ -181,7 +185,7 @@ struct Clones {
     parent_names: Names,
     /// disk_bytenr -> where its bytes are: (in the parent?, inode, file
     /// offset, offset in the extent, length, file size).
-    at: BTreeMap<u64, Vec<(bool, u64, u64, u64, u64, u64)>>,
+    at: BTreeMap<u64, Vec<ExtentAt>>,
 }
 
 /// One regular extent of a file: (file offset, disk_bytenr, offset in the
@@ -659,6 +663,7 @@ impl Btrfs {
                     }
                     if parent.is_some() && kept(ino) && !changed.contains(&ino) {
                         changed.insert(ino);
+                        #[allow(clippy::unnecessary_unwrap)]
                         let p = parent.unwrap();
                         if self
                             .send_changes(root, p, ino, &old[&ino], i, &names, flags, clones, ops)?
@@ -950,7 +955,7 @@ impl Btrfs {
         len: u64,
     ) -> Option<(Cmd, u64)> {
         let sector = self.vol.sb.sectorsize() as u64;
-        if start % sector != 0 {
+        if !start.is_multiple_of(sector) {
             return None;
         }
         let mut best: Option<(bool, u64, u64, u64)> = None; // (in parent, inode, from, len)
@@ -965,7 +970,7 @@ impl Btrfs {
             if n % sector != 0 && from + n != ssize {
                 n -= n % sector;
             }
-            if n == 0 || from % sector != 0 {
+            if n == 0 || !from.is_multiple_of(sector) {
                 continue;
             }
             // Not over itself.
