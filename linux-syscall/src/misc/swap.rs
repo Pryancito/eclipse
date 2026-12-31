@@ -1,35 +1,36 @@
-//! `swapon(2)` and `swapoff(2)`. This kernel has no swap, and they were
-//! `ENOSYS`. Linux answers them in an order a program can see: no
-//! `CAP_SYS_ADMIN` is `EPERM`, then a flag it does not know `EINVAL`, then
-//! the path is looked up (`ENOENT` and the rest); and a file it cannot swap
-//! on -- every file here, as a tmpfs one on Linux, which has no
-//! `swap_activate` -- is `EINVAL`, as is `swapoff` of a file that is not an
-//! active swap area. stress-ng `swap` skips on that `EINVAL`, and counted
-//! the `ENOSYS` as a failure.
+//! `swapon(2)` and `swapoff(2)`. Linux answers them in an order a program
+//! can see: no `CAP_SYS_ADMIN` is `EPERM`, then a flag it does not know
+//! `EINVAL`, then the path is opened for writing (`ENOENT`, `EISDIR`, `EROFS`
+//! and the rest). What makes something an area, and what being one
+//! forbids, is `linux_object::fs::swap`: a file or disk with a `SWAPSPACE2`
+//! header that fits it, a file with no hole on a filesystem that keeps its
+//! extents (btrfs `NOCOW`, ext4). A file of any other filesystem is
+//! `EINVAL`, as a tmpfs one is on Linux, and so is `swapoff` of a file
+//! that is not an active area.
 
 use super::*;
-
-/// `SWAP_FLAGS_VALID`: `SWAP_FLAG_PRIO_MASK | SWAP_FLAG_PREFER |
-/// SWAP_FLAG_DISCARD | SWAP_FLAG_DISCARD_ONCE | SWAP_FLAG_DISCARD_PAGES`.
-const SWAP_FLAGS_VALID: usize = 0x7fff | 0x8000 | 0x10000 | 0x20000 | 0x40000;
+use alloc::string::String;
+use linux_object::fs::swap;
+use rcore_fs::vfs::{FileType, INode};
 
 impl Syscall<'_> {
-    /// `swapon`: nothing can be swapped on, so `EINVAL` once the caller and
-    /// the path pass.
+    /// `swapon`: the file or disk at `path` becomes a swap area.
     pub fn sys_swapon(&self, path: UserInPtr<u8>, flags: usize) -> SysResult {
         self.may_swap()?;
-        if flags & !SWAP_FLAGS_VALID != 0 {
+        if flags & !swap::SWAP_FLAGS_VALID != 0 {
             return Err(LxError::EINVAL);
         }
-        self.swap_file(path)?;
-        Err(LxError::EINVAL)
+        let (inode, at) = self.swap_file(path)?;
+        swap::activate(inode, at, flags)?;
+        Ok(0)
     }
 
-    /// `swapoff`: no swap area is active, so none is the one named.
+    /// `swapoff`: the area at `path` is let go.
     pub fn sys_swapoff(&self, path: UserInPtr<u8>) -> SysResult {
         self.may_swap()?;
-        self.swap_file(path)?;
-        Err(LxError::EINVAL)
+        let (inode, _) = self.swap_file(path)?;
+        swap::deactivate(&*inode)?;
+        Ok(0)
     }
 
     fn may_swap(&self) -> LxResult<()> {
@@ -40,11 +41,18 @@ impl Syscall<'_> {
         }
     }
 
-    fn swap_file(&self, path: UserInPtr<u8>) -> LxResult<()> {
+    /// `file_open_name(.., O_RDWR | O_LARGEFILE)`: the inode at `path` and
+    /// the path from the root it was reached by, what `/proc/swaps` shows. A
+    /// directory does not open for writing (`EISDIR`).
+    fn swap_file(&self, path: UserInPtr<u8>) -> LxResult<(Arc<dyn INode>, String)> {
         let path = path.as_c_path()?;
-        self.linux_process()
-            .lookup_inode_at(FileDesc::CWD, &path, true)
-            .map(|_| ())
+        let (inode, walked) =
+            self.linux_process()
+                .lookup_inode_walked(FileDesc::CWD, &path, true)?;
+        if inode.metadata()?.type_ == FileType::Dir {
+            return Err(LxError::EISDIR);
+        }
+        Ok((inode, walked.path()))
     }
 }
 
@@ -65,7 +73,7 @@ mod tests {
     }
 
     #[test]
-    fn swapon_is_einval_for_a_file_eperm_for_a_user_and_enoent_for_nothing() {
+    fn swapon_is_einval_for_a_tmpfs_file_eperm_for_a_user_and_enoent_for_nothing() {
         let proc = Process::create_with_fixed_id_ext(
             &ROOT_JOB,
             49_913,
@@ -88,6 +96,10 @@ mod tests {
                 assert_eq!(sys.sys_swapoff(at(&none)), Err(LxError::ENOENT));
                 // A flag Linux does not have, before the path.
                 assert_eq!(sys.sys_swapon(at(&none), 0x80000), Err(LxError::EINVAL));
+                // The path is opened for writing: a directory is `EISDIR`.
+                let root = c("/");
+                assert_eq!(sys.sys_swapon(at(&root), 0), Err(LxError::EISDIR));
+                assert_eq!(sys.sys_swapoff(at(&root)), Err(LxError::EISDIR));
                 let lp = sys.linux_process();
                 lp.set_resuid(1000, 1000, 1000).unwrap();
                 assert_eq!(sys.sys_swapon(at(&file), 0), Err(LxError::EPERM));

@@ -1985,6 +1985,18 @@ impl VMObjectTrait for VMObjectPaged {
         false
     }
 
+    fn remove_write_all(&self) {
+        // Collected under the family lock, changed with it down: the
+        // mapping locks are taken blocking, as `unmap_released` does.
+        let (mappings, size) = {
+            let inner = self.get_inner();
+            (inner.collect_live_mappings().0, inner.size)
+        };
+        for map in mappings {
+            map.range_change_blocking(0, pages(size), RangeChangeOp::RemoveWrite);
+        }
+    }
+
     fn fault_write_refused(&self, page_idx: usize) -> bool {
         let Some(off) = page_idx.checked_mul(PAGE_SIZE) else {
             return false;

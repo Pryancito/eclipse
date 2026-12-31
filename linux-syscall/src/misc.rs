@@ -453,6 +453,10 @@ impl Syscall<'_> {
             totalram: total as u64,
             freeram: total.saturating_sub(used) as u64,
             procs: procs as u16,
+            // The swap `/proc/meminfo` counts: none while nothing can be
+            // written out to an area `swapon` took.
+            totalswap: linux_object::fs::swap::counted_kb().0 as u64 * 1024,
+            freeswap: linux_object::fs::swap::counted_kb().1 as u64 * 1024,
             mem_unit: 1,
             ..SysInfo::default()
         };

@@ -93,6 +93,9 @@ impl Syscall<'_> {
             in_file.downcast_ref::<File>(),
             out_file.downcast_ref::<File>(),
         ) {
+            // `generic_copy_file_checks`: neither side may be a swap area.
+            linux_object::fs::swap::deny_change(&*src.inode())?;
+            linux_object::fs::swap::deny_change(&*dst.inode())?;
             super::copy_checks::copy_file_checks(src, read_offset, dst, write_offset, count)?;
         }
         self.copy_files(

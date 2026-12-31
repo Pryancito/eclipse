@@ -141,6 +141,7 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+pub mod swap;
 pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by

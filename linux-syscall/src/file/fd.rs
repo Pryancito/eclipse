@@ -1162,6 +1162,7 @@ impl Syscall<'_> {
                 if !linux_object::fs::memfd_resize_allowed(&inode, 0) {
                     return Err(LxError::EPERM);
                 }
+                linux_object::fs::swap::deny_change(&*inode)?;
                 linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
                 linux_object::fs::resize_cached(&inode, 0)?;
             }

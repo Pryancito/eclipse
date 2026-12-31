@@ -3570,7 +3570,13 @@ impl LinuxProcess {
 
     /// Check if sticky-directory removal/rename is allowed.
     pub fn check_sticky(&self, dir_metadata: &Metadata, target_metadata: &Metadata) -> LxResult {
-        Self::sticky_verdict(&self.credentials(), dir_metadata, target_metadata)
+        Self::sticky_verdict(&self.credentials(), dir_metadata, target_metadata)?;
+        // `may_delete`'s `IS_SWAPFILE`, in the same test as the sticky bit:
+        // an active swap file is not removed or renamed over.
+        if crate::fs::swap::is_swap_file(target_metadata) {
+            return Err(LxError::EPERM);
+        }
+        Ok(())
     }
 
     /// Linux's `check_sticky()`: in a sticky directory only root, the
