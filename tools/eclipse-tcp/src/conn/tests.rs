@@ -898,3 +898,33 @@ fn a_write_takes_what_the_unsent_mark_lets_it() {
         assert_eq!(c.write_room(59000).1, ack == 8001);
     }
 }
+
+/// `user_timeout/user-timeout-probe.pkt`: what the device does not take
+/// waits for the probe timer, which tries again every 500 ms with no
+/// backoff, and the user timeout ends the connection.
+#[test]
+fn a_device_that_takes_nothing_is_probed_until_the_user_timeout() {
+    let mut c = established(false);
+    c.set_user_timeout(Some(Duration::from_millis(3000)));
+    c.set_device_drops(true);
+    c.send(&[0u8; 24]);
+    let start = c.rto.max(RTO_MIN).millis();
+    let mut ended = None;
+    for ms in (100..6000).step_by(10) {
+        c.poll(t(ms));
+        assert!(outs(&mut c, t(ms)).iter().all(|o| o.len() == 0));
+        if ended.is_none() && c.state() == State::Closed {
+            ended = Some(ms);
+        }
+    }
+    // The first probe a timer's base after the write, then one every
+    // 500 ms: 6 before the 3 s of the user timeout.
+    let ended = ended.expect("timed out");
+    assert!(
+        (100 + start + 3000..=100 + start + 3020).contains(&ended),
+        "ended at {ended}, start {start}"
+    );
+    assert_eq!(c.probes_out, 6);
+    assert_eq!(c.info(t(6000)).backoff, 0);
+    assert!(c.take_events().contains(&Event::TimedOut));
+}

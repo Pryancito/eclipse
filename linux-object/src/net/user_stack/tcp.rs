@@ -10,6 +10,7 @@ use super::*;
 
 mod fastopen;
 pub use fastopen::key_text as fastopen_key_text;
+pub use fastopen::{forget as forget_fastopen_cookie, kept as fastopen_kept};
 pub use fastopen::{forget_all as forget_fastopen_cookies, key_bytes as fastopen_key_bytes};
 
 /// `setsockopt`'s level of the options of every socket, and the one
@@ -1077,6 +1078,9 @@ impl TcpOpts {
         }
         if let Some(mark) = self.notsent_lowat {
             said.push((6, 25, mark as i32));
+        }
+        if self.user_timeout != 0 {
+            said.push((6, 18, self.user_timeout.min(i32::MAX as u32) as i32));
         }
         said
     }
@@ -2258,16 +2262,16 @@ impl Socket for ServedTcpSocket {
         }
         let followed = matches!(
             (level, opt),
-            (6, 1) | (6, 3) | (6, 7) | (6, 25) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
+            (6, 1) | (6, 3) | (6, 7) | (6, 18) | (6, 25) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
         );
         if answer.is_ok() && has && followed {
             // Turned off is said too: it is no default then. Each of the
             // two is said alone, as what it does is at once.
             let tcp_flag = matches!((level, opt), (6, 1) | (6, 3));
-            if (level, opt) == (6, 25) {
+            if matches!((level, opt), (6, 25) | (6, 18)) {
                 // Back to the machine's is said too, as 0.
-                let mark = said.iter().find(|s| (s.0, s.1) == (6, 25));
-                self.tell_opts(vec![(6, 25, mark.map_or(0, |s| s.2))]);
+                let mark = said.iter().find(|s| (s.0, s.1) == (6, opt as u32));
+                self.tell_opts(vec![(6, opt as u32, mark.map_or(0, |s| s.2))]);
             } else if tcp_flag {
                 let on = said.contains(&(6, opt as u32, 1));
                 self.tell_opts(vec![(6, opt as u32, on as i32)]);

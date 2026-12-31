@@ -139,6 +139,16 @@ pub fn iface_by_name(ifname: &str) -> LxResult<Arc<dyn zcore_drivers::scheme::Ne
 }
 
 /// Map Linux `ifindex` (1-based, see `SIOCGIFINDEX`) to our netdev list order.
+/// `iface`'s root queueing discipline is `q` now: its card's stack is
+/// told what it does to the frames that leave (a FIFO that holds none
+/// drops them all, as a full device queue does).
+pub fn set_queue(iface: &Arc<dyn zcore_drivers::scheme::NetScheme>, q: &netlink::qdisc::Qdisc) {
+    let _ = iface.set_queue(zcore_drivers::scheme::Queue {
+        limit: q.limit(),
+        fair: q.kind == "fq",
+    });
+}
+
 pub fn iface_by_linux_ifindex(idx: u32) -> LxResult<Arc<dyn zcore_drivers::scheme::NetScheme>> {
     if idx == 0 {
         return Err(LxError::ENODEV);

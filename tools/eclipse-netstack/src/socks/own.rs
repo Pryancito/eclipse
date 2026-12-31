@@ -194,6 +194,8 @@ struct Opts {
     syn_retries: Option<u32>,
     /// `TCP_NOTSENT_LOWAT`: 0 is the machine's.
     lowat: Option<u32>,
+    /// `TCP_USER_TIMEOUT`, in milliseconds: 0 is none.
+    user_timeout: Option<u32>,
 }
 
 impl Opts {
@@ -204,6 +206,7 @@ impl Opts {
         into.maxseg = self.maxseg.or(into.maxseg);
         into.syn_retries = self.syn_retries.or(into.syn_retries);
         into.lowat = self.lowat.or(into.lowat);
+        into.user_timeout = self.user_timeout.or(into.user_timeout);
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
@@ -230,6 +233,9 @@ impl Opts {
         }
         if let Some(mark) = self.lowat {
             conn.set_notsent_lowat((mark != 0).then_some(mark));
+        }
+        if let Some(ms) = self.user_timeout {
+            conn.set_user_timeout((ms != 0).then(|| tcp::time::Duration::from_millis(ms as u64)));
         }
     }
 }
@@ -469,6 +475,9 @@ pub(super) struct Own {
     /// Whether the kernel has heard the counters ([`MIB`]) as this
     /// stack last changed them.
     mib_said: bool,
+    /// The card's queueing discipline takes no frame (`pfifo limit 0`):
+    /// what TCP sends fails ([`Conn::set_device_drops`]).
+    pub(super) drops: bool,
     v4: SocketHandle,
     v6: SocketHandle,
     cfg: Config,
@@ -678,11 +687,14 @@ impl Own {
         now: When,
     ) {
         let (v4, v6) = (self.v4, self.v6);
+        let drops = self.drops;
         for (local, remote, out) in self.rsts.drain(..) {
-            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            if !drops {
+                put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            }
         }
         for link in self.open_links() {
-            put_link(iface, set, at, (v4, v6), link, now);
+            put_link(iface, set, at, (v4, v6), link, now, drops);
         }
         if self.closing_dirty || self.closing_next.is_some_and(|t| t <= now) {
             let late = instant(now);
@@ -693,7 +705,7 @@ impl Own {
                 if lingering && link.until.is_some_and(|u| late >= u) {
                     link.conn.abort(now);
                 }
-                put_link(iface, set, at, (v4, v6), link, now);
+                put_link(iface, set, at, (v4, v6), link, now, drops);
                 link.take_events();
             }
             // What closed has said its last (a RST included).
@@ -733,11 +745,14 @@ impl Own {
         touched: Touched,
     ) {
         let (v4, v6) = (self.v4, self.v6);
+        let drops = self.drops;
         for (local, remote, out) in self.rsts.drain(..) {
-            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            if !drops {
+                put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+            }
         }
         if let Some(link) = self.link(touched) {
-            put_link(iface, set, at, (v4, v6), link, now);
+            put_link(iface, set, at, (v4, v6), link, now, drops);
         }
         if let Touched::Closing(_) = touched {
             self.closing_dirty = true;
@@ -750,6 +765,7 @@ impl Own {
         };
         Own {
             mib_said: true,
+            drops: false,
             v4: set.add(raw(IpVersion::Ipv4, mtu)),
             v6: set.add(raw(IpVersion::Ipv6, mtu)),
             cfg,
@@ -850,10 +866,17 @@ fn put_link<D: for<'d> Device<'d>>(
     raws: (SocketHandle, SocketHandle),
     link: &mut Link,
     now: When,
+    drops: bool,
 ) {
     let (local, remote, window) = (link.local, link.remote, link.window);
     let trace = trace();
+    link.conn.set_device_drops(drops);
     link.conn.output_each(now, |conn, out| {
+        if drops {
+            // The card's queue holds nothing: a pure ACK or a RST is
+            // lost there too.
+            return;
+        }
         if trace {
             println!(
                 "tcp-trace out {} seq={} ack={} flags={:x} len={} wnd={} rxq={} kwin={}",
@@ -1170,6 +1193,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             (6, 2) => opts.maxseg = (value > 0).then(|| value.min(u16::MAX as i32) as u16),
             (6, 7) => opts.syn_retries = Some(value.clamp(1, 127) as u32),
             (6, 25) => opts.lowat = Some(value as u32),
+            (6, 18) => opts.user_timeout = Some(value.max(0) as u32),
             // What it does not follow yet.
             _ => return Ok(false),
         }

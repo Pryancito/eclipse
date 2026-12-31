@@ -38,6 +38,7 @@ mod ecn;
 mod fastopen;
 mod lowat;
 mod pmtu;
+mod probe;
 mod rxsack;
 mod sender;
 pub use fastopen::SynAck;
@@ -351,6 +352,14 @@ pub struct Conn {
     rto_at: Option<Instant>,
     backoff: u32,
     retries: u32,
+    /// `TCP_USER_TIMEOUT`.
+    user_timeout: Option<Duration>,
+    /// Probes sent (or tried) with nothing answered, and since when
+    /// (`icsk_probes_out`, `icsk_probes_tstamp`).
+    probes_out: u32,
+    probes_stamp: Option<Instant>,
+    /// The device drops all it is given ([`set_device_drops`]).
+    dev_drops: bool,
     /// The segment timed for an RTT sample when there are no timestamps:
     /// its end, and when it was sent.
     timed: Option<(Seq, Instant)>,
@@ -451,6 +460,10 @@ impl Conn {
             rto_at: None,
             backoff: 0,
             retries: 0,
+            user_timeout: None,
+            probes_out: 0,
+            probes_stamp: None,
+            dev_drops: false,
             timed: None,
             ack_now: false,
             by_ref: false,
@@ -969,6 +982,16 @@ impl Conn {
     }
 
     fn on_timeout(&mut self, now: Instant) {
+        let open = matches!(
+            self.state,
+            State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck
+        );
+        if open && self.book.skbs.is_empty() && (self.send_queue() > 0 || self.fin_queued) {
+            // Nothing in flight: the window is shut, or the device took
+            // nothing; a probe asks (`tcp_probe_timer`).
+            self.probe_timer(now);
+            return;
+        }
         let limit = match self.state {
             State::SynSent => self.cfg.syn_retries,
             State::SynReceived => self.cfg.synack_retries,
@@ -990,13 +1013,6 @@ impl Conn {
             return;
         }
         if self.book.skbs.is_empty() {
-            // Nothing in flight: the window is shut, and a probe asks
-            // whether it opened (`tcp_probe_timer`).
-            if self.send_queue() > 0 || self.fin_queued {
-                self.probe0_due = true;
-                self.backoff += 1;
-                self.arm_rto(now);
-            }
             return;
         }
         // `tcp_retransmit_timer`.
@@ -1350,6 +1366,7 @@ impl Conn {
             }
             self.retries = 0;
             self.probe0_due = false;
+            self.probes_answered();
             if data > 0 {
                 self.events.push(Event::Acked(data as u32));
             }
@@ -1722,6 +1739,12 @@ impl Conn {
         {
             return None;
         }
+        if self.dev_drops {
+            // Nothing the device takes: what would go waits for the
+            // probe timer.
+            self.check_probe_timer(now);
+            return None;
+        }
         if let Some(out) = self.retransmit_out(now) {
             return Some(out);
         }
@@ -1920,6 +1943,8 @@ pub struct Info {
     pub state: u8,
     pub ca_state: u8,
     pub retransmits: u8,
+    /// `tcpi_probes`.
+    pub probes: u8,
     pub backoff: u8,
     /// `TCPI_OPT_TIMESTAMPS` 1, `SACK` 2, `WSCALE` 4.
     pub options: u8,
@@ -2005,6 +2030,7 @@ impl Conn {
             state,
             ca_state: self.book.ca as u8,
             retransmits: self.retries.min(255) as u8,
+            probes: self.probes().min(255) as u8,
             backoff: self.backoff.min(255) as u8,
             options,
             snd_wscale: if self.ws_ok { self.snd_wscale } else { 0 },
@@ -2077,7 +2103,7 @@ impl Info {
             self.state,
             self.ca_state,
             self.retransmits,
-            0,
+            self.probes,
             self.backoff,
             self.options,
             (self.snd_wscale & 15) | (self.rcv_wscale & 15) << 4,

@@ -67,3 +67,16 @@ impl Room {
         room.is_none_or(|r| r.writable && r.at == written)
     }
 }
+
+/// `QUEUE` (the header's socket is the card): what the card's root
+/// queueing discipline does to the frames that leave, `16 u32 most
+/// packets (u32::MAX: no such limit)  20 u8 fq pacing` ([`queue_message`]).
+pub const OP_QUEUE: u32 = 47;
+
+/// `QUEUE` of the card `card`.
+pub fn queue_message(card: u64, queue: zcore_drivers::scheme::Queue) -> alloc::vec::Vec<u8> {
+    let mut m = super::header(OP_QUEUE, card, 8);
+    m.extend_from_slice(&queue.limit.unwrap_or(u32::MAX).to_le_bytes());
+    m.extend_from_slice(&[queue.fair as u8, 0, 0, 0]);
+    m
+}
