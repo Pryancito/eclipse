@@ -117,7 +117,7 @@ impl Syscall<'_> {
             // Asked again each time: a fork's cost moves with what its
             // other threads map meanwhile.
             let mut now = 0;
-            if !heap_short_retry(&ret, tries, || {
+            if heap_short_retry(&ret, tries, || {
                 now = need();
                 may_wait_for_the_killer(
                     self.heap_reserve_is_ours(),
@@ -125,12 +125,72 @@ impl Syscall<'_> {
                     linux_object::kmem::heap_has_room(now),
                 )
             }) {
-                return ret;
+                tries += 1;
+                self.wait_for_heap_room(now).await;
+                continue;
             }
-            tries += 1;
-            self.wait_for_heap_room(now).await;
+            // The heap had room, but RAM may not have: a user frame refused
+            // to keep the reserve (`frame_alloc_user`) is an `ENOMEM` too. A
+            // page fault that meets it waits for the OOM killer; a `fork`
+            // that met it failed at once, so while one program ate the RAM
+            // every other one's `fork` failed and the shells running them
+            // exited, and the program that ate it lived on.
+            //
+            // Init and the -1000 servers wait here too: the reserve that is
+            // theirs is the HEAP's, and `frame_alloc_user` keeps the RAM
+            // reserve from them as from everyone. LTP's oom01 runs its own
+            // process at -1000, and its `fork` after each kill failed.
+            if heap_short_retry(&ret, tries, || {
+                may_wait_for_the_killer(false, self.killed(), !ram_short_now())
+            }) {
+                tries += 1;
+                if !self.wait_for_ram().await {
+                    return ret;
+                }
+                continue;
+            }
+            return ret;
         }
     }
+
+    /// Wait while free RAM is down to the reserve user pages may not take
+    /// and the OOM killer frees some, as a page fault does
+    /// (`pagefault_out_of_memory`), up to about four seconds. False when the
+    /// killer has nothing left to kill or this thread is on its way out:
+    /// the call's answer then stands.
+    async fn wait_for_ram(&self) -> bool {
+        use linux_object::process::{is_oom_victim, pagefault_out_of_memory};
+        let pid = self.zircon_process().id();
+        let mut attempt = 0;
+        while ram_short_now() {
+            if the_killer_gave_up(pagefault_out_of_memory(attempt)) {
+                return false;
+            }
+            attempt += 1;
+            kernel_hal::thread::sleep_until(
+                kernel_hal::timer::timer_now() + core::time::Duration::from_millis(20),
+            )
+            .await;
+            if on_the_way_out(is_oom_victim(pid), self.killed()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// [`ram_short`] for this machine, now.
+fn ram_short_now() -> bool {
+    let (used, total) = kernel_hal::mem::memory_usage();
+    ram_short(used, total, kernel_hal::mem::memory_reserve())
+}
+
+/// Whether `used` of `total` bytes of RAM leaves free no more than twice the
+/// `reserve` user pages may not take: the level at which `frame_alloc_user`
+/// starts weighing every frame and refuses once it is down to the reserve.
+/// An allocator that has not said how big it is (`total` 0) is never short.
+fn ram_short(used: usize, total: usize, reserve: usize) -> bool {
+    total != 0 && total.saturating_sub(used) <= reserve.saturating_mul(2)
 }
 
 /// How many 20 ms waits a call gives the reclaim worker (one pass every
@@ -251,6 +311,34 @@ mod tests {
         // either. An `||` here would ask on each of these.
         assert!(!ask_the_caches(CACHE_WAITS, usize::MAX, n));
         assert!(!ask_the_caches(0, 0, n));
+    }
+
+    /// RAM is short from twice the reserve down, the level at which
+    /// `frame_alloc_user` starts refusing, and never on an allocator that has
+    /// not said how big it is.
+    #[test]
+    fn ram_is_short_from_twice_the_reserve_down() {
+        const MIB: usize = 1 << 20;
+        let (total, reserve) = (1536 * MIB, 24 * MIB);
+        assert!(
+            !ram_short(total - 49 * MIB, total, reserve),
+            "49 MiB free of a 24 MiB reserve"
+        );
+        assert!(
+            ram_short(total - 48 * MIB, total, reserve),
+            "twice the reserve is short"
+        );
+        assert!(ram_short(total - 10 * MIB, total, reserve));
+        assert!(ram_short(total, total, reserve), "nothing free");
+        assert!(
+            ram_short(total + MIB, total, reserve),
+            "used past total does not wrap"
+        );
+        assert!(!ram_short(0, 0, reserve), "no size given: never short");
+        assert!(
+            !ram_short(total - MIB, total, 0),
+            "no reserve: short only with nothing free"
+        );
     }
 
     /// The wait ends on `GiveUp` and goes on on `Retry`.
