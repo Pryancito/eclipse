@@ -142,6 +142,7 @@ impl Syscall<'_> {
             }
         }
         if flags.contains(OpenFlags::TRUNCATE) && meta.type_ == FileType::File && flags.writable() {
+            linux_object::fs::swap::deny_change(&*inode)?;
             linux_object::fs::resize_cached(&inode, 0)?;
         }
         let file = File::new(inode, flags, String::from("/"));

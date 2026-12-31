@@ -250,6 +250,13 @@ pub trait VMObjectTrait: Sync + Send {
         false
     }
 
+    /// Take `WRITE` out of every page-table entry that maps this object,
+    /// keeping each mapping's own permission: the next store through any of
+    /// them faults again and is asked [`fault_write_refused`](Self::fault_write_refused).
+    /// What `swapon` needs of a file's shared mappings, made writable before
+    /// the file became swap.
+    fn remove_write_all(&self) {}
+
     /// The file this object caches is now `len` bytes long (a truncate).
     fn note_eof(&self, _len: usize) {}
 
@@ -1135,6 +1142,12 @@ impl VmObject {
     /// object maps (no room for the store): `SIGBUS`.
     pub fn fault_write_refused(&self, page_idx: usize) -> bool {
         self.trait_.fault_write_refused(page_idx)
+    }
+
+    /// Every mapping of this object loses `WRITE` from its page-table
+    /// entries (not from its permission): see [`VMObjectTrait::remove_write_all`].
+    pub fn remove_write_all(&self) {
+        self.trait_.remove_write_all()
     }
 
     /// The file this object caches was cut or grown to `len` bytes.

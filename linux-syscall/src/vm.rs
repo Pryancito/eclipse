@@ -588,6 +588,13 @@ impl Syscall<'_> {
         } else {
             let file_like = self.linux_process().get_open_file_like(fd)?;
             mmap_file_access(shared, want_write, file_like.flags())?;
+            // `do_mmap`: a writable shared mapping of a swap area is
+            // `ETXTBSY`, right after the open-mode check.
+            if shared && want_write {
+                if let Some(file) = file_like.downcast_ref::<linux_object::fs::File>() {
+                    linux_object::fs::swap::deny_change(&*file.inode())?;
+                }
+            }
             if let Ok(meta) = file_like.metadata() {
                 file_mmap_ok(meta.type_, offset, len)?;
             }

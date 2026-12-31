@@ -217,6 +217,9 @@ fn clone(
         return Err(LxError::EINVAL);
     }
     dst.may_change()?;
+    // `generic_remap_checks`'s `IS_SWAPFILE` on both sides.
+    super::swap::deny_change(&*src.inode)?;
+    super::swap::deny_change(&*dst.inode)?;
     // `generic_remap_file_range_prep`: `file_modified` first.
     super::file::setid::remove_privs(&dst.inode);
     cache_flush(&src.inode, src_off as usize, len_or_all(len));
@@ -326,6 +329,10 @@ fn dedupe_one(
         return Err(LxError::EINVAL);
     }
     let dst = Side::of(&dst_file).ok_or(LxError::EXDEV)?;
+    // `generic_remap_checks`: neither one may be a swap area, the status
+    // of this destination.
+    super::swap::deny_change(&*src.inode)?;
+    super::swap::deny_change(&*dst.inode)?;
     if !Arc::ptr_eq(&src.fs, &dst.fs) {
         return Err(LxError::EXDEV);
     }

@@ -3931,11 +3931,14 @@ fn meminfo_text(
     let _ = writeln!(s, "MemAvailable: {:>10} kB", available / 1024);
     let _ = writeln!(s, "Buffers:               0 kB");
     let _ = writeln!(s, "Cached:       {:>10} kB", cached / 1024);
-    // No swap device exists (`/proc/swaps` lists none), so these three are
-    // true zeros; `free(1)` and `vmstat` read the swap line from them.
+    // `free(1)` and `vmstat` read the swap line from these. An area
+    // `swapon` took is listed in `/proc/swaps`, but nothing is written out
+    // to it yet: counted here it would be room nobody can use (see
+    // `fs::swap::counted_kb`).
+    let (swap_total, swap_free) = super::swap::counted_kb();
     let _ = writeln!(s, "SwapCached:            0 kB");
-    let _ = writeln!(s, "SwapTotal:             0 kB");
-    let _ = writeln!(s, "SwapFree:              0 kB");
+    let _ = writeln!(s, "SwapTotal:    {:>10} kB", swap_total);
+    let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free);
     // The kernel heap is a FIXED arena, separate from the frames above, and
     // running it out kills the machine (`alloc_error` -> panic). It appeared
     // in no /proc file, so its growth could only be seen as the crash. Not a
@@ -4777,7 +4780,7 @@ fn proc_usbhid_content() -> String {
 
 /// Empty swap table (header only) — fastfetch falls back to meminfo for swap stats.
 fn proc_swaps_content() -> String {
-    "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n".into()
+    super::swap::proc_swaps()
 }
 
 /// `/proc/filesystems` — the filesystem types the kernel can mount. Each line is

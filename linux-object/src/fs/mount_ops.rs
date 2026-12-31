@@ -246,6 +246,15 @@ pub(crate) fn note_mounted_again(fs: &Arc<dyn FileSystem>) {
     }
 }
 
+/// Whether some mount holds the disk named `disk`: what `swapon` of the
+/// disk refuses (`EBUSY`), as Linux's exclusive open of it would.
+pub(crate) fn disk_is_mounted(disk: &str) -> bool {
+    OPENED_DISKS
+        .lock()
+        .iter()
+        .any(|o| o.disk == disk && o.mounts > 0 && o.fs.strong_count() > 0)
+}
+
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
     let mut opened = OPENED_DISKS.lock();
     opened.retain(|o| o.fs.strong_count() > 0 && o.disk != disk);
@@ -717,6 +726,10 @@ fn mount_fs_in(
         return Err(LxError::EACCES);
     }
     let disk = super::block_mount::disk_name_of(&source_inode);
+    // A disk that is swap is held by it, as by an exclusive open.
+    if disk.as_deref().is_some_and(super::swap::is_swap_disk) {
+        return Err(LxError::EBUSY);
+    }
     let fs = match disk
         .as_deref()
         .and_then(|d| opened_on(d, fstype, read_only))
