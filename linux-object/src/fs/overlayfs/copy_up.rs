@@ -157,6 +157,7 @@ fn index_entry_made(
 impl OvlNode {
     /// Copy-up of a lower hard link with `index=on`: its index entry is
     /// made if it is the first of its names, and linked at `name` in `dir`.
+    #[allow(clippy::too_many_arguments)]
     fn copy_up_indexed(
         &self,
         fs: &Arc<OvlFs>,

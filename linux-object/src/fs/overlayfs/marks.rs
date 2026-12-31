@@ -257,7 +257,7 @@ impl OvlFs {
             }
             let orphan = match self.nlink_offset(&e) {
                 None => true,
-                Some(_) => self.overlay_nlink(&e).map_or(false, |n| n == 0),
+                Some(_) => self.overlay_nlink(&e).is_ok_and(|n| n == 0),
             };
             if orphan {
                 let _ = index.unlink(&name);

@@ -107,7 +107,7 @@ impl Look {
         &mut self,
         dirs: &[Arc<dyn INode>],
         roots: &dyn Fn() -> Vec<Arc<dyn INode>>,
-    ) -> Result<Option<(Arc<dyn INode>, Arc<dyn INode>)>> {
+    ) -> Result<Option<Found>> {
         match self {
             Look::Dirs { at, name } => {
                 while *at < dirs.len() {
@@ -158,6 +158,9 @@ pub(super) enum Data {
     /// Nowhere it could be.
     Missing,
 }
+
+/// A directory found in a lower layer and the object found in it.
+type Found = (Arc<dyn INode>, Arc<dyn INode>);
 
 /// Where a node is: its directory and its name there.
 #[derive(Clone)]
@@ -786,13 +789,12 @@ impl OvlNode {
                 Err(_) => index
                     .create2(SHARED_WHITEOUT, FileType::CharDevice, 0, 0)
                     .ok()
-                    .map(|w| {
+                    .inspect(|w| {
                         if let Ok(mut m) = w.metadata() {
                             m.uid = fs.owner.0;
                             m.gid = fs.owner.1;
                             let _ = w.set_metadata(&m);
                         }
-                        w
                     }),
             };
             if let Some(w) = shared {
@@ -961,7 +963,7 @@ impl INode for OvlNode {
         } else if real.lost {
             // What it would take, as `ovl_getattr` guesses before the
             // data is looked up.
-            m.blocks = (m.size + 511) / 512;
+            m.blocks = m.size.div_ceil(512);
         }
         let real_numbers = (m.dev, m.inode);
         self.map_numbers(&fs, &mut m, &real);
@@ -1227,7 +1229,7 @@ impl INode for OvlNode {
             None if !src_dir && src.snapshot().data.is_some() => {
                 let linked = src
                     .upper()
-                    .map_or(false, |u| u.metadata().map_or(false, |m| m.nlinks > 1));
+                    .is_some_and(|u| u.metadata().is_ok_and(|m| m.nlinks > 1));
                 Some(match src.snapshot().redirect {
                     Some(r) if r.starts_with('/') || (samedir && !linked) => r,
                     _ if samedir && !linked => old_name.to_string(),

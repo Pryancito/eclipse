@@ -72,6 +72,12 @@ pub struct Layers {
     pub data: Vec<Arc<dyn INode>>,
 }
 
+/// What is kept by the `(dev, ino)` of a real object.
+type ByIdentity<T> = Mutex<BTreeMap<(usize, usize), T>>;
+
+/// An upper or work directory in use, by `(dev, ino)`, and its overlay.
+type InUse = ((usize, usize), Weak<OvlFs>);
+
 /// An overlay filesystem.
 pub struct OvlFs {
     upper: Option<Arc<dyn INode>>,
@@ -140,7 +146,7 @@ pub struct OvlFs {
     /// The nodes of lower hard links (`index=on`), by their `(dev, ino)`:
     /// one copy-up gives every name of it the index entry, as one inode
     /// shared by the names does on Linux.
-    aliases: Mutex<BTreeMap<(usize, usize), Vec<Weak<OvlNode>>>>,
+    aliases: ByIdentity<Vec<Weak<OvlNode>>>,
     /// The directories in use, by the `(dev, ino)` of their origin.
     dir_origins: Mutex<BTreeMap<(usize, usize), Weak<OvlNode>>>,
     /// The roots of its layers, which no lookup in it may lead to
@@ -659,7 +665,7 @@ fn in_use_above(layer: &Arc<dyn INode>) -> bool {
 
 /// The upper and work directories of the overlays there are
 /// (`ovl_inuse_trylock`), by `(dev, ino)`.
-static IN_USE: Mutex<Vec<((usize, usize), Weak<OvlFs>)>> = Mutex::new(Vec::new());
+static IN_USE: Mutex<Vec<InUse>> = Mutex::new(Vec::new());
 
 /// `ovl_init_uuid_xattr`: the overlay's own uuid, kept in the upper root
 /// as `<prefix>uuid`. With `uuid=auto` a new overlay is given one; one whose
