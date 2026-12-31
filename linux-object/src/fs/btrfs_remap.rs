@@ -226,7 +226,7 @@ fn clone(
         .fs
         .remap(src.ino, src_off, dst.ino, dst_off, len, false)?
         .unwrap_or(0);
-    reload(&dst.inode, dst_off, n);
+    reload(&dst.inode, dst_off, n, old);
     // A destination opened `O_SYNC`/`O_DSYNC` or marked `chattr +S` has
     // the remap on the disk when the call returns (generic/628).
     let sync_inode = dst.inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
@@ -379,7 +379,7 @@ pub fn btrfs_copy_reflink(
     if n == 0 || (s.ino == d.ino && src_off < dst_off + n && dst_off < src_off + n) {
         return None;
     }
-    super::setid::remove_privs_by_current(&d.inode);
+    super::file::setid::remove_privs(&d.inode);
     cache_flush(&s.inode, src_off as usize, n as usize);
     cache_flush(&d.inode, dst_off as usize, n as usize);
     let old = size_of(&d.inode);

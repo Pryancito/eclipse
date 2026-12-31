@@ -707,7 +707,10 @@ fn a_clone_past_the_end_zeroes_the_old_last_sector() {
         let w = pattern(9, 0x2de6c - 0x269e9);
         fs.write(a, 0x269e9, &w).unwrap();
         fs.sync().unwrap();
-        assert_eq!(fs.clone_range(a, 0x5000, a, 0x31000, 0x9000).unwrap(), 0x9000);
+        assert_eq!(
+            fs.clone_range(a, 0x5000, a, 0x31000, 0x9000).unwrap(),
+            0x9000
+        );
         let mut buf = vec![0xffu8; 0x31000 - 0x2de6c];
         assert_eq!(fs.read(a, 0x2de6c, &mut buf).unwrap(), buf.len());
         assert!(buf.iter().all(|&b| b == 0), "stale bytes past the old end");
