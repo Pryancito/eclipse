@@ -883,6 +883,7 @@ impl Conn {
                 now,
                 cwnd_limited,
                 pacing_rate: pacing,
+                paced: self.pacing,
             };
             if flag.data_acked || flag.data_sacked {
                 self.cc
@@ -906,6 +907,7 @@ impl Conn {
                 now,
                 cwnd_limited,
                 pacing_rate: pacing,
+                paced: self.pacing,
             };
             self.cc.cong_avoid(&mut s, delivered);
         }
@@ -933,7 +935,7 @@ impl Conn {
     }
 
     /// `tcp_update_pacing_rate`, bytes a second.
-    fn pacing_rate(&self) -> u64 {
+    pub(super) fn pacing_rate(&self) -> u64 {
         self.pacing_rate_at(self.book.packets_out())
     }
 

@@ -113,6 +113,8 @@ pub struct Sock<'a> {
     pub cwnd_limited: bool,
     /// `sk_pacing_rate`, bytes a second.
     pub pacing_rate: u64,
+    /// `sk_pacing_status` is not `SK_PACING_NONE`: sends are paced.
+    pub paced: bool,
 }
 
 fn jiffies(now: Instant) -> u32 {
@@ -229,7 +231,10 @@ impl Cc {
                 let ack_delay = (65536u64 * 4 * 1_000_000)
                     .checked_div(s.pacing_rate)
                     .map_or(0, |d| d.min(1000) as u32);
-                let threshold = (b.delay_min + ack_delay) >> 1;
+                let mut threshold = b.delay_min + ack_delay;
+                if !s.paced {
+                    threshold >>= 1;
+                }
                 if (now.wrapping_sub(b.round_start) as i32) > threshold as i32 {
                     b.found = true;
                     *s.ssthresh = *s.cwnd;
@@ -432,6 +437,7 @@ mod tests {
             now: Instant(0),
             cwnd_limited: true,
             pacing_rate: 0,
+            paced: false,
         };
         assert_eq!(slow_start(&mut s, 5), 3);
         assert_eq!(cwnd, 12);

@@ -490,6 +490,9 @@ pub(super) struct Own {
     /// The card's queueing discipline takes no frame (`pfifo limit 0`):
     /// what TCP sends fails ([`Conn::set_device_drops`]).
     pub(super) drops: bool,
+    /// The card's queueing discipline paces flows (`fq`): so do the
+    /// connections ([`Conn::set_pacing`]).
+    pub(super) paces: bool,
     v4: SocketHandle,
     v6: SocketHandle,
     cfg: Config,
@@ -700,14 +703,14 @@ impl Own {
         now: When,
     ) {
         let (v4, v6) = (self.v4, self.v6);
-        let drops = self.drops;
+        let (drops, paces) = (self.drops, self.paces);
         for (local, remote, out) in self.rsts.drain(..) {
             if !drops {
                 put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
             }
         }
         for link in self.open_links() {
-            put_link(iface, set, at, (v4, v6), link, now, drops);
+            put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
         }
         if self.closing_dirty || self.closing_next.is_some_and(|t| t <= now) {
             let late = instant(now);
@@ -718,7 +721,7 @@ impl Own {
                 if lingering && link.until.is_some_and(|u| late >= u) {
                     link.conn.abort(now);
                 }
-                put_link(iface, set, at, (v4, v6), link, now, drops);
+                put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
                 link.take_events();
             }
             // What closed has said its last (a RST included).
@@ -758,14 +761,14 @@ impl Own {
         touched: Touched,
     ) {
         let (v4, v6) = (self.v4, self.v6);
-        let drops = self.drops;
+        let (drops, paces) = (self.drops, self.paces);
         for (local, remote, out) in self.rsts.drain(..) {
             if !drops {
                 put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
             }
         }
         if let Some(link) = self.link(touched) {
-            put_link(iface, set, at, (v4, v6), link, now, drops);
+            put_link(iface, set, at, (v4, v6), link, now, (drops, paces));
         }
         if let Touched::Closing(_) = touched {
             self.closing_dirty = true;
@@ -779,6 +782,7 @@ impl Own {
         Own {
             mib_said: true,
             drops: false,
+            paces: false,
             v4: set.add(raw(IpVersion::Ipv4, mtu)),
             v6: set.add(raw(IpVersion::Ipv6, mtu)),
             cfg,
@@ -879,11 +883,12 @@ fn put_link<D: for<'d> Device<'d>>(
     raws: (SocketHandle, SocketHandle),
     link: &mut Link,
     now: When,
-    drops: bool,
+    (drops, paces): (bool, bool),
 ) {
     let (local, remote, window) = (link.local, link.remote, link.window);
     let trace = trace();
     link.conn.set_device_drops(drops);
+    link.conn.set_pacing(paces);
     link.conn.output_each(now, |conn, out| {
         if drops {
             // The card's queue holds nothing: a pure ACK or a RST is
