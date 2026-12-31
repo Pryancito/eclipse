@@ -95,7 +95,7 @@ impl Btrfs {
         }
         let entry = DirEntryRaw {
             location: Key::new(0, 0, 0),
-            transid: self.generation,
+            transid: self.vol.transid,
             dir_type: FT_XATTR,
             name: name.to_vec(),
             data: value.to_vec(),

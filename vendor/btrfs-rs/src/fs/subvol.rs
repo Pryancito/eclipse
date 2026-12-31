@@ -268,7 +268,7 @@ impl Btrfs {
         let mut seed = Vec::with_capacity(48);
         seed.extend_from_slice(&fsid);
         seed.extend_from_slice(&id.to_le_bytes());
-        seed.extend_from_slice(&self.generation.to_le_bytes());
+        seed.extend_from_slice(&self.vol.transid.to_le_bytes());
         seed.extend_from_slice(&s.to_le_bytes());
         seed.extend_from_slice(&ns.to_le_bytes());
         let mut out = [0u8; 16];
@@ -284,7 +284,7 @@ impl Btrfs {
 
     /// A root item for a new subvolume tree whose root block is `bytenr`.
     fn new_root_item(&self, id: u64, bytenr: u64, level: u8, dir: &InodeItem) -> Vec<u8> {
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let mut item = alloc::vec![0u8; ROOT_ITEM_LEN];
         item[..INODE_ITEM_LEN].copy_from_slice(&dir.encode());
         put_u64(&mut item, 160, generation);
@@ -317,7 +317,7 @@ impl Btrfs {
         }
         let entry = DirEntryRaw {
             location: Key::new(id, ROOT_ITEM_KEY, u64::MAX),
-            transid: self.generation,
+            transid: self.vol.transid,
             dir_type: FT_DIR,
             name: name.to_vec(),
             data: Vec::new(),
@@ -410,7 +410,7 @@ impl Btrfs {
             return Err(Error::Exists);
         }
         let id = self.next_subvol_id()?;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let now = self.now();
         let root_dir = InodeItem {
             generation,
@@ -508,7 +508,7 @@ impl Btrfs {
     /// `BTRFS_IOC_SNAP_DESTROY`: remove the subvolume `name` in `dir`.
     pub fn subvol_destroy(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         let name = super::check_name(name)?;
-        self.prepare_mutation()?;
+        self.prepare_release()?;
         let ino = self.lookup_raw(dir, name)?.ok_or(Error::NotFound)?;
         if rt(ino) == rt(dir) || ob(ino) != FIRST_FREE_OBJECTID {
             return Err(Error::Invalid);
@@ -618,7 +618,7 @@ impl Btrfs {
             return Err(Error::Unsupported("snapshot of an old root item"));
         }
         let id = self.next_subvol_id()?;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let (root, level) = self.tree().root(src)?;
         // Room for the copy and for the extent tree it grows (a backref per
         // data extent): btrfs/033 ran the metadata chunk full part way
@@ -712,7 +712,7 @@ impl Btrfs {
         let mut b = (*src).clone();
         drop(src);
         let n = header::nritems(&b) as usize;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         if level > 0 {
             for slot in 0..n {
                 let child = node::blockptr(&b, slot);

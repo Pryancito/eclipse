@@ -56,6 +56,19 @@ const DEV_RESERVED: u64 = 0x10_0000; // 1 MiB
 /// metadata chunk otherwise.
 const META_RESERVE_BLOCKS: u64 = 64;
 
+/// Metadata blocks an operation must find free before it starts. Every
+/// block of a committed transaction an edit goes through is copied first,
+/// so an operation needs room even to delete; one that started without it
+/// could stop half done, with nothing left to undo the first half with.
+/// Below this, an operation that adds is refused with `NoSpace` before it
+/// changes anything (Linux reserves for each transaction up front).
+const OP_RESERVE_BLOCKS: u64 = 32;
+
+/// Metadata blocks kept for commits and for operations that free space
+/// (unlink, truncate, punching, subvolume deletion): the room that lets a
+/// full volume still commit, and be emptied (Linux's global block reserve).
+const GLOBAL_RESERVE_BLOCKS: u64 = 16;
+
 const DATA_CHUNK_SIZE: u64 = 256 * 1024 * 1024;
 const META_CHUNK_SIZE: u64 = 64 * 1024 * 1024;
 const SYS_CHUNK_SIZE: u64 = 32 * 1024 * 1024;
@@ -130,7 +143,6 @@ pub struct Btrfs {
     next_ino: alloc::collections::BTreeMap<u64, u64>,
     /// The mount's `compress=` (`compress::Compression`): off unless asked.
     pub(crate) compression: Option<compress::Compression>,
-    pub(crate) generation: u64,
     pub(crate) read_only: bool,
     /// Quota groups, when quotas are on (`crate::qgroup`).
     pub(crate) quota: Option<alloc::boxed::Box<crate::qgroup::Quota>>,
@@ -250,7 +262,6 @@ impl Btrfs {
 
     pub fn mount(dev: Arc<dyn BlockDevice>, read_only: bool) -> Result<Self> {
         let vol = Volume::open(dev)?;
-        let generation = vol.sb.generation();
         // A non-empty log tree comes from an unclean Linux shutdown. We do
         // not replay it, so writable mounts are unsafe until replay happens.
         let stale_log = vol.sb.log_root() != 0;
@@ -262,7 +273,6 @@ impl Btrfs {
             roots: RootCache::new(),
             alloc: FreeSpace::default(),
             next_ino: Default::default(),
-            generation,
             compression: None,
             read_only,
             quota: None,
@@ -281,6 +291,7 @@ impl Btrfs {
         };
         fs.alloc.nodesize = fs.vol.nodesize as u64;
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
+        fs.alloc.meta_reserve = GLOBAL_RESERVE_BLOCKS * fs.vol.nodesize as u64;
         fs.load_space_info()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
         if !read_only {
@@ -461,12 +472,69 @@ impl Btrfs {
         // the first allocation reaching disk and the next commit would leave a
         // volume whose extent tree moved while `VALID` still claimed the free
         // space tree described it. This runs once per mount.
+        self.commit_super()
+    }
+
+    /// Write the superblock that commits the running transaction.
+    ///
+    /// Every tree block of the transaction goes to the device first, then a
+    /// flush: the superblock must never reach the device before what it
+    /// points at, and no cache below may reorder them. The same flush makes
+    /// the previous commit's superblock durable, so what that commit freed
+    /// (pinned, the trees before it still used it) can be handed out again.
+    /// What this transaction freed stays pinned until the next flush.
+    pub(crate) fn commit_super(&mut self) -> Result<()> {
         self.still_on_device()?;
-        self.vol.flush_dirty()?;
-        self.vol.write_superblock()?;
+        let new_trees = self.vol.has_dirty();
+        if new_trees {
+            // Every tree block written since the last commit carries this
+            // generation, and the root tree's root among them: a mount
+            // checks that root against the superblock's generation.
+            self.cow_root_tree()?;
+            self.vol.sb.set_generation(self.vol.transid);
+        }
+        let flushed = self.vol.flush_dirty().and_then(|()| self.vol.dev.sync());
+        if let Err(e) = flushed {
+            if new_trees {
+                // Some of the new blocks may be on the device: from now on
+                // they count as committed and are copied before any edit.
+                self.vol.sb.set_generation(self.vol.transid - 1);
+                self.vol.transid += 1;
+                self.alloc.commit_failed();
+            }
+            return Err(e);
+        }
+        self.alloc.unpin_committed();
+        let written = self.vol.write_superblock();
+        if new_trees {
+            self.vol.transid += 1;
+            match written {
+                Ok(()) => self.alloc.rotate_pins(),
+                Err(_) => self.alloc.commit_failed(),
+            }
+        }
+        written?;
         self.sb_dirty = false;
         self.deferred_sb_commits = 0;
         Ok(())
+    }
+
+    /// The root tree's root made a block of the running transaction, as the
+    /// generation the superblock is about to carry demands. Only the
+    /// superblock points at it, so no bookkeeping waits on it but the
+    /// extent items of the copy and of the block it replaces.
+    fn cow_root_tree(&mut self) -> Result<()> {
+        let (root, _) = self.tree().root(ROOT_TREE)?;
+        let gen = header::generation(&self.vol.read_block(root)?);
+        if gen == self.vol.transid {
+            return Ok(());
+        }
+        self.tree().cow_root(ROOT_TREE)?;
+        // The copy's extent item, and the old block's freeing, are edits of
+        // the extent tree, whose root item lives in the root tree, now new:
+        // none of them copies the root tree's root again.
+        self.apply_pending()?;
+        self.commit_block_groups()
     }
 
     /// `Io` once the device holds another filesystem (a `mkfs` over it while
@@ -534,6 +602,7 @@ impl Btrfs {
                     flags: item.flags,
                     used: item.used,
                     dirty: false,
+                    pinned: 0,
                 },
             );
             self.alloc.free.insert(*start, *len);
@@ -650,7 +719,7 @@ impl Btrfs {
 
     fn apply_one(&mut self, op: PendingOp) -> Result<()> {
         let nodesize = self.vol.nodesize as u64;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let skinny = self.skinny_metadata();
         if self.quota.is_some() {
             let bytenr = match op {
@@ -772,6 +841,18 @@ impl Btrfs {
     pub(crate) fn commit(&mut self, force_sb: bool) -> Result<()> {
         self.apply_pending()?;
         self.qgroup_commit()?;
+        self.commit_block_groups()?;
+        if force_sb || (self.sb_dirty && self.deferred_sb_commits >= self.commit_interval) {
+            self.commit_super()?;
+        } else if self.sb_dirty {
+            self.deferred_sb_commits = self.deferred_sb_commits.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Bring the block group items, the free space tree and the superblock's
+    /// counters in line with the allocator.
+    fn commit_block_groups(&mut self) -> Result<()> {
         let mut rounds = 0u32;
         loop {
             // Free space tree edits allocate and free blocks of their own:
@@ -822,25 +903,17 @@ impl Btrfs {
             self.alloc.dev_used_delta = 0;
             self.sb_dirty = true;
         }
-        if force_sb || (self.sb_dirty && self.deferred_sb_commits >= self.commit_interval) {
-            self.still_on_device()?;
-            // Write-back invariant: every dirty tree block must reach the device
-            // before the superblock that references it, otherwise a crash would
-            // leave the SB pointing at unwritten blocks.
-            self.vol.flush_dirty()?;
-            self.vol.write_superblock()?;
-            self.sb_dirty = false;
-            self.deferred_sb_commits = 0;
-        } else if self.sb_dirty {
-            self.deferred_sb_commits = self.deferred_sb_commits.saturating_add(1);
-        }
         Ok(())
     }
 
     /// Flush everything to the device.
     pub fn sync(&mut self) -> Result<()> {
         self.commit(true)?;
-        self.vol.dev.sync()
+        self.vol.dev.sync()?;
+        // The superblock just written is on the device: what the trees
+        // before it used is free now.
+        self.alloc.unpin_committed();
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -853,9 +926,23 @@ impl Btrfs {
             return Ok(());
         }
         match self.create_chunk(BLOCK_GROUP_METADATA, META_CHUNK_SIZE) {
-            Ok(()) | Err(Error::NoSpace) => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) | Err(Error::NoSpace) => {}
+            Err(e) => return Err(e),
         }
+        if self.alloc.meta_free() < META_RESERVE_BLOCKS * nodesize {
+            self.reclaim_pinned(BLOCK_GROUP_METADATA)?;
+        }
+        Ok(())
+    }
+
+    /// Space of `flags` short: what is pinned comes back with a commit and
+    /// a flush (Linux commits the transaction on ENOSPC for the same
+    /// reason), before a new chunk is made for it.
+    fn reclaim_pinned(&mut self, flags: u64) -> Result<()> {
+        if self.alloc.pinned_in_groups(flags) == 0 || self.read_only {
+            return Ok(());
+        }
+        self.sync()
     }
 
     /// Make room for `bytes` of new tree blocks in one go (a snapshot copies
@@ -864,10 +951,15 @@ impl Btrfs {
     pub(crate) fn ensure_metadata_for(&mut self, bytes: u64) -> Result<()> {
         let nodesize = self.vol.nodesize as u64;
         let want = bytes + META_RESERVE_BLOCKS * nodesize;
+        let mut reclaimed = false;
         while self.alloc.meta_free() < want {
             let before = self.alloc.meta_free();
             match self.create_chunk(BLOCK_GROUP_METADATA, META_CHUNK_SIZE) {
                 Ok(()) if self.alloc.meta_free() > before => {}
+                Ok(()) | Err(Error::NoSpace) if !reclaimed => {
+                    reclaimed = true;
+                    self.reclaim_pinned(BLOCK_GROUP_METADATA)?;
+                }
                 Ok(()) | Err(Error::NoSpace) => return Err(Error::NoSpace),
                 Err(e) => return Err(e),
             }
@@ -889,9 +981,17 @@ impl Btrfs {
             ),
         );
         match self.create_chunk(BLOCK_GROUP_DATA, size) {
-            Ok(()) => Ok(()),
-            Err(Error::NoSpace) if self.alloc.data_free() > 0 => Ok(()),
-            Err(e) => Err(e),
+            Ok(()) => return Ok(()),
+            Err(Error::NoSpace) => {}
+            Err(e) => return Err(e),
+        }
+        if self.alloc.data_free() < want {
+            self.reclaim_pinned(BLOCK_GROUP_DATA)?;
+        }
+        if self.alloc.data_free() > 0 {
+            Ok(())
+        } else {
+            Err(Error::NoSpace)
         }
     }
 
@@ -983,6 +1083,7 @@ impl Btrfs {
                 flags,
                 used: 0,
                 dirty: true,
+                pinned: 0,
             },
         );
         self.alloc.free.insert(logical, size);
@@ -1044,10 +1145,28 @@ impl Btrfs {
 
     /// Reserve space ahead of a mutating operation.
     pub(crate) fn prepare_mutation(&mut self) -> Result<()> {
+        self.prepare_with(OP_RESERVE_BLOCKS + GLOBAL_RESERVE_BLOCKS)
+    }
+
+    /// [`Self::prepare_mutation`] for an operation that frees space: it may
+    /// use the global reserve, so that a full volume can still be emptied.
+    pub(crate) fn prepare_release(&mut self) -> Result<()> {
+        self.prepare_with(GLOBAL_RESERVE_BLOCKS / 2)
+    }
+
+    fn prepare_with(&mut self, blocks: u64) -> Result<()> {
         self.begin_write()?;
         self.ensure_system_space()?;
         self.ensure_metadata_space()?;
-        self.apply_pending()
+        self.apply_pending()?;
+        let need = blocks * self.vol.nodesize as u64;
+        if self.alloc.meta_free() < need {
+            self.reclaim_pinned(BLOCK_GROUP_METADATA)?;
+            if self.alloc.meta_free() < need {
+                return Err(Error::NoSpace);
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1240,7 +1359,7 @@ impl Btrfs {
             return Err(Error::CrossDevice);
         }
         let index = self.next_dir_index(dir)?;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let tr = rt(dir);
         let entry = DirEntryRaw {
             location: Key::new(ob(ino), INODE_ITEM_KEY, 0),
@@ -1489,8 +1608,8 @@ impl Btrfs {
             flags
         };
         let inode = InodeItem {
-            generation: self.generation,
-            transid: self.generation,
+            generation: self.vol.transid,
+            transid: self.vol.transid,
             size: 0,
             nbytes: 0,
             block_group: 0,
@@ -1543,7 +1662,7 @@ impl Btrfs {
             return Err(Error::Invalid);
         }
         let ino = self.create(dir, name, FileKind::Symlink, 0o777, 0)?;
-        let ext = FileExtent::encode_inline(self.generation, target);
+        let ext = FileExtent::encode_inline(self.vol.transid, target);
         {
             let mut t = self.tree();
             t.insert(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, 0), &ext)?;
@@ -1577,7 +1696,7 @@ impl Btrfs {
             target.resize(end, 0);
         }
         target[offset as usize..end].copy_from_slice(data);
-        let enc = FileExtent::encode_inline(self.generation, &target);
+        let enc = FileExtent::encode_inline(self.vol.transid, &target);
         {
             let mut t = self.tree();
             t.set_item(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, 0), &enc)?;
@@ -1656,7 +1775,7 @@ impl Btrfs {
 
     pub fn unlink(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<()> {
         let name = check_name(name)?;
-        self.prepare_mutation()?;
+        self.prepare_release()?;
         self.check_subvol_writable(dir)?;
         let ino = self.lookup_raw(dir, name)?.ok_or(Error::NotFound)?;
         if rt(ino) != rt(dir) {
@@ -1927,7 +2046,7 @@ impl Btrfs {
         if len == 0 {
             return Ok(());
         }
-        self.prepare_mutation()?;
+        self.prepare_release()?;
         let size = self.read_inode(ino)?.size;
         let end = offset.saturating_add(len).min(size);
         if offset >= end {
@@ -2457,7 +2576,7 @@ impl Btrfs {
                 z += take as u64;
             }
         }
-        let ext = FileExtent::encode_regular(self.generation, bytenr, len, 0, len);
+        let ext = FileExtent::encode_regular(self.vol.transid, bytenr, len, 0, len);
         {
             let mut t = self.tree();
             t.insert(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, pos), &ext)?;
@@ -2890,7 +3009,7 @@ impl Btrfs {
     }
 
     pub fn truncate(&mut self, ino: u64, new_size: u64) -> Result<()> {
-        self.prepare_mutation()?;
+        self.prepare_release()?;
         self.check_subvol_writable(ino)?;
         let mut inode = self.read_inode(ino)?;
         match inode.kind() {
@@ -2935,7 +3054,7 @@ impl Btrfs {
                 if end > start {
                     let mut hole = [0u8; FILE_EXTENT_REG_LEN];
                     hole.copy_from_slice(&FileExtent::encode_regular(
-                        self.generation,
+                        self.vol.transid,
                         0,
                         0,
                         0,
@@ -2964,7 +3083,7 @@ impl Btrfs {
                         } else if new_size < ram_bytes {
                             let mut data = alloc::vec![0u8; new_size as usize];
                             self.read(ino, 0, &mut data)?;
-                            let enc = FileExtent::encode_inline(self.generation, &data);
+                            let enc = FileExtent::encode_inline(self.vol.transid, &data);
                             let mut t = self.tree();
                             t.set_item(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, 0), &enc)?;
                             inode.nbytes = new_size;
@@ -3277,7 +3396,7 @@ mod compressed_tests {
         fs.alloc.note_data_extent(bytenr, disk_len, FS_TREE, ino, 0);
 
         let item = encode_compressed_regular(
-            fs.generation,
+            fs.vol.transid,
             bytenr,
             disk_len,
             0,
@@ -3375,7 +3494,7 @@ mod compressed_tests {
             .unwrap();
         let plain = payload(2000);
         let z = zlib(&plain);
-        let item = encode_compressed_inline(fs.generation, plain.len() as u64, &z);
+        let item = encode_compressed_inline(fs.vol.transid, plain.len() as u64, &z);
         fs.tree()
             .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0), &item)
             .unwrap();
@@ -3526,7 +3645,7 @@ mod compressed_tests {
             .create(root, "overcap", FileKind::Regular, 0o644, 0)
             .unwrap();
         let item = encode_compressed_regular(
-            fs.generation,
+            fs.vol.transid,
             bytenr,
             disk_len,
             0,
@@ -3593,7 +3712,7 @@ mod compressed_tests {
             .create(root, "wrap", FileKind::Regular, 0o644, 0)
             .unwrap();
         let item = encode_compressed_regular(
-            fs.generation,
+            fs.vol.transid,
             bytenr,
             disk_len,
             0u64.wrapping_sub(4096),
@@ -3637,7 +3756,7 @@ mod compressed_tests {
         // zeros -- and a write through it would land wherever the wrapped
         // arithmetic pointed.
         let at = 0u64.wrapping_sub(8192);
-        let item = FileExtent::encode_regular(fs.generation, 13 * 1024 * 1024, 16384, 0, 16384);
+        let item = FileExtent::encode_regular(fs.vol.transid, 13 * 1024 * 1024, 16384, 0, 16384);
         fs.tree()
             .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, at), &item)
             .unwrap();
@@ -3900,7 +4019,7 @@ mod inline_tests {
     fn install_inline_file(fs: &mut Btrfs, name: &str, plain: &[u8]) -> u64 {
         let root = fs.root_ino();
         let ino = fs.create(root, name, FileKind::Regular, 0o644, 0).unwrap();
-        let item = FileExtent::encode_inline(fs.generation, plain);
+        let item = FileExtent::encode_inline(fs.vol.transid, plain);
         fs.tree()
             .insert(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, 0), &item)
             .unwrap();

@@ -538,7 +538,7 @@ fn fs_info(fs: &mut Btrfs, arg: &mut [u8]) {
     let devid = sb.dev_item().map_or(1, |d| d.devid);
     let fsid = sb.fsid();
     let csum = sb.csum_type();
-    let generation = fs.generation;
+    let generation = fs.vol.transid;
     let (nodesize, sectorsize) = (fs.vol.nodesize as u32, fs.vol.sectorsize as u32);
     arg[..1024].fill(0);
     put_u64(arg, 0, devid);
@@ -597,7 +597,7 @@ fn tree_search(fs: &mut Btrfs, arg: &mut [u8], fd_root: u64, v2: bool) -> Result
     }
     // Blocks are edited in place here: every leaf carries the mount's
     // generation.
-    let transid = fs.generation;
+    let transid = fs.vol.transid;
     let mut out: Vec<u8> = Vec::new();
     let mut found = 0usize;
     let mut overflow_need = None;

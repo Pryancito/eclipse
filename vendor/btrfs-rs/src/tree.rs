@@ -1,10 +1,16 @@
-//! B-tree engine: search, range iteration and in-place editing.
+//! B-tree engine: search, range iteration and copy-on-write editing.
 //!
-//! Editing never copies-on-write: blocks are modified where they live and
-//! their checksum recomputed, keeping all parent pointers and generations
-//! valid. Structural changes (splits, new/freed blocks) go through the
-//! in-memory allocator, which records the extent-tree bookkeeping to be
-//! applied by the caller afterwards (see [`crate::alloc_ext`]).
+//! A block is edited only once it belongs to the running transaction
+//! (`Volume::transid`). One of an older generation is what the superblock
+//! on the device may point at, so the first edit of it in a transaction
+//! copies it to a new block and points its parent at the copy, all the way
+//! up to the root (Linux's `btrfs_cow_block`); the old block is freed but
+//! stays pinned until a superblock that no longer uses it is on the device
+//! (see [`crate::alloc_ext::FreeSpace::release`]). A power cut at any point
+//! then finds either the old trees or the new ones whole. Structural
+//! changes (splits, new/freed blocks) go through the in-memory allocator,
+//! which records the extent-tree bookkeeping to be applied by the caller
+//! afterwards (see [`crate::alloc_ext`]).
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -78,6 +84,14 @@ impl<'a> Tree<'a> {
     /// generation. The root tree's root is checked against the superblock
     /// generation itself, so there the block is restamped instead.
     pub(crate) fn set_tree_root(&mut self, tree: u64, bytenr: u64, level: u8) -> Result<()> {
+        // The root tree's root is checked against the generation of the
+        // superblock that commits it, so it is always a block of the running
+        // transaction: a collapsed root (a child of an older one) is copied.
+        let bytenr = if tree == ROOT_TREE {
+            self.cow(tree, bytenr, level)?
+        } else {
+            bytenr
+        };
         self.roots.insert(tree, (bytenr, level));
         let block_gen = {
             let b = self.vol.read_block(bytenr)?;
@@ -87,12 +101,6 @@ impl<'a> Tree<'a> {
             ROOT_TREE => {
                 self.vol.sb.set_root(bytenr);
                 self.vol.sb.set_root_level(level);
-                let sb_gen = self.vol.sb.generation();
-                if block_gen != sb_gen {
-                    let mut b = (*self.vol.read_block(bytenr)?).clone();
-                    header::set_generation(&mut b, sb_gen);
-                    self.vol.write_block(bytenr, b)?;
-                }
             }
             CHUNK_TREE => {
                 self.vol.sb.set_chunk_root(bytenr);
@@ -120,6 +128,91 @@ impl<'a> Tree<'a> {
             }
         }
         Ok(())
+    }
+
+    // -- copy-on-write --------------------------------------------------------
+
+    /// The block at `bytenr` made writable in the running transaction: the
+    /// block itself when it already belongs to it, otherwise a copy at a
+    /// new address (the old one freed, pinned until the commit). The caller
+    /// points whatever pointed at `bytenr` at the result.
+    pub(crate) fn cow(&mut self, tree: u64, bytenr: u64, level: u8) -> Result<u64> {
+        let block = self.read_at_level(bytenr, level)?;
+        let transid = self.vol.transid;
+        if header::generation(&block) == transid {
+            return Ok(bytenr);
+        }
+        let owner = header::owner(&block);
+        let new = self
+            .alloc
+            .alloc_tree_block(owner, level, self.meta_flags(tree))?;
+        let mut b = (*block).clone();
+        drop(block);
+        header::set_bytenr(&mut b, new);
+        header::set_generation(&mut b, transid);
+        header::set_flags(&mut b, HEADER_FLAG_WRITTEN | BACKREF_REV_MIXED);
+        self.vol.write_block(new, b)?;
+        self.alloc
+            .free_tree_block(bytenr, owner, level, self.meta_flags(tree))?;
+        self.vol.forget_block(bytenr);
+        Ok(new)
+    }
+
+    /// The root of `tree` made writable (see [`Self::cow`]), recorded where
+    /// the root is kept when it moved.
+    pub(crate) fn cow_root(&mut self, tree: u64) -> Result<(u64, u8)> {
+        let (root, level) = self.root(tree)?;
+        let new = self.cow(tree, root, level)?;
+        if new != root {
+            self.set_tree_root(tree, new, level)?;
+        }
+        Ok((new, level))
+    }
+
+    /// Child `slot` of the writable node `parent` made writable, the node
+    /// pointing at the copy before anything else happens: an edit that
+    /// then fails leaves a tree whose pointers and extent items agree.
+    fn cow_child(&mut self, tree: u64, parent: u64, slot: usize, level: u8) -> Result<u64> {
+        let child = {
+            let b = self.vol.read_block(parent)?;
+            node::blockptr(&b, slot)
+        };
+        let new = self.cow(tree, child, level)?;
+        let transid = self.vol.transid;
+        let pb = self.vol.read_block(parent)?;
+        if new != child || node::generation(&pb, slot) != transid {
+            let mut b = (*pb).clone();
+            drop(pb);
+            node::set_blockptr(&mut b, slot, new);
+            node::set_generation(&mut b, slot, transid);
+            self.vol.write_block(parent, b)?;
+        }
+        Ok(new)
+    }
+
+    /// [`Self::search`], with every block of the path made writable: the
+    /// path's addresses are the copies.
+    pub(crate) fn search_cow(&mut self, tree: u64, key: Key) -> Result<(Vec<PathElem>, bool)> {
+        let (mut path, exact) = self.search(tree, key)?;
+        let transid = self.vol.transid;
+        let mut all_new = true;
+        for e in &path {
+            let b = self.vol.read_block(e.bytenr)?;
+            if header::generation(&b) != transid {
+                all_new = false;
+                break;
+            }
+        }
+        if all_new {
+            return Ok((path, exact));
+        }
+        let (root, _) = self.cow_root(tree)?;
+        path[0].bytenr = root;
+        for i in 1..path.len() {
+            let parent = path[i - 1];
+            path[i].bytenr = self.cow_child(tree, parent.bytenr, parent.slot, path[i].level)?;
+        }
+        Ok((path, exact))
     }
 
     // -- search -------------------------------------------------------------
@@ -457,7 +550,7 @@ impl<'a> Tree<'a> {
 
     /// One descent of [`Self::insert`]: `false` when the leaf was only split.
     fn insert_once(&mut self, tree: u64, key: Key, data: &[u8]) -> Result<bool> {
-        let (root_bytenr, root_level) = self.root(tree)?;
+        let (root_bytenr, root_level) = self.cow_root(tree)?;
         let (split, inserted) = self.insert_rec(tree, root_bytenr, root_level, key, data)?;
         if let Some((split_key, split_ptr)) = split {
             // Grow the tree: new root with the old root and the new sibling.
@@ -469,7 +562,7 @@ impl<'a> Tree<'a> {
             };
             let old_gen = header::generation(&old);
             drop(old);
-            let gen = self.vol.sb.generation();
+            let gen = self.vol.transid;
             let new_root =
                 self.alloc
                     .alloc_tree_block(tree, root_level + 1, self.meta_flags(tree))?;
@@ -517,8 +610,8 @@ impl<'a> Tree<'a> {
             }
         }
         let slot = lo.saturating_sub(1);
-        let child = node::blockptr(&block, slot);
         drop(block);
+        let child = self.cow_child(tree, bytenr, slot, level - 1)?;
 
         let (split, inserted) = self.insert_rec(tree, child, level - 1, key, data)?;
 
@@ -531,21 +624,18 @@ impl<'a> Tree<'a> {
         };
         drop(child_block);
         let mut ptrs = self.node_ptrs(bytenr)?;
-        let generation = {
-            let b = self.vol.read_block(bytenr)?;
-            header::generation(&b)
-        };
+        let generation = self.vol.transid;
         ptrs[slot].0 = child_key0;
 
         let result = if let Some((new_key, new_ptr)) = split {
-            ptrs.insert(slot + 1, (new_key, new_ptr, self.vol.sb.generation()));
+            ptrs.insert(slot + 1, (new_key, new_ptr, generation));
             if ptrs.len() <= node::max_items(self.vol.nodesize) {
                 None
             } else {
                 let mid = ptrs.len() / 2;
                 let right: Vec<_> = ptrs.split_off(mid);
                 let right_key0 = right[0].0;
-                let gen = self.vol.sb.generation();
+                let gen = generation;
                 let right_bytenr =
                     self.alloc
                         .alloc_tree_block(tree, level, self.meta_flags(tree))?;
@@ -567,10 +657,7 @@ impl<'a> Tree<'a> {
         data: &[u8],
     ) -> Result<(Option<(Key, u64)>, bool)> {
         let mut items = self.leaf_items(bytenr)?;
-        let generation = {
-            let b = self.vol.read_block(bytenr)?;
-            header::generation(&b)
-        };
+        let generation = self.vol.transid;
         let slot = match items.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(_) => return Err(Error::Exists),
             Err(s) => s,
@@ -619,7 +706,7 @@ impl<'a> Tree<'a> {
             }
         }
         let right_key0 = right[0].0;
-        let gen = self.vol.sb.generation();
+        let gen = generation;
         let right_bytenr = self
             .alloc
             .alloc_tree_block(tree, 0, self.meta_flags(tree))?;
@@ -632,15 +719,12 @@ impl<'a> Tree<'a> {
 
     /// Delete the item with `key`; `NotFound` if absent.
     pub fn delete(&mut self, tree: u64, key: Key) -> Result<()> {
-        let (root_bytenr, root_level) = self.root(tree)?;
+        let (root_bytenr, root_level) = self.cow_root(tree)?;
         match self.delete_rec(tree, root_bytenr, root_level, key)? {
             DeleteOutcome::Empty if root_level > 0 => {
                 // The root node lost all its children. Replace it with an
                 // empty leaf so the tree stays valid.
-                let gen = {
-                    let b = self.vol.read_block(root_bytenr)?;
-                    header::generation(&b)
-                };
+                let gen = self.vol.transid;
                 self.write_leaf(tree, root_bytenr, gen, &[])?;
                 self.set_tree_root(tree, root_bytenr, 0)?;
             }
@@ -673,10 +757,7 @@ impl<'a> Tree<'a> {
         if level == 0 {
             drop(block);
             let mut items = self.leaf_items(bytenr)?;
-            let generation = {
-                let b = self.vol.read_block(bytenr)?;
-                header::generation(&b)
-            };
+            let generation = self.vol.transid;
             let slot = items
                 .binary_search_by(|(k, _)| k.cmp(&key))
                 .map_err(|_| Error::NotFound)?;
@@ -700,15 +781,12 @@ impl<'a> Tree<'a> {
             }
         }
         let slot = lo.saturating_sub(1);
-        let child = node::blockptr(&block, slot);
         drop(block);
+        let child = self.cow_child(tree, bytenr, slot, level - 1)?;
 
         let outcome = self.delete_rec(tree, child, level - 1, key)?;
         let mut ptrs = self.node_ptrs(bytenr)?;
-        let generation = {
-            let b = self.vol.read_block(bytenr)?;
-            header::generation(&b)
-        };
+        let generation = self.vol.transid;
         match outcome {
             DeleteOutcome::Empty => {
                 self.alloc
@@ -742,7 +820,7 @@ impl<'a> Tree<'a> {
     where
         F: FnOnce(&mut [u8]),
     {
-        let (path, exact) = self.search(tree, key)?;
+        let (path, exact) = self.search_cow(tree, key)?;
         if !exact {
             return Err(Error::NotFound);
         }
@@ -757,10 +835,10 @@ impl<'a> Tree<'a> {
     /// Replace an item's data, resizing as needed (delete+insert fallback when
     /// the leaf is full).
     pub fn set_item(&mut self, tree: u64, key: Key, data: &[u8]) -> Result<()> {
-        let (path, exact) = self.search(tree, key)?;
-        if !exact {
+        if !self.search(tree, key)?.1 {
             return self.insert(tree, key, data);
         }
+        let (path, _) = self.search_cow(tree, key)?;
         let last = path.last().unwrap();
         let block = self.vol.read_block(last.bytenr)?;
         let old_size = leaf::data_size(&block, last.slot);
@@ -776,10 +854,7 @@ impl<'a> Tree<'a> {
             // Rebuild this leaf with the new data.
             let bytenr = last.bytenr;
             let mut items = self.leaf_items(bytenr)?;
-            let generation = {
-                let b = self.vol.read_block(bytenr)?;
-                header::generation(&b)
-            };
+            let generation = self.vol.transid;
             items[last.slot].1 = data.to_vec();
             return self.write_leaf(tree, bytenr, generation, &items);
         }

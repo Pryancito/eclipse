@@ -164,10 +164,10 @@ impl Btrfs {
                 Some(z) => {
                     let mut out = z.clone();
                     out.resize(dlen as usize, 0);
-                    (encode_compressed(self.generation, len, bytenr, dlen), out)
+                    (encode_compressed(self.vol.transid, len, bytenr, dlen), out)
                 }
                 None => (
-                    FileExtent::encode_regular(self.generation, bytenr, len, 0, len),
+                    FileExtent::encode_regular(self.vol.transid, bytenr, len, 0, len),
                     buf[at..at + len as usize].to_vec(),
                 ),
             };

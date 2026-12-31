@@ -1163,6 +1163,9 @@ impl Superblock {
     pub fn generation(&self) -> u64 {
         get_u64(&self.raw, sb::OFF_GENERATION)
     }
+    pub fn set_generation(&mut self, v: u64) {
+        put_u64(&mut self.raw, sb::OFF_GENERATION, v)
+    }
     pub fn root(&self) -> u64 {
         get_u64(&self.raw, sb::OFF_ROOT)
     }

@@ -304,7 +304,7 @@ impl Btrfs {
         end: u64,
     ) -> Result<()> {
         let had_csums = inode.flags & INODE_NODATASUM == 0;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         for (fo, ext, raw) in self.extents_in_range(ino, start, end)? {
             let key = Key::new(super::ob(ino), EXTENT_DATA_KEY, fo);
             match ext {
@@ -487,7 +487,7 @@ impl Btrfs {
                 .write_logical(bytenr, &buf[at..at + got as usize])?;
             self.alloc
                 .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), pos);
-            let ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
+            let ext = FileExtent::encode_regular(self.vol.transid, bytenr, got, 0, got);
             {
                 let mut t = self.tree();
                 t.insert(
@@ -537,7 +537,7 @@ impl Btrfs {
         if self.no_holes() || end <= start {
             return Ok(());
         }
-        let hole = FileExtent::encode_regular(self.generation, 0, 0, 0, end - start);
+        let hole = FileExtent::encode_regular(self.vol.transid, 0, 0, 0, end - start);
         let mut t = self.tree();
         t.insert(
             super::rt(ino),
@@ -734,7 +734,7 @@ impl Btrfs {
         }
         let src_ext = self.extents_in_range(src, src_off, src_off + blen)?;
         self.unmap_range(dst, &mut di, dst_off, dst_off + blen)?;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let mut copies: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut cursor = dst_off;
         for (n, (fo, ext, raw)) in src_ext.into_iter().enumerate() {

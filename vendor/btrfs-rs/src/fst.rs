@@ -165,10 +165,18 @@ impl Btrfs {
             b = hi.min(bg_end);
         }
         // What the extent tree leaves free in [a, b): the allocator's free
-        // map plus the superblock stripes it keeps for itself (Linux's tree
+        // and pinned maps plus the superblock stripes it keeps for itself (Linux's tree
         // counts them free; its cache and `btrfs check` exclude them again).
         let mut want = crate::alloc_ext::RangeMap::default();
         for (s, l) in self.alloc.free.iter_overlapping(a, b) {
+            want.insert(s, l);
+        }
+        // Pinned space is free in the trees this commit writes: only this
+        // mount waits before handing it out (Linux's tree counts it free too).
+        for (s, l) in self.alloc.pinned.iter_overlapping(a, b) {
+            want.insert(s, l);
+        }
+        for (s, l) in self.alloc.committing.iter_overlapping(a, b) {
             want.insert(s, l);
         }
         for (s, l) in self.super_stripes() {

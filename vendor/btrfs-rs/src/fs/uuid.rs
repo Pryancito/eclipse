@@ -99,7 +99,7 @@ impl Btrfs {
         }
         let old: [u8; 16] = item[279..295].try_into().unwrap();
         self.uuid_tree_remove(&old, UUID_KEY_RECEIVED_SUBVOL, id)?;
-        let rtransid = self.generation;
+        let rtransid = self.vol.transid;
         let now = self.now();
         self.tree().update_in_place(ROOT_TREE, key, |d| {
             d[279..295].copy_from_slice(&uuid);

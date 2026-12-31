@@ -600,8 +600,8 @@ impl Btrfs {
         for (&old, &new) in &moved {
             let len = exts[&old].0;
             self.move_csums(old, new, len)?;
-            self.alloc.account(old, len, -1)?;
-            self.alloc.free.insert(old, len);
+            // The committed trees still point at the old copy: pinned.
+            self.alloc.release(old, len)?;
             if self.shared.remove(&old) {
                 self.shared.insert(new);
             }
@@ -703,6 +703,7 @@ impl Btrfs {
             return Err(Error::Corrupt("tree level mismatch"));
         }
         let mut buf: Option<Vec<u8>> = None;
+        let transid = self.vol.transid;
         if level > 0 {
             let n = header::nritems(&block) as usize;
             for slot in 0..n {
@@ -711,11 +712,17 @@ impl Btrfs {
                 if nc != child {
                     let b = buf.get_or_insert_with(|| (*block).clone());
                     node::set_blockptr(b, slot, nc);
+                    // Every block moved is one of this transaction.
+                    node::set_generation(b, slot, transid);
                 }
             }
         }
         let nodesize = self.vol.nodesize as u64;
-        let out = if bytenr >= range.0 && bytenr < range.1 {
+        // A block that moves, or that changed and belongs to a committed
+        // transaction, goes to a new address: the old one is what the
+        // superblock on the device may point at.
+        let committed = header::generation(&block) != transid;
+        let out = if (bytenr >= range.0 && bytenr < range.1) || (buf.is_some() && committed) {
             let ty = tree_block_type(header::owner(&block));
             let new = self
                 .alloc
@@ -724,11 +731,11 @@ impl Btrfs {
             self.alloc.account(new, nodesize, 1)?;
             let mut b = buf.unwrap_or_else(|| (*block).clone());
             header::set_bytenr(&mut b, new);
+            header::set_generation(&mut b, transid);
             drop(block);
             self.vol.write_block(new, b)?;
             self.vol.forget_block(bytenr);
-            self.alloc.account(bytenr, nodesize, -1)?;
-            self.alloc.free.insert(bytenr, nodesize);
+            self.alloc.release(bytenr, nodesize)?;
             moved.push((bytenr, new));
             new
         } else {

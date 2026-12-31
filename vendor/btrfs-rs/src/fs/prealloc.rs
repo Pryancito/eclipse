@@ -103,7 +103,7 @@ impl Btrfs {
             self.unmap_range(ino, &mut inode, at, at + got)?;
             self.alloc
                 .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), at);
-            let mut ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
+            let mut ext = FileExtent::encode_regular(self.vol.transid, bytenr, got, 0, got);
             ext[20] = FILE_EXTENT_PREALLOC;
             {
                 let mut t = self.tree();
@@ -140,7 +140,7 @@ impl Btrfs {
         let sector = self.vol.sectorsize as u64;
         let a = offset / sector * sector;
         let b = end.div_ceil(sector) * sector;
-        let generation = self.generation;
+        let generation = self.vol.transid;
         let _ = inode;
         let mut changed = false;
         for (fo, ext, raw) in self.extents_in_range(ino, a, b)? {

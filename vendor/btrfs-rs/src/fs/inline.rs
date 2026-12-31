@@ -40,7 +40,7 @@ impl Btrfs {
         inode.nbytes = 0;
         buf.resize(new_size as usize, 0);
         buf[offset as usize..end as usize].copy_from_slice(data);
-        let item = FileExtent::encode_inline(self.generation, &buf);
+        let item = FileExtent::encode_inline(self.vol.transid, &buf);
         {
             let mut t = self.tree();
             t.insert(
