@@ -1936,13 +1936,11 @@ fn mmap_len_check(len: usize) -> LxResult<()> {
 /// `madvise(2)` advice values this kernel accepts. All of zCore's target arches
 /// (x86_64/aarch64/riscv64) share this (asm-generic) numbering:
 ///   0 NORMAL, 1 RANDOM, 2 SEQUENTIAL, 3 WILLNEED, 4 DONTNEED, 8 FREE,
-///   12 MERGEABLE, 13 UNMERGEABLE, 14 HUGEPAGE, 15 NOHUGEPAGE, 16 DONTDUMP,
+///   14 HUGEPAGE, 15 NOHUGEPAGE, 16 DONTDUMP,
 ///   17 DODUMP, 20 COLD, 21 PAGEOUT, 100 HWPOISON, 101 SOFT_OFFLINE.
 /// Each of these is either honoured (4 and 8 discard the pages) or a hint a
 /// kernel may ignore without anyone being able to tell.
-const KNOWN_MADVISE: &[usize] = &[
-    0, 1, 2, 3, 4, 8, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 100, 101,
-];
+const KNOWN_MADVISE: &[usize] = &[0, 1, 2, 3, 4, 8, 10, 11, 14, 15, 16, 17, 20, 21, 100, 101];
 
 /// `MADV_DONTFORK`: a forked child gets none of the range.
 const MADV_DONTFORK: usize = 10;
@@ -1965,7 +1963,11 @@ const MADV_DODUMP: usize = 17;
 /// it, so parent and child went on producing the same DRBG output after a
 /// fork, and repeated nonces and keys. Told `EINVAL`, as on a kernel older
 /// than 4.14, they fall back to detecting the fork another way.
-const UNHONOURED_MADVISE: &[usize] = &[9, 18, 19];
+///
+/// `MADV_MERGEABLE` 12 and `MADV_UNMERGEABLE` 13 too: there is no KSM here,
+/// and a Linux built without `CONFIG_KSM` refuses both (`madvise_behavior_valid`).
+/// LTP `madvise02` checks exactly that when `/sys/kernel/mm/ksm` is absent.
+const UNHONOURED_MADVISE: &[usize] = &[9, 12, 13, 18, 19];
 
 /// Whether `advice` is a `madvise(2)` value this kernel accepts. Pure, so the
 /// classification is unit-testable independently of the syscall plumbing.
