@@ -30,6 +30,8 @@ pub mod log;
 /// and the kernel cannot disagree on it.
 #[path = "../../../vendor/rcore-fs/src/path_bytes.rs"]
 pub mod path_bytes;
+/// The device and arguments of `mkfs.eclipsefs` and `fsck.eclipsefs`.
+pub mod progs;
 pub mod serve;
 pub mod tail;
 pub mod tree;
