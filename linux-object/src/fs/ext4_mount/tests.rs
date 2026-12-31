@@ -119,3 +119,19 @@ fn fallocate_on_a_volume_without_extents() {
     file.read_at(4096 * 3, &mut buf).unwrap();
     assert_eq!(buf, [0u8; 16]);
 }
+
+/// `-o minixdf`: `statfs` says every block of the volume; `bsddf` (the
+/// default) less what the metadata takes (ext4/042).
+#[test]
+fn minixdf_counts_every_block() {
+    let Some(disk) = ext4_disk(&[]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(5, disk, String::from("sdf")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let bsd = fs.info().blocks;
+    apply_mount_options(&fs, "acl,minixdf").unwrap();
+    let minix = fs.info().blocks;
+    assert_eq!(minix as u64 * fs.info().bsize as u64, 64 << 20);
+    assert!(bsd < minix);
+    apply_mount_options(&fs, "bsddf").unwrap();
+    assert_eq!(fs.info().blocks, bsd);
+}

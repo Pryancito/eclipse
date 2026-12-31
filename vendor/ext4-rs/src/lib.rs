@@ -26,6 +26,7 @@ mod fs;
 pub mod layout;
 mod ops;
 pub mod quota;
+mod mmp;
 mod resize;
 pub mod verity;
 pub mod xattr;

@@ -46,6 +46,11 @@ impl Tree for Ext4 {
         if fs.has_quota_feature() {
             return Err(String::from("volume with quota: the kernel mounts it"));
         }
+        // The kernel's mount marks the MMP block clean at its unmount.
+        if fs.has_feature_mmp() {
+            let _ = fs.unmount();
+            return Err(String::from("volume with mmp: the kernel mounts it"));
+        }
         fs.set_clock(wall_clock);
         Ok(fs)
     }

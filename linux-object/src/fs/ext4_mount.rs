@@ -308,7 +308,7 @@ impl FileSystem for Ext4MountFs {
     fn shutdown(&self, flags: u32) -> Result<()> {
         // 2 (`NOLOGFLUSH`) drops what is not on the volume yet.
         if flags != 2 && !self.is_shut_down() {
-            let _ = self.locked().sync();
+            let _ = self.locked().unmount();
         }
         self.down.store(true, Ordering::Release);
         Ok(())

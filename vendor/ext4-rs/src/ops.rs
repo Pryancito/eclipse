@@ -1504,7 +1504,20 @@ impl Ext4 {
             return Ok(());
         }
         self.write_check()?;
+        let first = if le::u32(&self.sb, S_REV_LEVEL) == 0 {
+            11
+        } else {
+            le::u32(&self.sb, S_FIRST_INO)
+        };
+        let max = le::u32(&self.sb, S_INODES_COUNT);
         while ino != 0 && seen.insert(ino) {
+            // `ext4_orphan_get`: a number no orphan can have (a reserved
+            // inode, past the last) ends the list, which is dropped; the
+            // volume still mounts (ext4/038).
+            if ino < first || ino > max {
+                log::warn!("ext4: bad orphan inode {ino}: list dropped");
+                break;
+            }
             let next = le::u32(&self.node(ino)?.raw, I_DTIME);
             let links = le::u16(&self.node(ino)?.raw, I_LINKS);
             le::put32(&mut self.node(ino)?.raw, I_DTIME, 0);

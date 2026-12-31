@@ -173,6 +173,8 @@ pub struct Ext4 {
     reserve_ok: fn(u32, u32) -> bool,
     /// Writing out block maps: their blocks come from the reserve too.
     flushing: bool,
+    /// `statfs` counts every block, metadata too (`minixdf`).
+    minixdf: bool,
     /// Metadata blocks whose checksum was checked when first read from the
     /// disk (extent tree and xattr blocks); what this volume writes it seals.
     pub(crate) csum_ok: BTreeSet<u64>,
@@ -253,7 +255,11 @@ impl Ext4 {
         let gdt_start = first_data_block + 1;
         let gdt_len = (groups as usize * desc_size).div_ceil(bs) * bs;
         let mut gdt = vec![0u8; gdt_len];
-        dev.read_at(gdt_start * bs as u64, &mut gdt)?;
+        let per = (bs / desc_size) as u64;
+        for (i, chunk) in gdt.chunks_mut(bs).enumerate() {
+            let at = gdt_block_at(&sb, i as u64, first_data_block, bpg as u64, per);
+            dev.read_at(at * bs as u64, chunk)?;
+        }
         let seed = csum_seed(&sb);
         let flex = if incompat & INCOMPAT_FLEX_BG != 0 {
             1u32 << sb[S_LOG_GROUPS_PER_FLEX].min(31)
@@ -291,6 +297,7 @@ impl Ext4 {
             quota: Default::default(),
             reserve_ok: |_, _| true,
             flushing: false,
+            minixdf: false,
             csum_ok: BTreeSet::new(),
             bad_groups: BTreeSet::new(),
         };
@@ -305,6 +312,9 @@ impl Ext4 {
             }
         }
         fs.check_journal()?;
+        if !fs.read_only {
+            fs.mmp_claim()?;
+        }
         fs.overhead = fs.count_overhead()?;
         // Quota before the orphans, whose blocks it counts.
         fs.load_hidden_quota()?;
@@ -394,6 +404,11 @@ impl Ext4 {
         let v = self.incompat() | bits;
         le::put32(&mut self.sb, S_FEATURE_INCOMPAT, v);
         Ok(())
+    }
+
+    /// Multiple mount protection (`mmp`): the mount stamps a block.
+    pub fn has_feature_mmp(&self) -> bool {
+        self.incompat() & INCOMPAT_MMP != 0
     }
 
     pub fn has_feature_encrypt(&self) -> bool {
@@ -518,6 +533,29 @@ impl Ext4 {
         (self.groups as u64 * self.desc_size as u64).div_ceil(self.bs as u64)
     }
 
+    /// The descriptor blocks right after the superblock: all of them, but
+    /// with `meta_bg` those before `s_first_meta_bg`.
+    fn contiguous_gdt_blocks(&self) -> u64 {
+        if self.incompat() & INCOMPAT_META_BG != 0 {
+            self.gdt_blocks().min(le::u32(&self.sb, S_FIRST_META_BG) as u64)
+        } else {
+            self.gdt_blocks()
+        }
+    }
+
+    /// Where descriptor block `i` is on the disk.
+    fn gdt_block_loc(&self, i: u64) -> u64 {
+        let per = (self.bs / self.desc_size) as u64;
+        gdt_block_at(&self.sb, i, self.first_data_block, self.bpg as u64, per)
+    }
+
+    /// The blocks at the start of group `g` its superblock copy and
+    /// descriptor blocks take.
+    pub(crate) fn group_base_meta(&self, g: u32) -> u64 {
+        let per = (self.bs / self.desc_size) as u64;
+        group_base_meta(&self.sb, g, self.gdt_blocks(), per)
+    }
+
     // ---- the metadata block cache ----
 
     fn trim_cache(&mut self) {
@@ -547,7 +585,7 @@ impl Ext4 {
     }
 
     fn check_block(&self, b: u64) -> Result<()> {
-        if b >= self.blocks_count || b < self.gdt_start + self.gdt_blocks() {
+        if b >= self.blocks_count || b < self.gdt_start + self.contiguous_gdt_blocks() {
             return Err(Error::Corrupt("block number"));
         }
         Ok(())
@@ -666,13 +704,10 @@ impl Ext4 {
                 }
             }
         };
-        if group_has_super(&self.sb, g) {
-            let resv = le::u16(&self.sb, S_RESERVED_GDT_BLOCKS) as u64;
-            // The superblock (block 0 of the group, or 1 with 1 KiB blocks
-            // where the first data block is 1), the descriptors and the
-            // blocks kept for their growth.
-            mark(first, 1 + self.gdt_blocks() + resv);
-        }
+        // The superblock (block 0 of the group, or 1 with 1 KiB blocks
+        // where the first data block is 1), the descriptors and the blocks
+        // kept for their growth.
+        mark(first, self.group_base_meta(g));
         let itable_blocks = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs as u64);
         for h in 0..self.groups {
             mark(self.block_bitmap_of(h), 1);
@@ -734,6 +769,12 @@ impl Ext4 {
 
     /// Up to `want` free blocks in a row, from `goal` on: where they start
     /// and how many.
+    /// `minixdf` (`true`) or `bsddf`: whether `statfs` says the volume's
+    /// size whole, or less what its metadata takes (the default).
+    pub fn set_minixdf(&mut self, on: bool) {
+        self.minixdf = on;
+    }
+
     /// Who may take the reserved blocks (`resuid=`/`resgid=` and root's
     /// share, `ext4_has_free_clusters`): `ok(resuid, resgid)` answers for
     /// the caller. Without it everyone may.
@@ -1079,6 +1120,13 @@ impl Ext4 {
 
     // ---- writing it all out ----
 
+    /// The last of a mount: everything to the disk, and the volume marked
+    /// as no host's (multiple mount protection).
+    pub fn unmount(&mut self) -> Result<()> {
+        self.sync()?;
+        self.mmp_release()
+    }
+
     /// Everything changed goes to the disk.
     pub fn sync(&mut self) -> Result<()> {
         if self.read_only {
@@ -1131,7 +1179,7 @@ impl Ext4 {
             for i in gdt_blocks {
                 let bytes = &self.gdt[i * self.bs..(i + 1) * self.bs];
                 self.dev
-                    .write_at((self.gdt_start + i as u64) * self.bs as u64, bytes)?;
+                    .write_at(self.gdt_block_loc(i as u64) * self.bs as u64, bytes)?;
             }
             self.dirty_groups.clear();
             self.write_super()?;
@@ -1167,7 +1215,7 @@ impl Ext4 {
         // What metadata takes is not counted as the disk's (Linux's
         // `s_overhead`): the groups' tables and the copies of the
         // superblock.
-        let overhead = self.overhead;
+        let overhead = if self.minixdf { 0 } else { self.overhead };
         let blocks = self.blocks_count - overhead;
         FsStat {
             block_size: self.bs as u64,
@@ -1187,13 +1235,9 @@ impl Ext4 {
             return Ok(ov);
         }
         let itable_blocks = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs as u64);
-        let resv = le::u16(&self.sb, S_RESERVED_GDT_BLOCKS) as u64;
         let mut n = self.first_data_block;
         for g in 0..self.groups {
-            if group_has_super(&self.sb, g) {
-                n += 1 + self.gdt_blocks() + resv;
-            }
-            n += 2 + itable_blocks;
+            n += self.group_base_meta(g) + 2 + itable_blocks;
         }
         // The journal is a file, and Linux counts it too.
         if self.compat() & COMPAT_HAS_JOURNAL != 0 && le::u32(&self.sb, 0xE0) == JOURNAL_INO {

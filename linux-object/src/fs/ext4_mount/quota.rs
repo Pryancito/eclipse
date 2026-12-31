@@ -70,9 +70,13 @@ pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxRes
         return Ok(());
     };
     let mut opts = 0u8;
+    let mut df = None;
     for w in data.split(',').map(str::trim) {
         let key = w.split('=').next().unwrap_or("");
         match key {
+            // What `statfs` counts: every block, or less the metadata.
+            "minixdf" => df = Some(true),
+            "bsddf" => df = Some(false),
             "usrquota" | "quota" => opts |= OPT_QUOTA | OPT_TYPE[0],
             "grpquota" => opts |= OPT_QUOTA | OPT_TYPE[1],
             "prjquota" => opts |= OPT_QUOTA | OPT_TYPE[2],
@@ -80,6 +84,9 @@ pub(crate) fn apply_mount_options(fs: &Arc<dyn FileSystem>, data: &str) -> LxRes
             "noquota" => opts = 0,
             _ => {}
         }
+    }
+    if let Some(minix) = df {
+        e.locked().set_minixdf(minix);
     }
     if opts == 0 {
         return Ok(());

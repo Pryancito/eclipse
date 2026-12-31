@@ -178,3 +178,80 @@ fn a_corrupt_xattr_block_takes_no_new_attributes() {
         .xattr_set(f, 1, b"newkey", Some(&[b'v'; 300]), 0)
         .is_err());
 }
+
+/// An orphan list that starts at a reserved inode (or past the last) is
+/// dropped, and the volume mounts (`ext4_orphan_get`, ext4/038).
+#[test]
+fn a_bad_orphan_list_is_dropped_not_fatal() {
+    if !have_progs() {
+        return;
+    }
+    for ino in [1u32, 7, 10, 99_999_999] {
+        let img = mkfs("orphan", &[]);
+        debugfs(&img.0, &format!("ssv last_orphan {ino}"), true);
+        let mut fs = mount(&img.0).unwrap_or_else(|e| panic!("orphan {ino}: {e:?}"));
+        fs.sync().unwrap();
+        drop(fs);
+        let sb = debugfs(&img.0, "stats", false);
+        assert!(!sb.contains("Last orphan"), "{ino}: {sb}");
+    }
+}
+
+/// Small groups (`mke2fs -g 256`, ext4/058): many of them, each with its
+/// tables, and the volume mounts and takes files.
+#[test]
+fn small_block_groups_mount() {
+    if !have_progs() {
+        return;
+    }
+    // 1 KiB blocks: 256 groups, 16 descriptors a block, 16 meta groups.
+    let img = mkfs("g256", &["-b", "1024", "-g", "256"]);
+    let mut fs = mount(&img.0).expect("a volume of 256-block groups");
+    let root = fs.root_ino();
+    let f = fs
+        .create_as(root, "f", FileKind::Regular, 0o644, 0, 0, 0)
+        .unwrap();
+    for k in 0..40 {
+        let d = fs
+            .create_as(root, &format!("d{k}"), FileKind::Dir, 0o755, 0, 0, 0)
+            .unwrap();
+        fs.create_as(d, "x", FileKind::Regular, 0o644, 0, 0, 0)
+            .unwrap();
+    }
+    fs.write(f, 0, &vec![1u8; 20 << 20]).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let out = Command::new("e2fsck").arg("-fn").arg(&img.0).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// Multiple mount protection (ext4/011): a mount claims the MMP block and
+/// unmount leaves it clean for e2fsck; a block that fails its checksum
+/// refuses the mount until e2fsck repairs it.
+#[test]
+fn the_mmp_block_is_claimed_released_and_checked() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("mmp", &["-O", "mmp", "-E", "mmp_update_interval=2"]);
+    let stats = debugfs(&img.0, "stats", false);
+    let blk = first_number(&stats, "MMP block number:");
+    {
+        let mut fs = mount(&img.0).expect("a volume with mmp mounts");
+        let root = fs.root_ino();
+        fs.create_as(root, "file0", FileKind::Regular, 0o644, 0, 0, 0)
+            .unwrap();
+        fs.unmount().unwrap();
+    }
+    let out = Command::new("e2fsck").arg("-fn").arg(&img.0).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    poke(&img.0, blk * 4096 + 16, b"bbbbbbbb");
+    assert!(mount(&img.0).is_err(), "a corrupt MMP block refuses the mount");
+    let fix = Command::new("e2fsck").arg("-fy").arg(&img.0).output().unwrap();
+    assert!(fix.status.code().unwrap_or(8) < 4);
+    assert!(mount(&img.0).is_ok(), "repaired, it mounts");
+}
