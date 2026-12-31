@@ -44,7 +44,7 @@ fn without_swap_nothing_moves() {
     swap::set_store(None);
     let vmo = anon(4, 1);
     assert_eq!(reclaim(4 * PAGE), 0);
-    assert_eq!(reclaim_from(&[vmo.clone()], 4 * PAGE), 0);
+    assert_eq!(reclaim_from(&[Arc::downgrade(&vmo)], 4 * PAGE), 0);
     assert_eq!(vmo.resident_pages(), 4);
     assert_eq!(count(), 0);
 }
@@ -56,13 +56,13 @@ fn idle_pages_go_until_the_want_is_met_and_the_next_call_starts_further_on() {
     swap::set_store(Some(store.clone()));
     let objects = [anon(4, 1), anon(4, 2), anon(4, 3)];
     NEXT.store(0, Ordering::Relaxed);
-    assert_eq!(reclaim_from(&objects, 3 * PAGE), 3 * PAGE);
+    assert_eq!(reclaim_from(&weak(&objects), 3 * PAGE), 3 * PAGE);
     assert_eq!(
         objects[0].swapped_pages(),
         3,
         "the first object was not asked first"
     );
-    assert_eq!(reclaim_from(&objects, 3 * PAGE), 3 * PAGE);
+    assert_eq!(reclaim_from(&weak(&objects), 3 * PAGE), 3 * PAGE);
     assert_eq!(
         objects[1].swapped_pages(),
         3,
@@ -98,4 +98,19 @@ fn a_fork_copy_that_fits_asks_nothing_and_one_that_does_not_asks_the_difference(
     assert_eq!(room_short(1000 * M, 500 * M), Some(516 * M));
     // The margin is room the copy needs too.
     assert_eq!(room_short(490 * M, 500 * M), Some(6 * M));
+}
+
+fn weak(objects: &[Arc<VmObject>]) -> alloc::vec::Vec<Weak<VmObject>> {
+    objects.iter().map(Arc::downgrade).collect()
+}
+
+#[test]
+fn an_object_that_goes_during_a_pass_is_skipped_and_not_held() {
+    let _serial = SERIAL.lock();
+    let gone = VmObject::new_paged(1);
+    gone.set_anon_private();
+    let list = [Arc::downgrade(&gone)];
+    drop(gone);
+    assert!(list[0].upgrade().is_none(), "the pass list kept it alive");
+    assert_eq!(reclaim_from(&list, PAGE), 0);
 }

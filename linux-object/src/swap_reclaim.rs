@@ -13,7 +13,10 @@
 //! once. Processes are taken in turn, from where the last call stopped, so
 //! the same one is not always the first to lose pages.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use zircon_object::vm::{swap, VmObject};
 
@@ -40,11 +43,21 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// touched (and forget it), the second takes what stayed idle since.
 const SWEEPS: usize = 2;
 
-/// The private anonymous objects of every live process.
-fn objects() -> Vec<Arc<VmObject>> {
+/// The private anonymous objects of every live process, held weakly: a
+/// pass over all of them takes a while (seconds, with a lot to compress),
+/// and a process that exits meanwhile must get its memory back at once,
+/// not when the pass ends. Held strongly, the memory of a `fork` child
+/// that exited under pressure stayed taken for as long as reclaim went on.
+fn objects() -> Vec<Weak<VmObject>> {
     let mut out = Vec::new();
     for proc in crate::process::live_processes() {
-        if proc.vmar().anon_objects(&mut out).is_err() {
+        let mut theirs = Vec::new();
+        let full = proc.vmar().anon_objects(&mut theirs).is_err();
+        if out.try_reserve(theirs.len()).is_err() {
+            break;
+        }
+        out.extend(theirs.iter().map(Arc::downgrade));
+        if full {
             break;
         }
     }
@@ -96,7 +109,7 @@ fn room_short(need: usize, free: usize) -> Option<usize> {
 }
 
 /// [`reclaim`] over `objects`, taken in turn from [`NEXT`].
-fn reclaim_from(objects: &[Arc<VmObject>], want: usize) -> usize {
+fn reclaim_from(objects: &[Weak<VmObject>], want: usize) -> usize {
     if objects.is_empty() {
         return 0;
     }
@@ -110,9 +123,13 @@ fn reclaim_from(objects: &[Arc<VmObject>], want: usize) -> usize {
             last = at;
             // An error is a page that could not come back for a fork or a
             // store that ran out of room: what went before still counts.
-            let Ok((out, _)) = objects[at].swap_out_idle(want - gone) else {
+            let Some(vmo) = objects[at].upgrade() else {
                 continue;
             };
+            let Ok((out, _)) = vmo.swap_out_idle(want - gone) else {
+                continue;
+            };
+            drop(vmo);
             gone += out;
             if gone >= want {
                 break 'sweeps;
@@ -126,7 +143,7 @@ fn reclaim_from(objects: &[Arc<VmObject>], want: usize) -> usize {
 /// Every page out in swap back in memory, as far as there is room: what
 /// `swapoff` does before it lets an area go (`try_to_unuse`).
 pub fn bring_back_all() {
-    for vmo in objects() {
+    for vmo in objects().iter().filter_map(Weak::upgrade) {
         let _ = vmo.swap_in_all();
     }
 }
@@ -138,7 +155,11 @@ fn count() -> usize {
     if swap::store().is_none() {
         return 0;
     }
-    let resident: usize = objects().iter().map(|vmo| vmo.resident_pages()).sum();
+    let resident: usize = objects()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .map(|vmo| vmo.resident_pages())
+        .sum();
     weigh(resident * PAGE, SWAPPINESS.load(Ordering::Relaxed))
 }
 
