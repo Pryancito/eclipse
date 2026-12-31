@@ -110,7 +110,10 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
         out.resize(HEADER + n * EXTENT, 0);
         for (i, &(logical, physical, length, mut f)) in extents.iter().take(n).enumerate() {
             let o = HEADER + i * EXTENT;
-            if logical + length >= size || (i + 1 == extents.len() && end >= size) {
+            // The file's last extent, which may be preallocated room past
+            // its end (`fallocate -k`): one that only reaches the end is not
+            // the last while room follows it (generic/677).
+            if i + 1 == extents.len() && (end >= size || logical + length >= size) {
                 f |= FIEMAP_EXTENT_LAST;
             }
             put64(&mut out, o, logical);

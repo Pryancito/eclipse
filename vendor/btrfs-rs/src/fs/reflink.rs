@@ -479,12 +479,22 @@ impl Btrfs {
                 }
             }
         }
+        // The data goes to the device before the file's mapping changes: a
+        // write the device refuses leaves the file as it was, its old
+        // (shared) extents still mapped (xfstests generic/329).
+        let mut at = 0usize;
+        for &(bytenr, got) in &got_all {
+            if let Err(err) = self.vol.write_logical(bytenr, &buf[at..at + got as usize]) {
+                for (bytenr, got) in got_all {
+                    self.alloc.unreserve_data(bytenr, got)?;
+                }
+                return Err(err);
+            }
+            at += got as usize;
+        }
         self.unmap_range(ino, inode, s, e)?;
         let mut pos = s;
         for (bytenr, got) in got_all {
-            let at = (pos - s) as usize;
-            self.vol
-                .write_logical(bytenr, &buf[at..at + got as usize])?;
             self.alloc
                 .note_data_extent(bytenr, got, super::rt(ino), super::ob(ino), pos);
             let ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);

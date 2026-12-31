@@ -70,6 +70,13 @@ pub(super) fn remove_privs_on_write(inode: &Arc<dyn INode>) {
     if crate::fs::btrfs_verity_target(inode).is_some() || inode.fs_flags().is_none() {
         return;
     }
+    remove_privs_by_current(inode);
+}
+
+/// `file_remove_privs` of `inode` for the calling thread's process, on any
+/// filesystem: what a reflink into a file does before it changes the data
+/// (`generic_remap_file_range_prep`, generic/513).
+pub fn remove_privs_by_current(inode: &Arc<dyn INode>) {
     let Ok(meta) = inode.metadata() else { return };
     kill_capability(inode, &meta);
     if meta.mode & (S_ISUID | S_ISGID) == 0 {
