@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use ext4::layout::{FL_APPEND, FL_IMMUTABLE, FL_USER_MODIFIABLE, FL_USER_VISIBLE};
 use ext4::{Error as E4, Ext4, FileKind};
@@ -20,7 +20,12 @@ use super::btrfs_mount::DevAdapter;
 use super::yielding::YieldingMutex;
 
 mod crypt;
+mod quota;
+#[cfg(test)]
+mod tests;
 mod verity;
+pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
+pub use quota::{ext4_projid, ext4_set_projid, ext4_statfs_project};
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{
@@ -70,6 +75,11 @@ pub(super) fn map_err(e: E4) -> FsError {
         E4::NoData => FsError::EntryNotFound,
         E4::Range => FsError::OutOfRange,
         E4::NotPermitted => FsError::NotPermitted,
+        E4::QuotaExceeded => FsError::Errno(122),
+        E4::CrossDevice => FsError::NotSameFs,
+        E4::Busy => FsError::Busy,
+        E4::Access => FsError::Errno(13),
+        E4::NoQuota => FsError::Errno(3),
     }
 }
 
@@ -110,18 +120,23 @@ pub struct Ext4MountFs {
     crypt: crypt::CryptState,
     /// fs-verity: the verity files seen, and those being enabled.
     verity: super::verity_files::VerityFiles,
+    /// The quota mount options (`quota::OPT_*`).
+    quota_opts: AtomicU8,
 }
 
 impl Ext4MountFs {
-    pub fn open(backend: &MountBackend, read_only: bool) -> Result<Arc<Self>> {
+    /// `rdev`, the block device's number, is the mount's `st_dev`, as on
+    /// Linux; a volume in a file gets one of its own.
+    pub fn open(backend: &MountBackend, read_only: bool, rdev: Option<usize>) -> Result<Arc<Self>> {
         let size = backend_size(backend)?;
         let device = device_from_backend(backend)?;
         let adapter: Arc<dyn ext4::BlockDevice> =
             Arc::new(DevAdapter::for_backend(device, size, backend));
         let mut fs = Ext4::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
+        fs.set_quota_ignore(quota::may_pass_limits);
         let arc = Arc::new(Self {
-            dev: stable_dev(fs.uuid()),
+            dev: rdev.unwrap_or_else(|| stable_dev(fs.uuid())),
             inner: YieldingMutex::new(fs),
             this: Mutex::new(Weak::new()),
             live: Mutex::new(BTreeMap::new()),
@@ -130,6 +145,7 @@ impl Ext4MountFs {
             down: AtomicBool::new(false),
             crypt: Default::default(),
             verity: Default::default(),
+            quota_opts: AtomicU8::new(0),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
         if arc.inner.lock().has_feature_encrypt() {
@@ -293,6 +309,10 @@ impl FileSystem for Ext4MountFs {
         }
         self.down.store(true, Ordering::Release);
         Ok(())
+    }
+
+    fn as_any_ref(&self) -> Option<&dyn Any> {
+        Some(self)
     }
 
     fn is_shut_down(&self) -> bool {
@@ -1013,6 +1033,10 @@ pub(super) fn ext4_extents(
     )
 }
 
-pub fn open_ext4(backend: &MountBackend, read_only: bool) -> Result<Arc<dyn FileSystem>> {
-    Ext4MountFs::open(backend, read_only).map(|fs| fs as Arc<dyn FileSystem>)
+pub fn open_ext4(
+    backend: &MountBackend,
+    read_only: bool,
+    rdev: Option<usize>,
+) -> Result<Arc<dyn FileSystem>> {
+    Ext4MountFs::open(backend, read_only, rdev).map(|fs| fs as Arc<dyn FileSystem>)
 }

@@ -44,6 +44,13 @@ impl MountBackend {
     }
 }
 
+/// The device number of `inode` when it is a block device: the `st_dev` of
+/// a filesystem Linux mounts from it (quota-tools find a mount by it).
+pub fn rdev_of(inode: &Arc<dyn INode>) -> Option<usize> {
+    let m = inode.metadata().ok()?;
+    (m.type_ == rcore_fs::vfs::FileType::BlockDevice).then_some(m.rdev)
+}
+
 /// Whether `inode` is a block device whose disk is read-only.
 pub fn is_read_only_disk(inode: &Arc<dyn INode>) -> bool {
     inode

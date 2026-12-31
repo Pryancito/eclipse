@@ -579,7 +579,7 @@ impl Ext4 {
             le::put16(raw, I_BLOCKS_HIGH, (v >> 32) as u16);
         }
         node.dirty = true;
-        Ok(())
+        self.quota_space(ino, sectors * 512)
     }
 
     /// After a change to `ino`'s list: the tree's blocks it will take

@@ -306,6 +306,7 @@ impl Ext4 {
         }
         if b == 0 {
             let goal = self.inode_table_of((ino - 1) / self.ipg);
+            self.quota_room(ino, 1)?;
             b = self.alloc_blocks(goal, 1)?.0;
             self.block_new(b)?;
             self.add_blocks(ino, 1)?;
