@@ -92,6 +92,10 @@ pub struct WindowContext {
     /// pty. Es lo que hace falta para plegarlos, que es lo propio de LunarTerm.
     /// El cajetin de gemma4 de esta ventana.
     cajetin: crate::cajetin::Cajetin,
+    /// Para despertar al bucle desde el hilo del modelo, y para preguntarle el
+    /// paso siguiente de una investigacion **desde el pintado**: una
+    /// investigacion avanza sola, sin que nadie toque una tecla.
+    event_proxy: EventProxy,
     /// Los bloques de esta ventana: los apunta el lector de marcas que envuelve
     /// la pty y los pinta `Display::draw`.
     registro: Arc<FairMutex<crate::bloques::Registro>>,
@@ -114,6 +118,29 @@ pub struct WindowContext {
 }
 
 impl WindowContext {
+    /// **Lo de Eclipse**: hace lo que el cajetin pida, desde el pintado.
+    ///
+    /// Es el hermano del de `ActionContext`, y los dos llaman al mismo sitio:
+    /// `event::atender_al_cajetin_con`.
+    fn atender_al_cajetin(&mut self, hacer: crate::cajetin::Hacer) {
+        #[cfg(not(windows))]
+        let directorio = crate::event::foreground_process_path(self.master_fd, self.shell_pid)
+            .ok()
+            .map(|ruta| ruta.display().to_string());
+        #[cfg(windows)]
+        let directorio = None;
+        let proxy = self.event_proxy.clone();
+        crate::event::atender_al_cajetin_con(
+            &mut self.cajetin,
+            &self.notifier,
+            &self.registro,
+            move || proxy.send_event(crate::event::EventType::Terminal(TerminalEvent::Wakeup)),
+            directorio,
+            hacer,
+            None,
+        );
+    }
+
     /// Create initial window context that does bootstrapping the graphics API we're going to use.
     pub fn initial(
         event_loop: &ActiveEventLoop,
@@ -309,6 +336,7 @@ impl WindowContext {
             window_config: Default::default(),
             search_state: Default::default(),
             cajetin: crate::cajetin::Cajetin::nuevo(),
+            event_proxy,
             event_queue: Default::default(),
             modifiers: Default::default(),
             occluded: Default::default(),
@@ -450,11 +478,28 @@ impl WindowContext {
         // **Lo de Eclipse**: recoger lo que haya mandado el hilo del modelo.
         // Va aqui, justo antes de pintar, y **sin bloquear**: lo que haya
         // llegado se ve en este mismo fotograma, y lo que no, en el siguiente.
-        if let crate::cajetin::Hacer::Ejecutar(bytes) = self.cajetin.atender() {
-            // Lo que solo mira se ejecuta solo, que es lo que eligio Moebius:
-            // aqui ya viene decidido por `permiso::de_la_orden`.
-            alacritty_terminal::event::Notify::notify(&self.notifier, bytes);
+        let hacer = self.cajetin.atender();
+        if !matches!(hacer, crate::cajetin::Hacer::Nada) {
+            self.atender_al_cajetin(hacer);
             self.dirty = true;
+        }
+
+        // **Lo de Eclipse**: y si una investigacion esta esperando la salida de
+        // su paso, mirar si el bloque ya acabo y preguntar el siguiente.
+        //
+        // Va **aqui, en el pintado**, por lo mismo que la pantalla alternativa
+        // de abajo: una investigacion avanza sola y nadie toca una tecla entre
+        // un paso y el siguiente. La cuenta y el tope los lleva `pasos`.
+        if self.cajetin.mira_los_bloques() {
+            let hacer = {
+                let registro = self.registro.lock();
+                let tirados = registro.tirados();
+                self.cajetin.paso_terminado(registro.bloques(), tirados)
+            };
+            if !matches!(hacer, crate::cajetin::Hacer::Nada) {
+                self.atender_al_cajetin(hacer);
+                self.dirty = true;
+            }
         }
 
         // **Lo de Eclipse**: si un programa se ha quedado la pantalla entera

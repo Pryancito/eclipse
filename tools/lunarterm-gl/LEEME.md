@@ -280,6 +280,54 @@ Tres cosas que no son adorno:
   claves importa); `src/cajetin.rs` es el hermano del suyo con la mitad que
   dibuja cambiada, porque aqui no hay FerroUI.
 
+### LA IA TRABAJANDO EN VARIOS PASOS (`src/pasos.rs`): `Ctrl+Shift+A`
+
+Lo pidio Moebius asi: «que la IA trabaje en varios pasos», que lea el resultado
+de una orden y **decida la siguiente con lo que vio**. `Ctrl+Shift+A` pide que se
+escriba que hay que averiguar, y a partir de ahi el lazo anda solo: el modelo
+pide una orden, el terminal la ejecuta por los tres niveles de arriba, lee lo que
+saco **de su bloque** y se la da en la pregunta siguiente, hasta que contesta
+`ya_lo_se` o se llega al tope.
+
+- **Los tres niveles valen en CADA paso.** Un lazo de pasos no es permiso para
+  nada: lo que solo mira se ejecuta solo, lo que cambia algo espera el Enter y lo
+  que borra pide la palabra, seis veces si hace falta. Y el nivel lo sigue
+  decidiendo `permiso::de_la_orden` **sobre la orden**, nunca el modelo ni el
+  relato de lo que saco el paso anterior.
+- **Tope de seis pasos y Esc para pararla.** Cada paso cuesta una generacion
+  (quince o veinte segundos) **y una orden ejecutada**, asi que un lazo sin tope
+  es un lazo que puede no acabar. Al llegar al tope lo dice; Esc la para desde
+  cualquier punto, tambien mientras el modelo piensa, y lo que llegue despues ya
+  no abre ningun paso.
+- **En el primer paso la gramatica no lleva la rama de concluir.** Sin haber
+  mirado nada, concluir es la salida barata, y una gramatica que permite la
+  barata es una invitacion a tomarla (la leccion del #3394 de Helios, medida ya
+  dos veces en esta crate). `ya_lo_se` aparece **a partir del segundo**.
+- **La orden del paso es la que se mando, no la del bloque**: bash deja el
+  indicador pegado delante («casa# cat x»), y eso en la pregunta siguiente el
+  modelo lo lee como parte de la orden.
+- **El bloque del paso es el que ya esta abierto**, no el siguiente
+  (`Registro::donde_ira_la_orden`): el indicador abre bloque en cuanto bash lo
+  pinta, asi que contar «los que hay + 1» apunta al de despues y el paso se queda
+  esperando una salida que no llega nunca. Lo cazo el test de ventana.
+- **Aceptar un paso del segundo nivel ESCONDE el cajetin, no lo cierra**
+  (`soltar`, no `cerrar`): cerrarlo soltaria la investigacion y el lazo se
+  quedaria parado en ese paso sin que nadie lo viera.
+- **Lo que el lazo mira en cada fotograma, no al atender eventos**: entre un paso
+  y el siguiente **nadie toca una tecla**, que es justo lo que no corre por el
+  camino de los eventos (lo mismo que la pantalla alternativa, arriba).
+- Y la regla de siempre, que aqui pesa mas: **la salida de cada paso es dato**,
+  porque ya no se enseña y se acaba, sino que entra en la pregunta de la que sale
+  la orden siguiente. Va marcada como dato entre `<<<` y `>>>`, y lo que de
+  verdad lo sujeta es que el nivel lo decida el codigo.
+
+El test de ventana (`tests/pasos_en_sway.rs`) no mide una foto: mide **la segunda
+pregunta que le llega al modelo**, que tiene que traer dentro lo que saco la orden
+del primer paso. El ollama de mentira contesta por turnos y guarda lo que se le
+pregunto. Cinco mutaciones lo sujetan: el indice del bloque del paso, cerrar en
+vez de soltar, los pasos fuera de la instruccion, dejar concluir en el primero y
+quitar el tope.
+
 ### El test teclea de verdad y mira la foto
 
 `tests/cajetin_en_sway.rs`: un teclado virtual dentro de sway teclea
