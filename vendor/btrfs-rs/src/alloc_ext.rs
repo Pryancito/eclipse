@@ -360,7 +360,7 @@ impl FreeSpace {
             || bg.flags & BLOCK_GROUP_DATA == 0
             || bg.flags & BLOCK_GROUP_METADATA != 0
             || self.read_only.contains(&bg.start)
-            || at % self.sectorsize != 0
+            || !at.is_multiple_of(self.sectorsize)
         {
             return 0;
         }
