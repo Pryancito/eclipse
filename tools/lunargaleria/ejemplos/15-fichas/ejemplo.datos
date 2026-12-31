@@ -1,0 +1,5 @@
+# Muestra: el filtro de la pagina de servicios. «_» es un espacio en la
+# etiqueta. La segunda fila de fichas esta fija.
+Filtros = todos:Todos marcha:En_marcha parados:Parados abandonados:Abandonados
+Filtro  = todos
+Fijado  = parados

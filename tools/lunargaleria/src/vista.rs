@@ -32,6 +32,8 @@ use std::time::SystemTime;
 
 /// La rejilla de LunUI: todo en pasos de 4.
 const HUECO: f64 = 8.0;
+/// Lo mas que mide lo de debajo del ejemplo (propiedades y teclas).
+const ALTO_DE_ABAJO: f64 = 300.0;
 const ANCHO_LISTA: f64 = 248.0;
 const ANCHO_CODIGO: f64 = 500.0;
 
@@ -475,7 +477,6 @@ impl Galeria {
         marco_ejemplo.set_child(hueco.clone().upcast::<Control>());
         en_rejilla(&centro, marco_ejemplo.clone().upcast(), 2, 0);
         let abajo = Grid::new();
-        abajo.set_margin(Thickness::new(0.0, HUECO, 0.0, 0.0));
         abajo.set_column_spacing(32.0);
         abajo
             .column_definitions()
@@ -499,7 +500,14 @@ impl Galeria {
             .children()
             .add(teclas.clone().upcast::<Control>());
         en_rejilla(&abajo, col_teclas.upcast(), 0, 1);
-        en_rejilla(&centro, abajo.clone().upcast(), 3, 0);
+        // Lo de abajo no se come el ejemplo: con muchas propiedades (Columna
+        // tiene doce) se desplaza y el ejemplo se queda con su sitio.
+        let desliza_abajo = ScrollViewer::new();
+        desliza_abajo.set_max_height(ALTO_DE_ABAJO);
+        desliza_abajo.set_content(Some(Control::boxed(abajo.clone().upcast::<Control>())));
+        desliza_abajo.set_margin(Thickness::new(0.0, HUECO, 0.0, 0.0));
+        abajo.set_margin(Thickness::new(0.0, 0.0, 12.0, 0.0));
+        en_rejilla(&centro, desliza_abajo.upcast(), 3, 0);
         en_rejilla(&cuerpo, centro.upcast(), 0, 1);
 
         // A la derecha.

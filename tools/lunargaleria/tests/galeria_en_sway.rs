@@ -363,7 +363,8 @@ fn la_galeria_se_elige_se_pulsa_se_busca_y_se_rehace_al_guardar() {
     p.esperar(|g| g.ids_visibles() == ["pestanas"]);
     p.esperar(|g| g.ficha().is_some_and(|f| f.id == "pestanas"));
     p.galeria.busqueda().set_text(Some(""));
-    p.esperar(|g| g.ids_visibles().len() == 21);
+    let todas = std::fs::read_dir(&ejemplos).unwrap().count();
+    p.esperar(|g| g.ids_visibles().len() == todas);
 
     // Guardar el fichero del ejemplo: la pagina y el codigo cambian.
     let xaml = ejemplos.join("13-deslizador/ejemplo.xaml");

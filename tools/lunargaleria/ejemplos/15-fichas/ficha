@@ -1,0 +1,22 @@
+# La ficha de Fichas en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Fichas
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Fichas sueltas que no nombran un ajuste: un filtro encima de una
+descripcion = tabla, por ejemplo. Los valores y el elegido salen de los datos,
+descripcion = y lo elegido vuelve a ellos. Prueba a elegir otra y mira el
+descripcion = detalle de abajo.
+descripcion.en = Loose chips that do not name a setting: a filter above a table,
+descripcion.en = for instance. The values and the chosen one come from the data,
+descripcion.en = and the choice goes back to it. Choose another and look at the
+descripcion.en = detail below.
+propiedad   = Valores | {Binding} | valor:Etiqueta separados por espacios
+propiedad   = Valor | {Binding} | el elegido, de ida y vuelta
+propiedad   = Fijo | si | se ven pero no se cambian
+propiedad.en = Valores | {Binding} | value:Label separated by spaces
+propiedad.en = Valor | {Binding} | the chosen one, both ways
+propiedad.en = Fijo | si | shown but not changed
+tecla       = clic | elige
+tecla       = ← → | la de al lado
+tecla.en    = click | chooses
+tecla.en    = ← → | the next one

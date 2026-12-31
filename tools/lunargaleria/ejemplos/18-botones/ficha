@@ -1,0 +1,12 @@
+# La ficha de Botones en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Botones
+grupo       = pagina
+fuente      = src/pagina/identidad.rs
+descripcion = Una fila de botones dentro de la página, a la derecha, para lo que
+descripcion = se hace con la fila elegida. Un Boton con Ver="no" no se ve ni deja
+descripcion = hueco: elige la otra fila de la tabla y mira cuáles quedan.
+descripcion.en = A row of buttons inside the page, on the right, for what is done
+descripcion.en = with the chosen row. A Boton with Ver="no" is hidden and leaves no
+descripcion.en = gap: choose the other row of the table and see which are left.
+propiedad   = Boton | dentro | los botones de la fila, en orden
+propiedad.en = Boton | inside | the buttons of the row, in order
