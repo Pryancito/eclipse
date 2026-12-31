@@ -255,6 +255,16 @@ fn alloc_error(layout: Layout) -> ! {
             st.pooled,
             st.retired_waiting,
         ));
+        // Parked mid-poll: the stacks that are neither pooled nor retired
+        // but still somebody's frozen poll. Thousands of them filled the
+        // window and the heap on 2026-12-31.
+        let (parked, cap, no_stack) = kernel_hal::kstats::sched_weak_parked();
+        let (created, peak, _) = kernel_hal::kstats::sched_weak_stats();
+        emit(format_args!(
+            "stacks parked mid-poll: {} now (peak {} on one CPU, {} since boot); \
+             parks refused: {} at the ceiling, {} for want of a stack\n",
+            parked, peak, created, cap, no_stack,
+        ));
     }
     // A refusal from the heap re-entrancy guard reaches this handler as a null
     // pointer, i.e. as an allocation failure indistinguishable from a real
