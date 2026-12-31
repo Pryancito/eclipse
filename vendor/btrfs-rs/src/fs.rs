@@ -303,7 +303,7 @@ impl Btrfs {
 
     /// Provide a wall-clock source for timestamps (secs, nanos).
     /// How many changes the tree blocks they dirtied and the superblock wait
-    /// for before they are written: 32 by default. `u32::MAX` writes them
+    /// for before they are written: 256 by default. `u32::MAX` writes them
     /// only at [`sync`](Self::sync), which is what a caller that keeps its
     /// own record of the changes since the last one wants: nothing reaches
     /// the device's metadata between two of its syncs.
