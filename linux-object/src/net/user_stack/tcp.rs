@@ -1855,6 +1855,10 @@ impl Socket for ServedTcpSocket {
             )
         };
         if deferred {
+            // A write that blocks waits for the connection it opens, and
+            // the rest of it goes with the handshake's ACK
+            // (`sk_write_pending`), as a blocking `sendto` does.
+            self.opts.lock().fo_waits = blocking;
             return match self.deferred_go(data)? {
                 0 => Err(LxError::EINPROGRESS),
                 // The system call waits for the connection, and comes back.
@@ -2866,8 +2870,8 @@ mod poll_tests;
 #[cfg(test)]
 mod syncnt_tests;
 
-#[cfg(test)]
-mod tests;
 /// A full connection on `lo` soaked both ways: no byte lost, half closes end.
 #[cfg(test)]
 mod loopback_soak_tests;
+#[cfg(test)]
+mod tests;
