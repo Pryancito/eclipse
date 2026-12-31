@@ -116,6 +116,7 @@ mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
+pub mod node_device;
 pub mod overlayfs;
 mod perf;
 mod pidfd;

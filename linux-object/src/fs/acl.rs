@@ -340,6 +340,8 @@ pub fn access_acl(dev: usize, ino: usize) -> Option<Arc<Acl>> {
     if !ANY.load(Ordering::Relaxed) {
         return None;
     }
+    // Through an overlay: the ACL of the object it stands for.
+    let (dev, ino) = crate::fs::overlayfs::real_identity(dev, ino).unwrap_or((dev, ino));
     REGISTRY
         .lock()
         .get(&(dev, ino))
@@ -351,6 +353,8 @@ pub fn default_acl(dev: usize, ino: usize) -> Option<Arc<Acl>> {
     if !ANY.load(Ordering::Relaxed) {
         return None;
     }
+    // Through an overlay: the ACL of the object it stands for.
+    let (dev, ino) = crate::fs::overlayfs::real_identity(dev, ino).unwrap_or((dev, ino));
     REGISTRY
         .lock()
         .get(&(dev, ino))

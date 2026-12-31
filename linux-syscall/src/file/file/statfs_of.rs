@@ -60,10 +60,12 @@ pub(super) fn pseudo_statfs(magic: u64) -> StatFs {
 pub(super) fn statfs_at(inode: &Arc<dyn INode>, path: &str) -> StatFs {
     // `f_fsid`: one number per filesystem, which fanotify reports its
     // events under (`fsid_of`), so the two agree.
-    let f_fsid = inode
-        .metadata()
-        .map(|m| linux_object::fs::fanotify::fsid_of(m.dev))
-        .unwrap_or((0, 0));
+    let f_fsid = linux_object::fs::overlayfs::fsid_of(inode).unwrap_or_else(|| {
+        inode
+            .metadata()
+            .map(|m| linux_object::fs::fanotify::fsid_of(m.dev))
+            .unwrap_or((0, 0))
+    });
     StatFs {
         f_flags: linux_object::fs::statfs_flags_at(path) as isize,
         f_fsid,

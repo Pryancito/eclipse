@@ -1204,7 +1204,10 @@ impl Syscall<'_> {
             // A node that only names a device (`mknod` on a tmpfs) opens
             // that device (`chrdev_open`), or `ENXIO` when there is none.
             let inode = match inode.device_number().filter(|_| !flags.is_path()) {
-                Some(rdev) => linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                Some(rdev) => linux_object::fs::node_device::wrap(
+                    inode.clone(),
+                    linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                ),
                 None => inode,
             };
             let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);

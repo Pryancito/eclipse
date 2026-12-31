@@ -2893,6 +2893,8 @@ fn store_drop_caches(value: &str) -> Result<()> {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
         // The inodes reclaim lets go take their evictable fanotify marks.
         crate::fs::fanotify::marks::drop_evictable();
+        // The nodes overlays keep found, as Linux drops their dentries.
+        crate::fs::overlayfs::drop_kept();
     }
     use core::sync::atomic::Ordering;
     if value.trim() == "4" {
