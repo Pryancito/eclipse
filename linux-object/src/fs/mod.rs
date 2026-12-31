@@ -142,6 +142,7 @@ pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
 pub mod swap;
+pub mod zram;
 pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
@@ -1893,6 +1894,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    zram::init_nodes(&devfs_root);
     devfs_mknod(
         &devfs_root,
         "btrfs-control",

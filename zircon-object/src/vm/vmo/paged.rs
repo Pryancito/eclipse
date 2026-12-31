@@ -2013,6 +2013,10 @@ impl VMObjectTrait for VMObjectPaged {
         self.get_inner().swapped_len()
     }
 
+    fn swap_in_all(&self) -> ZxResult {
+        self.get_inner_mut().swap_in_all()
+    }
+
     fn resident_pages(&self) -> usize {
         let inner = self.get_inner();
         // A root holds every page it shows: its count is its map's length.

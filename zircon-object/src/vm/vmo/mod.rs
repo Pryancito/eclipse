@@ -270,6 +270,12 @@ pub trait VMObjectTrait: Sync + Send {
         0
     }
 
+    /// Every page of this object out in swap back in memory: `NO_MEMORY`
+    /// when one found no frame (those before it are back).
+    fn swap_in_all(&self) -> ZxResult {
+        Ok(())
+    }
+
     /// Pages of this object in memory: [`Self::committed_pages_in_range`]
     /// over the whole object, in one step where it can be counted so.
     fn resident_pages(&self) -> usize {
@@ -1209,6 +1215,11 @@ impl VmObject {
                 .children
                 .iter()
                 .any(|c| c.strong_count() != 0)
+    }
+
+    /// Every page of this object out in swap back: `swapoff`.
+    pub fn swap_in_all(&self) -> ZxResult {
+        self.trait_.swap_in_all()
     }
 
     /// Pages of this object out in swap (`VmSwap`).

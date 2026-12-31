@@ -4,8 +4,7 @@ use kernel_hal::PhysAddr;
 use lock::Mutex;
 use zircon_object::{vm::swap::SwapStore, ZxResult};
 
-/// One store for the whole kernel: one test at a time installs it.
-static SERIAL: Mutex<()> = Mutex::new(());
+use super::SERIAL;
 
 /// Keeps every page as its bytes.
 #[derive(Default)]

@@ -78,6 +78,14 @@ fn reclaim_from(objects: &[Arc<VmObject>], want: usize) -> usize {
     gone * PAGE
 }
 
+/// Every page out in swap back in memory, as far as there is room: what
+/// `swapoff` does before it lets an area go (`try_to_unuse`).
+pub fn bring_back_all() {
+    for vmo in objects() {
+        let _ = vmo.swap_in_all();
+    }
+}
+
 /// What could go to swap, weighed by [`SWAPPINESS`] against the page cache
 /// (which counts whole): Linux's `anon_prio` of 60 to the file side's 140,
 /// as a share of the pages resident.
@@ -107,6 +115,11 @@ pub static RECLAIMER: kernel_hal::shrinker::Shrinker = kernel_hal::shrinker::Shr
     count,
     scan: reclaim,
 };
+
+/// The swap store is one for the whole kernel: one test at a time, here
+/// and in `fs::zram`, installs it.
+#[cfg(test)]
+pub(crate) static SERIAL: lock::Mutex<()> = lock::Mutex::new(());
 
 #[cfg(test)]
 #[path = "swap_reclaim_tests.rs"]

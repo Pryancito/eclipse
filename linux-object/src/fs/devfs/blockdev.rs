@@ -2523,6 +2523,8 @@ pub fn block_major(name: &str) -> usize {
         VIRTBLK
     } else if name.starts_with("ublkb") {
         crate::fs::ublk::UBLKB_MAJOR
+    } else if name.starts_with("zram") {
+        crate::fs::zram::ZRAM_MAJOR
     } else {
         SD
     }
