@@ -415,7 +415,9 @@ impl Deferred {
     /// the family lock is down.
     fn take_staged(&mut self, node: &WeakRef, page: usize) -> Option<Option<PhysFrame>> {
         let staged = self.staged.as_mut()?;
-        if Arc::as_ptr(&staged.node) != node.as_ptr() || staged.page != page || staged.swap.is_some()
+        if Arc::as_ptr(&staged.node) != node.as_ptr()
+            || staged.page != page
+            || staged.swap.is_some()
         {
             return None;
         }

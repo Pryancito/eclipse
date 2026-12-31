@@ -1,10 +1,10 @@
 //! Pages of anonymous memory out in swap and back (`swap.rs`).
 use super::*;
+use crate::vm::swap::SwapStore;
 use crate::vm::swap::{
     self as swap_store,
     ram::{install, RamStore},
 };
-use crate::vm::swap::SwapStore;
 use crate::vm::{VmAddressRegion, VmObject};
 use core::sync::atomic::AtomicUsize;
 use std::sync::Mutex as StdMutex;
@@ -339,7 +339,13 @@ impl SwapStore for Disk {
 
 /// `n` pages of a root object out on a [`Disk`]: `(disk, vmo)`, the store
 /// installed until the serial guard goes.
-fn on_disk(n: usize) -> (Arc<Disk>, Arc<VMObjectPaged>, std::sync::MutexGuard<'static, ()>) {
+fn on_disk(
+    n: usize,
+) -> (
+    Arc<Disk>,
+    Arc<VMObjectPaged>,
+    std::sync::MutexGuard<'static, ()>,
+) {
     let serial = swap_store::ram::serial();
     let disk = Arc::new(Disk {
         ram: RamStore::default(),
@@ -365,7 +371,11 @@ fn a_page_on_disk_is_read_back_with_no_lock_held() {
     assert_eq!(b[0], 2);
     vmo.commit_page(2, MMUFlags::WRITE).unwrap();
     VMObjectTrait::swap_in_all(&*vmo).unwrap();
-    assert_eq!(disk.locked.load(Ordering::Relaxed), 0, "a disk read under the family lock");
+    assert_eq!(
+        disk.locked.load(Ordering::Relaxed),
+        0,
+        "a disk read under the family lock"
+    );
     assert_eq!(disk.unlocked.load(Ordering::Relaxed), 3);
     assert_eq!(disk.ram.kept(), 0, "a slot outlived its page");
     for page in 0..3 {
