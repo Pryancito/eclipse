@@ -2821,6 +2821,20 @@ impl Btrfs {
             alloc_target = alloc_target.min(from.saturating_add(room));
         }
         let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
+        // On a nearly full volume the speculative tail takes at most half
+        // of what the write itself leaves free: else an append of a few
+        // blocks swallows the last free space, and the next write that
+        // needs a block of its own (a COW of a shared extent) finds none
+        // (generic/735: 1 MiB freed, 8 KiB appended, then a 4 KiB write).
+        if target >= eof && alloc_target > target {
+            let end = target.div_ceil(sector) * sector;
+            let spare = self
+                .alloc
+                .data_usable()
+                .saturating_sub(end.saturating_sub(from));
+            let tail = spare / 2 / sector * sector;
+            alloc_target = alloc_target.min(end.saturating_add(tail)).max(target);
+        }
         let mut pos = from;
         while pos < alloc_target {
             let got = match disk_next.take() {
