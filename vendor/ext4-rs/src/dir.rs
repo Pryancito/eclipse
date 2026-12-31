@@ -1,8 +1,10 @@
 //! Directories: blocks of entries, each with a checksum at its end
-//! (`metadata_csum`). An indexed directory (`dir_index`) is also a linear
-//! one, its index blocks entries that take a whole block and name
-//! nothing: it is read as such, and made a plain linear one before it is
-//! first changed, which Linux reads as well.
+//! (`metadata_csum`). An indexed directory (`dir_index`, see `htree`) is
+//! also a linear one, its index blocks entries that take a whole block
+//! and name nothing: it is read as such. Names are added to it through
+//! its index; one this code cannot keep (folded names, an unknown hash) is
+//! made a plain linear one before it is first changed, which Linux reads
+//! as well.
 
 use alloc::vec::Vec;
 
@@ -13,7 +15,7 @@ use crate::layout::*;
 use crate::{le, Error, Result};
 
 pub(crate) const NAME_MAX: usize = 255;
-const TAIL: usize = 12;
+pub(crate) const TAIL: usize = 12;
 const TAIL_FT: u8 = 0xDE;
 /// From how many blocks a directory's names are kept in memory.
 const INDEX_FROM: u64 = 4;
@@ -28,7 +30,7 @@ pub(crate) struct Found {
     pub off: usize,
 }
 
-fn rec_len_from_disk(v: u16, bs: usize) -> usize {
+pub(crate) fn rec_len_from_disk(v: u16, bs: usize) -> usize {
     let v = v as usize;
     if bs >= 65536 && (v == 65535 || v == 0) {
         return 1 << 16;
@@ -36,7 +38,7 @@ fn rec_len_from_disk(v: u16, bs: usize) -> usize {
     (v & 65532) | ((v & 3) << 16)
 }
 
-fn rec_len_to_disk(len: usize, bs: usize) -> u16 {
+pub(crate) fn rec_len_to_disk(len: usize, bs: usize) -> u16 {
     if bs >= 65536 && len == 65536 {
         return 65535;
     }
@@ -48,12 +50,12 @@ pub(crate) fn entry_len(name_len: usize) -> usize {
 }
 
 /// One entry of a block, as read.
-struct Raw {
-    off: usize,
-    ino: u32,
-    rec: usize,
-    name_len: usize,
-    ftype: u8,
+pub(crate) struct Raw {
+    pub off: usize,
+    pub ino: u32,
+    pub rec: usize,
+    pub name_len: usize,
+    pub ftype: u8,
 }
 
 impl Ext4 {
@@ -76,7 +78,7 @@ impl Ext4 {
         }
     }
 
-    fn parse_block(&self, blk: &[u8]) -> Result<Vec<Raw>> {
+    pub(crate) fn parse_block(&self, blk: &[u8]) -> Result<Vec<Raw>> {
         let end = self.dir_area(blk);
         let mut out = Vec::new();
         let mut off = 0;
@@ -114,7 +116,7 @@ impl Ext4 {
         }
     }
 
-    fn dir_nblocks(&mut self, dir: u32) -> Result<u64> {
+    pub(crate) fn dir_nblocks(&mut self, dir: u32) -> Result<u64> {
         let size = crate::ops::inode_size(&self.node(dir)?.raw);
         Ok(size / self.bs as u64)
     }
@@ -212,7 +214,12 @@ impl Ext4 {
     }
 
     /// Keep the in-memory names of `dir`, if it has them, in step.
-    fn note_name(&mut self, dir: u32, name: &[u8], at: Option<(u64, usize)>) -> Result<()> {
+    pub(crate) fn note_name(
+        &mut self,
+        dir: u32,
+        name: &[u8],
+        at: Option<(u64, usize)>,
+    ) -> Result<()> {
         if let Some(m) = self.node(dir)?.names.as_mut() {
             match at {
                 Some((lblk, off)) => {
@@ -239,6 +246,13 @@ impl Ext4 {
     pub(crate) fn seal_dir_block(&mut self, dir: u32, pblk: u64) -> Result<()> {
         if !self.csum {
             return Ok(());
+        }
+        if le::u32(&self.node(dir)?.raw, I_FLAGS) & FL_INDEX != 0 {
+            let bs = self.bs;
+            let blk = self.block(pblk)?;
+            if let Some(at) = crate::htree::pairs_at(blk, bs) {
+                return self.dx_seal(dir, pblk, at);
+            }
         }
         let gen = le::u32(&self.node(dir)?.raw, I_GENERATION);
         let seed = self.inode_csum_seed(dir, gen);
@@ -305,69 +319,87 @@ impl Ext4 {
         Ok(())
     }
 
+    /// Put `name` into block `lblk` (at `p`) of `dir` if it has room.
+    pub(crate) fn block_insert(
+        &mut self,
+        dir: u32,
+        lblk: u64,
+        p: u64,
+        name: &[u8],
+        ino: u32,
+        ftype: u8,
+    ) -> Result<bool> {
+        let need = entry_len(name.len());
+        let bs = self.bs;
+        let blk = self.block(p)?.to_vec();
+        for r in self.parse_block(&blk)? {
+            let used = if r.ino == 0 { 0 } else { entry_len(r.name_len) };
+            if r.rec < used || r.rec - used < need {
+                continue;
+            }
+            let b = self.block_mut(p)?;
+            let at = if used == 0 {
+                r.off
+            } else {
+                le::put16(b, r.off + 4, rec_len_to_disk(used, bs));
+                r.off + used
+            };
+            let rec = r.rec - used;
+            write_entry(b, at, ino, rec_len_to_disk(rec, bs), name, ftype);
+            self.seal_dir_block(dir, p)?;
+            self.note_name(dir, name, Some((lblk, at)))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Add `name` for `ino` to `dir`.
     pub(crate) fn dir_add(&mut self, dir: u32, name: &[u8], ino: u32, ftype: u8) -> Result<()> {
         if name.len() > NAME_MAX {
             return Err(Error::NameTooLong);
         }
-        self.dir_unindex(dir)?;
-        let need = entry_len(name.len());
+        let usable = self.dx_usable(dir)?;
+        if !usable {
+            self.dir_unindex(dir)?;
+        }
         let bs = self.bs;
         let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 {
             ftype
         } else {
             0
         };
+        if usable && le::u32(&self.node(dir)?.raw, I_FLAGS) & FL_INDEX != 0 {
+            return self.dx_add(dir, name, ino, ftype);
+        }
         let n = self.dir_nblocks(dir)?;
         // The last block first: where a new name usually fits.
         for lblk in (0..n).rev() {
             let p = self.dir_pblk(dir, lblk)?;
-            let blk = self.block(p)?.to_vec();
-            for r in self.parse_block(&blk)? {
-                let used = if r.ino == 0 { 0 } else { entry_len(r.name_len) };
-                if r.rec - used < need {
-                    continue;
-                }
-                let b = self.block_mut(p)?;
-                let at = if used == 0 {
-                    r.off
-                } else {
-                    le::put16(b, r.off + 4, rec_len_to_disk(used, bs));
-                    r.off + used
-                };
-                let rec = r.rec - used;
-                write_entry(b, at, ino, rec_len_to_disk(rec, bs), name, ftype);
-                self.seal_dir_block(dir, p)?;
-                self.note_name(dir, name, Some((lblk, at)))?;
+            if self.block_insert(dir, lblk, p, name, ino, ftype)? {
                 return Ok(());
             }
         }
+        // A full one-block directory becomes indexed, as Linux makes it.
+        if usable && n == 1 && self.dx_make(dir)? {
+            return self.dx_add(dir, name, ino, ftype);
+        }
         // A new block.
-        let goal = match self.map(dir)?.goal(n) {
-            Some(g) => g,
-            None => self.inode_table_of((dir - 1) / self.ipg),
-        };
-        self.quota_room(dir, 1)?;
-        let (p, _) = self.alloc_blocks(goal, 1)?;
+        let (lblk, p) = self.dir_grow(dir)?;
         let area = if self.csum { bs - TAIL } else { bs };
         {
-            let b = self.block_new(p)?;
+            let b = self.block_mut(p)?;
             write_entry(b, 0, ino, rec_len_to_disk(area, bs), name, ftype);
         }
         self.seal_dir_block(dir, p)?;
-        self.map_insert(dir, n, p, 1, false)?;
-        self.note_name(dir, name, Some((n, 0)))?;
-        self.add_blocks(dir, 1)?;
-        self.account_tree(dir)?;
-        let size = (n + 1) * bs as u64;
-        crate::ops::set_inode_size(&mut self.node(dir)?.raw, size);
-        self.node(dir)?.dirty = true;
+        self.note_name(dir, name, Some((lblk, 0)))?;
         Ok(())
     }
 
     /// Take the entry `name` out of `dir`: the inode it named.
     pub(crate) fn dir_remove(&mut self, dir: u32, name: &[u8]) -> Result<Found> {
-        self.dir_unindex(dir)?;
+        if !self.dx_usable(dir)? {
+            self.dir_unindex(dir)?;
+        }
         let f = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
         let p = self.dir_pblk(dir, f.lblk)?;
         let blk = self.block(p)?.to_vec();
@@ -405,7 +437,9 @@ impl Ext4 {
         ino: u32,
         ftype: u8,
     ) -> Result<u32> {
-        self.dir_unindex(dir)?;
+        if !self.dx_usable(dir)? {
+            self.dir_unindex(dir)?;
+        }
         let f = self.dir_find(dir, name)?.ok_or(Error::NotFound)?;
         let p = self.dir_pblk(dir, f.lblk)?;
         let ftype = if self.incompat() & INCOMPAT_FILETYPE != 0 {
@@ -446,7 +480,7 @@ impl Ext4 {
     }
 }
 
-fn write_entry(b: &mut [u8], at: usize, ino: u32, rec: u16, name: &[u8], ftype: u8) {
+pub(crate) fn write_entry(b: &mut [u8], at: usize, ino: u32, rec: u16, name: &[u8], ftype: u8) {
     le::put32(b, at, ino);
     le::put16(b, at + 4, rec);
     b[at + 6] = name.len() as u8;
