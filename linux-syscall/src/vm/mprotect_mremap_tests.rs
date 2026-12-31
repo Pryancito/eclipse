@@ -408,3 +408,29 @@ fn mmap_looks_at_the_fd_before_the_length_and_the_type() {
         })
     });
 }
+
+/// kselftest `mseal_test` `mremap_move_dontunmap`: a move that would leave
+/// a sealed source mapped (`MREMAP_DONTUNMAP`) is `EPERM`, as Linux answers
+/// it, before this kernel's `EINVAL` for a move it does not make.
+#[test]
+fn a_dontunmap_move_of_a_sealed_mapping_is_eperm() {
+    const MREMAP_DONTUNMAP: usize = 4;
+    let proc = a_process(48_930);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let at = anon(sys, 4).await.expect("four pages");
+            let dontunmap = MREMAP_MAYMOVE | MREMAP_DONTUNMAP;
+            assert_eq!(
+                sys.sys_mremap(at, 4 * PAGE, 4 * PAGE, dontunmap, 0),
+                Err(LxError::EINVAL),
+                "unsealed: a move this kernel does not make"
+            );
+            sys.sys_mseal(at, 4 * PAGE, 0).expect("sealed");
+            assert_eq!(
+                sys.sys_mremap(at, 4 * PAGE, 4 * PAGE, dontunmap, 0),
+                Err(LxError::EPERM),
+                "a sealed source was not refused as sealed"
+            );
+        })
+    });
+}

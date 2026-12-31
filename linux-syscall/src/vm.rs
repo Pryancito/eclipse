@@ -1410,6 +1410,11 @@ impl Syscall<'_> {
             "mremap: old_addr={:#x}, old_len={:#x}, new_len={:#x}, flags={:#x}, new_addr={:#x}",
             old_addr, old_len, new_len, flags, new_addr
         );
+        // A sealed source is `EPERM` before the `EINVAL` of a move this
+        // kernel cannot make (`MREMAP_DONTUNMAP`), as Linux makes it.
+        if flags & MREMAP_DONTUNMAP != 0 && flags & MREMAP_MAYMOVE != 0 {
+            self.refuse_sealed(old_addr, old_len)?;
+        }
         let (may_move, at_new_addr) = mremap_flags(flags)?;
         if old_len == 0 {
             return self.mremap_duplicate(
