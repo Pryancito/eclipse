@@ -8,9 +8,9 @@
 //! metadata disk after every commit (a flush of a thin device, a suspend, a
 //! message), so a pool made again on the same disks finds its devices.
 //!
-//! The metadata is in a format of Eclipse's own, not Linux's btree one:
-//! `thin_check` and `thin_dump` cannot read it. A disk whose first block is
-//! zero is a new pool, as for Linux.
+//! The metadata is in Linux's format (`thin_meta`), which `thin_check`
+//! checks and LVM runs it on before it activates a pool. A disk whose
+//! first block is zero is a new pool, as for Linux.
 //!
 //! Differences from Linux: a write that finds no free block fails at once,
 //! also when the pool queues (`queue_if_no_space`, where Linux waits up to
@@ -23,7 +23,6 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::convert::TryInto;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use lazy_static::lazy_static;
@@ -32,6 +31,7 @@ use zcore_drivers::scheme::BlockScheme;
 use zcore_drivers::{DeviceError, DeviceResult};
 
 use super::target::{Opener, Target, Under, SECTOR};
+use super::thin_meta::{self, MetaError};
 use crate::error::{LxError, LxResult};
 
 /// `DATA_DEV_BLOCK_SIZE_MIN_SECTORS`: 64 KiB.
@@ -43,13 +43,7 @@ const MAX_DEV_ID: u64 = (1 << 24) - 1;
 /// `THIN_METADATA_MAX_SECTORS`, the most of a metadata disk Linux uses.
 const META_MAX_SECTORS: u64 = 255 * (1 << 14) * 8;
 /// The metadata block, as `dmsetup status` counts the metadata disk.
-const META_BLOCK: usize = 4096;
-const MAGIC: u64 = u64::from_le_bytes(*b"ECLTHIN\0");
-const VERSION: u32 = 1;
-/// One record of the metadata: dev id, kind, block, data block.
-const RECORD: usize = 24;
-const KIND_DEVICE: u32 = 0;
-const KIND_MAP: u32 = 1;
+const META_BLOCK: usize = super::thin_meta::BLOCK;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Features {
@@ -101,6 +95,8 @@ struct Thin {
     map: BTreeMap<u64, u64>,
     /// Thin targets open on it: it cannot be deleted while there are.
     open: usize,
+    /// The pool's transaction id when it was made.
+    created: u64,
 }
 
 struct State {
@@ -117,6 +113,9 @@ struct State {
     out_of_space: bool,
     /// Something changed since the last commit.
     dirty: bool,
+    /// The metadata blocks the last commit wrote, which the next must
+    /// leave alone until its superblock is down.
+    meta_used: Vec<bool>,
 }
 
 impl State {
@@ -143,8 +142,9 @@ impl State {
         }
         self.dirty = true;
     }
-    fn records(&self) -> usize {
-        self.thins.values().map(|t| 1 + t.map.len()).sum()
+    /// Metadata blocks in use, as the metadata space map counts them.
+    fn meta_in_use(&self) -> u64 {
+        self.meta_used.iter().filter(|u| **u).count() as u64
     }
 }
 
@@ -175,11 +175,9 @@ pub fn pool_bound_to(rdev: usize) -> Option<Arc<Pool>> {
         .find(|p| p.bound.load(Ordering::Acquire) == rdev)
 }
 
-fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-fn rd64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+/// A metadata disk's size in metadata blocks, as far as Linux uses it.
+fn meta_blocks_of(meta: &dyn BlockScheme) -> u64 {
+    (meta.block_count() as u64).min(META_MAX_SECTORS) / (META_BLOCK / SECTOR) as u64
 }
 
 impl Pool {
@@ -207,6 +205,8 @@ impl Pool {
             bound: AtomicUsize::new(usize::MAX),
             st: Mutex::new(st),
         });
+        // A new pool's metadata is written at once (`__format_metadata`).
+        p.commit().map_err(|_| LxError::EIO)?;
         pools.push(Arc::downgrade(&p));
         Ok(p)
     }
@@ -221,51 +221,50 @@ impl Pool {
             held: false,
             out_of_space: false,
             dirty: true,
+            meta_used: Vec::new(),
         };
-        if (meta.block_count() as u64) < (META_BLOCK / SECTOR) as u64 {
+        let disk = meta_blocks_of(meta);
+        if disk == 0 {
             return Err(LxError::EINVAL);
         }
-        let mut head = vec![0u8; META_BLOCK];
-        meta.read_block(0, &mut head).map_err(|_| LxError::EIO)?;
-        if head.iter().all(|b| *b == 0) {
-            return Ok(st);
-        }
-        if rd64(&head, 0) != MAGIC || rd32(&head, 8) != VERSION || rd64(&head, 24) != spb {
+        let read = |b: u64, buf: &mut [u8]| {
+            meta.read_block(b as usize * (META_BLOCK / SECTOR), buf)
+                .map_err(|_| MetaError::Io)
+        };
+        let got = match thin_meta::decode(&read, disk) {
+            Ok(None) => return Ok(st),
+            Ok(Some(got)) => got,
+            Err(MetaError::Io) => return Err(LxError::EIO),
+            Err(_) => return Err(LxError::EINVAL),
+        };
+        // "Data block size %u differs from that in the superblock".
+        if got.spb != spb {
             return Err(LxError::EINVAL);
         }
-        st.transaction_id = rd64(&head, 16);
-        st.blocks = rd64(&head, 32);
-        let n = rd64(&head, 40) as usize;
-        st.held = rd32(&head, 12) != 0;
+        st.transaction_id = got.transaction_id;
+        st.blocks = got.data_blocks;
         st.refs = vec![0; st.blocks as usize];
-        let bytes = (n * RECORD).div_ceil(SECTOR) * SECTOR;
-        if META_BLOCK + bytes > meta.block_count() * SECTOR {
-            return Err(LxError::EINVAL);
-        }
-        let mut recs = vec![0u8; bytes];
-        if bytes > 0 {
-            meta.read_block(META_BLOCK / SECTOR, &mut recs)
-                .map_err(|_| LxError::EIO)?;
-        }
-        for i in 0..n {
-            let r = &recs[i * RECORD..];
-            let (id, kind, vb, pb) = (rd32(r, 0), rd32(r, 4), rd64(r, 8), rd64(r, 16));
-            let t = st.thins.entry(id).or_default();
-            if kind == KIND_MAP {
-                if pb >= st.blocks {
-                    return Err(LxError::EINVAL);
-                }
-                t.map.insert(vb, pb);
-                st.refs[pb as usize] += 1;
+        for (id, d) in got.devices {
+            for pb in d.map.values() {
+                st.refs[*pb as usize] += 1;
             }
+            st.thins.insert(
+                id,
+                Thin {
+                    map: d.map,
+                    open: 0,
+                    created: d.transaction_id,
+                },
+            );
         }
+        st.meta_used = got.used;
         st.dirty = false;
         Ok(st)
     }
 
     /// The metadata disk's size in metadata blocks, as far as Linux uses it.
     fn meta_blocks(&self) -> u64 {
-        (self.meta.block_count() as u64).min(META_MAX_SECTORS) / (META_BLOCK / SECTOR) as u64
+        meta_blocks_of(&*self.meta)
     }
 
     /// What the pool knows, to its metadata disk (`commit`).
@@ -278,43 +277,33 @@ impl Pool {
         if !st.dirty {
             return Ok(());
         }
-        let n = st.records();
-        let bytes = (n * RECORD).div_ceil(SECTOR) * SECTOR;
-        if META_BLOCK + bytes > self.meta.block_count() * SECTOR {
-            // Out of metadata space: Linux turns the pool read-only.
-            return Err(DeviceError::IoError);
-        }
-        let mut recs = vec![0u8; bytes];
-        let mut i = 0;
-        let mut put = |id: u32, kind: u32, vb: u64, pb: u64| {
-            let r = &mut recs[i * RECORD..(i + 1) * RECORD];
-            r[0..4].copy_from_slice(&id.to_le_bytes());
-            r[4..8].copy_from_slice(&kind.to_le_bytes());
-            r[8..16].copy_from_slice(&vb.to_le_bytes());
-            r[16..24].copy_from_slice(&pb.to_le_bytes());
-            i += 1;
+        let c = thin_meta::Contents {
+            transaction_id: st.transaction_id,
+            spb: self.spb,
+            data_blocks: st.blocks,
+            refs: &st.refs,
+            devices: st
+                .thins
+                .iter()
+                .map(|(id, t)| (*id, &t.map, t.created))
+                .collect(),
         };
-        for (id, t) in &st.thins {
-            put(*id, KIND_DEVICE, 0, 0);
-            for (vb, pb) in &t.map {
-                put(*id, KIND_MAP, *vb, *pb);
+        // Out of metadata space: Linux turns the pool read-only.
+        let (blocks, used) = thin_meta::encode(&c, self.meta_blocks(), &st.meta_used)
+            .map_err(|_| DeviceError::IoError)?;
+        let per = META_BLOCK / SECTOR;
+        // Everything but the superblock, which is last, then the
+        // superblock that makes it the pool's.
+        for (b, data) in &blocks {
+            if *b != 0 {
+                self.meta.write_block(*b as usize * per, data)?;
             }
         }
-        if bytes > 0 {
-            self.meta.write_block(META_BLOCK / SECTOR, &recs)?;
-        }
-        let mut head = vec![0u8; META_BLOCK];
-        head[0..8].copy_from_slice(&MAGIC.to_le_bytes());
-        head[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        head[12..16].copy_from_slice(&(st.held as u32).to_le_bytes());
-        head[16..24].copy_from_slice(&st.transaction_id.to_le_bytes());
-        head[24..32].copy_from_slice(&self.spb.to_le_bytes());
-        head[32..40].copy_from_slice(&st.blocks.to_le_bytes());
-        head[40..48].copy_from_slice(&(n as u64).to_le_bytes());
-        // The records first, then the block that says how many there are.
         self.meta.flush()?;
-        self.meta.write_block(0, &head)?;
+        let sb = &blocks.iter().find(|(b, _)| *b == 0).unwrap().1;
+        self.meta.write_block(0, sb)?;
         self.meta.flush()?;
+        st.meta_used = used;
         st.dirty = false;
         Ok(())
     }
@@ -346,7 +335,14 @@ impl Pool {
                 if st.thins.contains_key(&id) {
                     return Err(LxError::EEXIST);
                 }
-                st.thins.insert(id, Thin::default());
+                let created = st.transaction_id;
+                st.thins.insert(
+                    id,
+                    Thin {
+                        created,
+                        ..Thin::default()
+                    },
+                );
             }
             Some("create_snap") => {
                 count(3)?;
@@ -358,7 +354,15 @@ impl Pool {
                 for pb in map.values() {
                     st.refs[*pb as usize] += 1;
                 }
-                st.thins.insert(id, Thin { map, open: 0 });
+                let created = st.transaction_id;
+                st.thins.insert(
+                    id,
+                    Thin {
+                        map,
+                        open: 0,
+                        created,
+                    },
+                );
             }
             Some("delete") => {
                 count(2)?;
@@ -492,7 +496,7 @@ impl Target for ThinPool {
         }
         let st = self.pool.st.lock();
         let meta_total = self.pool.meta_blocks();
-        let meta_used = (1 + (st.records() * RECORD).div_ceil(META_BLOCK) as u64).min(meta_total);
+        let meta_used = st.meta_in_use().min(meta_total);
         let mode = if st.out_of_space {
             "out_of_data_space"
         } else if self.features.read_only {

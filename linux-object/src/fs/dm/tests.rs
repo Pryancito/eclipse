@@ -75,7 +75,7 @@ impl Opener for Disks {
     }
 }
 
-fn table(lines: &[(u64, u64, &str, &str)], disks: &Disks) -> LxResult<Table> {
+fn table(lines: &[(u64, u64, &str, &str)], disks: &dyn Opener) -> LxResult<Table> {
     let specs: Vec<(u64, u64, String, String)> = lines
         .iter()
         .map(|(s, l, t, a)| (*s, *l, t.to_string(), a.to_string()))
@@ -127,7 +127,7 @@ fn a_table_with_a_gap_an_empty_target_or_an_unknown_type_is_refused() {
     assert_eq!(not_at_zero.err(), Some(LxError::EINVAL));
     let empty = table(&[(0, 0, "zero", "")], &disks);
     assert_eq!(empty.err(), Some(LxError::EINVAL));
-    let unknown = table(&[(0, 4, "snapshot-origin", "a")], &disks);
+    let unknown = table(&[(0, 4, "snapshot-merge", "a")], &disks);
     assert_eq!(unknown.err(), Some(LxError::EINVAL));
     // `device_area_is_invalid`: more of the disk than it has.
     let too_big = table(&[(0, 16, "linear", "a 1")], &disks);
@@ -585,9 +585,17 @@ fn thin_devices_fill_their_blocks_on_write_share_them_with_snapshots_and_persist
         &[0x11; 512][..],
         "the copy has the rest of the block"
     );
-    assert!(pool
-        .status(false)
-        .starts_with("0 2/1024 2/16 - rw discard_passdown queue_if_no_space - 256"));
+    let st = pool.status(false);
+    let meta: Vec<&str> = st.split(' ').nth(1).unwrap().split('/').collect();
+    assert_eq!(meta[1], "1024");
+    assert!(meta[0].parse::<u64>().unwrap() > 1, "{}", st);
+    assert!(
+        st.ends_with(" 2/16 - rw discard_passdown queue_if_no_space - 256 "),
+        "{}",
+        st
+    );
+    pool.flush().unwrap();
+    thin_check(&m);
     assert_eq!(pool.message(&["delete", "2"]), Err(LxError::EBUSY));
 
     // Out of space: the write fails and the pool says so.
@@ -622,6 +630,7 @@ fn thin_devices_fill_their_blocks_on_write_share_them_with_snapshots_and_persist
     assert_eq!(buf, vec![0x11; 1024]);
     drop(t2);
     pool.message(&["delete", "2"]).unwrap();
+    thin_check(&m);
     assert!(
         pool.status(false).contains(" 15/32 "),
         "{}",
@@ -632,4 +641,244 @@ fn thin_devices_fill_their_blocks_on_write_share_them_with_snapshots_and_persist
     assert_eq!(small.preresume(disks.rdev("p")), Err(LxError::EINVAL));
     // Block sizes that are not multiples of 64 KiB are refused.
     assert!(ThinPool::new(&["m", "d", "100", "4"], 128 * 8, &disks).is_err());
+}
+
+#[test]
+fn a_snapshot_keeps_the_origin_as_it_was_and_goes_invalid_when_its_cow_fills() {
+    use super::snap::{Origin, Snapshot};
+    // 7:200+ numbering; the origin is `o` (64 KiB), chunks of 8 sectors.
+    let (o, cow) = (MemDisk::new(128), MemDisk::new(8 * 6));
+    let disks = ThinDisks(vec![
+        ("pad0", MemDisk::new(8)),
+        ("pad1", MemDisk::new(8)),
+        ("pad2", MemDisk::new(8)),
+        ("pad3", MemDisk::new(8)),
+        ("o", o.clone()),
+        ("c", cow.clone()),
+    ]);
+    o.write_block(0, &[0xaa; 128 * SECTOR]).unwrap();
+    assert!(
+        Snapshot::new(&["o", "o", "P", "8"], &disks).is_err(),
+        "COW = origin"
+    );
+    assert!(
+        Snapshot::new(&["o", "c", "P", "6"], &disks).is_err(),
+        "not a power of 2"
+    );
+    assert!(Snapshot::new(&["o", "c", "X", "8"], &disks).is_err());
+    let snap = Snapshot::new(&["o", "c", "P", "8"], &disks).unwrap();
+    // A new store: the header ("SnAp", valid, version 1, chunk 8).
+    assert_eq!(&cow.bytes(0, 4), &0x7041_6e53u32.to_le_bytes());
+    assert_eq!(snap.status(true), "7:204 7:205 P 8");
+    assert_eq!(snap.status(false), "16/48 16");
+    snap.preresume(0).unwrap();
+    let origin = Origin::new(&["o"], 128, &disks).unwrap();
+
+    // The origin changes chunk 1: the snapshot still reads the old bytes.
+    origin.write(9, &[0x11; SECTOR]).unwrap();
+    let mut buf = vec![0u8; 2 * SECTOR];
+    snap.read(8, &mut buf).unwrap();
+    assert_eq!(buf, vec![0xaa; 2 * SECTOR]);
+    origin.read(8, &mut buf).unwrap();
+    assert_eq!(&buf[SECTOR..], &[0x11; SECTOR][..]);
+    // Chunk 2 of the COW (0 header, 1 metadata) has the copy, and the
+    // metadata area says so: old 1, new 2.
+    assert_eq!(cow.bytes(2 * 8 * SECTOR, SECTOR), vec![0xaa; SECTOR]);
+    assert_eq!(
+        cow.bytes(8 * SECTOR, 16),
+        [1u64.to_le_bytes(), 2u64.to_le_bytes()].concat()
+    );
+    assert_eq!(snap.status(false), "24/48 16");
+
+    // A write to the snapshot is its own; the origin keeps its bytes.
+    snap.write(16, &[0x22; SECTOR]).unwrap();
+    snap.read(16, &mut buf).unwrap();
+    assert_eq!(&buf[..SECTOR], &[0x22; SECTOR][..]);
+    assert_eq!(
+        &buf[SECTOR..],
+        &[0xaa; SECTOR][..],
+        "the rest of the chunk copied"
+    );
+    origin.read(16, &mut buf).unwrap();
+    assert_eq!(buf, vec![0xaa; 2 * SECTOR]);
+
+    // Read back from the disk: the same exceptions.
+    let again = Snapshot::new(&["o", "c", "P", "8"], &disks).unwrap();
+    again.read(8, &mut buf).unwrap();
+    assert_eq!(buf, vec![0xaa; 2 * SECTOR]);
+    assert_eq!(again.status(false), "32/48 16");
+    drop(again);
+
+    // Six COW chunks: two more copies fill it, the next invalidates it.
+    origin.write(24, &[3; SECTOR]).unwrap();
+    origin.write(32, &[4; SECTOR]).unwrap();
+    origin.write(40, &[5; SECTOR]).unwrap();
+    assert_eq!(snap.status(false), "Invalid");
+    assert!(snap.read(0, &mut buf).is_err());
+    origin.read(40, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..SECTOR],
+        &[5; SECTOR][..],
+        "the origin goes on without it"
+    );
+    assert_eq!(
+        &cow.bytes(4, 4),
+        &0u32.to_le_bytes(),
+        "the header says invalid"
+    );
+}
+
+#[test]
+fn striped_takes_chunks_from_each_disk_in_turn() {
+    let (a, b) = (MemDisk::new(64), MemDisk::new(64));
+    let disks = Disks(vec![("a", a.clone()), ("b", b.clone())]);
+    assert!(
+        table(&[(0, 30, "striped", "2 8 a 0 b 0")], &disks).is_err(),
+        "not whole chunks"
+    );
+    assert!(table(&[(0, 32, "striped", "2 8 a 0")], &disks).is_err());
+    let t = table(&[(0, 32, "striped", "2 8 a 0 b 4")], &disks).unwrap();
+    // Sectors 6..10: the end of chunk 0 (a) and the start of chunk 1 (b).
+    let data: Vec<u8> = (0..4 * SECTOR).map(|i| (i / SECTOR) as u8 + 1).collect();
+    t.each(6, data.len(), |s, at, r| s.target.write(at, &data[r]))
+        .unwrap();
+    assert_eq!(a.bytes(6 * SECTOR, SECTOR), vec![1; SECTOR]);
+    assert_eq!(a.bytes(7 * SECTOR, SECTOR), vec![2; SECTOR]);
+    assert_eq!(b.bytes(4 * SECTOR, SECTOR), vec![3; SECTOR]);
+    assert_eq!(b.bytes(5 * SECTOR, SECTOR), vec![4; SECTOR]);
+    let mut back = vec![0u8; data.len()];
+    let len = back.len();
+    t.each(6, len, |s, at, r| s.target.read(at, &mut back[r]))
+        .unwrap();
+    assert_eq!(back, data);
+    assert_eq!(t.slots[0].target.status(true), "2 8 7:0 0 7:1 4");
+    assert_eq!(t.slots[0].target.status(false), "2 7:0 7:1 1 AA");
+}
+
+/// Disks that are mapped devices (major 253), as LVM's `-real` is.
+struct Mapped(Vec<Arc<MemDisk>>);
+
+impl Opener for Mapped {
+    fn open(&self, spec: &str) -> LxResult<Under> {
+        let i: usize = spec.parse().map_err(|_| LxError::ENXIO)?;
+        Ok(Under {
+            rdev: rcore_fs::vfs::make_rdev(DM_MAJOR, i),
+            block: self.0.get(i).ok_or(LxError::ENXIO)?.clone(),
+        })
+    }
+}
+
+#[test]
+fn a_mapped_disk_with_no_live_table_yet_is_sized_at_resume_not_at_load() {
+    // LVM loads `base` as `snapshot-origin base-real` while `base-real`
+    // has only an inactive table, so a size of 0, and resumes after.
+    let empty = MemDisk::new(0);
+    let disks = Mapped(vec![empty.clone()]);
+    for (ty, args) in [
+        ("linear", "0 0"),
+        ("snapshot-origin", "0"),
+        ("striped", "1 8 0 0"),
+    ] {
+        let t = table(&[(0, 64, ty, args)], &disks).expect(ty);
+        assert_eq!(
+            target::check_table_areas(&t.slots).err(),
+            Some(LxError::EINVAL),
+            "{ty}"
+        );
+    }
+    // Live by the time it resumes: then it fits.
+    *empty.data.lock() = vec![0u8; 64 * SECTOR];
+    let t = table(&[(0, 64, "linear", "0 0")], &disks).unwrap();
+    assert!(target::check_table_areas(&t.slots).is_ok());
+    let t = table(&[(0, 64, "linear", "0 8")], &disks).unwrap();
+    assert_eq!(
+        target::check_table_areas(&t.slots).err(),
+        Some(LxError::EINVAL)
+    );
+}
+
+/// `thin_check` of the host, if it has one, passes the metadata disk `m`:
+/// Linux's tools read what the pool wrote.
+fn thin_check(m: &MemDisk) {
+    extern crate std;
+    use std::process::Command;
+    if Command::new("thin_check").arg("-V").output().is_err() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("eclipse-thin-{}", std::process::id()));
+    std::fs::write(&path, &*m.data.lock()).unwrap();
+    let out = Command::new("thin_check").arg(&path).output().unwrap();
+    if std::env::var_os("ECLIPSE_THIN_KEEP").is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    assert!(
+        out.status.success(),
+        "thin_check: {}{}",
+        std::string::String::from_utf8_lossy(&out.stdout),
+        std::string::String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_pool_reads_the_metadata_linux_tools_wrote_with_shared_snapshot_nodes() {
+    extern crate std;
+    use super::thin::{ThinDev, ThinPool};
+    use std::process::Command;
+    if Command::new("thin_restore").arg("-V").output().is_err() {
+        return;
+    }
+    // Device 2 is a snapshot of 1 that then wrote block 10 of its own:
+    // thin_restore shares the nodes the two have in common, as Linux does.
+    let xml = r#"<superblock uuid="" time="1" transaction="7" flags="0" version="2" data_block_size="128" nr_data_blocks="16">
+  <device dev_id="1" mapped_blocks="5" transaction="3" creation_time="0" snap_time="1">
+    <range_mapping origin_begin="0" data_begin="0" length="5" time="0"/>
+  </device>
+  <device dev_id="2" mapped_blocks="6" transaction="5" creation_time="1" snap_time="1">
+    <range_mapping origin_begin="0" data_begin="0" length="5" time="0"/>
+    <single_mapping origin_block="10" data_block="9" time="1"/>
+  </device>
+</superblock>
+"#;
+    let dir = std::env::temp_dir();
+    let (x, f) = (
+        dir.join(format!("eclipse-thin-xml-{}", std::process::id())),
+        dir.join(format!("eclipse-thin-rst-{}", std::process::id())),
+    );
+    std::fs::write(&x, xml).unwrap();
+    std::fs::write(&f, vec![0u8; 4 << 20]).unwrap();
+    let out = Command::new("thin_restore")
+        .arg("-i")
+        .arg(&x)
+        .arg("-o")
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        std::string::String::from_utf8_lossy(&out.stderr)
+    );
+    let m = MemDisk::new(8192);
+    *m.data.lock() = std::fs::read(&f).unwrap();
+    let _ = (std::fs::remove_file(&x), std::fs::remove_file(&f));
+    // Numbers of their own, apart from the other pool tests' (pools are
+    // found again by their metadata disk's number).
+    let mut v: Vec<(&'static str, Arc<MemDisk>)> =
+        (0..12).map(|_| ("-", MemDisk::new(8))).collect();
+    v.push(("m", m.clone()));
+    v.push(("d", MemDisk::new(128 * 16)));
+    v.push(("p", MemDisk::new(8)));
+    let disks = ThinDisks(v);
+    let pool = ThinPool::new(&["m", "d", "128", "0"], 128 * 16, &disks).unwrap();
+    pool.preresume(disks.rdev("p")).unwrap();
+    let st = pool.status(false);
+    assert!(st.starts_with("7 ") && st.contains(" 6/16 "), "{}", st);
+    let t1 = ThinDev::new(&["p", "1"], &disks).unwrap();
+    let t2 = ThinDev::new(&["p", "2"], &disks).unwrap();
+    assert_eq!(t1.status(false), "640 639");
+    assert_eq!(t2.status(false), "768 1407");
+    drop((t1, t2));
+    // What it writes back, Linux's checker takes.
+    pool.message(&["delete", "1"]).unwrap();
+    thin_check(&m);
 }
