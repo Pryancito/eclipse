@@ -39,6 +39,7 @@ mod devwatch;
 mod drivers;
 mod skipped;
 mod switch_root;
+mod zram;
 
 /// A respawn service that exits sooner than this after starting is treated as
 /// "crashing", not "finished a unit of work", and its restart is delayed.
@@ -826,6 +827,8 @@ fn main() {
     // spawns from here on inherits them (see `child_env_for`).
     apply_boot_settings();
     timed("apply the look", apply_look);
+    // Swap in compressed memory, before any service can run short. See `zram`.
+    timed("set up swap in compressed memory (zram)", zram::start);
 
     let mut services = timed("read the service files", || {
         load_services(Path::new("/etc/eclipse/services"))
