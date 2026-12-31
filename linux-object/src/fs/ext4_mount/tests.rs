@@ -93,3 +93,29 @@ fn statfs_of_a_project_directory_says_the_project_limit() {
     assert_eq!(info.blocks, base.blocks);
     assert_eq!(ext4_projid(&f), Some(55), "a new file takes the project");
 }
+
+/// On a volume without extents a file's preallocated blocks are zeroed and
+/// grow it, and none may be kept past its end (`KEEP_SIZE`): ext4/309
+/// fallocates there as a user would.
+#[test]
+fn fallocate_on_a_volume_without_extents() {
+    let Some(disk) = ext4_disk(&["-O", "^extents,^64bit"]) else { return };
+    let node: Arc<dyn INode> = Arc::new(BlockDev::new(4, disk, String::from("sde")));
+    let fs = open_ext4(&MountBackend::from_inode(node).unwrap(), false, None).unwrap();
+    let file = fs
+        .root_inode()
+        .create("f", rcore_fs::vfs::FileType::File, 0o644)
+        .unwrap();
+    file.write_at(0, &[7u8; 100]).unwrap();
+    assert_eq!(
+        ext4_fallocate_check(&file, 0, 1 << 20, true).unwrap_err(),
+        crate::error::LxError::EOPNOTSUPP
+    );
+    assert!(ext4_fallocate_check(&file, 0, 50, true).is_ok());
+    ext4_fallocate_check(&file, 0, 1 << 20, false).unwrap();
+    file.preallocate(0, 1 << 20).unwrap().unwrap();
+    assert!(file.metadata().unwrap().blocks * 512 >= 1 << 20);
+    let mut buf = [1u8; 16];
+    file.read_at(4096 * 3, &mut buf).unwrap();
+    assert_eq!(buf, [0u8; 16]);
+}

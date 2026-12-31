@@ -310,7 +310,14 @@ impl Ext4 {
         if self.has_extents {
             ((1u64 << 32) - 1) * self.bs as u64
         } else {
-            (1u64 << 32) * self.bs as u64
+            // What the indirect tree reaches; i_blocks counts it all in
+            // 512-byte sectors in 32 bits without huge_file.
+            let reach = self.indirect_span() * self.bs as u64;
+            if self.ro_compat() & RO_COMPAT_HUGE_FILE != 0 {
+                reach
+            } else {
+                reach.min(((1u64 << 32) - 1) * 512)
+            }
         }
     }
 
@@ -334,8 +341,15 @@ impl Ext4 {
         // Up to where the disk quota allows (a short write, as Linux's).
         let fit = self.quota_fit(i, offset, data.len() as u64)? as usize;
         let data = &data[..fit];
-        let end = offset + fit as u64;
-        self.write_blocks(i, offset, data)?;
+        let mut end = offset + fit as u64;
+        let mut done = offset;
+        match self.write_blocks_from(i, offset, data, &mut done) {
+            Ok(()) => {}
+            // What was written before the disk filled stays, a short write.
+            Err(Error::NoSpace) if done > offset => end = done,
+            Err(e) => return Err(e),
+        }
+        let data = &data[..(end - offset) as usize];
         let (s, n) = self.now();
         let node = self.node(i)?;
         if end > inode_size(&node.raw) {
@@ -350,11 +364,25 @@ impl Ext4 {
     /// Write `data` at `offset` into the file's blocks, mapping new ones
     /// where it has none.
     pub(crate) fn write_blocks(&mut self, ino: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let mut pos = offset;
+        self.write_blocks_from(ino, offset, data, &mut pos)
+    }
+
+    /// As [`Self::write_blocks`], leaving in `done` where the bytes
+    /// written end, for when it stops short as the disk fills.
+    fn write_blocks_from(
+        &mut self,
+        ino: u32,
+        offset: u64,
+        data: &[u8],
+        done: &mut u64,
+    ) -> Result<()> {
         let bs = self.bs as u64;
         let end = offset + data.len() as u64;
         let last = end.div_ceil(bs);
         let mut pos = offset;
         while pos < end {
+            *done = pos;
             let lblk = pos / bs;
             let inner = pos % bs;
             match self.map(ino)?.lookup(lblk) {
@@ -1266,6 +1294,12 @@ impl Ext4 {
         if end > self.max_file_size() {
             return Err(Error::FileTooBig);
         }
+        // Indirect blocks have no unwritten state: the blocks are zeroed
+        // on the disk instead, and none may lie past the end of the file.
+        let indirect = self.maps_indirect(i)?;
+        if indirect && keep_size && end > inode_size(&self.node(i)?.raw) {
+            return Err(Error::Unsupported("preallocation past EOF without extents"));
+        }
         let bs = self.bs as u64;
         let (first, last) = (offset / bs, end.div_ceil(bs));
         let mut lblk = first;
@@ -1298,7 +1332,17 @@ impl Ext4 {
                     };
                     // Blocks freed by something else may hold its bytes:
                     // unwritten, they are never read.
-                    self.map(i)?.insert(lblk, p, got, true);
+                    if indirect {
+                        let zeros = vec![0u8; bs as usize * 64];
+                        let mut k = 0u64;
+                        while k < got as u64 {
+                            let n = (got as u64 - k).min(64);
+                            self.dev
+                                .write_at((p + k) * bs, &zeros[..(n * bs) as usize])?;
+                            k += n;
+                        }
+                    }
+                    self.map(i)?.insert(lblk, p, got, !indirect);
                     self.add_blocks(i, got as i64)?;
                     lblk += got as u64;
                 }
@@ -1382,6 +1426,11 @@ impl Ext4 {
     /// unwritten (allocated where they were not).
     pub fn zero_range(&mut self, ino: u64, offset: u64, len: u64, keep_size: bool) -> Result<()> {
         let i = self.ino32(ino)?;
+        if self.maps_indirect(i)? {
+            // No unwritten blocks: a hole, filled again with zeroed ones.
+            self.punch_hole(ino, offset, len)?;
+            return self.fallocate(ino, offset, len, keep_size);
+        }
         let bs = self.bs as u64;
         let end = offset.saturating_add(len);
         let (s0, e0) = (offset.div_ceil(bs), end / bs);

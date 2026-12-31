@@ -25,7 +25,7 @@ mod quota;
 mod tests;
 mod verity;
 pub(crate) use quota::{apply_mount_options, ext4_quota_ops, kept_quota_words};
-pub use quota::{ext4_projid, ext4_set_projid, ext4_statfs_project};
+pub use quota::{ext4_fallocate_check, ext4_projid, ext4_set_projid, ext4_statfs_project};
 use crypt::with_blocks;
 pub use crypt::{ext4_fscrypt_ioctl, IoctlCaller};
 use rcore_fs::vfs::{
@@ -135,6 +135,7 @@ impl Ext4MountFs {
         let mut fs = Ext4::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
         fs.set_quota_ignore(quota::may_pass_limits);
+        fs.set_reserve_check(quota::may_use_reserve);
         let arc = Arc::new(Self {
             dev: rdev.unwrap_or_else(|| stable_dev(fs.uuid())),
             inner: YieldingMutex::new(fs),
@@ -884,8 +885,13 @@ impl INode for Ext4MountINode {
         {
             return Some(Err(e));
         }
+        // Preallocated blocks past the end are unwritten extents; a file
+        // with indirect blocks has none, and grows over them instead
+        // (`ext4_fallocate_check` refused a range past its end kept by
+        // `FALLOC_FL_KEEP_SIZE`).
+        let keep_size = !matches!(fs.is_indirect(self.ino), Ok(true));
         Some(
-            fs.fallocate(self.ino, offset as u64, len as u64, true)
+            fs.fallocate(self.ino, offset as u64, len as u64, keep_size)
                 .map_err(map_err),
         )
     }

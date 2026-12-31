@@ -40,7 +40,7 @@ pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod ext4_mount;
 pub use ext4_mount::{ext4_fscrypt_ioctl, fscrypt_file_open, IoctlCaller as FscryptCaller};
-pub use ext4_mount::{ext4_projid, ext4_set_projid, ext4_statfs_project};
+pub use ext4_mount::{ext4_fallocate_check, ext4_projid, ext4_set_projid, ext4_statfs_project};
 mod eclipsefs_pending;
 pub(crate) mod epoll;
 pub mod fscrypt;

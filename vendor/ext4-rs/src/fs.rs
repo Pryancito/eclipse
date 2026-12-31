@@ -168,6 +168,11 @@ pub struct Ext4 {
     pub(crate) orphans: BTreeSet<u32>,
     /// Disk quota, while some is on.
     pub(crate) quota: crate::quota::Quotas,
+    /// Whether the caller may take the blocks kept for `s_def_resuid` /
+    /// `s_def_resgid` (theirs, or `CAP_SYS_RESOURCE`), asked with them.
+    reserve_ok: fn(u32, u32) -> bool,
+    /// Writing out block maps: their blocks come from the reserve too.
+    flushing: bool,
     /// Metadata blocks whose checksum was checked when first read from the
     /// disk (extent tree and xattr blocks); what this volume writes it seals.
     pub(crate) csum_ok: BTreeSet<u64>,
@@ -206,11 +211,6 @@ impl Ext4 {
                 ro_compat & !RO_COMPAT_KNOWN,
                 incompat & INCOMPAT_RECOVER != 0
             );
-            return Err(Error::ReadOnly);
-        }
-        if !read_only && incompat & INCOMPAT_EXTENTS == 0 {
-            // Files mapped by indirect blocks are read, not written yet.
-            log::warn!("ext4: a volume without extents is mounted read-only");
             return Err(Error::ReadOnly);
         }
         if ro_compat & RO_COMPAT_READONLY != 0 {
@@ -289,6 +289,8 @@ impl Ext4 {
             open: BTreeSet::new(),
             orphans: BTreeSet::new(),
             quota: Default::default(),
+            reserve_ok: |_, _| true,
+            flushing: false,
             csum_ok: BTreeSet::new(),
             bad_groups: BTreeSet::new(),
         };
@@ -732,9 +734,38 @@ impl Ext4 {
 
     /// Up to `want` free blocks in a row, from `goal` on: where they start
     /// and how many.
+    /// Who may take the reserved blocks (`resuid=`/`resgid=` and root's
+    /// share, `ext4_has_free_clusters`): `ok(resuid, resgid)` answers for
+    /// the caller. Without it everyone may.
+    pub fn set_reserve_check(&mut self, ok: fn(u32, u32) -> bool) {
+        self.reserve_ok = ok;
+    }
+
+    fn reserved_blocks(&self) -> u64 {
+        let mut r = le::u32(&self.sb, S_R_BLOCKS_COUNT_LO) as u64;
+        if self.incompat() & INCOMPAT_64BIT != 0 {
+            r |= (le::u32(&self.sb, S_R_BLOCKS_COUNT_HI) as u64) << 32;
+        }
+        r
+    }
+
     pub(crate) fn alloc_blocks(&mut self, goal: u64, want: u32) -> Result<(u64, u32)> {
         self.write_check()?;
-        let want = want.max(1);
+        let mut want = want.max(1);
+        let reserved = self.reserved_blocks();
+        if reserved != 0 && !self.flushing {
+            let (uid, gid) = (
+                le::u16(&self.sb, S_DEF_RESUID) as u32,
+                le::u16(&self.sb, S_DEF_RESGID) as u32,
+            );
+            if !(self.reserve_ok)(uid, gid) {
+                let usable = self.free_blocks_total().saturating_sub(reserved);
+                if usable == 0 {
+                    return Err(Error::NoSpace);
+                }
+                want = want.min(usable.min(u32::MAX as u64) as u32);
+            }
+        }
         let goal = if goal >= self.first_data_block && goal < self.blocks_count {
             goal
         } else {
@@ -1060,9 +1091,10 @@ impl Ext4 {
             .filter(|(_, n)| n.map.as_ref().is_some_and(|m| m.dirty))
             .map(|(&i, _)| i)
             .collect();
-        for ino in mapped {
-            self.flush_map(ino)?;
-        }
+        self.flushing = true;
+        let flushed = mapped.into_iter().try_for_each(|ino| self.flush_map(ino));
+        self.flushing = false;
+        flushed?;
         let dirty: Vec<u32> = self
             .nodes
             .iter()
@@ -1128,10 +1160,7 @@ impl Ext4 {
 
     pub fn fsinfo(&self) -> FsStat {
         let free = self.free_blocks_total();
-        let mut r = le::u32(&self.sb, S_R_BLOCKS_COUNT_LO) as u64;
-        if self.incompat() & INCOMPAT_64BIT != 0 {
-            r |= (le::u32(&self.sb, S_R_BLOCKS_COUNT_HI) as u64) << 32;
-        }
+        let r = self.reserved_blocks();
         let free_files: u64 = (0..self.groups)
             .map(|g| self.group_free_inodes(g) as u64)
             .sum();

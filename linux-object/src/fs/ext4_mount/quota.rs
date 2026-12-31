@@ -37,6 +37,27 @@ pub(super) fn may_pass_limits() -> bool {
     }
 }
 
+/// Whether the caller may take the blocks the volume keeps back
+/// (`ext4_has_free_clusters`): it is `resuid`, acts as group `resgid`, or
+/// has `CAP_SYS_RESOURCE`.
+pub(super) fn may_use_reserve(resuid: u32, resgid: u32) -> bool {
+    let Some(arc) = kernel_hal::thread::get_current_thread() else {
+        return true;
+    };
+    let Ok(thread) = arc.downcast::<zircon_object::task::Thread>() else {
+        return true;
+    };
+    let proc = thread.proc();
+    match proc.try_linux() {
+        Some(lp) => {
+            lp.fsuid() == resuid
+                || lp.in_group(resgid)
+                || lp.capable(crate::process::CAP_SYS_RESOURCE)
+        }
+        None => true,
+    }
+}
+
 fn err(e: ext4::Error) -> LxError {
     LxError::from_errno(e.errno())
 }
@@ -247,6 +268,30 @@ impl QuotaOps for Ext4Quota {
             .quota_set(t, id, d.fieldmask, &new)
             .map_err(err)
     }
+}
+
+/// `fallocate(2)` of `[offset, offset + len)` on an ext4 file mapped by
+/// indirect blocks (a volume without extents): its blocks are zeroed
+/// instead of unwritten, so none may be kept past the end
+/// (`FALLOC_FL_KEEP_SIZE`): `EOPNOTSUPP`, as Linux answers any fallocate
+/// there. Other files, any filesystem's: `Ok`.
+pub fn ext4_fallocate_check(
+    inode: &Arc<dyn INode>,
+    offset: u64,
+    len: u64,
+    keep_size: bool,
+) -> LxResult<()> {
+    let Some(node) = inode.downcast_ref::<Ext4MountINode>() else {
+        return Ok(());
+    };
+    let mut fs = node.lock()?;
+    if keep_size && fs.is_indirect(node.ino).map_err(err)? {
+        let size = fs.stat(node.ino).map_err(err)?.size;
+        if offset.saturating_add(len) > size {
+            return Err(LxError::EOPNOTSUPP);
+        }
+    }
+    Ok(())
 }
 
 /// The project of `inode` when it is ext4's (`fsx_projid` of
