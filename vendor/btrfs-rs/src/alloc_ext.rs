@@ -505,6 +505,25 @@ impl FreeSpace {
         self.free_in_groups(BLOCK_GROUP_DATA)
     }
 
+    /// The part of [`Self::data_free`] that [`Self::alloc_data`] hands out:
+    /// in mixed block groups data leaves `meta_reserve` to the trees.
+    pub fn data_usable(&self) -> u64 {
+        let free = |want: u64, not: u64| -> u64 {
+            self.bgs
+                .values()
+                .filter(|bg| {
+                    bg.flags & want == want
+                        && bg.flags & not == 0
+                        && !self.read_only.contains(&bg.start)
+                })
+                .map(|bg| bg.len.saturating_sub(bg.used + bg.pinned))
+                .sum()
+        };
+        let pure = free(BLOCK_GROUP_DATA, BLOCK_GROUP_METADATA);
+        let mixed = free(BLOCK_GROUP_DATA | BLOCK_GROUP_METADATA, 0);
+        pure + mixed.min(self.meta_free().saturating_sub(self.meta_reserve))
+    }
+
     /// Total free bytes across every block group whose flags intersect `flags`.
     ///
     /// Uses each block group's accounted `used` counter (`len - used`) instead

@@ -278,7 +278,8 @@ impl Btrfs {
         };
         fs.alloc.nodesize = fs.vol.nodesize as u64;
         fs.alloc.sectorsize = fs.vol.sectorsize as u64;
-        fs.alloc.meta_reserve = GLOBAL_RESERVE_BLOCKS * fs.vol.nodesize as u64;
+        fs.alloc.meta_reserve =
+            (OP_RESERVE_BLOCKS + GLOBAL_RESERVE_BLOCKS) * fs.vol.nodesize as u64;
         fs.load_space_info()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
         if !read_only {
@@ -955,28 +956,36 @@ impl Btrfs {
         Ok(())
     }
 
+    /// Make room for `want` bytes of data: new data chunks while the device
+    /// has room, then what deletes freed (pinned until a commit) back with a
+    /// commit, as Linux's `btrfs_alloc_data_chunk_ondemand` commits the
+    /// transaction before it answers ENOSPC. `Ok` while any data space is
+    /// left: callers take what there is and stop at `NoSpace` themselves.
     fn ensure_data_space(&mut self, want: u64) -> Result<()> {
-        if self.alloc.data_free() >= want {
-            return Ok(());
-        }
-        let size = want.max(
-            DATA_CHUNK_SIZE.min(
-                self.alloc
-                    .dev_free
-                    .largest_in(0, u64::MAX)
-                    .map(|r| r.1)
-                    .unwrap_or(0),
-            ),
-        );
-        match self.create_chunk(BLOCK_GROUP_DATA, size) {
-            Ok(()) => return Ok(()),
-            Err(Error::NoSpace) => {}
-            Err(e) => return Err(e),
-        }
-        if self.alloc.data_free() < want {
+        let mut reclaimed = false;
+        while self.alloc.data_usable() < want {
+            let before = self.alloc.data_usable();
+            let size = (want - before).max(
+                DATA_CHUNK_SIZE.min(
+                    self.alloc
+                        .dev_free
+                        .largest_in(0, u64::MAX)
+                        .map(|r| r.1)
+                        .unwrap_or(0),
+                ),
+            );
+            match self.create_chunk(BLOCK_GROUP_DATA, size) {
+                Ok(()) if self.alloc.data_usable() > before => continue,
+                Ok(()) | Err(Error::NoSpace) => {}
+                Err(e) => return Err(e),
+            }
+            if reclaimed {
+                break;
+            }
+            reclaimed = true;
             self.reclaim_pinned(BLOCK_GROUP_DATA)?;
         }
-        if self.alloc.data_free() > 0 {
+        if self.alloc.data_usable() > 0 {
             Ok(())
         } else {
             Err(Error::NoSpace)
@@ -1799,10 +1808,14 @@ impl Btrfs {
             return Ok(());
         }
         self.open_inodes.remove(&ino);
-        if !self.orphans.remove(&ino) || self.read_only {
+        if !self.orphans.contains(&ino) || self.read_only {
             return Ok(());
         }
-        self.prepare_mutation()?;
+        // Freeing the inode frees space: it may use the global reserve, or
+        // a full volume could never get back what an unlinked file held
+        // (generic/735). Refused, the orphan stays for the next try.
+        self.prepare_release()?;
+        self.orphans.remove(&ino);
         self.reap_orphan(ino)?;
         self.commit(false)
     }
@@ -1874,7 +1887,9 @@ impl Btrfs {
         if left.is_empty() {
             return Ok(());
         }
-        self.prepare_mutation()?;
+        // As in `set_open`: freeing may use the global reserve, or a full
+        // volume with an orphan would not mount (ENOSPC).
+        self.prepare_release()?;
         for ino in left {
             self.reap_orphan(ino)?;
         }
