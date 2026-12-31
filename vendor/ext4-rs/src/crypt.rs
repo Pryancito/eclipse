@@ -163,10 +163,13 @@ impl Ext4 {
         let mut plain = vec![0u8; ((last - first) * bs) as usize];
         // Only the partly covered first and last blocks need what is there.
         let size = inode_size(&self.node(i)?.raw);
-        if from % bs != 0 && first * bs < size {
+        if !from.is_multiple_of(bs) && first * bs < size {
             self.read_plain(i, first, &mut plain[..bs as usize], c)?;
         }
-        if to % bs != 0 && (last - 1) * bs < size && (last - 1 > first || from % bs == 0) {
+        if !to.is_multiple_of(bs)
+            && (last - 1) * bs < size
+            && (last - 1 > first || from.is_multiple_of(bs))
+        {
             let at = ((last - 1 - first) * bs) as usize;
             self.read_plain(i, last - 1, &mut plain[at..at + bs as usize], c)?;
         }
@@ -207,7 +210,7 @@ impl Ext4 {
         let i = self.ino32(ino)?;
         let bs = self.bs as u64;
         let old = inode_size(&self.node(i)?.raw);
-        if new_size < old && new_size % bs != 0 {
+        if new_size < old && !new_size.is_multiple_of(bs) {
             let to = ((new_size / bs + 1) * bs).min(old.div_ceil(bs) * bs);
             self.zero_crypt(ino, new_size, to, c)?;
         }

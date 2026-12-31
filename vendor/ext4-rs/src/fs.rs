@@ -754,7 +754,7 @@ impl Ext4 {
             return Ok(());
         }
         let want = self.nodes.len() - NODES_MAX / 2;
-        let evictable = |n: &Node| n.names.is_none() && n.map.as_ref().map_or(true, |m| !m.dirty);
+        let evictable = |n: &Node| n.names.is_none() && n.map.as_ref().is_none_or(|m| !m.dirty);
         let clean = self
             .nodes
             .values()
@@ -1083,7 +1083,7 @@ impl Ext4 {
 fn find_zero(bits: &[u8], from: usize, to: usize) -> Option<usize> {
     let mut i = from;
     while i < to {
-        if i % 8 == 0 && i + 8 <= to && bits[i / 8] == 0xFF {
+        if i.is_multiple_of(8) && i + 8 <= to && bits[i / 8] == 0xFF {
             i += 8;
             continue;
         }

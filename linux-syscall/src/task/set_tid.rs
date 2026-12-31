@@ -96,7 +96,10 @@ mod tests {
         let root = LinuxProcess::new(RamFS::new(), 0);
         let ns = PidNamespace::initial();
         assert_eq!(check(&root, &ns, &[63_759]), Ok(()));
-        assert_eq!(check(&root, &ns, &[taken.id() as u32]), Err(LxError::EEXIST));
+        assert_eq!(
+            check(&root, &ns, &[taken.id() as u32]),
+            Err(LxError::EEXIST)
+        );
         assert_eq!(check(&root, &ns, &[0]), Err(LxError::EINVAL), "0 is no pid");
         assert_eq!(
             check(&root, &ns, &[linux_object::process::pid_max()]),
@@ -119,8 +122,8 @@ mod tests {
     #[test]
     fn in_a_child_namespace() {
         let outside = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 63_751).unwrap();
-        let ns = PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns())
-            .unwrap();
+        let ns =
+            PidNamespace::new_child(&PidNamespace::initial(), outside.linux().user_ns()).unwrap();
         let root = outside.linux();
         // No init yet: only 1 may be asked for there.
         assert_eq!(check(root, &ns, &[1]), Ok(()));
@@ -133,7 +136,11 @@ mod tests {
         );
         // Once it has its init, 1 is taken and others may be asked for.
         let init = Process::fork_into(&outside, false, Some(ns.clone())).unwrap();
-        assert!(ns.init().is_some(), "the premise: {:?} is its init", init.id());
+        assert!(
+            ns.init().is_some(),
+            "the premise: {:?} is its init",
+            init.id()
+        );
         assert_eq!(check(root, &ns, &[1]), Err(LxError::EEXIST));
         assert_eq!(check(root, &ns, &[2]), Ok(()));
     }
