@@ -1,0 +1,19 @@
+# La ficha de Desplegable en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Desplegable
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Una lista que se abre para elegir uno entre muchos valores: el
+descripcion = ComboBox del tema, con su menú como superficie propia (xdg_popup),
+descripcion = así que puede salirse de la ventana.
+descripcion.en = A list that opens to choose one of many values: the theme's
+descripcion.en = ComboBox, with its menu as a surface of its own (xdg_popup), so it
+descripcion.en = can go past the window edge.
+propiedad   = Clave | texto | el ajuste que muestra; obligatoria
+propiedad.en = Clave | text | the setting it shows; required
+tecla       = clic | abre la lista
+tecla       = ↑ ↓ | otro valor
+tecla       = Esc | cierra sin cambiar
+tecla.en    = click | opens the list
+tecla.en    = ↑ ↓ | another value
+tecla.en    = Esc | closes, no change
+sin-aplicar = ej.cambiado

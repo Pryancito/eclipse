@@ -1,0 +1,3 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="muestra">
+  <Detalle Titulo="{Binding Titulo}" Texto="{Binding Ayuda}"/>
+</Pagina>

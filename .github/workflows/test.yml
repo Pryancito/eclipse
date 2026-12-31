@@ -600,6 +600,17 @@ jobs:
           cargo test --manifest-path tools/lunarpagina/Cargo.toml
           cargo build --manifest-path tools/lunarpagina/Cargo.toml \
             --target x86_64-unknown-linux-musl
+          # lunargaleria (31-dic): the LunUI gallery, every control with a live
+          # example and its code. `galeria_en_sway` drives it with a REAL mouse:
+          # choose a control in the list, click a table row and a button of the
+          # example, search, and save the example file to see it repaint. The
+          # unit tests also read every shipped example (ficha, XAML, data), so a
+          # broken example never reaches the image.
+          LUNUI_EXIGE_COMPOSITOR=1 \
+            cargo test --manifest-path tools/lunargaleria/Cargo.toml \
+            -- --test-threads=1
+          cargo build --manifest-path tools/lunargaleria/Cargo.toml \
+            --bin lunargaleria --target x86_64-unknown-linux-musl
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in

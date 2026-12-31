@@ -1,0 +1,54 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Estados
+en = States
+
+[ej.acento]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = acento
+tipo = elegir
+valores = cian:Cian verde:Verde violeta:Violeta rojo:Rojo
+defecto = cian
+es = Color de acento
+en = Accent colour
+ayuda = Barra, menús, panel y herramientas
+ayuda.en = Bar, menus, panel and tools
+
+[ej.reloj]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = reloj
+tipo = elegir
+valores = 24:24_horas 12:12_horas
+defecto = 24
+es = En reposo
+en = At rest
+ayuda = dos valores
+
+[ej.cambiado]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = cambiado
+tipo = elegir
+valores = derecha:A_la_derecha izquierda:A_la_izquierda ocultas:Ocultas
+defecto = izquierda
+es = Sin aplicar
+en = Not applied
+ayuda = movido y sin aplicar
+ayuda.en = moved and not applied
+
+[ej.mal]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = mal
+tipo = numero
+rango = 4..30
+defecto = 8
+es = No cuadra
+en = Does not fit
+ayuda = Opciones sobre un número sin valores
+ayuda.en = Chips over a number with no values

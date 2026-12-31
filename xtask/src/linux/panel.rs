@@ -11,6 +11,7 @@ use crate::PROJECT_DIR;
 use std::fs;
 use std::path::Path;
 
+mod lunargaleria;
 mod lunarpagina;
 
 /// Where the panel looks for the shipped blocks (`claves::DIRS[0]`).
@@ -69,6 +70,7 @@ pub(super) fn write_panel(rootfs: &Path) {
         &rootfs.join(PAGINAS_DIR),
     );
     write_pagina(&localbin);
+    lunargaleria::write_galeria(rootfs);
     write_entorno(&localbin);
     write_udriver(&localbin);
     write_faro(&localbin, &rootfs.join("etc/eclipse/services"));

@@ -1,0 +1,22 @@
+# La ficha de Campo en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Campo
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Una línea de texto, el TextBox del tema. Lo que se escribe va al
+descripcion = dato enlazado mientras se escribe; enlazado a Filtro, es la
+descripcion = búsqueda de una página de ajustes. Escribe «fondo» y mira cómo se
+descripcion = van las filas que no encajan.
+descripcion.en = A line of text, the theme's TextBox. What is typed goes to the
+descripcion.en = bound data as it is typed; bound to Filtro, it is the search of a
+descripcion.en = settings page. Type «fondo» and watch the rows that do not match
+descripcion.en = go.
+propiedad   = Texto | {Binding} | el texto, de ida y vuelta
+propiedad   = Pista | texto | lo que se ve mientras está vacío
+propiedad.en = Texto | {Binding} | the text, both ways
+propiedad.en = Pista | text | what shows while empty
+tecla       = letras | escriben, con ñ y acentos
+tecla       = Ctrl+C Ctrl+V | copiar y pegar
+tecla       = ← → Inicio Fin | mueven el cursor
+tecla.en    = letters | type, with ñ and accents
+tecla.en    = Ctrl+C Ctrl+V | copy and paste
+tecla.en    = ← → Home End | move the cursor

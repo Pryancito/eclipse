@@ -1,0 +1,9 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Seccion Grupo="ejemplo">
+    <Desplegable Clave="ej.aspecto"/>
+  </Seccion>
+  <Seccion Grupo="estados">
+    <Desplegable Clave="ej.cambiado"/>
+    <Desplegable Clave="ej.mal"/>
+  </Seccion>
+</Pagina>

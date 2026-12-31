@@ -1,0 +1,11 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Seccion Grupo="ejemplo">
+    <Interruptor Clave="ej.efectos"/>
+  </Seccion>
+  <Seccion Grupo="estados">
+    <Interruptor Clave="ej.si"/>
+    <Interruptor Clave="ej.no"/>
+    <Interruptor Clave="ej.cambiado"/>
+    <Interruptor Clave="ej.mal"/>
+  </Seccion>
+</Pagina>

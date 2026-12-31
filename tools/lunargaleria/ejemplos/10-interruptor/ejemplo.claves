@@ -1,0 +1,67 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Estados
+en = States
+
+[ej.efectos]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = efectos
+tipo = si-no
+valores = si no
+defecto = si
+es = Efectos de menús y paneles
+en = Menu and panel effects
+ayuda = Entrada suave y cristal
+ayuda.en = Soft entry and glass
+
+[ej.si]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = si
+tipo = si-no
+valores = si no
+defecto = si
+es = Encendido
+en = On
+ayuda = en reposo
+ayuda.en = at rest
+
+[ej.no]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = no
+tipo = si-no
+valores = si no
+defecto = no
+es = Apagado
+en = Off
+ayuda = en reposo
+ayuda.en = at rest
+
+[ej.cambiado]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = cambiado
+tipo = si-no
+valores = si no
+defecto = si
+es = Sin aplicar
+en = Not applied
+ayuda = movido y sin aplicar: la raya de la izquierda
+ayuda.en = moved and not applied: the bar on the left
+
+[ej.mal]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = mal
+tipo = elegir
+valores = a b c
+defecto = a
+es = No cuadra
+en = Does not fit
+ayuda = un Interruptor sobre un ajuste de tres valores
+ayuda.en = a switch over a three-value setting

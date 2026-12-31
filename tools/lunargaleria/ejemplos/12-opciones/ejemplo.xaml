@@ -1,0 +1,10 @@
+<Pagina xmlns="https://github.com/ferroui" Datos="claves">
+  <Seccion Grupo="ejemplo">
+    <Opciones Clave="ej.acento"/>
+  </Seccion>
+  <Seccion Grupo="estados">
+    <Opciones Clave="ej.reloj"/>
+    <Opciones Clave="ej.cambiado"/>
+    <Opciones Clave="ej.mal"/>
+  </Seccion>
+</Pagina>

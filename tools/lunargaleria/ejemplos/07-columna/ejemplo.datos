@@ -1,0 +1,36 @@
+# Muestra: los dispositivos de una maquina con dos tarjetas.
+Total     = 4
+ConDriver = 3
+SinDriver = 1
+[Funciones]
+Nombre = NVIDIA RTX 4090
+Ids    = 10de:2684
+Ranura = 01:00.0
+Driver = nvidia
+Estado = funciona
+Tono   = bien
+Ayuda  = Tarjeta gráfica con su driver puesto.
+[Funciones]
+Nombre = NVIDIA RTX 4070
+Ids    = 10de:2786
+Ranura = 02:00.0
+Driver = nvidia
+Estado = funciona
+Tono   = bien
+Ayuda  = Tarjeta gráfica con su driver puesto.
+[Funciones]
+Nombre = Intel I225-V
+Ids    = 8086:15f3
+Ranura = 05:00.0
+Driver = igc
+Estado = funciona
+Tono   = bien
+Ayuda  = Red cableada de 2,5 Gb/s.
+[Funciones]
+Nombre = Realtek ALC1220
+Ids    = 10ec:1220
+Ranura = 00:1f.3
+Driver = —
+Estado = sin driver
+Tono   = aviso
+Ayuda  = Sonido: no hay ningún driver que lo tome.

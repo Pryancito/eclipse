@@ -1,0 +1,22 @@
+# La ficha de Pagina en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Pagina
+grupo       = pagina
+fuente      = src/pagina/controles.rs
+descripcion = La raíz de todo fichero de LunUI. Pone el título arriba y el pie
+descripcion = abajo, quietos, y lo de en medio se desplaza con la rueda. Datos
+descripcion = dice qué datos pide: el programa que la abre se los pone, y sus
+descripcion = {Binding} los leen. Si el fichero se guarda roto, se queda la
+descripcion = última página buena.
+descripcion.en = The root of every LunUI file. It keeps the title on top and the
+descripcion.en = footer at the bottom, and scrolls what is in between with the
+descripcion.en = wheel. Datos names the data it asks for: the program that opens it
+descripcion.en = provides them and its {Binding}s read them. If the file is saved
+descripcion.en = broken, the last good page stays.
+propiedad   = Titulo | texto | arriba, en mayúsculas
+propiedad   = Datos | texto | la fuente de datos que pide
+propiedad.en = Titulo | text | on top, in capitals
+propiedad.en = Datos | text | the data source it asks for
+tecla       = rueda | desplaza lo de en medio
+tecla       = Tab | el control con foco se pone a la vista
+tecla.en    = wheel | scrolls the middle
+tecla.en    = Tab | the focused control scrolls into view

@@ -1,0 +1,10 @@
+# La ficha de Medidor en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Medidor
+grupo       = por-hacer
+descripcion = Una lectura con su escala: carga, temperatura, disco. Con la
+descripcion = escala de Corona, cian en reposo, ámbar a media y rojo al máximo,
+descripcion = para que dé el mismo color que el fondo y la barra para la misma
+descripcion = carga.
+descripcion.en = A reading with its scale: load, temperature, disk. With Corona's
+descripcion.en = scale, cyan at rest, amber halfway and red at the top, so it gives
+descripcion.en = the same colour as the wallpaper and the bar for the same load.

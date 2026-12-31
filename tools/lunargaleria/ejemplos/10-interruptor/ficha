@@ -1,0 +1,19 @@
+# La ficha de Interruptor en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Interruptor
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Un sí o un no, como una llave. El nombre, la ayuda y las palabras
+descripcion = Sí/No salen del ajuste. Un ajuste movido y sin aplicar lleva una
+descripcion = raya de acento a la izquierda. Si el ajuste no es un si-no, no se
+descripcion = esconde: dice por qué en su sitio.
+descripcion.en = A yes or no, as a switch. The name, the help and the On/Off words
+descripcion.en = come from the setting. A setting moved and not applied gets an
+descripcion.en = accent bar on its left. If the setting is not a yes/no, it does
+descripcion.en = not hide: it says why in its place.
+propiedad   = Clave | texto | el ajuste que muestra; obligatoria
+propiedad.en = Clave | text | the setting it shows; required
+tecla       = clic | cambia
+tecla       = Espacio Intro | cambia con el foco
+tecla.en    = click | toggles
+tecla.en    = Space Enter | toggles when focused
+sin-aplicar = ej.cambiado

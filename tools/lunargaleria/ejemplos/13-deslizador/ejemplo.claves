@@ -1,0 +1,53 @@
+[grupo:ejemplo]
+es = Ejemplo
+en = Example
+
+[grupo:estados]
+es = Estados
+en = States
+
+[ej.fps]
+grupo = ejemplo
+fichero = /etc/eclipse/galeria-ejemplo
+clave = fps
+tipo = elegir
+valores = 4 8 15 24 30
+defecto = 15
+es = Imágenes por segundo del fondo
+en = Wallpaper frame rate
+ayuda = Más es más suave y gasta más CPU
+ayuda.en = More is smoother and uses more CPU
+
+[ej.reposo]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = reposo
+tipo = elegir
+valores = 4 8 15 24 30
+defecto = 8
+es = En reposo
+en = At rest
+
+[ej.cambiado]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = cambiado
+tipo = elegir
+valores = 4 8 15 24 30
+defecto = 24
+es = Sin aplicar
+en = Not applied
+ayuda = movido y sin aplicar: la raya de la izquierda
+ayuda.en = moved and not applied: the bar on the left
+
+[ej.mal]
+grupo = estados
+fichero = /etc/eclipse/galeria-ejemplo
+clave = mal
+tipo = si-no
+valores = si no
+defecto = si
+es = No cuadra
+en = Does not fit
+ayuda = un Deslizador sobre un si-no
+ayuda.en = a slider over a yes/no

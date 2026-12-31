@@ -1,0 +1,19 @@
+# La ficha de Opciones en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Opciones
+grupo       = editar
+fuente      = src/pagina/ajustes.rs
+descripcion = Fichas para elegir uno entre pocos valores, todos a la vista. Para
+descripcion = más de cinco o seis valores va mejor un Desplegable. La elegida va
+descripcion = enmarcada en acento.
+descripcion.en = Chips to choose one of a few values, all in sight. For more than
+descripcion.en = five or six values a Desplegable fits better. The chosen one is
+descripcion.en = framed in the accent.
+propiedad   = Clave | texto | el ajuste que muestra; obligatoria
+propiedad.en = Clave | text | the setting it shows; required
+tecla       = clic | elige
+tecla       = ← → | la de al lado
+tecla       = Inicio Fin | la primera, la última
+tecla.en    = click | chooses
+tecla.en    = ← → | the next one
+tecla.en    = Home End | first, last
+sin-aplicar = ej.cambiado

@@ -1,0 +1,9 @@
+# La ficha de Arrastrar y soltar en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Arrastrar y soltar
+grupo       = por-hacer
+descripcion = Llevar un fichero o un texto con el ratón de un programa a otro
+descripcion = (wl_data_device). Es de la tanda 3 del plan de LunUI, junto con
+descripcion = abrir y guardar.
+descripcion.en = Carrying a file or a text with the mouse from one program to
+descripcion.en = another (wl_data_device). It belongs to stage 3 of the LunUI plan,
+descripcion.en = with open and save.

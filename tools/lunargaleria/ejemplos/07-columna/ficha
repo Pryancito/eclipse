@@ -1,0 +1,19 @@
+# La ficha de Columna en la galeria de LunUI (formato: src/ficha.rs).
+nombre      = Columna
+grupo       = datos
+fuente      = src/pagina/controles.rs
+descripcion = Una columna de una tabla. No se pinta sola: dice qué campo de cada
+descripcion = fila va en su celda, qué va debajo en tenue y de qué campo sale el
+descripcion = color. Sus {Binding} se aplican a cada fila, no a la página.
+descripcion.en = A column of a table. It does not draw itself: it says which field
+descripcion.en = of each row goes in its cell, what goes below in a dim tone and
+descripcion.en = which field gives the colour. Its {Binding}s apply to each row,
+descripcion.en = not to the page.
+propiedad   = Titulo | texto | la cabecera
+propiedad   = Texto | {Binding} | lo de la celda
+propiedad   = Debajo | {Binding} | una segunda línea, tenue
+propiedad   = Color | {Binding} | el tono de la celda: bien, aviso…
+propiedad.en = Titulo | text | the header
+propiedad.en = Texto | {Binding} | what goes in the cell
+propiedad.en = Debajo | {Binding} | a second, dim line
+propiedad.en = Color | {Binding} | the cell tone: bien, aviso…
