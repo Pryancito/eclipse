@@ -214,18 +214,8 @@ mod ino {
     pub const FS_EXT4_FEATURE: usize = 0x28100;
 }
 
-/// What `/sys/fs/ext4/features` lists (`fs/ext4/sysfs.c`), each reading
-/// `supported`: what this kernel's ext4 does. xfstests asks for
-/// `encryption` and `verity` there (`_require_scratch_verity`).
-const EXT4_FEATURES: &[&str] = &[
-    "lazy_itable_init",
-    "batched_discard",
-    "meta_bg_resize",
-    "encryption",
-    "metadata_csum_seed",
-    "verity",
-];
-
+/// `/sys/fs/ext4/features`.
+mod ext4;
 /// What `/sys/fs/btrfs/features` lists besides `verity`.
 mod btrfs;
 /// `/sys/block/dm-N`.
@@ -491,7 +481,7 @@ impl SysFsDirINode {
             SysFsDirINode::Btrfs => &["features"],
             SysFsDirINode::BtrfsFeatures => btrfs::NAMES,
             SysFsDirINode::Ext4 => &["features"],
-            SysFsDirINode::Ext4Features => EXT4_FEATURES,
+            SysFsDirINode::Ext4Features => ext4::NAMES,
         }
     }
 
@@ -545,16 +535,7 @@ impl INode for SysFsDirINode {
             (Ext4, "..") => Ok(Arc::new(fs_dir::SysFsDir::Fs)),
             (Ext4Features, "..") => Ok(Arc::new(Ext4)),
             (Ext4, "features") => Ok(Arc::new(Ext4Features)),
-            (Ext4Features, n) => {
-                let at = EXT4_FEATURES
-                    .iter()
-                    .position(|f| *f == n)
-                    .ok_or(FsError::EntryNotFound)?;
-                Ok(Arc::new(
-                    Pseudo::new("supported\n", FileType::File)
-                        .numbered(ino::FS_EXT4_FEATURE + 1 + at),
-                ))
-            }
+            (Ext4Features, n) => ext4::feature(n).ok_or(FsError::EntryNotFound),
             _ => Err(FsError::EntryNotFound),
         }
     }
