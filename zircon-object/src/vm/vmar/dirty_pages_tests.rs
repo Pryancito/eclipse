@@ -260,3 +260,52 @@ fn a_writeback_that_leaves_the_set_keeps_write() {
     assert!(writable(&root, addr) && vmo.is_dirty(0));
     assert_rule(&root, &vmo, addr, 0);
 }
+
+/// What a real machine's `map` does with a clean page of a cache: no mark,
+/// and no `WRITE`, so the first store faults and marks it. Mapping it
+/// writable instead let stores in with nothing in the set, and a writeback
+/// that trusts the set dropped them: an `msync` that wrote nothing.
+#[test]
+fn a_bare_metal_eager_map_leaves_clean_pages_read_only_and_unmarked() {
+    let vmo = VmObject::new_paged_cache(2, Arc::new(File(2)));
+    vmo.commit(0, 2 * PAGE_SIZE).unwrap();
+    vmo.take_dirty(2, false).unwrap();
+    vmo.write(PAGE_SIZE, &[7]).unwrap();
+    let root = VmAddressRegion::new_root();
+    super::dirty_fault::BARE_EAGER_MAP.with(|b| b.set(true));
+    let mapped = root.map_ext(
+        Some(0),
+        vmo.clone(),
+        0,
+        2 * PAGE_SIZE,
+        RW,
+        RW,
+        false,
+        false,
+        true,
+    );
+    super::dirty_fault::BARE_EAGER_MAP.with(|b| b.set(false));
+    mapped.unwrap();
+    let addr = root.addr();
+    assert!(!vmo.is_dirty(0), "the eager map marked a clean page");
+    assert!(!writable(&root, addr), "a clean page went in writable");
+    assert!(
+        writable(&root, addr + PAGE_SIZE),
+        "a stored page went in read-only"
+    );
+    store(&root, addr);
+    assert!(vmo.is_dirty(0) && writable(&root, addr));
+}
+
+/// A copy-on-write clone of a cache (a `MAP_PRIVATE` mapping of the file)
+/// moves its frames into a hidden node the set knows nothing of: from then
+/// on the cache cannot tell its stored pages, and stops trusting the set.
+#[test]
+fn a_clone_of_the_cache_stops_the_set() {
+    let (vmo, _root, _addr) = mapped_cache(2);
+    let _child = vmo.create_child(false, 0, 2 * PAGE_SIZE).unwrap();
+    assert!(
+        !vmo.tracks_dirty(),
+        "the cache still trusts its set after a clone"
+    );
+}

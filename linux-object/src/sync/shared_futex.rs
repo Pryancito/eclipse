@@ -509,4 +509,40 @@ mod tests {
         );
         core::mem::forget(vmar);
     }
+
+    /// A futex word in a `MAP_SHARED` page of a file is stored into through
+    /// the linear map (`FUTEX_LOCK_PI`, a robust unlock, the
+    /// `CLONE_CHILD_CLEARTID` zero), past every page table: no write fault
+    /// marks its page, so the file's cache must stop trusting its set, or
+    /// the next `msync` skips the page and the store never reaches the file.
+    #[test]
+    fn a_shared_futex_in_a_file_page_stops_the_caches_set_of_stored_pages() {
+        struct File;
+        impl zircon_object::vm::FrameFiller for File {
+            fn source_len(&self) -> usize {
+                PAGE_SIZE
+            }
+            fn fill_page(&self, _offset: usize, buf: &mut [u8]) {
+                buf.fill(0);
+            }
+        }
+        let _serialised = serialised();
+        let vmar = VmAddressRegion::new_root();
+        let vmo = VmObject::new_paged_cache(1, Arc::new(File));
+        assert!(vmo.tracks_dirty(), "a page cache keeps the set");
+        let page = core::alloc::Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
+        let user = unsafe { std::alloc::alloc_zeroed(page) } as usize;
+        let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+        vmar.map_at(user - vmar.addr(), vmo.clone(), 0, PAGE_SIZE, rw)
+            .unwrap();
+        assert!(
+            shared_futex_at(&vmar, user + 0x10).is_some(),
+            "a shared word"
+        );
+        assert!(
+            !vmo.tracks_dirty(),
+            "the cache still trusts its set with a word the kernel stores into"
+        );
+        core::mem::forget(vmar);
+    }
 }

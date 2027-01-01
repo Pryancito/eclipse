@@ -2887,7 +2887,7 @@ impl VmMapping {
                     // A clean cache page goes in read-only, so the first store
                     // faults and marks it (`vmo/paged/dirty.rs`). libos has no
                     // fault path: there the page is marked and stays writable.
-                    if cfg!(feature = "libos") {
+                    if dirty_fault::eager_map_marks() {
                         self.vmo.mark_dirty(vmo_offset + i, vmo_offset + i + 1);
                     } else if !self.vmo.is_dirty(vmo_offset + i) {
                         flags.remove(MMUFlags::WRITE);
