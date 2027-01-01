@@ -223,5 +223,12 @@ fn locked_memory_never_goes_to_swap() {
     proc.linux()
         .with_mm_attrs(|a| a.lock_future = Some(LockKind::Locked));
     assert!(!has(&other), "memory of an mlockall process was offered");
+    // What went out before the lock still comes back at `swapoff`.
+    let store = Arc::new(Bytes::default());
+    swap::set_store(Some(store.clone()));
+    assert_eq!(key.swap_out(0, 2).unwrap(), 2);
+    bring_back_all();
+    assert_eq!(key.swapped_pages(), 0, "swapoff left a locked page out");
+    swap::set_store(None);
     proc.exit(0);
 }
