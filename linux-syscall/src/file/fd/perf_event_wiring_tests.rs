@@ -716,7 +716,10 @@ fn at_the_default_paranoia_a_user_counts_only_itself_and_only_in_user_space() {
             let plain = an_attr(0, PERF_ATTR_SIZE_VER0);
             let mut user_only = plain.clone();
             put_u64(&mut user_only, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
-            assert!(perf_open(sys, &plain, ANY_PID, 0, NO_GROUP, 0).is_ok(), "root");
+            assert!(
+                perf_open(sys, &plain, ANY_PID, 0, NO_GROUP, 0).is_ok(),
+                "root"
+            );
             lp.set_resgid(1000, 1000, 1000).unwrap();
             lp.set_resuid(1000, 1000, 1000).unwrap();
             assert_eq!(
