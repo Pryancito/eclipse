@@ -3650,3 +3650,32 @@ fn a_reflink_into_a_sync_file_is_on_the_disk_when_it_returns() {
     let after = mount(&cut);
     assert_eq!(read_all(&after.root_inode().find("b").unwrap()), data);
 }
+
+/// `security.capability` is the VFS's to convert between user namespaces
+/// and to guard with `CAP_SETFCAP`: the EclipseFS answer leaves it to it,
+/// as it does the ACLs, and the store behind `INode::xattr` keeps it.
+#[test]
+fn file_capabilities_go_through_the_vfs_conversion() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let f = file_with(&fs.root_inode(), "f", b"");
+    let mut v3 = alloc::vec![0u8; 24];
+    v3[..4].copy_from_slice(&0x0300_0001u32.to_le_bytes());
+    v3[20..].copy_from_slice(&10000u32.to_le_bytes());
+    for req in [
+        XattrRequest::Get("security.capability"),
+        XattrRequest::Set {
+            name: "security.capability",
+            value: &v3,
+            flags: 0,
+        },
+        XattrRequest::Remove("security.capability"),
+    ] {
+        assert_eq!(eclipsefs_xattr(&f, "/efs-test/f", req, 0, true), None);
+    }
+    assert!(!has_caps(&f));
+    give_caps(&f);
+    assert!(has_caps(&f));
+    // Other names are still answered here.
+    assert!(eclipsefs_xattr(&f, "/efs-test/f", XattrRequest::Get("user.x"), 0, true).is_some());
+}
