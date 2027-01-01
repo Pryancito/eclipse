@@ -372,6 +372,16 @@ impl Fake {
         self.x.cmd.daddr + self.x.cmd.at.enq as u64 * 16
     }
 
+    /// How many events the test has put on the event ring.
+    pub(super) fn posted(&self) -> usize {
+        self.posted
+    }
+
+    /// The count of events put on the ring, after another thread put some.
+    pub(super) fn set_posted(&mut self, posted: usize) {
+        self.posted = posted;
+    }
+
     /// Put an event on the event ring, as the controller would.
     fn post(&mut self, mut ev: Trb) {
         let i = self.posted;
