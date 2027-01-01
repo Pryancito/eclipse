@@ -91,7 +91,14 @@ fn main() {
         }
     }
     if !force {
-        if let Some(fs) = existing_filesystem(&device_head(&dev)) {
+        let head = device_head(&dev).unwrap_or_else(|e| {
+            fail(&format!(
+                "{}: cannot read it to see what it holds ({}); use -f to format it anyway",
+                dev_path.display(),
+                error_text(&e)
+            ))
+        });
+        if let Some(fs) = existing_filesystem(&head) {
             fail(&format!(
                 "{} already holds a filesystem ({fs}); use -f to overwrite it",
                 dev_path.display()
