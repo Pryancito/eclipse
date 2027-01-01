@@ -354,3 +354,41 @@ fn a_periodic_endpoint_context_carries_its_burst_and_its_interval_payload() {
     assert_eq!(w[1] >> 16, 1);
     assert_eq!(w[2] & 0xffff, 1);
 }
+
+/// A hub interface with an interrupt OUT and a bulk IN before its interrupt
+/// IN: only the interrupt IN is the status change endpoint. A walk that
+/// took any endpoint of attributes `x | 3`, or of either direction, would
+/// poll the wrong pipe and never hear a port change. And an endpoint of
+/// an interface of another class, before the hub's, is not the hub's.
+#[test]
+fn the_interrupt_in_of_the_class_is_taken_and_no_other_endpoint() {
+    let mut config = vec![
+        9, 2, 0, 0, 2, 1, 0, 0xe0, 0, // configuration, two interfaces
+        9, 4, 0, 0, 1, 3, 0, 0, 0, // interface 0: HID
+        7, 5, 0x84, 3, 8, 0, 10, // its interrupt IN 4: not the hub's
+        9, 4, 1, 0, 3, 9, 0, 0, 0, // interface 1: hub, three endpoints
+        7, 5, 0x01, 3, 8, 0, 4, // interrupt OUT 1
+        7, 5, 0x82, 2, 0, 2, 0, // bulk IN 2
+        7, 5, 0x83, 3, 2, 0, 12, // interrupt IN 3, 2 bytes, bInterval 12
+    ];
+    config[2] = config.len() as u8;
+    let (addr, mps, b_interval, _) = class_interrupt_in(&config, CLASS_HUB).unwrap();
+    assert_eq!((addr, mps, b_interval), (0x83, 2, 12));
+    // With the interrupt IN taken away, the hub has none.
+    let cut = config.len() - 7;
+    config.truncate(cut);
+    config[2] = config.len() as u8;
+    assert_eq!(class_interrupt_in(&config, CLASS_HUB), None);
+}
+
+/// A command to a USB 2 (or slower) disk moves 128 KiB at most, one to a
+/// SuperSpeed disk 1 MiB: the controller is held for the whole command.
+#[test]
+fn a_disk_command_is_sized_by_the_speed_of_the_disk() {
+    for speed in [SPEED_LOW, SPEED_FULL, SPEED_HIGH] {
+        assert_eq!(command_bytes(speed), 128 * 1024, "speed {speed}");
+    }
+    for speed in [SPEED_SUPER, SPEED_SUPER_PLUS] {
+        assert_eq!(command_bytes(speed), 1024 * 1024, "speed {speed}");
+    }
+}
