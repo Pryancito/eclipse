@@ -8,6 +8,26 @@
 //! store itself, x86_64 under QEMU).
 use super::*;
 
+/// Whether `map`'s eager pass marks each writable page of a cache and maps
+/// it writable, instead of mapping a clean one read-only for its first
+/// store to fault and mark it. libos has no fault path, so there it marks;
+/// a test can ask for the bare-metal rule ([`BARE_EAGER_MAP`]) and check
+/// what real machines run, which no libos test reached before.
+pub(super) fn eager_map_marks() -> bool {
+    #[cfg(test)]
+    if BARE_EAGER_MAP.with(|b| b.get()) {
+        return false;
+    }
+    cfg!(feature = "libos")
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// This test thread's `map` follows the bare-metal rule.
+    pub(super) static BARE_EAGER_MAP: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
+
 impl VmMapping {
     /// `true` when the write fault at `vaddr` (page-aligned) was such a
     /// fault and is resolved; `false` for anything else, which the ordinary

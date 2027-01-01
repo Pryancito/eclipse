@@ -103,11 +103,20 @@ fn a_forget_over_part_of_a_run_keeps_that_run() {
     vmo.test_write(0, 9);
     vmo.test_write(4, 5);
     vmo.forget_range(1, 7);
-    assert!(vmo.committed_paddr(0).is_some(), "the run the hole starts in went");
+    assert!(
+        vmo.committed_paddr(0).is_some(),
+        "the run the hole starts in went"
+    );
     assert_eq!(vmo.test_read(0), 9);
-    assert!(vmo.committed_paddr(4).is_none(), "the run covered whole stayed");
+    assert!(
+        vmo.committed_paddr(4).is_none(),
+        "the run covered whole stayed"
+    );
     vmo.forget_range(0, 3);
-    assert!(vmo.committed_paddr(0).is_some(), "the run the hole ends in went");
+    assert!(
+        vmo.committed_paddr(0).is_some(),
+        "the run the hole ends in went"
+    );
 }
 
 /// A run given back and made again is a new huge page, and its first use
@@ -120,7 +129,11 @@ fn a_run_made_again_after_a_forget_is_told_as_used_again() {
     let vmo = two_runs_from(&src);
     vmo.test_write(0, 1);
     vmo.test_write(1, 2);
-    assert_eq!(src.counts(), (1, 1), "one run made, its first use told once");
+    assert_eq!(
+        src.counts(),
+        (1, 1),
+        "one run made, its first use told once"
+    );
     vmo.forget_range(0, 2);
     vmo.test_write(0, 3);
     assert_eq!(src.counts(), (2, 2), "the new run's first use was not told");
