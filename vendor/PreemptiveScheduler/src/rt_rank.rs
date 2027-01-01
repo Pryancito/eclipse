@@ -114,7 +114,20 @@ pub(crate) fn clear_woken(cpu: usize) {
 /// for the reschedule request still pending here.
 pub fn woken_rank_above(own: u8) -> bool {
     let cpu = crate::arch::cpu_id() as usize;
-    cpu < MAX_CORE_NUM && WOKEN_RANK[cpu].load(Ordering::Relaxed) > own
+    let above = cpu < MAX_CORE_NUM && WOKEN_RANK[cpu].load(Ordering::Relaxed) > own;
+    if above && is_rt(own) {
+        RT_WAKE_PREEMPTS.fetch_add(1, Ordering::Relaxed);
+    }
+    above
+}
+
+/// Times a real-time thread was told a higher rank woken on its CPU may
+/// take the CPU from it.
+static RT_WAKE_PREEMPTS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`RT_WAKE_PREEMPTS`].
+pub fn rt_wake_preempt_count() -> u64 {
+    RT_WAKE_PREEMPTS.load(Ordering::Relaxed)
 }
 
 /// Per-CPU real-time bandwidth account.
@@ -197,6 +210,23 @@ static RT_THROTTLES: AtomicU64 = AtomicU64::new(0);
 /// How many times a CPU's real-time budget ran out since boot.
 pub fn rt_throttle_count() -> u64 {
     RT_THROTTLES.load(Ordering::Relaxed)
+}
+
+/// How many threads are outside the fair class now (see [`set_rank`]).
+pub fn ranked_live_count() -> usize {
+    RANKED_LIVE.load(Ordering::Relaxed)
+}
+
+/// `cpu`'s real-time budget as it stands: `(run time charged in the current
+/// period, ns; start of that period; end of the throttled stretch or 0)`,
+/// for `/proc/perf/kernel`.
+pub fn rt_budget_of(cpu: usize) -> Option<(u64, u64, u64)> {
+    let b = RT_BUDGET.get(cpu)?;
+    Some((
+        b.used.load(Ordering::Relaxed),
+        b.window.load(Ordering::Relaxed),
+        b.throttled_until.load(Ordering::Relaxed),
+    ))
 }
 
 /// Whether `cpu`'s real-time tasks rank as fair ones now.
