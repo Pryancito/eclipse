@@ -6649,7 +6649,7 @@ mod seccomp_sync;
 mod send_signal;
 pub use send_signal::*;
 mod hung_kill;
-pub use hung_kill::{hung_text, kill_hung};
+pub use hung_kill::{hung_text, kill_hung, kill_hung_server};
 
 mod job_stop;
 use job_stop::wake_for_job_control;

@@ -45,8 +45,9 @@ pub(super) fn mount_help(proc: &Arc<Process>, args: &[usize; 6]) -> Result<(), Z
             _ => ZxError::INVALID_ARGS,
         })?;
     let pid = proc.id() as usize;
+    let server = alloc::sync::Arc::downgrade(proc);
     helper.killed_with(alloc::boxed::Box::new(move || {
-        if let Err(e) = linux_object::process::kill_hung(pid, "mount helper") {
+        if let Err(e) = linux_object::process::kill_hung_server(&server, "mount helper") {
             warn!("mount helper: the hung helper {pid} was not killed: {e:?}");
         }
     }));
