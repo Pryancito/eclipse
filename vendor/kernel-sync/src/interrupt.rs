@@ -378,8 +378,12 @@ fn current_cpu_id_slow() -> u8 {
         }
         // No printing from here: every console writer takes a lock and would
         // re-enter this very function. Record it for the panic reporter and
-        // fall through to the hardware id.
-        LOGICAL_IDS.note_bogus(published);
+        // fall through to the hardware id. Not before anything is registered:
+        // there the publisher has simply not been written yet (see
+        // `accepts_published`), which is not the corruption this counts.
+        if LOGICAL_IDS.any_registered() {
+            LOGICAL_IDS.note_bogus(published);
+        }
     }
     LOGICAL_IDS.resolve(raw_hw_id())
 }
