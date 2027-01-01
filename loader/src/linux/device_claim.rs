@@ -19,7 +19,7 @@ use kernel_hal::drivers::scheme::IrqScheme;
 use kernel_hal::drivers::user::{self, Transport};
 use kernel_hal::{CachePolicy, PAGE_SIZE};
 use zircon_object::dev::{BusTransactionInitiator, Interrupt, Iommu, IrqLine};
-use zircon_object::object::{Handle, HandleValue, KernelObject, KoID, Rights, Signal};
+use zircon_object::object::{Handle, HandleValue, KernelObject, Rights, Signal};
 use zircon_object::task::Process;
 use zircon_object::vm::VmObject;
 use zircon_object::{ZxError, ZxResult};
@@ -568,10 +568,9 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
 /// What a driver was given of its device, kept by the kernel as well so it
 /// outlasts the driver.
 struct Held {
-    /// The process it was handed to: its pid, what the servers it may
-    /// have named fences, displays and GEM objects to know it by...
-    holder: KoID,
-    /// ...and its birth, what [`HOLDERS`] and [`PINS`] know it by.
+    /// The process it was handed to, by its birth: what [`HOLDERS`],
+    /// [`PINS`] and the fences, displays and GEM objects it named know it
+    /// by.
     birth: u64,
     device: Arc<user::UserDevice>,
     /// Through this the driver pinned what the device reads and writes; the
@@ -644,7 +643,7 @@ impl Held {
         // Its fences can never land: their waiters are let go, and the
         // kernel stops reading their landing zones, before those are
         // anyone else's.
-        let fences = super::syncobj_serve::driver_gone(self.holder);
+        let fences = super::syncobj_serve::driver_gone(self.birth);
         if fences > 0 {
             info!("udriver: {kind} #{index}: {fences} fences of its driver abandoned");
         }
@@ -652,12 +651,12 @@ impl Held {
         // firing its interrupt, and the display is free for the next one,
         // before this device can be claimed by it (`release` below).
         if kind == user::VIRTIO_GPU {
-            super::display_lend::driver_gone(self.holder, index);
+            super::display_lend::driver_gone(self.birth, index);
         }
         // GEM objects it named are in memory it pinned, and a client may
         // still have one mapped: the pins stay, for good, so that memory
         // is never anyone else's while a mapping of it lives.
-        if super::gem_serve::driver_gone(self.holder) {
+        if super::gem_serve::driver_gone(self.birth) {
             warn!("udriver: {kind} #{index}: its driver named GEM objects; what it pinned stays pinned");
             // The GPU the screen shows is not reset (see below); what it
             // can reach through its IOMMU domain is only what stays pinned.
@@ -759,7 +758,6 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         linux_object::fs::devfs::served::card::note_dma_isolated();
     }
     let held = Held {
-        holder: proc.id(),
         birth: proc.birth(),
         bti: BusTransactionInitiator::create(view, 0),
         interrupt: device_interrupt(&device),

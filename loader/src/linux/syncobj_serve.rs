@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use kernel_hal::drivers::scheme::{resv, syncobj, syncobj::wire};
-use zircon_object::object::{KernelObject, KoID};
+use zircon_object::object::KoID;
 use zircon_object::task::Process;
 use zircon_object::ZxError;
 
@@ -93,7 +93,9 @@ fn timed_out(ctx: u32, fence_va: usize, payload: u32, handle: u32, point: u64) {
     }
 }
 
-/// The driver of process `id` is gone: the fences it attached can never
+/// The driver of the process born `id` ([`Process::birth`], never a pid,
+/// which the next process may be given while this one's device is being
+/// taken back) is gone: the fences it attached can never
 /// land, and their waiters are let go. How many there were.
 pub(super) fn driver_gone(id: KoID) -> usize {
     TIMED_OUT.lock().retain(|(p, _)| *p != id);
@@ -114,7 +116,7 @@ pub(super) fn served_fence(proc: &Arc<Process>, phys: u64, ctx: u32) -> Option<(
     if ctx > CTX_MASK {
         return None;
     }
-    let tag = tag_for(proc.id())?;
+    let tag = tag_for(proc.birth())?;
     syncobj::set_fence_timeout_hook(timed_out);
     Some((va, SERVED | tag << TAG_SHIFT | ctx))
 }
@@ -177,7 +179,7 @@ fn op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
         out(&wire::words_of_bytes(&bytes[..len]))?;
         Ok(len as u64)
     };
-    let id = proc.id();
+    let id = proc.birth();
     let yes = |b: bool| Ok(b as u64);
     match op {
         wire::POLL_PENDING => {

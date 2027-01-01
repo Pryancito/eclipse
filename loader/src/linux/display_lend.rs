@@ -273,7 +273,7 @@ pub(super) fn display_lend(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let (reserved, memory) = {
         let mut lent = LENT.lock();
         let lent = &mut *lent;
-        let reserved = lent.lease.reserve(proc.id(), &held).inspect_err(|e| {
+        let reserved = lent.lease.reserve(proc.birth(), &held).inspect_err(|e| {
             warn!(
                 "display_lend: process {} refused the display: {e:?}",
                 proc.id()
@@ -370,7 +370,7 @@ pub(super) fn driver_gone(holder: KoID, device: usize) {
     if let Some(irq) = irq {
         let _ = irq.destroy();
     }
-    info!("display_lend: virtio-gpu@{device} (process {holder}) let go of the display");
+    info!("display_lend: virtio-gpu@{device} (process born {holder}) let go of the display");
 }
 
 #[cfg(test)]
