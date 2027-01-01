@@ -28,10 +28,18 @@ pub const RANK_NORMAL: u8 = 1;
 pub const RT_PERIOD_NS: u64 = 1_000_000_000;
 /// See [`RT_PERIOD_NS`].
 pub const RT_RUNTIME_NS: u64 = 950_000_000;
-/// The most one tick may charge to the real-time budget. Ticks of a CPU
-/// running user code come at least every 4 ms; a longer gap is time the CPU
-/// spent halted or on something else, not time a real-time task ran.
-const RT_TICK_CAP_NS: u64 = 8_000_000;
+/// The most one tick may charge to the real-time budget: one scheduler tick.
+/// Ticks of a CPU running user code come at least every 4 ms, so a longer gap
+/// is time the CPU spent halted or on something else, not time a real-time
+/// task ran.
+///
+/// It was 8 ms, two ticks, and the budget is charged by sampling: a tick that
+/// finds a real-time thread running charges the time since the previous one
+/// that did. A thread that runs during every other tick (half the CPU) was
+/// then charged 8 ms for every 8 ms -- all of it -- and throttled at the end
+/// of each second, where Linux charges what it ran and leaves it alone until
+/// 950 ms. With the cap at one tick the charge is, on average, what it ran.
+const RT_TICK_CAP_NS: u64 = 4_000_000;
 
 /// How many picks in a row may pass over a runnable `SCHED_IDLE` task before
 /// it gets one turn. Linux gives an idle-policy task a load weight of 3
@@ -256,6 +264,16 @@ pub(crate) fn effective(rank: u8, throttled: bool) -> u8 {
     } else {
         rank
     }
+}
+
+/// The rank count, the woken ranks and the budgets are global, so the tests
+/// that raise a rank or tick a budget take turns: without this, one of them
+/// asserting "no rank is live" fails whenever another runs beside it
+/// (`cargo test` runs tests on several threads unless told otherwise).
+#[cfg(test)]
+pub(crate) fn serial_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

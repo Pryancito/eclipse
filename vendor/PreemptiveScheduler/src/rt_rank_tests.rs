@@ -6,6 +6,7 @@ use super::*;
 
 #[test]
 fn ranks_follow_linux_class_order() {
+    let _serial = crate::rt_rank::serial_for_tests();
     assert_eq!(rank_of(5, 0), RANK_IDLE);
     assert_eq!(rank_of(0, 0), RANK_NORMAL);
     assert_eq!(rank_of(3, 0), RANK_NORMAL, "SCHED_BATCH is fair");
@@ -18,6 +19,7 @@ fn ranks_follow_linux_class_order() {
 
 #[test]
 fn the_ranked_count_follows_the_cells() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let before = RANKED_LIVE.load(Ordering::Relaxed);
     let c = AtomicU8::new(RANK_NORMAL);
     set_rank(&c, rank_of(1, 10));
@@ -33,6 +35,7 @@ fn the_ranked_count_follows_the_cells() {
 
 #[test]
 fn the_budget_is_950_ms_of_each_second() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let (mut w, mut u, mut l) = (0, 0, 0);
     let mut now = 5_000_000_000u64;
     let mut ran = 0u64;
@@ -59,6 +62,7 @@ fn the_budget_is_950_ms_of_each_second() {
 
 #[test]
 fn a_long_gap_is_not_charged_as_run_time() {
+    let _serial = crate::rt_rank::serial_for_tests();
     // A CPU that halted for 500 ms between two real-time ticks did not run
     // a real-time task for those 500 ms.
     let (w, u, l, _) = rt_account(0, 0, 0, 1_000);
@@ -70,8 +74,34 @@ fn a_long_gap_is_not_charged_as_run_time() {
     assert_eq!(u, 0);
 }
 
+/// A real-time thread that runs half the time is not throttled: the budget
+/// charges what it ran, as Linux's `update_curr_rt` does, not the gap since
+/// the last tick that found it. Found running on every other 4 ms tick for
+/// ten seconds, it never spends 950 ms of a second.
+#[test]
+fn a_thread_on_half_the_ticks_is_charged_half_and_never_throttled() {
+    let _serial = crate::rt_rank::serial_for_tests();
+    let (mut w, mut u, mut l) = (0, 0, 0);
+    let start = 7_000_000_000u64;
+    let mut most = 0u64;
+    for k in 0..2_500u64 {
+        // The tick at `k` finds the real-time thread only when `k` is even.
+        if k % 2 != 0 {
+            continue;
+        }
+        let now = start + k * 4_000_000;
+        let (nw, nu, nl, spent) = rt_account(w, u, l, now);
+        (w, u, l) = (nw, nu, nl);
+        assert!(!spent, "throttled at tick {} with {} ns charged", k, u);
+        most = most.max(u);
+    }
+    // Half of each second, give or take a tick.
+    assert!(most <= RT_PERIOD_NS / 2 + 8_000_000, "charged {}", most);
+}
+
 #[test]
 fn a_woken_rank_is_kept_until_the_request_is_taken() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let cpu = crate::arch::cpu_id() as usize;
     clear_woken(cpu);
     assert!(!woken_rank_above(RANK_IDLE));
@@ -93,6 +123,7 @@ fn a_woken_rank_is_kept_until_the_request_is_taken() {
 /// was read by the next request, a fair wake, as a real-time one.
 #[test]
 fn the_executor_s_pass_forgets_the_woken_rank_with_the_request() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let saved = crate::arch::set_cpu_id_for_test(41);
     let cpu = crate::arch::cpu_id() as usize;
     note_woken(cpu, rank_of(1, 90));
