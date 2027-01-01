@@ -111,7 +111,7 @@ fn probe_file(content: &[u8]) -> (Arc<dyn INode>, Arc<dyn INode>, Arc<Probe>) {
 /// test is indistinguishable from an open fd.
 fn register_dirty_cache(wrapper: Arc<dyn INode>, dirty: &[u8]) {
     let size = wrapper.metadata().unwrap().size;
-    let vmo = inode_cache_vmo(&wrapper, "probe", size, 0, PAGE_SIZE, true)
+    let vmo = inode_cache_vmo(&wrapper, "probe", size, 0, PAGE_SIZE, Share::Writable)
         .expect("the cache vmo should have been created");
     vmo.write(0, dirty).expect("dirtying the cache failed");
     // Both handles go; the registry entry stays, holding the only strong
@@ -133,7 +133,7 @@ fn eviction_writes_the_dirty_cache_back_to_the_file() {
     // Any later registry access prunes. Use an unrelated file so nothing
     // about this call can resurrect the entry under test.
     let (_other_node, other, _) = probe_file(b"x");
-    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
+    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, Share::Not);
 
     assert!(
         probe.writes.load(Ordering::SeqCst) > 0,
@@ -157,7 +157,7 @@ fn eviction_writeback_runs_with_the_registry_lock_down() {
     register_dirty_cache(wrapper, b"NEW");
 
     let (_other_node, other, _) = probe_file(b"x");
-    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
+    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, Share::Not);
 
     assert!(
         probe.writes.load(Ordering::SeqCst) > 0,
@@ -189,7 +189,7 @@ fn the_cache_stays_registered_until_its_writeback_is_done() {
     // Three dirty pages, the way a linker leaves its output: the
     // section table is the last one.
     let size = wrapper.metadata().unwrap().size;
-    let vmo = inode_cache_vmo(&wrapper, "lib.so", size, 0, 3 * PAGE_SIZE, true)
+    let vmo = inode_cache_vmo(&wrapper, "lib.so", size, 0, 3 * PAGE_SIZE, Share::Writable)
         .expect("the cache vmo should have been created");
     for page in 0..3 {
         vmo.write(page * PAGE_SIZE, &[page as u8 + 1; 16]).unwrap();
@@ -199,7 +199,7 @@ fn the_cache_stays_registered_until_its_writeback_is_done() {
     probe.watch.store(true, Ordering::SeqCst);
 
     let (_other_node, other, _) = probe_file(b"x");
-    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
+    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, Share::Not);
 
     assert_eq!(
         probe.writes.load(Ordering::SeqCst),
@@ -227,7 +227,7 @@ fn the_cache_stays_registered_until_its_writeback_is_done() {
 fn take_prunable_keeps_live_entries_and_hands_dead_ones_out_alive() {
     let _g = REGISTRY_TEST_LOCK.lock();
     let (_live_node, live, _) = probe_file(b"still mapped");
-    let live_vmo = inode_cache_vmo(&live, "live", 12, 0, PAGE_SIZE, false)
+    let live_vmo = inode_cache_vmo(&live, "live", 12, 0, PAGE_SIZE, Share::Not)
         .expect("the cache vmo should have been created");
 
     let (_dead_node, dead, dead_probe) = probe_file(b"nobody holds this");
@@ -283,7 +283,7 @@ fn an_idle_private_file_cache_is_kept() {
     let (_node, wrapper, _) = probe_file(b"library bytes");
     let size = wrapper.metadata().unwrap().size;
     let key = cache_key(&wrapper);
-    let vmo = inode_cache_vmo(&wrapper, "libc.so", size, 0, PAGE_SIZE, false)
+    let vmo = inode_cache_vmo(&wrapper, "libc.so", size, 0, PAGE_SIZE, Share::Not)
         .expect("the cache vmo should have been created");
     // Nothing maps it, and no fd holds the inode: the state a process
     // leaves its libraries in when it exits.
@@ -355,19 +355,21 @@ fn eviction_after_a_reopen_through_a_new_handle_still_writes_back() {
     node.write_at(0, b"old").expect("write failed");
 
     let first: Arc<dyn INode> = Arc::new(Handle(node.clone()));
-    let vmo = inode_cache_vmo(&first, "h", 3, 0, PAGE_SIZE, true).expect("first mapping");
+    let vmo =
+        inode_cache_vmo(&first, "h", 3, 0, PAGE_SIZE, Share::Writable).expect("first mapping");
     drop(vmo);
     drop(first);
 
     let again: Arc<dyn INode> = Arc::new(Handle(node.clone()));
-    let vmo = inode_cache_vmo(&again, "h", 3, 0, PAGE_SIZE, true).expect("second mapping");
+    let vmo =
+        inode_cache_vmo(&again, "h", 3, 0, PAGE_SIZE, Share::Writable).expect("second mapping");
     vmo.write(0, b"NEW").expect("store through the mapping");
     drop(vmo);
     drop(again);
 
     // Any later registry access prunes.
     let (_other_node, other, _) = probe_file(b"x");
-    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, false);
+    let _ = inode_cache_vmo(&other, "other", 1, 0, PAGE_SIZE, Share::Not);
 
     let key = (
         Arc::as_ptr(&fs) as *const () as usize,
@@ -433,7 +435,7 @@ fn a_cache_written_back_while_unmapped_is_not_compared_again() {
     let file: Arc<dyn INode> = Arc::new(CountingHandle(node.clone(), reads.clone()));
     let len = 3 * PAGE_SIZE;
 
-    let vmo = inode_cache_vmo(&file, "c", len, 0, len, true).expect("mapping");
+    let vmo = inode_cache_vmo(&file, "c", len, 0, len, Share::Writable).expect("mapping");
     vmo.write(0, b"NEW").expect("store through the mapping");
     drop(vmo);
     writeback::flush_inode(&file).expect("first flush");
@@ -451,12 +453,59 @@ fn a_cache_written_back_while_unmapped_is_not_compared_again() {
         "a clean cache was compared with its file again"
     );
 
-    let vmo = inode_cache_vmo(&file, "c", len, 0, len, true).expect("mapping again");
+    let vmo = inode_cache_vmo(&file, "c", len, 0, len, Share::Writable).expect("mapping again");
     vmo.write(PAGE_SIZE, b"TWO")
         .expect("store through the new mapping");
     drop(vmo);
     writeback::flush_inode(&file).expect("flush after the new mapping");
     node.read_at(PAGE_SIZE, &mut buf).unwrap();
     assert_eq!(&buf, b"TWO", "a store after a new mapping was not written");
+    drop(file);
+}
+
+/// A cache that only `MAP_SHARED` mappings of a read-only open reached
+/// cannot differ from its file: such a mapping can never be made
+/// writable. So a `stat` or `fsync` while one maps it reads nothing of the
+/// file. Each one compared the whole cache with the file, a read per page,
+/// and generic/670, which reads a file through such a mapping while
+/// reflinks go into it, ran over 3x slower than on Linux.
+#[test]
+fn a_cache_mapped_only_read_only_is_not_compared() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    let fs = RamFS::new();
+    let node = fs
+        .root_inode()
+        .create("ro", FileType::File, 0o644)
+        .expect("create failed");
+    node.write_at(0, &[b'r'; 4 * PAGE_SIZE])
+        .expect("write failed");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let file: Arc<dyn INode> = Arc::new(CountingHandle(node.clone(), reads.clone()));
+    let len = 4 * PAGE_SIZE;
+
+    let mapped = inode_cache_vmo(&file, "ro", len, 0, len, Share::ReadOnly).expect("mapping");
+    let mut page = alloc::vec![0u8; len];
+    mapped.read(0, &mut page).expect("fault the pages in");
+    let before = reads.load(Ordering::SeqCst);
+    for _ in 0..4 {
+        writeback::flush_inode(&file).expect("flush");
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        before,
+        "a cache no mapping can store into was compared with its file"
+    );
+
+    // A writable mapping as well: a store can come, and is written.
+    let writable = inode_cache_vmo(&file, "ro", len, 0, len, Share::Writable).expect("mapping");
+    writable.write(PAGE_SIZE, b"NEW").expect("store");
+    writeback::flush_inode(&file).expect("flush after the store");
+    let mut buf = [0u8; 3];
+    node.read_at(PAGE_SIZE, &mut buf).unwrap();
+    assert_eq!(
+        &buf, b"NEW",
+        "the store through the writable mapping was lost"
+    );
+    drop((mapped, writable));
     drop(file);
 }

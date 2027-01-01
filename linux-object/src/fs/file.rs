@@ -548,7 +548,7 @@ pub(crate) fn store_through_mapping(
 ) -> (Arc<VmObject>, lock::MutexGuard<'static, ()>) {
     let guard = REGISTRY_TEST_LOCK.lock();
     let size = inode.metadata().unwrap().size;
-    let vmo = inode_cache_vmo(inode, "mapped", size, 0, size, true)
+    let vmo = inode_cache_vmo(inode, "mapped", size, 0, size, Share::Writable)
         .expect("the cache vmo should have been created");
     vmo.write(offset, bytes)
         .expect("storing through the mapping failed");
@@ -635,7 +635,7 @@ pub(crate) fn exec_cache_vmo(
     if made_when_read(inode) {
         return None;
     }
-    inode_cache_vmo(inode, path, size, 0, size, false)
+    inode_cache_vmo(inode, path, size, 0, size, Share::Not)
 }
 
 /// Evict registry entries that nothing can reach any more.
@@ -668,18 +668,30 @@ pub(crate) fn exec_cache_vmo(
 /// for in the first place.
 ///
 /// Get-or-create the per-inode page-cache VMO, covering at least
-/// `offset + len` bytes (grown to the file size). `mark_shared` records that a
+/// `offset + len` bytes (grown to the file size). `share` records that a
 /// MAP_SHARED mapping was handed out, which is what arms eviction-time
 /// writeback. Returns `None` when an existing cache is too short for the
 /// requested window (file grew after creation) -- the caller falls back to a
 /// private snapshot exactly as before.
+/// How [`inode_cache_vmo`] hands the cache out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Share {
+    /// To `read(2)`, or a `MAP_PRIVATE` mapping: nothing stores into it.
+    Not,
+    /// To a `MAP_SHARED` mapping of a file open read-only, which can never
+    /// be made writable.
+    ReadOnly,
+    /// To a `MAP_SHARED` mapping that may store into it.
+    Writable,
+}
+
 fn inode_cache_vmo(
     inode: &Arc<dyn INode>,
     path: &str,
     file_size: usize,
     offset: usize,
     len: usize,
-    mark_shared: bool,
+    share: Share,
 ) -> Option<Arc<VmObject>> {
     // Every arm below adds `offset + len`, and `offset` is a byte offset that
     // came from userspace via `mmap`. Unchecked, the addition is a kernel panic
@@ -705,8 +717,8 @@ fn inode_cache_vmo(
             *inode_weak = Arc::downgrade(inode);
             vmo.clone()
         });
-        if mark_shared {
-            registry.mark_shared(key);
+        if let Share::ReadOnly | Share::Writable = share {
+            registry.mark_shared(key, share == Share::Writable);
         }
         (hit, evicted)
     };
@@ -746,8 +758,8 @@ fn inode_cache_vmo(
                 (vmo, None)
             }
         };
-        if mark_shared {
-            registry.mark_shared(key);
+        if let Share::ReadOnly | Share::Writable = share {
+            registry.mark_shared(key, share == Share::Writable);
         }
         won
     };
@@ -891,7 +903,7 @@ fn served_read(
         return Some(Ok(0));
     }
     let len = buf.len().min(size - offset);
-    let vmo = inode_cache_vmo(inode, path, size, offset, len, false)?;
+    let vmo = inode_cache_vmo(inode, path, size, offset, len, Share::Not)?;
     let end = offset + len;
     let mut window = offset / DATA_AREA * DATA_AREA;
     let mut fetched = Vec::new();
@@ -1408,7 +1420,7 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
                         removed.push(*key);
                     }
                 }
-                AfterWriteback::Keep { reshare: true } => registry.mark_shared(*key),
+                AfterWriteback::Keep { reshare: true } => registry.mark_shared(*key, false),
                 AfterWriteback::Keep { reshare: false } | AfterWriteback::Gone => {}
             }
         }
@@ -2906,7 +2918,7 @@ impl FileLike for File {
                 // fall back to the private demand-paged snapshot below.
                 if offset.is_multiple_of(PAGE_SIZE) {
                     if let Some(cache) =
-                        inode_cache_vmo(&inode, &self.path, file_size, offset, len, false)
+                        inode_cache_vmo(&inode, &self.path, file_size, offset, len, Share::Not)
                     {
                         let vmo = VmObject::new_paged_borrowing(pages(len), cache, offset);
                         vmo.set_name(&self.path);
@@ -3008,7 +3020,11 @@ impl FileLike for File {
         // anchored to the inode's lifetime (see SHARED_FILE_VMOS) so MAP_SHARED
         // writes survive the writer's munmap — the wl_keyboard keymap depends
         // on this.
-        if let Some(vmo) = inode_cache_vmo(&inode, &self.path, file_size, offset, len, true) {
+        let share = match self.flags().writable() {
+            true => Share::Writable,
+            false => Share::ReadOnly,
+        };
+        if let Some(vmo) = inode_cache_vmo(&inode, &self.path, file_size, offset, len, share) {
             return Ok((vmo, offset));
         }
         // Mapping reaches past the cache VMO (file grew after creation). Rare;
