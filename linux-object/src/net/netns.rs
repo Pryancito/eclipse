@@ -23,9 +23,13 @@ use crate::process::UserNamespace;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 use lazy_static::lazy_static;
 use lock::Mutex;
+use zircon_object::object::KernelObject;
+use zircon_object::task::Process;
 
 /// The number of the machine's in `/proc/<pid>/ns/net` (what a Linux boot
 /// gives `init_net`).
@@ -47,10 +51,59 @@ pub struct NetNamespace {
     lo_up: AtomicBool,
     /// The MTU `SIOCSIFMTU` gave its `lo` (`gen_lo_setup`: 64 KiB).
     lo_mtu: AtomicUsize,
-    /// The process of the stack the kernel started for it, while it was
-    /// asked for one and it may still run: 0 when none.
-    stack_pid: AtomicUsize,
+    /// The stack process the kernel started for it, and how often it had
+    /// to start one again.
+    stack: Mutex<Stack>,
 }
+
+/// The stack process of a namespace. Held weakly, and asked whether it
+/// still runs: a pid alone outlives its process and may be another's by
+/// the time it is looked at again (a reaped stack's pid given out anew
+/// was taken for the stack, and killed with the namespace).
+///
+/// Kept as `dyn Any`: a `Process` holds its namespaces, and a namespace
+/// that held a `Process` by its type would make `Send` of either a
+/// question without end for the compiler.
+struct Stack {
+    proc: Weak<dyn Any + Send + Sync>,
+    /// When it was started (`timer_now`).
+    started: Duration,
+    /// Starts in a row of stacks that died within [`STACK_STEADY`].
+    restarts: u32,
+    /// A start is under way: whoever else finds no stack leaves it to it.
+    starting: bool,
+}
+
+impl Default for Stack {
+    fn default() -> Stack {
+        Stack {
+            proc: Weak::<()>::new(),
+            started: Duration::ZERO,
+            restarts: 0,
+            starting: false,
+        }
+    }
+}
+
+impl Stack {
+    fn set(&mut self, proc: &Arc<Process>) {
+        let any: Arc<dyn Any + Send + Sync> = proc.clone();
+        self.proc = Arc::downgrade(&any);
+        self.started = kernel_hal::timer::timer_now();
+    }
+
+    fn process(&self) -> Option<Arc<Process>> {
+        self.proc.upgrade()?.downcast::<Process>().ok()
+    }
+}
+
+/// A stack that ran this long before it died was well: the next one is
+/// started after the least wait.
+const STACK_STEADY: Duration = Duration::from_secs(60);
+/// The wait before a stack that died is started again, doubled for each
+/// one that died soon after its start, up to [`RESTART_WAIT_MAX`].
+const RESTART_WAIT: Duration = Duration::from_secs(1);
+const RESTART_WAIT_MAX: Duration = Duration::from_secs(60);
 
 lazy_static! {
     static ref INITIAL: Arc<NetNamespace> = Arc::new(NetNamespace {
@@ -59,7 +112,7 @@ lazy_static! {
         user_ns: UserNamespace::initial(),
         lo_up: AtomicBool::new(true),
         lo_mtu: AtomicUsize::new(LO_MTU),
-        stack_pid: AtomicUsize::new(0),
+        stack: Mutex::new(Stack::default()),
     });
 }
 
@@ -75,8 +128,8 @@ static SERVES: Mutex<BTreeMap<usize, Weak<NetNamespace>>> = Mutex::new(BTreeMap:
 static MOVED: AtomicBool = AtomicBool::new(false);
 
 /// What starts a stack process for a namespace: the loader's, which
-/// forks it from init. It answers the new process's id.
-pub type StackStarter = fn(inum: u64) -> Option<usize>;
+/// forks it from init. It answers the new process.
+pub type StackStarter = fn(inum: u64) -> Option<Arc<Process>>;
 
 static STARTER: Mutex<Option<StackStarter>> = Mutex::new(None);
 
@@ -104,16 +157,51 @@ pub fn by_card_id(id: u64) -> Option<Arc<NetNamespace>> {
     ALL.lock().get(&id).and_then(Weak::upgrade)
 }
 
-/// The namespace the stack process `pid` was started for, if it was.
+/// The namespace the stack process `pid` was started for, if it was and
+/// it is still that namespace's stack (its pid is not another's now).
 pub fn served_by(pid: usize) -> Option<Arc<NetNamespace>> {
-    SERVES.lock().get(&pid).and_then(Weak::upgrade)
+    let ns = SERVES.lock().get(&pid).and_then(Weak::upgrade)?;
+    let live = ns.live_stack().is_some_and(|p| p.id() as usize == pid);
+    live.then_some(ns)
 }
 
-/// The stack process `pid` serves `ns` (it was started for it).
-pub fn note_server(pid: usize, ns: &Arc<NetNamespace>) {
+/// The stack process that served `link` is gone (its channel closed): the
+/// namespace `link` is the sockets of starts another, as init starts the
+/// machine's again. After a wait, longer for a stack that keeps dying.
+pub fn stack_gone(link: &StackLink) {
+    let ns = ALL
+        .lock()
+        .values()
+        .filter_map(Weak::upgrade)
+        .find(|ns| ns.link.as_deref().is_some_and(|l| core::ptr::eq(l, link)));
+    if let Some(ns) = ns {
+        restart_later(&ns);
+    }
+}
+
+/// Start `ns`'s stack after [`NetNamespace::restart_wait`]; a start that
+/// fails (no memory, no init) is tried again after the next, longer wait.
+fn restart_later(ns: &Arc<NetNamespace>) {
+    let wait = ns.restart_wait();
+    let ns = Arc::downgrade(ns);
+    kernel_hal::thread::spawn(async move {
+        kernel_hal::thread::sleep_until(kernel_hal::timer::timer_now() + wait).await;
+        if let Some(ns) = ns.upgrade() {
+            if !ns.start_again() {
+                restart_later(&ns);
+            }
+        }
+    });
+}
+
+/// The stack process `proc` serves `ns` (it was started for it): said
+/// before it runs, so that its first call is taken as the namespace's.
+pub fn note_server(proc: &Arc<Process>, ns: &Arc<NetNamespace>) {
     let mut serves = SERVES.lock();
     serves.retain(|_, ns| ns.strong_count() > 0);
-    serves.insert(pid, Arc::downgrade(ns));
+    serves.insert(proc.id() as usize, Arc::downgrade(ns));
+    drop(serves);
+    ns.stack.lock().set(proc);
 }
 
 /// Whether `iface` is one a process in `ns` sees: `lo`, and the cards in it.
@@ -137,7 +225,7 @@ impl NetNamespace {
             user_ns,
             lo_up: AtomicBool::new(false),
             lo_mtu: AtomicUsize::new(LO_MTU),
-            stack_pid: AtomicUsize::new(0),
+            stack: Mutex::new(Stack::default()),
         });
         let mut all = ALL.lock();
         all.retain(|_, ns| ns.strong_count() > 0);
@@ -167,22 +255,89 @@ impl NetNamespace {
             link.cards_arrived();
             return;
         }
-        let running = self.stack_pid.load(Ordering::Acquire);
-        if running != 0 && crate::process::find_process(running as _).is_some() {
+        if self.live_stack().is_some() {
             // Still starting: it borrows what is up when it starts.
             return;
         }
-        let Some(starter) = *STARTER.lock() else {
-            warn!("netns: {:?} has a card and no way to start its stack", self);
-            return;
-        };
-        match starter(self.inum) {
-            Some(pid) => {
-                self.stack_pid.store(pid, Ordering::Release);
-                info!("netns: process {pid} is the stack of {:?}", self);
+        self.start_stack();
+    }
+
+    /// The stack process started for it, while it runs (not exited, so
+    /// its pid is its own).
+    fn live_stack(&self) -> Option<Arc<Process>> {
+        self.stack.lock().process().filter(|p| !p.has_exited())
+    }
+
+    /// Start its stack, unless one runs or is being started: whether one
+    /// does now. The check and the start are one step for every caller (a
+    /// card that comes up, a restart), so that two never make two stacks.
+    fn start_stack(&self) -> bool {
+        {
+            let mut stack = self.stack.lock();
+            let live = stack.process().is_some_and(|p| !p.has_exited());
+            if live || stack.starting {
+                return true;
             }
-            None => warn!("netns: the stack of {:?} could not be started", self),
+            stack.starting = true;
         }
+        let starter = *STARTER.lock();
+        // Not under the lock: the starter says the process with
+        // `note_server`, which takes it.
+        let started = match starter {
+            // The starter said it with `note_server` before it ran.
+            Some(starter) => match starter(self.inum) {
+                Some(proc) => {
+                    info!("netns: process {} is the stack of {:?}", proc.id(), self);
+                    true
+                }
+                None => {
+                    warn!("netns: the stack of {:?} could not be started", self);
+                    false
+                }
+            },
+            None => {
+                warn!("netns: {:?} has a card and no way to start its stack", self);
+                false
+            }
+        };
+        self.stack.lock().starting = false;
+        started
+    }
+
+    /// How long to wait before the stack that just died is started again:
+    /// [`RESTART_WAIT`], doubled for each stack before it that died within
+    /// [`STACK_STEADY`] of its start.
+    fn restart_wait(&self) -> Duration {
+        let mut stack = self.stack.lock();
+        let ran = kernel_hal::timer::timer_now().saturating_sub(stack.started);
+        if ran >= STACK_STEADY {
+            stack.restarts = 0;
+        }
+        let wait = RESTART_WAIT * (1u32 << stack.restarts.min(6));
+        stack.restarts = stack.restarts.saturating_add(1);
+        wait.min(RESTART_WAIT_MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_wait_for_test(&self) -> Duration {
+        self.restart_wait()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_again_for_test(&self) -> bool {
+        self.start_again()
+    }
+
+    /// Start the stack that died again, if none runs: the sockets it left
+    /// are still here (a listener goes on listening), and it borrows the
+    /// namespace's cards that are up.
+    /// Whether a stack runs after it (`false`: to be tried again).
+    fn start_again(&self) -> bool {
+        if self.live_stack().is_some() || self.link().serves_now() {
+            return true;
+        }
+        warn!("netns: the stack of {:?} died: starting it again", self);
+        self.start_stack()
     }
 
     /// Whether it is the machine's.
@@ -242,10 +397,14 @@ impl Drop for NetNamespace {
             return;
         }
         info!("netns: {:?} is gone", self);
-        let pid = self.stack_pid.swap(0, Ordering::AcqRel);
-        if pid != 0 {
+        let stack = core::mem::take(&mut *self.stack.lock());
+        if let Some(proc) = stack.process() {
+            let pid = proc.id() as usize;
             SERVES.lock().remove(&pid);
-            let _ = crate::process::send_signal_to_process(pid, crate::signal::Signal::SIGKILL);
+            // Only while it runs: an exited stack's pid may be another's.
+            if !proc.has_exited() {
+                let _ = crate::process::send_signal_to_process(pid, crate::signal::Signal::SIGKILL);
+            }
         }
         let id = self.inum;
         let cards: Vec<_> = kernel_hal::net::get_net_device()

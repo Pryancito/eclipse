@@ -1487,7 +1487,18 @@ impl<'a> TcpSocket<'a> {
             _ => {
                 let mut segment_in_window = true;
 
-                if window_start == window_end && segment_start != segment_end {
+                // A FIN with no bytes, right where the window starts, is
+                // taken even when the window is closed, as Linux takes it
+                // (`tcp_data_queue`, "accept bare FIN packets"): it needs
+                // no room, and dropped it waits for the peer's
+                // retransmission timer, backed off by every time it came
+                // while the reader was slow -- the end of the stream late
+                // by up to a minute.
+                let bare_fin = repr.control == TcpControl::Fin
+                    && repr.payload.is_empty()
+                    && segment_start == window_start;
+
+                if !bare_fin && window_start == window_end && segment_start != segment_end {
                     net_debug!(
                         "{}:{}:{}: non-zero-length segment with zero receive window, \
                                 will only send an ACK",
@@ -1507,8 +1518,9 @@ impl<'a> TcpSocket<'a> {
                         self.remote_endpoint
                     );
                     segment_in_window = false;
-                } else if !((window_start <= segment_start && segment_start <= window_end)
-                    && (window_start <= segment_end && segment_end <= window_end))
+                } else if !bare_fin
+                    && !((window_start <= segment_start && segment_start <= window_end)
+                        && (window_start <= segment_end && segment_end <= window_end))
                 {
                     net_debug!(
                         "{}:{}:{}: segment not in receive window \
@@ -6156,6 +6168,59 @@ mod test {
                 ..RECV_TEMPL
             }))
         );
+    }
+
+    #[test]
+    fn test_zero_window_takes_a_bare_fin() {
+        // The reader is slow: the window is shut when the peer's FIN
+        // comes. It is taken all the same; the reader finds the end once
+        // it has read what came before.
+        let mut s = socket_established();
+        s.rx_buffer = SocketBuffer::new(vec![0; 6]);
+        s.assembler = Assembler::new(s.rx_buffer.capacity());
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6 + 1),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        s.recv(|buffer| {
+            assert_eq!(buffer, b"abcdef");
+            (buffer.len(), ())
+        })
+        .unwrap();
+        assert_eq!(s.recv(|_| (0, ())), Err(Error::Finished));
     }
 
     #[test]

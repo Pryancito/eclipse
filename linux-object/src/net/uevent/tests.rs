@@ -23,6 +23,8 @@ fn ev<'a>(devpath: &'a str, props: &'a [(&'a str, &'a str)]) -> Uevent<'a> {
 /// least 32 bytes past it, and ACTION, DEVPATH, SUBSYSTEM and SEQNUM there.
 #[test]
 fn the_udev_form_is_what_libudev_accepts() {
+    // Tests elsewhere (TUN cards) broadcast too, under this lock.
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let props = [("SUBSYSTEM", "drm"), ("DEVNAME", "/dev/dri/card1")];
     let m = udev_message(&ev("/devices/virtual/drm/card1", &props), 7);
     assert_eq!(&m[..8], b"libudev\0");
@@ -51,6 +53,7 @@ fn the_udev_form_is_what_libudev_accepts() {
 /// `ACTION@DEVPATH` line first, `DEVNAME` relative to /dev.
 #[test]
 fn the_kernel_form_leads_with_action_at_devpath() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let props = [("SUBSYSTEM", "drm"), ("DEVNAME", "/dev/dri/card0")];
     let m = kernel_message(&ev("/devices/virtual/drm/card0", &props), 3);
     let s = strings(&m);
@@ -78,6 +81,7 @@ fn mine(sock: &UeventSocket, devpath: &str) -> Vec<(Vec<u8>, u32)> {
 /// credentials once SO_PASSCRED is on, from pid 0 and its group's mask.
 #[test]
 fn a_hotplug_reaches_the_sockets_bound_to_its_group() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let udev = UeventSocket::new(SocketType::SOCK_RAW);
     udev.bind(Endpoint::Netlink(NetlinkEndpoint::new(
         0,
@@ -111,6 +115,7 @@ fn a_hotplug_reaches_the_sockets_bound_to_its_group() {
 /// wlroots looks for them (`sysname`, `DEVNAME`, `MAJOR`/`MINOR`).
 #[test]
 fn a_drm_hotplug_names_the_card_wlroots_opened() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = UeventSocket::new(SocketType::SOCK_RAW);
     sock.bind(Endpoint::Netlink(NetlinkEndpoint::new(0, 2)))
         .unwrap();
@@ -133,6 +138,7 @@ fn a_drm_hotplug_names_the_card_wlroots_opened() {
 
 #[test]
 fn a_function_left_to_userspace_is_said_as_linux_says_a_pci_device() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let (devpath, props) = udevice_event("hda@1\tpci:0000:05:00.0\tid=8086:2668 class=040300");
     assert_eq!(devpath, "/devices/pci0000:00/0000:05:00.0");
     let get = |k: &str| props.iter().find(|(p, _)| *p == k).map(|(_, v)| v.as_str());
@@ -181,6 +187,7 @@ impl std::task::Wake for CountWaker {
 /// above checks is the word after it.
 #[test]
 fn the_header_says_how_long_a_header_is() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let m = udev_message(
         &ev("/devices/virtual/drm/card1", &[("SUBSYSTEM", "drm")]),
         7,
@@ -197,6 +204,7 @@ fn the_header_says_how_long_a_header_is() {
 /// from a minute ago, which is the way a full receive buffer drops them.
 #[test]
 fn a_socket_nobody_reads_keeps_the_newest_messages_and_no_more() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = a_socket(1 << (GROUP_KERNEL - 1));
     let path = |i: usize| alloc::format!("/devices/virtual/t-full/{}", i);
     for i in 0..=QUEUE_MAX {
@@ -228,6 +236,7 @@ fn a_socket_nobody_reads_keeps_the_newest_messages_and_no_more() {
 /// `udevadm monitor` that never wakes up.
 #[test]
 fn a_broadcast_wakes_a_reader_and_one_message_of_two_leaves_it_readable() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = a_socket(1 << (GROUP_KERNEL - 1));
     let count = std::sync::Arc::new(CountWaker(core::sync::atomic::AtomicUsize::new(0)));
     let waker = core::task::Waker::from(count.clone());
@@ -251,6 +260,7 @@ fn a_broadcast_wakes_a_reader_and_one_message_of_two_leaves_it_readable() {
 /// it got.
 #[test]
 fn a_message_says_it_was_cut_exactly_when_it_was() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = a_socket(1 << (GROUP_KERNEL - 1));
     broadcast(&ev("/devices/virtual/t-trunc/0", &[("SUBSYSTEM", "test")]));
     let n = FileLike::readable_bytes(&sock).unwrap();
@@ -273,6 +283,7 @@ fn a_message_says_it_was_cut_exactly_when_it_was() {
 /// kernel picked, which is never 0.
 #[test]
 fn binding_to_a_port_takes_it_and_binding_to_zero_keeps_the_kernels() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = UeventSocket::new(SocketType::SOCK_RAW);
     let before = match sock.endpoint() {
         Some(Endpoint::Netlink(nl)) => nl.port_id,
@@ -301,6 +312,7 @@ fn binding_to_a_port_takes_it_and_binding_to_zero_keeps_the_kernels() {
 /// never get.
 #[test]
 fn a_uevent_socket_is_always_writable() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = a_socket(1 << (GROUP_KERNEL - 1));
     assert_eq!(Socket::poll(&sock, PollEvents::OUT), (false, true, false));
     broadcast(&ev("/devices/virtual/t-poll/0", &[("SUBSYSTEM", "test")]));
@@ -313,6 +325,7 @@ fn a_uevent_socket_is_always_writable() {
 /// `udev_device_get_devtype` answers, and wlroots asks it apart.
 #[test]
 fn a_card_with_no_pci_function_is_a_virtual_drm_minor() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let sock = a_socket(1 << (GROUP_UDEV - 1));
     drm_hotplug(11, None);
     let got = mine(&sock, "/devices/virtual/drm/card11");
@@ -331,6 +344,7 @@ fn a_card_with_no_pci_function_is_a_virtual_drm_minor() {
 /// of the test above are all digits, where upper case changes nothing.
 #[test]
 fn a_pci_id_is_said_in_upper_case() {
+    let _g = crate::net::NET_TEST_LOCK.lock();
     let (_devpath, props) = udevice_event("gpu@0\tpci:0000:65:00.0\tid=10de:1f06 class=030000");
     let get = |k: &str| props.iter().find(|(p, _)| *p == k).map(|(_, v)| v.as_str());
     assert_eq!(get("PCI_ID"), Some("10DE:1F06"));

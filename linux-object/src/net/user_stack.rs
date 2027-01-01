@@ -2718,9 +2718,8 @@ impl StackLink {
             *served = None;
             self.up.store(false, Ordering::Release);
             self.address.store(0, Ordering::Release);
-            // The next one counts from nothing.
+            // The next one counts from nothing, and says its own addresses.
             *self.counted.lock() = [0; COUNTS];
-            // And says its own addresses.
             self.sixes.forget();
             self.more.forget();
             // The next one has done none of the wishes.
@@ -2728,6 +2727,7 @@ impl StackLink {
         }
         self.forget_cards();
         warn!("user stack: the process is gone");
+        super::netns::stack_gone(self);
         let (streams, numbered) = {
             let mut table = self.table.lock();
             let streams: Vec<Arc<tcp::Stream>> =

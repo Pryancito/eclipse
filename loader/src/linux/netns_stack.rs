@@ -33,8 +33,8 @@ static PENDING: lock::Mutex<BTreeMap<KoID, (Vec<String>, Vec<String>)>> =
     lock::Mutex::new(BTreeMap::new());
 
 /// [`linux_object::net::netns::StackStarter`]: start the stack of the
-/// namespace `inum`. Its process id, or `None` when it could not be made.
-pub fn start(inum: u64) -> Option<usize> {
+/// namespace `inum`. Its process, or `None` when it could not be made.
+pub fn start(inum: u64) -> Option<Arc<Process>> {
     let ns = linux_object::net::netns::by_card_id(inum)?;
     let init = find_process(INIT_PID)?;
     let mut reserved = TaskReservation::none();
@@ -53,8 +53,7 @@ pub fn start(inum: u64) -> Option<usize> {
         format!("ECLIPSE_NETNS={inum}"),
     ]
     .into();
-    let pid = child.id() as usize;
-    linux_object::net::netns::note_server(pid, &ns);
+    linux_object::net::netns::note_server(&child, &ns);
     let thread = match Thread::create_linux_reserved(&child, LinuxThread::initial(), &mut reserved)
     {
         Ok(thread) => thread,
@@ -69,7 +68,7 @@ pub fn start(inum: u64) -> Option<usize> {
         child.exit(127);
         return None;
     }
-    Some(pid)
+    Some(child)
 }
 
 fn stack_fn(thread: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
