@@ -725,6 +725,9 @@ impl CowFs {
         };
         let end = area + n;
         let mut merged: BTreeMap<(u64, u64), Replay> = BTreeMap::new();
+        // Every block a record points at, the ones a later record replaced
+        // included.
+        let mut logged = RangeSet::default();
         let (mut pos, mut seq) = (0, 0);
         while pos + 2 <= n {
             let rec = match self.read_record(area + pos, end, seq) {
@@ -749,6 +752,7 @@ impl CowFs {
                 m.touched.insert(s, e - s);
                 m.cut(s, e);
                 for (lb, x) in exts {
+                    logged.insert(x.pblk, x.blocks);
                     m.exts.insert(lb, x);
                 }
             }
@@ -811,6 +815,37 @@ impl CowFs {
                 b += k;
             }
             self.sp.fresh.insert(s, l);
+        }
+        // The blocks of records that a later one replaced (a write, then a
+        // punched hole over it) are free in the result, but the log still
+        // needs them until the replay commits: if that commit fails, the
+        // next mount reads the whole log again, and a record whose data
+        // the failed commit wrote tree nodes over is torn, which ends the
+        // log there and loses every record after it. Hold them the way a
+        // free of committed blocks is held: used until the commit is home.
+        // (The claimed blocks are used by now, so only those are left.)
+        let held: Vec<(u64, u64)> = logged.iter().collect();
+        for (s, l) in held {
+            let mut b = s;
+            while b < s + l {
+                let free = !self.sp.alloc.is_used(b);
+                let mut e = b + 1;
+                while e < s + l && !self.sp.alloc.is_used(e) == free {
+                    e += 1;
+                }
+                if free {
+                    let mut c = b;
+                    while c < e {
+                        let g = &mut self.sp.alloc.groups_mut()[(c / GROUP_BLOCKS) as usize];
+                        let off = c % GROUP_BLOCKS;
+                        let k = (e - c).min(g.block_count - off);
+                        g.mark_used(off, k);
+                        c += k;
+                    }
+                    self.sp.alloc.free(b, e - b)?;
+                }
+                b = e;
+            }
         }
         for ((sv, ino), m) in merged {
             self.enter(sv)?;
@@ -1378,5 +1413,36 @@ mod tests {
         let good = [range(1, 2), extent(1, free, 1), end.to_vec()].concat();
         put_record(&mut fs, &ok(&good), |_| {});
         assert_eq!(fs.replay_log().unwrap(), 1);
+    }
+
+    /// Blocks a record points at that a later range of the log cut out are
+    /// free in the replayed state, but the log needs them until its replay
+    /// commits: a failed commit leaves the log to be read again, and new
+    /// tree nodes over its data would tear it. They stay used until then.
+    #[test]
+    fn replaced_record_blocks_are_held_until_the_replay_commits() {
+        let (_, mut fs) = mounted(16);
+        let h = file(&mut fs, "f", b"x");
+        fs.fsync(h).unwrap();
+        let ino = split(h).1;
+        let free = fs.sp.alloc.allocate_run(None, 4).unwrap();
+        fs.sp.alloc.free_now(free, 4).unwrap();
+        let rec = [range(1, 5), extent(1, free, 4), range(2, 4), end_tag()].concat();
+        put_record(&mut fs, &payload(ino, INODE_ITEM_SIZE, &rec), |_| {});
+        assert_eq!(fs.replay_log().unwrap(), 1);
+        for b in free..free + 4 {
+            assert!(
+                fs.sp.alloc.is_used(b),
+                "block {} of the log is reusable",
+                b - free
+            );
+        }
+        fs.flush().unwrap();
+        assert!(fs.sp.alloc.is_used(free) && fs.sp.alloc.is_used(free + 3));
+        assert!(!fs.sp.alloc.is_used(free + 1) && !fs.sp.alloc.is_used(free + 2));
+    }
+
+    fn end_tag() -> Vec<u8> {
+        vec![TAG_END]
     }
 }
