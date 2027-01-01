@@ -283,12 +283,22 @@ mod hid_handshake_tests {
 
     #[test]
     fn with_no_frame_in_the_window_the_wait_parks() {
-        assert_eq!(
-            first_poll(true, input_seq()),
-            Poll::Pending,
-            "nothing arrived in the window, so the wait sleeps on the input \
-             waker list"
-        );
+        // Other tests push input frames at the same time: a round in which
+        // one landed in the window is asked again.
+        for _ in 0..100 {
+            let seq = input_seq();
+            let polled = first_poll(true, seq);
+            if polled == Poll::Pending {
+                return;
+            }
+            assert_ne!(
+                input_seq(),
+                seq,
+                "nothing arrived in the window, so the wait sleeps on the \
+                 input waker list"
+            );
+        }
+        panic!("a frame landed in every one of 100 windows");
     }
 
     #[test]
