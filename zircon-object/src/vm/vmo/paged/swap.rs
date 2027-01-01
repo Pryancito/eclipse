@@ -75,8 +75,14 @@ impl VMObjectPagedInner {
             PhysFrame::new_user()
         };
         let frame = frame.ok_or(ZxError::NO_MEMORY)?;
+        // `may_block` said no, but a store on a disk can have written the
+        // page out and let its copy in memory go since: then it is read
+        // as above, with no lock held, and never here.
         if !blank {
-            entry.load(frame.paddr())?;
+            match entry.load_now(frame.paddr()) {
+                Some(r) => r?,
+                None => return Err(range_changes.need_swap(self, page_idx)),
+            }
         }
         self.swapped.remove(&page_idx);
         let paddr = frame.paddr();

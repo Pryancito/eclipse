@@ -412,3 +412,79 @@ fn a_page_on_disk_let_go_of_during_its_read_is_not_put_back() {
     *disk.watched.lock().unwrap() = None;
     swap_store::set_store(None);
 }
+
+/// A store in front of a disk, as `swap_disk`'s zswap front: each page is
+/// in memory when `may_block` is asked, and its writer puts it on the disk
+/// and lets the copy in memory go right after that answer. Its loads are
+/// counted as made with or without the family lock of `watched` held.
+struct Racing {
+    disk: Disk,
+    /// Slots whose copy in memory went after `may_block` said no.
+    gone: StdMutex<alloc::collections::BTreeSet<u64>>,
+}
+
+impl SwapStore for Racing {
+    fn store(&self, src: PhysAddr) -> Option<u64> {
+        self.disk.store(src)
+    }
+    fn load(&self, slot: u64, dst: PhysAddr) -> ZxResult {
+        self.disk.load(slot, dst)
+    }
+    fn free(&self, slot: u64) {
+        self.gone.lock().unwrap().remove(&slot);
+        self.disk.free(slot)
+    }
+    fn may_block(&self, slot: u64) -> bool {
+        // In memory now; on the disk an instant later.
+        !self.gone.lock().unwrap().insert(slot)
+    }
+    fn load_now(&self, slot: u64, dst: PhysAddr) -> Option<ZxResult> {
+        if self.gone.lock().unwrap().contains(&slot) {
+            return None;
+        }
+        Some(self.disk.load(slot, dst))
+    }
+}
+
+/// `may_block` and the load after it are two looks at the store: a page
+/// that went to the disk between them was read with the family lock held
+/// (interrupts off, a spin lock) as if it were still in memory.
+#[test]
+fn a_page_that_reaches_the_disk_after_may_block_is_read_with_no_lock_held() {
+    let serial = swap_store::ram::serial();
+    let store = Arc::new(Racing {
+        disk: Disk {
+            ram: RamStore::default(),
+            watched: StdMutex::new(None),
+            locked: AtomicUsize::new(0),
+            unlocked: AtomicUsize::new(0),
+        },
+        gone: StdMutex::new(Default::default()),
+    });
+    swap_store::set_store(Some(store.clone() as Arc<dyn SwapStore>));
+    let vmo = VMObjectPaged::new(3);
+    for page in 0..3 {
+        vmo.write(page * PAGE_SIZE, &[page as u8 + 1]).unwrap();
+    }
+    assert_eq!(vmo.swap_out(0, 3).unwrap(), 3);
+    *store.disk.watched.lock().unwrap() = Some(vmo.clone());
+    let mut b = [0];
+    vmo.read(0, &mut b).unwrap();
+    assert_eq!(b[0], 1);
+    vmo.commit_page(1, MMUFlags::WRITE).unwrap();
+    VMObjectTrait::swap_in_all(&*vmo).unwrap();
+    assert_eq!(
+        store.disk.locked.load(Ordering::Relaxed),
+        0,
+        "a disk read under the family lock"
+    );
+    assert_eq!(store.disk.unlocked.load(Ordering::Relaxed), 3);
+    assert_eq!(store.disk.ram.kept(), 0, "a slot outlived its page");
+    for page in 0..3 {
+        vmo.read(page * PAGE_SIZE, &mut b).unwrap();
+        assert_eq!(b[0], page as u8 + 1);
+    }
+    *store.disk.watched.lock().unwrap() = None;
+    swap_store::set_store(None);
+    drop(serial);
+}
