@@ -951,6 +951,35 @@ fn a_virtio_pci_claim_says_where_the_four_structures_are() {
 }
 
 #[test]
+fn a_process_given_a_dead_holders_pid_holds_nothing_of_its() {
+    // The holder is still on file (its device is taken back only once its
+    // threads are gone and the device reset), and its pid, reaped, is
+    // somebody else's already.
+    let first = a_process();
+    let paddr = a_paddr();
+    let index = a_reserved_disk(paddr, 0x200, Transport::VirtioMmio, Some(a_window()));
+    let mut words = [0u64; CLAIM_WORDS];
+    assert_eq!(
+        claim(&first, ECLIPSE_DEVICE_VIRTIO_BLK, index, ptr(&mut words)),
+        0
+    );
+    let job = zircon_object::task::ROOT_JOB.create_child().unwrap();
+    let same_pid = Process::create_linux(&job, RamFS::new(), 0, None, first.id()).unwrap();
+    assert_eq!(same_pid.id(), first.id());
+    assert_eq!(device_claim::held_by(&first, udev::VIRTIO_BLK), Some(index));
+    assert_eq!(
+        device_claim::held_by(&same_pid, udev::VIRTIO_BLK),
+        None,
+        "the number is not the process"
+    );
+    assert_eq!(
+        device_claim::owns_memory(&same_pid, paddr as u64, 0x200),
+        None,
+        "nor are the device's registers its memory"
+    );
+}
+
+#[test]
 fn a_device_has_one_driver_at_a_time() {
     let first = a_process();
     let second = a_process();

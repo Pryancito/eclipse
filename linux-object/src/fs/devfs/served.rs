@@ -411,7 +411,17 @@ impl Core {
                                 .change(READINESS, Event::ERROR | Event::CLOSED);
                             continue;
                         }
-                        core.opens.lock().insert(fh, Arc::downgrade(&open));
+                        if !core.keep_open(fh, &open, turn) {
+                            // Yet another server took the node over while
+                            // this one opened it again: it was not in the
+                            // map that one took, so nobody opens it again.
+                            link.tell(OP_RELEASE, fh);
+                            open.lost.store(true, Ordering::Release);
+                            open.bus
+                                .lock()
+                                .change(READINESS, Event::ERROR | Event::CLOSED);
+                            continue;
+                        }
                         if let Some(at) = core.early.lock().iter().position(|(f, _)| *f == fh) {
                             mask = core.early.lock().remove(at).1;
                         }
@@ -464,29 +474,34 @@ impl Core {
     }
 
     fn open_client(self: &Arc<Self>, flags: usize) -> LxResult<Arc<dyn INode>> {
-        let (answer, turn) = self
-            .asking(None, |link, _, turn| {
-                link.call(OP_OPEN, 0, 0, flags as u64, 0, &[])
-                    .map(|answer| (answer, turn))
-            })
-            .map_err(lx_of)?;
-        let (fh, mut mask) = (answer.fh, answer.a);
-        drop(answer);
         let bus = EventBus::new();
-        let open = Arc::new(Open {
-            fh: AtomicU32::new(fh),
-            turn: AtomicU64::new(turn),
-            flags,
-            bus: bus.clone(),
-            lost: AtomicBool::new(false),
-            setup: Mutex::new(Vec::new()),
-            lean: Mutex::new(pcm_lean::Page::Unknown),
-        });
-        {
-            let mut opens = self.opens.lock();
-            opens.retain(|_, o| o.strong_count() > 0);
-            opens.insert(fh, Arc::downgrade(&open));
-        }
+        let (open, fh, mut mask) = loop {
+            let (answer, turn, link) = self
+                .asking(None, |link, _, turn| {
+                    link.call(OP_OPEN, 0, 0, flags as u64, 0, &[])
+                        .map(|answer| (answer, turn, link.clone()))
+                })
+                .map_err(lx_of)?;
+            let (fh, mask) = (answer.fh, answer.a);
+            drop(answer);
+            let open = Arc::new(Open {
+                fh: AtomicU32::new(fh),
+                turn: AtomicU64::new(turn),
+                flags,
+                bus: bus.clone(),
+                lost: AtomicBool::new(false),
+                setup: Mutex::new(Vec::new()),
+                lean: Mutex::new(pcm_lean::Page::Unknown),
+            });
+            if self.keep_open(fh, &open, turn) {
+                break (open, fh, mask);
+            }
+            // The server that answered was let go of meanwhile
+            // ([`Core::take_over`]): its name for the open means nothing to
+            // the next, and may be the next's name for another open. The
+            // next server is asked instead.
+            link.tell(OP_RELEASE, fh);
+        };
         {
             let mut early = self.early.lock();
             if let Some(at) = early.iter().position(|(f, _)| *f == fh) {
@@ -506,6 +521,23 @@ impl Core {
             node: self.clone(),
             open,
         }))
+    }
+
+    /// Put `open`, which the server of turn `turn` named `fh`, among the
+    /// node's opens, if that server is still the node's. False when the
+    /// node was taken over since: the map is the next server's, and `fh`
+    /// the dead one's name, which may be the next one's for another open.
+    fn keep_open(&self, fh: u32, open: &Arc<Open>, turn: u64) -> bool {
+        // Under the link's lock, as [`Core::take_over`] swaps the map and
+        // the turn.
+        let _link = self.link.lock();
+        if self.turn.load(Ordering::Acquire) != turn {
+            return false;
+        }
+        let mut opens = self.opens.lock();
+        opens.retain(|_, o| o.strong_count() > 0);
+        opens.insert(fh, Arc::downgrade(open));
+        true
     }
 
     fn server_left(&self) {

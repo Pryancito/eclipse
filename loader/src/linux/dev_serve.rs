@@ -106,10 +106,11 @@ pub(super) fn drm_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         _ => ZxError::INVALID_ARGS,
     })?;
     let pid = proc.id() as usize;
+    let server = Arc::downgrade(proc);
     card.killed_with(
         proc.id(),
         alloc::boxed::Box::new(move || {
-            if let Err(e) = linux_object::process::kill_hung(pid, "served DRM card") {
+            if let Err(e) = linux_object::process::kill_hung_server(&server, "served DRM card") {
                 warn!("served drm: the hung server {pid} was not killed: {e:?}");
             }
         }),
@@ -189,10 +190,11 @@ pub(super) fn nvctl_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         },
     )?;
     let pid = proc.id() as usize;
+    let server = Arc::downgrade(proc);
     rm.killed_with(
         proc.id(),
         alloc::boxed::Box::new(move || {
-            if let Err(e) = linux_object::process::kill_hung(pid, "/dev/nvidiactl") {
+            if let Err(e) = linux_object::process::kill_hung_server(&server, "/dev/nvidiactl") {
                 warn!("[nvidiactl] the hung RM server {pid} was not killed: {e:?}");
             }
         }),
@@ -446,14 +448,17 @@ pub(super) fn dev_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             .contains(Rights::MAP | Rights::READ)
             .then(|| (vmo, rights.contains(Rights::WRITE)))
     }));
-    // A server that stops answering is killed, by its pid, which is its
-    // own for as long as it holds the other end of the FIFO.
+    // A server that stops answering is killed: the process itself, not
+    // whoever has its pid by then ([`kill_hung_server`]).
+    //
+    // [`kill_hung_server`]: linux_object::process::kill_hung_server
     let pid = proc.id() as usize;
+    let hung = Arc::downgrade(proc);
     let what = alloc::format!("/dev/{}", node.name());
     node.killed_with(
         proc.id(),
         alloc::boxed::Box::new(move || {
-            if let Err(e) = linux_object::process::kill_hung(pid, &what) {
+            if let Err(e) = linux_object::process::kill_hung_server(&hung, &what) {
                 warn!("served dev: the hung server {pid} was not killed: {e:?}");
             }
         }),

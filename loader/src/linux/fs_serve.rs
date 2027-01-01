@@ -112,13 +112,14 @@ fn serve(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u32, ZxError> {
     // next one starts when it went.
     let (fs, turn) = (served.fs, served.turn);
     // A server that stops answering is killed, for the next to take the
-    // mount: by its pid, which is its own for as long as it holds the
-    // other end of the FIFO.
+    // mount: the process itself, not whoever has its pid by then
+    // (`kill_hung_server`).
     let pid = proc.id() as usize;
+    let server = Arc::downgrade(proc);
     fs.server_killed_with(
         turn,
         alloc::boxed::Box::new(move || {
-            if let Err(e) = linux_object::process::kill_hung(pid, "served file system") {
+            if let Err(e) = linux_object::process::kill_hung_server(&server, "served file system") {
                 warn!("served fs: the hung server {pid} was not killed: {e:?}");
             }
         }),

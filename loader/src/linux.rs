@@ -759,6 +759,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // sockets wait for it as when a stack dies. Not what is unread alone: a
     // stack frozen in its read takes the one message it was reading.
     let pid = proc.id() as usize;
+    let stack = Arc::downgrade(proc);
     let initial = ns.is_initial();
     kernel_hal::thread::spawn(async move {
         use core::future::Future;
@@ -807,7 +808,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
                      it is killed, and its sockets wait for the next",
                     STACK_HUNG_AFTER_MS / 1000
                 );
-                if let Err(e) = linux_object::process::kill_hung(pid, "network stack") {
+                if let Err(e) = linux_object::process::kill_hung_server(&stack, "network stack") {
                     warn!("network stack: the hung process {pid} was not killed: {e:?}");
                 }
                 killed = true;
