@@ -19,7 +19,7 @@
 //! that does not share the object copies it.
 
 use super::*;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Where the runs of a [`VMObjectRuns`] come from.
 pub trait RunSource: Send + Sync {
@@ -42,6 +42,15 @@ pub struct VMObjectRuns {
     source: Option<Arc<dyn RunSource>>,
     /// Who maps this object, for [`VMObjectTrait::forget_from`].
     mappings: Mutex<Vec<Weak<VmMapping>>>,
+    /// The decommit generation (`VMObjectTrait::decommit_seq`): a
+    /// [`forget_range`](VMObjectTrait::forget_range) counts `begin` before it
+    /// takes runs out and `end` once every mapping had its entries taken
+    /// away. A fault that got a page of a run before the run went, and
+    /// installs its entry after the unmap pass, sees the change and goes
+    /// again: without it the entry outlived the run, and the huge page went
+    /// back to the pool, to the next process that asked, still mapped here.
+    forget_begin: AtomicU64,
+    forget_end: AtomicU64,
 }
 
 impl VMObjectRuns {
@@ -57,6 +66,8 @@ impl VMObjectRuns {
             touched,
             source,
             mappings: Mutex::new(Vec::new()),
+            forget_begin: AtomicU64::new(0),
+            forget_end: AtomicU64::new(0),
         })
     }
 
@@ -271,6 +282,7 @@ impl VMObjectTrait for VMObjectRuns {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
+        self.forget_begin.fetch_add(1, Ordering::AcqRel);
         let gone: Vec<_> = (first..end)
             .filter_map(|i| {
                 self.touched[i].store(false, Ordering::Relaxed);
@@ -281,7 +293,15 @@ impl VMObjectTrait for VMObjectRuns {
         for mapping in mappings {
             mapping.range_change_blocking(start, pages, RangeChangeOp::Unmap);
         }
+        self.forget_end.fetch_add(1, Ordering::AcqRel);
         drop(gone);
+    }
+
+    fn decommit_seq(&self) -> (u64, u64) {
+        // `end` first: a snapshot that sees `begin == end` saw no forget in
+        // progress.
+        let end = self.forget_end.load(Ordering::Acquire);
+        (self.forget_begin.load(Ordering::Acquire), end)
     }
 
     fn complete_info(&self, info: &mut VmoInfo) {

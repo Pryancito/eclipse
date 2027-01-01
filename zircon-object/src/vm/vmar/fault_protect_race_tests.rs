@@ -91,3 +91,35 @@ fn fault_around_does_not_map_a_page_mprotect_made_inaccessible() {
         );
     }
 }
+
+/// A huge-page object (`vmo/runs.rs`) lets a run go with `forget_range` (a
+/// hugetlbfs hole punch or truncate): the run leaves the object, every
+/// mapping loses its entries, and the run's last holder hands it back to
+/// the pool. A fault that got its page from the run before that, and
+/// installs the entry after the unmap pass, left an entry onto a page the
+/// pool then gave the next process that asked.
+#[test]
+fn fault_does_not_map_a_run_a_forget_let_go_of() {
+    let vmar = VmAddressRegion::new_root_zircon();
+    let run = VmObject::new_paged(1);
+    run.test_write(0, 7);
+    let vmo = VmObject::new_runs(alloc::vec![Some(run.clone())], 1, None).unwrap();
+    vmar.map_at(0, vmo.clone(), 0, PAGE_SIZE, MMUFlags::READ)
+        .unwrap();
+    let addr = vmar.addr();
+    let mapping = vmar.find_mapping(addr).unwrap();
+    with_fault_stalled(&vmar, addr, MMUFlags::READ, addr, || {
+        vmo.forget_range(0, 1);
+        assert!(vmo.committed_paddr(0).is_none(), "the run did not go");
+    });
+    assert_eq!(Arc::strong_count(&run), 1, "the object still holds the run");
+    let published = mapping
+        .page_table
+        .lock()
+        .update(addr, None, Some(MMUFlags::READ))
+        .is_ok();
+    assert!(
+        !published,
+        "the fault mapped a page of a run the object had let go of"
+    );
+}
