@@ -1110,6 +1110,26 @@ pub fn kernel_report() -> String {
              {} for want of a stack",
             parked, refused_cap, refused_no_stack
         );
+        let (ranked, throttles, wake_preempts, budgets) =
+            kernel_hal::kstats::sched_rt_stats(kernel_hal::cpu::cpu_count() as usize);
+        let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+        let _ = write!(
+            out,
+            "sched rt:     {} threads outside the fair class, {} budgets run out, \
+             {} wake preemptions of real-time threads;",
+            ranked, throttles, wake_preempts
+        );
+        for (cpu, (used, window, until)) in budgets.iter().enumerate() {
+            let _ = write!(
+                out,
+                " cpu{} {} ms in a period {} ms old{}",
+                cpu,
+                used / 1_000_000,
+                now.saturating_sub(*window) / 1_000_000,
+                if *until > now { " (throttled)" } else { "" }
+            );
+        }
+        let _ = writeln!(out);
         let (installed, refused, reserved, spent, starved, hardened, leaked, trimmed) =
             kernel_hal::kstats::stack_guard_stats();
         let _ = writeln!(

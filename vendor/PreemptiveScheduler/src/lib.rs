@@ -92,8 +92,9 @@ pub use prog_profile::{
     NO_PROG, PROG_NAME_LEN,
 };
 pub use rt_rank::{
-    rank_of, ranked_live, rt_throttle_count, rt_tick, set_rank, woken_rank_above, RANK_IDLE,
-    RANK_NORMAL, RT_PERIOD_NS, RT_RUNTIME_NS,
+    rank_of, ranked_live, ranked_live_count, rt_budget_of, rt_throttle_count, rt_tick,
+    rt_wake_preempt_count, set_rank, woken_rank_above, RANK_IDLE, RANK_NORMAL, RT_PERIOD_NS,
+    RT_RUNTIME_NS,
 };
 pub use runtime::{
     abandon_current_executor, abandon_current_task, abandon_executor_chain,

@@ -698,12 +698,15 @@ impl Syscall<'_> {
                     let timeout = crate::narrow::narrow_get_if_not_null(abi32, &timeout_addr)?
                         .map(|timeout| timeout.try_into_duration())
                         .transpose()?;
-                    let now = if cmd == FUTEX_LOCK_PI || op & FUTEX_CLOCK_REALTIME != 0 {
-                        Duration::from(TimeSpec::now())
-                    } else {
-                        Duration::from(TimeSpec::now_monotonic())
-                    };
-                    futex_deadline(timer_now(), timeout, Some(now))
+                    // One reading of the machine's clock for both, so the
+                    // time between two readings is not added to the wait.
+                    let host_now = timer_now();
+                    let now = futex_clock_now(
+                        cmd == FUTEX_LOCK_PI || op & FUTEX_CLOCK_REALTIME != 0,
+                        &linux_object::process::time_ns::current(),
+                        host_now,
+                    );
+                    futex_deadline(host_now, timeout, Some(now))
                 };
                 let mut handed_off = false;
                 let mut retry = false;
@@ -912,12 +915,15 @@ impl Syscall<'_> {
                 let future = futex.wait_bitset(val as _, mask);
                 // FUTEX_WAIT takes a RELATIVE timeout; FUTEX_WAIT_BITSET takes
                 // an ABSOLUTE one on the clock FUTEX_CLOCK_REALTIME selects.
+                // One reading of the machine's clock for the caller's clock
+                // and the deadline below (see the PI path).
+                let host_now = timer_now();
                 let on_clock = (cmd == FUTEX_WAIT_BITSET).then(|| {
-                    if op & FUTEX_CLOCK_REALTIME != 0 {
-                        Duration::from(TimeSpec::now())
-                    } else {
-                        Duration::from(TimeSpec::now_monotonic())
-                    }
+                    futex_clock_now(
+                        op & FUTEX_CLOCK_REALTIME != 0,
+                        &linux_object::process::time_ns::current(),
+                        host_now,
+                    )
                 });
                 // ALWAYS through `blocking_run`, even with no timeout: see
                 // `futex_deadline`. A null `timespec` is the ordinary case --
@@ -998,7 +1004,7 @@ impl Syscall<'_> {
                     uaddr as u64,
                     val as i32 as i64,
                 );
-                let deadline = futex_deadline(timer_now(), timeout, on_clock);
+                let deadline = futex_deadline(host_now, timeout, on_clock);
                 let res: ZxResult = loop {
                     // [diag] Every 5 s of an untimed wait, look at the word:
                     // a word that moved while this waiter sleeps is a lost
@@ -1578,6 +1584,31 @@ pub(crate) fn futex_op_check(op: u32, val3: u32) -> LxResult<u32> {
         // implemented; glibc falls back to plain requeue on ENOSYS.
         FUTEX_WAIT_REQUEUE_PI | FUTEX_CMP_REQUEUE_PI => Err(LxError::ENOSYS),
         _ => Err(LxError::ENOSYS),
+    }
+}
+
+/// What the clock an absolute `futex` timeout is on reads now, as the caller
+/// reads it: `CLOCK_REALTIME` when `realtime`, else `CLOCK_MONOTONIC` moved by
+/// the caller's time namespace (`futex_init_timeout` -> `timens_ktime_to_host`),
+/// where `host_monotonic` is the machine's.
+///
+/// The machine's monotonic clock here instead put every timed
+/// `FUTEX_WAIT_BITSET` of a process in a time namespace off by the
+/// namespace's offset: `pthread_cond_timedwait` on a `CLOCK_MONOTONIC`
+/// condition, and every timed wait of Rust's `std`, slept the offset too long
+/// (or, with a negative one, did not sleep at all).
+pub(crate) fn futex_clock_now(
+    realtime: bool,
+    ns: &linux_object::process::time_ns::TimeNamespace,
+    host_monotonic: Duration,
+) -> Duration {
+    if realtime {
+        Duration::from(TimeSpec::now())
+    } else {
+        ns.from_host(
+            Some(linux_object::process::time_ns::TimensClock::Monotonic),
+            host_monotonic,
+        )
     }
 }
 
@@ -3349,6 +3380,42 @@ mod uname_machine_tests {
 mod futex_deadline_tests {
     use super::{futex_deadline, NO_FUTEX_DEADLINE};
     use core::time::Duration;
+
+    /// A timed `FUTEX_WAIT_BITSET` on `CLOCK_MONOTONIC` from a process whose
+    /// time namespace moves that clock waits what is left of the deadline on
+    /// ITS clock, not the namespace's offset more or less. Found because a
+    /// Rust program in a container (`std`'s timed waits are exactly this) slept
+    /// 1000 s for a 10 ms `Condvar::wait_timeout`.
+    #[test]
+    fn an_absolute_monotonic_wait_in_a_time_namespace_waits_what_is_left_on_its_clock() {
+        use linux_object::process::time_ns::{TimeNamespace, TimensClock};
+        use linux_object::process::UserNamespace;
+        let host_now = Duration::from_secs(50);
+        for offset_secs in [1000i64, -20] {
+            let ns = TimeNamespace::new_from(&TimeNamespace::initial(), UserNamespace::initial());
+            ns.set_offsets(&[(TimensClock::Monotonic, offset_secs, 0)], host_now, true)
+                .unwrap();
+            let own_now = super::futex_clock_now(false, &ns, host_now);
+            // What `clock_gettime(CLOCK_MONOTONIC)` shows the caller.
+            let expected = if offset_secs >= 0 {
+                host_now + Duration::from_secs(offset_secs as u64)
+            } else {
+                host_now - Duration::from_secs(offset_secs.unsigned_abs())
+            };
+            assert_eq!(own_now, expected, "offset {offset_secs} s");
+            // What the caller computed: 10 ms from now, on its own clock.
+            let timeout = own_now + Duration::from_millis(10);
+            let deadline = futex_deadline(host_now, Some(timeout), Some(own_now));
+            assert_eq!(
+                deadline,
+                host_now + Duration::from_millis(10),
+                "offset {offset_secs} s: the wait must end 10 ms from now on the machine's clock"
+            );
+        }
+        // Outside any namespace it is the machine's clock.
+        let own = super::futex_clock_now(false, &TimeNamespace::initial(), host_now);
+        assert_eq!(own, host_now);
+    }
 
     /// The monotonic clock at the moment `sys_futex` computes a deadline.
     /// Anything but zero, so a deadline that forgot to start from *now* is

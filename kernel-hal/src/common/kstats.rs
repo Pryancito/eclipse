@@ -882,6 +882,24 @@ pub fn sched_weak_parked() -> (usize, u64, u64) {
     (0, 0, 0)
 }
 
+/// Real-time scheduling now: `(threads outside the fair class, budgets run
+/// out since boot, real-time threads let a higher woken rank preempt them)`,
+/// and per CPU `(charged ns, period start, throttled until)`.
+#[cfg(target_os = "none")]
+pub fn sched_rt_stats(cpus: usize) -> (usize, u64, u64, alloc::vec::Vec<(u64, u64, u64)>) {
+    (
+        executor::ranked_live_count(),
+        executor::rt_throttle_count(),
+        executor::rt_wake_preempt_count(),
+        (0..cpus).filter_map(executor::rt_budget_of).collect(),
+    )
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn sched_rt_stats(_cpus: usize) -> (usize, u64, u64, alloc::vec::Vec<(u64, u64, u64)>) {
+    (0, 0, 0, alloc::vec::Vec::new())
+}
+
 /// `(stack-pool occupied slots, overflow-list length)`.
 #[cfg(target_os = "none")]
 pub fn stack_pool_stats() -> (usize, usize) {
