@@ -269,7 +269,7 @@ fn a_truncate_forgets_the_executable_image_cached_from_the_old_bytes() {
 #[test]
 fn a_file_made_longer_has_a_cache_as_long() {
     let (_fs, inode) = a_file(PAGE_SIZE);
-    let vmo = inode_cache_vmo(&inode, "/f", PAGE_SIZE, 0, PAGE_SIZE, true).unwrap();
+    let vmo = inode_cache_vmo(&inode, "/f", PAGE_SIZE, 0, PAGE_SIZE, Share::Writable).unwrap();
     assert_eq!(vmo.len(), PAGE_SIZE);
     inode.write_at(2 * PAGE_SIZE - 1, &[0xff]).unwrap();
     cache_overlay_write(&inode, 2 * PAGE_SIZE - 1, &[0xff]);
