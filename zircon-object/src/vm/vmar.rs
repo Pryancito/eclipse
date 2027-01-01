@@ -2882,15 +2882,22 @@ impl VmMapping {
                     continue;
                 }
                 let paddr = commit(vmo_offset + i, inner.flags[i])?;
-                // Writable: a store may follow at once (`vmo/paged/dirty.rs`).
-                if inner.flags[i].contains(MMUFlags::WRITE) && self.vmo.tracks_dirty() {
-                    self.vmo.mark_dirty(vmo_offset + i, vmo_offset + i + 1);
+                let mut flags = inner.flags[i];
+                if flags.contains(MMUFlags::WRITE) && self.vmo.tracks_dirty() {
+                    // A clean cache page goes in read-only, so the first store
+                    // faults and marks it (`vmo/paged/dirty.rs`). libos has no
+                    // fault path: there the page is marked and stays writable.
+                    if cfg!(feature = "libos") {
+                        self.vmo.mark_dirty(vmo_offset + i, vmo_offset + i + 1);
+                    } else if !self.vmo.is_dirty(vmo_offset + i) {
+                        flags.remove(MMUFlags::WRITE);
+                    }
                 }
                 page_table
                     .map(
                         Page::new_aligned(inner.addr + i * PAGE_SIZE, BASE_PAGE_SIZE),
                         paddr,
-                        leaf_flags(paddr, inner.flags[i]),
+                        leaf_flags(paddr, flags),
                     )
                     .map_err(|_| ZxError::NO_MEMORY)?;
             }

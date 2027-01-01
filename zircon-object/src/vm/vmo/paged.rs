@@ -1543,14 +1543,18 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn write(&self, offset: usize, buf: &[u8]) -> ZxResult {
-        self.write_mirror(offset, buf)?;
+        let done = self.write_mirror(offset, buf);
         // After the store: a writeback that took the set meanwhile read
-        // some of it, and the mark makes the next one write it all.
+        // some of it, and the mark makes the next one write it all. A
+        // failed write may have stored its first pages, so it marks too;
+        // marking a page that was not changed only costs a write.
         if self.dirty.on() && !buf.is_empty() {
-            let end = offset.saturating_add(buf.len());
-            self.dirty.mark(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+            let end = offset.saturating_add(buf.len()).min(self.len());
+            if offset < end {
+                self.dirty.mark(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+            }
         }
-        Ok(())
+        done
     }
 
     fn write_mirror(&self, offset: usize, buf: &[u8]) -> ZxResult {
