@@ -1306,7 +1306,7 @@ impl Conn {
 
     /// Whether `seg` is in the window (RFC 9293 section 3.10.7.4).
     fn acceptable(&self, seg: &Segment) -> bool {
-        let wnd = self.window_now();
+        let wnd = self.rcv_wnd();
         let len = seg.seq_len();
         let start = seg.seq;
         let end = seg.seq + len.saturating_sub(1);
@@ -1583,7 +1583,7 @@ impl Conn {
                 }
                 seq = self.rcv_nxt;
             }
-            let wnd = self.window_now() as usize;
+            let wnd = self.rcv_wnd() as usize;
             if payload.len() > wnd {
                 payload = &payload[..wnd];
             }
@@ -1716,6 +1716,21 @@ impl Conn {
         self.rcv_space
             .saturating_sub(self.rx.len() as u32)
             .min(self.rcv_ssthresh)
+    }
+
+    /// `RCV.WND`: what the peer may send from `rcv_nxt` on, which is the
+    /// right edge it was last told (`tcp_receive_window`) when that is
+    /// further than the room there is now. The field said rounded up to
+    /// the scale, and an edge is never taken back, so the edge can be a
+    /// little past the room: the bytes sent up to it are taken, as Linux
+    /// takes them, not dropped to be sent again.
+    fn rcv_wnd(&self) -> u32 {
+        let told = if self.rcv_adv.after(self.rcv_nxt) {
+            self.rcv_adv - self.rcv_nxt
+        } else {
+            0
+        };
+        told.max(self.window_now())
     }
 
     /// The window field of a segment sent now: never shrinking the right
