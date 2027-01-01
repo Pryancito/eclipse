@@ -88,6 +88,20 @@ pub(crate) struct Mm {
     /// `BRK_CHUNK` strides, so the second typically trails ahead; 0 means
     /// "matches `brk`").
     brk: spin::Mutex<(usize, usize)>,
+    /// Which program image this memory holds, a number no other image on
+    /// the machine ever had: a new one with every `execve`
+    /// ([`LinuxProcess::unshare_mm`]). A `/proc/<pid>/mem` opened before an
+    /// exec reaches only the image it was opened on, as Linux's holds the
+    /// old `mm` (the set-user-ID program that inherits it as its stderr
+    /// must not write its own code with its error messages).
+    image: core::sync::atomic::AtomicU64,
+}
+
+/// The last [`Mm::image`] handed out.
+static LAST_IMAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn next_image() -> u64 {
+    LAST_IMAGE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
 }
 
 impl Mm {
@@ -97,6 +111,7 @@ impl Mm {
             futexes: Default::default(),
             shared_kind_futexes: Default::default(),
             brk: spin::Mutex::new(brk),
+            image: core::sync::atomic::AtomicU64::new(next_image()),
         })
     }
 }
@@ -163,13 +178,28 @@ impl LinuxProcess {
     /// `exec_mmap()`: an `execve` that leaves a shared address space for one
     /// of its own leaves its bookkeeping too. The break is the new image's,
     /// set by the caller.
+    ///
+    /// Either way the memory holds a new image from now on ([`Mm::image`]).
     pub fn unshare_mm(&self) {
         let mut slot = self.mm.0.lock();
         if slot.as_ref().is_some_and(|mm| Arc::strong_count(mm) > 1) {
             let old = slot.replace(Mm::new((0, 0)));
             drop(slot);
             drop(old);
+        } else if let Some(mm) = slot.as_ref() {
+            mm.image
+                .store(next_image(), core::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// The image this process's memory holds ([`Mm::image`]), `None` once
+    /// the process has ended.
+    pub(crate) fn mem_image(&self) -> Option<u64> {
+        self.mm
+            .0
+            .lock()
+            .as_ref()
+            .map(|mm| mm.image.load(core::sync::atomic::Ordering::Acquire))
     }
 
     /// The end of the process: its share of the memory goes, to be dropped

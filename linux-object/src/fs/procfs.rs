@@ -1433,7 +1433,7 @@ impl INode for ProcPidDirINode {
                 whose: self.whose.clone(),
                 kind: ProcPidFileKind::Environ,
             })),
-            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode::new(self.pid))),
             "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1747,7 +1747,7 @@ impl INode for ProcTidDirINode {
             })),
             ".." => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             // One address space for every thread: the process's.
-            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode::new(self.pid))),
             "comm" => Ok(Arc::new(ProcTidCommINode {
                 pid: self.pid,
                 tid: self.tid,
