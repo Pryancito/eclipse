@@ -32,7 +32,7 @@ use rcore_fs::vfs::INode;
 
 use super::block_mount::MountBackend;
 use super::eclipsefs_mount::{EclipseMountFs, EclipseMountINode};
-use super::file::{cache_flush, cache_reload};
+use super::file::{cache_flush, cache_grew, cache_reload};
 use super::{File, FileLike, SeekFrom};
 use crate::error::{LxError, LxResult};
 #[cfg(test)]
@@ -173,6 +173,10 @@ struct Kernel<'a> {
     target: &'a Target<'a>,
     ctx: Option<&'a dyn FsIoctlContext>,
     files: RefCell<Vec<Arc<dyn INode>>>,
+    /// The target's length when the ioctl started: a clone or copy that
+    /// makes it longer zeroes what `MAP_SHARED` stores left in its cache
+    /// past that end (see [`cache_grew`]).
+    old_size: usize,
 }
 
 impl Kernel<'_> {
@@ -266,8 +270,15 @@ impl Caller for Kernel<'_> {
         }
     }
 
+    /// The pages of `[off, off + len)` read again, and, for the target,
+    /// the cache zeroed past its old end if the call made it longer: a
+    /// clone past the end left what a `MAP_SHARED` store had put there
+    /// between the old end and the clone readable (fsx, generic/363).
     fn reload(&self, ino: u64, off: u64, len: u64) {
         if let Some(inode) = self.inode_of(ino) {
+            if ino == self.target.ino {
+                cache_grew(&inode, self.old_size);
+            }
             cache_reload(&inode, off as usize, len as usize);
         }
     }
@@ -310,6 +321,7 @@ impl<'a> Target<'a> {
             target: self,
             ctx,
             files: RefCell::new(Vec::new()),
+            old_size: self.file.inode().metadata().map_or(usize::MAX, |m| m.size),
         }
     }
 
@@ -592,7 +604,10 @@ pub fn eclipsefs_fallocate(file: &File, mode: u32, offset: u64, len: u64) -> Opt
     };
     Some((|| {
         target.want_write()?;
+        let old = file.inode().metadata().map_or(usize::MAX, |m| m.size);
         target.with(|fs| fs.fallocate(target.ino, mode, offset, len))?;
+        // Grown: nothing a `MAP_SHARED` store left past the old end shows.
+        cache_grew(&file.inode(), old);
         if mode & FALLOC_ZEROES != 0 {
             cache_reload(&file.inode(), offset as usize, len as usize);
         }
