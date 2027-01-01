@@ -253,15 +253,21 @@ impl Syscall<'_> {
             XattrRequest::List => XattrOp::List,
             XattrRequest::Remove(_) => XattrOp::Remove,
         };
-        // Whether the filesystem keeps attributes at all: a list costs nothing.
-        let Some(listed) = inode.xattr(XattrCall::List) else {
+        // Whether the filesystem keeps attributes at all. Not by listing
+        // them: on btrfs a list reads every attribute's item, and
+        // generic/449 sets them one by one into the thousands, each set
+        // paying for a list of all the others.
+        if !inode.keeps_xattrs() {
             return xattr_answer(op);
-        };
+        }
         let proc = self.linux_process();
         let admin = xattr_admin(proc, &request);
         let name = match request {
             XattrRequest::Get(n) | XattrRequest::Set { name: n, .. } | XattrRequest::Remove(n) => n,
             XattrRequest::List => {
+                let Some(listed) = inode.xattr(XattrCall::List) else {
+                    return xattr_answer(op);
+                };
                 let XattrOut::Names(all) = listed? else {
                     return Ok(0);
                 };
@@ -766,6 +772,8 @@ fn xattr_copy_out(bytes: &[u8], buf: usize, size: usize) -> SysResult {
 /// symlink can tell them apart), the order the arguments are judged in, and
 /// which of the two user buffers each call touches.
 mod fscaps;
+#[cfg(test)]
+mod keeps_tests;
 #[cfg(test)]
 mod wiring_tests;
 

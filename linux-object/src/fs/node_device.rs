@@ -77,6 +77,7 @@ impl INode for NodeDevice {
             fn fs_flags(&self) -> Option<u32>;
             fn set_fs_flags(&self, flags: u32) -> Option<Result<()>>;
             fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>>;
+            fn keeps_xattrs(&self) -> bool;
             fn fs(&self) -> Arc<dyn FileSystem>;
             fn node_identity(&self) -> Option<(usize, usize)>;
         }
