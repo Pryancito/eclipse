@@ -87,3 +87,20 @@ fn a_woken_rank_is_kept_until_the_request_is_taken() {
     clear_woken(cpu);
     assert!(!woken_rank_above(RANK_NORMAL));
 }
+
+/// The executor's pass over its run queue takes the request (it is about to
+/// look) and, with it, the rank of what was woken: a rank left behind there
+/// was read by the next request, a fair wake, as a real-time one.
+#[test]
+fn the_executor_s_pass_forgets_the_woken_rank_with_the_request() {
+    let saved = crate::arch::set_cpu_id_for_test(41);
+    let cpu = crate::arch::cpu_id() as usize;
+    note_woken(cpu, rank_of(1, 90));
+    assert!(woken_rank_above(rank_of(1, 10)));
+    crate::runtime::clear_need_resched(cpu);
+    assert!(
+        !woken_rank_above(rank_of(1, 10)),
+        "a FIFO 90 wake already served keeps preempting FIFO 10"
+    );
+    crate::arch::set_cpu_id_for_test(saved);
+}

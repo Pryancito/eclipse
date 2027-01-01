@@ -2574,6 +2574,15 @@ pub(crate) fn clear_need_resched(cpu: usize) {
     if NEED_RESCHED.load(Ordering::Relaxed) & bit != 0 {
         NEED_RESCHED.fetch_and(!bit, Ordering::Relaxed);
     }
+    // And the rank of what was woken here, for the same reason: the scan
+    // about to run orders it. Kept, a real-time task woken onto an idle CPU
+    // and run from this scan left its rank behind, and the next request
+    // there -- any fair wake -- was read as that rank's: a `SCHED_FIFO` 10
+    // thread was preempted by the wake of a `SCHED_OTHER` one, because a
+    // `SCHED_FIFO` 90 one had been woken there long before. Every wake
+    // publishes its task before its rank (`waker_page`), so a rank cleared
+    // here is one of a task this scan sees.
+    crate::rt_rank::clear_woken(cpu);
 }
 
 pub struct ExecutorRuntime {
