@@ -13,6 +13,7 @@
 //! once. Processes are taken in turn, from where the last call stopped, so
 //! the same one is not always the first to lose pages.
 
+use crate::process::ProcessExt;
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -58,7 +59,12 @@ fn objects() -> Vec<Weak<VmObject>> {
             continue;
         }
         let mut theirs = Vec::new();
-        let full = proc.vmar().anon_objects(&mut theirs).is_err();
+        let Some(linux) = proc.try_linux() else {
+            continue;
+        };
+        let (locked, all) =
+            linux.with_mm_attrs(|a| (a.locked.pieces(0, usize::MAX), a.lock_future.is_some()));
+        let full = unlocked_objects(&proc.vmar(), &locked, all, &mut theirs).is_err();
         if out.try_reserve(theirs.len()).is_err() {
             break;
         }
@@ -68,6 +74,25 @@ fn objects() -> Vec<Weak<VmObject>> {
         }
     }
     out
+}
+
+/// The private anonymous objects of `vmar` that may go to swap, into
+/// `out`: none of one a `locked` range (`mlock`) shows, and none at all with
+/// `all` (`mlockall(MCL_FUTURE)`: whatever it maps is born locked). Linux
+/// keeps locked pages off its LRU lists as unevictable: a key that `gpg` or
+/// `ssh-agent` locked must not reach a swap disk.
+fn unlocked_objects(
+    vmar: &zircon_object::vm::VmAddressRegion,
+    locked: &[(usize, usize, crate::process::vm_attrs::LockKind)],
+    all: bool,
+    out: &mut Vec<Arc<VmObject>>,
+) -> zircon_object::ZxResult {
+    if all {
+        return Ok(());
+    }
+    vmar.anon_objects_except(out, &|start, end| {
+        locked.iter().any(|&(s, e, _)| s < end && start < e)
+    })
 }
 
 /// The processes that serve a disk (`block_serve`). None of their memory
