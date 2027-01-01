@@ -1783,6 +1783,7 @@ impl Syscall<'_> {
             return Err(LxError::ESRCH);
         }
         self.may_perf_target(pid)?;
+        self.may_perf_scope(pid, &attr_bytes)?;
         let uprobe = self.uprobe_target(&attr_bytes)?;
         let event = PerfEvent::new(&attr_bytes, pid, cpu, plan.open_flags | OpenFlags::RDWR);
         if let Some((file, offset, ret)) = uprobe {
@@ -1855,6 +1856,29 @@ impl Syscall<'_> {
             target.dumpable(),
         ) || !linux_object::landlock::may_ptrace_process(&proc)
         {
+            return Err(LxError::EACCES);
+        }
+        Ok(())
+    }
+}
+
+impl Syscall<'_> {
+    /// `perf_event_paranoid` (2 by default, as on Linux), for a caller
+    /// without `CAP_PERFMON` (or `CAP_SYS_ADMIN`): above 1 an event must
+    /// leave the kernel out (`perf_allow_kernel`: `exclude_kernel`, bit 5
+    /// of the flag word at byte 40), above 0 it must watch one process and
+    /// not the whole machine (`perf_allow_cpu`, pid -1). `EACCES` either
+    /// way.
+    fn may_perf_scope(&self, pid: i32, attr: &[u8]) -> LxResult<()> {
+        let paranoid = linux_object::sysctl::perf_event_paranoid();
+        if paranoid <= -1 {
+            return Ok(());
+        }
+        let lp = self.linux_process();
+        let perfmon =
+            || lp.capable(CAP_PERFMON) || lp.capable(linux_object::process::CAP_SYS_ADMIN);
+        let exclude_kernel = attr.get(40).is_some_and(|b| b & (1 << 5) != 0);
+        if (paranoid > 1 && !exclude_kernel || paranoid > 0 && pid == -1) && !perfmon() {
             return Err(LxError::EACCES);
         }
         Ok(())

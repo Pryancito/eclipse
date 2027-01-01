@@ -459,3 +459,19 @@ mod tests {
         );
     }
 }
+
+/// `kernel.perf_event_paranoid`, Linux's default 2: without `CAP_PERFMON`
+/// no event counts the kernel (2) or the whole machine (1); -1 lets anyone.
+static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(2);
+
+/// `kernel.perf_event_paranoid`.
+pub fn perf_event_paranoid() -> i32 {
+    PERF_EVENT_PARANOID.load(Ordering::Relaxed)
+}
+
+/// Write `kernel.perf_event_paranoid` (`proc_dointvec`: any `int`).
+pub fn set_perf_event_paranoid(text: &str) -> LxResult<()> {
+    let v = parse_int_in(text, i32::MIN as i64, INT_MAX)?;
+    PERF_EVENT_PARANOID.store(v as i32, Ordering::Relaxed);
+    Ok(())
+}

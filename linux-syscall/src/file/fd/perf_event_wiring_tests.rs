@@ -664,7 +664,8 @@ fn an_ordinary_user_may_not_watch_a_process_it_could_not_trace() {
             let lp = sys.linux_process();
             lp.set_resgid(1000, 1000, 1000).unwrap();
             lp.set_resuid(1000, 1000, 1000).unwrap();
-            let attr = an_attr(0, PERF_ATTR_SIZE_VER0);
+            let mut attr = an_attr(0, PERF_ATTR_SIZE_VER0);
+            put_u64(&mut attr, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
             assert_eq!(
                 perf_open(sys, &attr, roots.id() as i32, ANY_CPU, NO_GROUP, 0),
                 Err(LxError::EACCES)
@@ -688,10 +689,45 @@ fn a_uprobe_event_needs_cap_perfmon() {
             attr[0..4].copy_from_slice(&linux_object::uprobe::PMU_TYPE.to_ne_bytes());
             let path = b"/\0";
             put_u64(&mut attr, 56, path.as_ptr() as u64);
-            let got = perf_open(sys, &attr, ANY_PID, 0, NO_GROUP, 0);
+            put_u64(&mut attr, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
+            let got = perf_open(sys, &attr, THE_CALLER, ANY_CPU, NO_GROUP, 0);
             if cfg!(target_arch = "x86_64") {
                 assert_eq!(got.err(), Some(LxError::EACCES));
             }
+        })
+    });
+}
+
+/// The flag word of `struct perf_event_attr`, and its `exclude_kernel` bit.
+const ATTR_OFF_FLAGS: usize = 40;
+const EXCLUDE_KERNEL: u64 = 1 << 5;
+
+#[test]
+fn at_the_default_paranoia_a_user_counts_only_itself_and_only_in_user_space() {
+    // `perf_event_paranoid` 2, Linux's default: without `CAP_PERFMON` an
+    // event must leave the kernel out (`perf_allow_kernel`) and name one
+    // process (`perf_allow_cpu`). The kernel said -1 and let anyone watch
+    // the whole machine. Root keeps both.
+    assert_eq!(linux_object::sysctl::perf_event_paranoid(), 2);
+    let proc = a_process(47_448, "perf-paranoid-user");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let plain = an_attr(0, PERF_ATTR_SIZE_VER0);
+            let mut user_only = plain.clone();
+            put_u64(&mut user_only, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
+            assert!(perf_open(sys, &plain, ANY_PID, 0, NO_GROUP, 0).is_ok(), "root");
+            lp.set_resgid(1000, 1000, 1000).unwrap();
+            lp.set_resuid(1000, 1000, 1000).unwrap();
+            assert_eq!(
+                perf_open(sys, &user_only, ANY_PID, 0, NO_GROUP, 0),
+                Err(LxError::EACCES)
+            );
+            assert_eq!(
+                perf_open(sys, &plain, THE_CALLER, ANY_CPU, NO_GROUP, 0),
+                Err(LxError::EACCES)
+            );
+            assert!(perf_open(sys, &user_only, THE_CALLER, ANY_CPU, NO_GROUP, 0).is_ok());
         })
     });
 }
