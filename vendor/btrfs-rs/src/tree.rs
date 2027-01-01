@@ -867,7 +867,7 @@ impl<'a> Tree<'a> {
         };
         // A removal never needs room, so the edit is always made.
         self.edit_node(tree, bytenr, generation, level, edit)?;
-        let left = header::nritems(&*self.vol.read_block(bytenr)?);
+        let left = header::nritems(&self.vol.read_block(bytenr)?);
         Ok(if left == 0 {
             DeleteOutcome::Empty
         } else {
