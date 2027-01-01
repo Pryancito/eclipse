@@ -151,6 +151,15 @@ fn check_link_follows_fs_protected_hardlinks() {
     assert_eq!(HARDLINKS.load(Ordering::Relaxed), 1, "the default is on");
     assert_eq!(proc.check_link(&shadow), Err(LxError::EPERM), "on");
     assert_eq!(proc.check_link(&meta(FileType::File, 0o666)), Ok(()));
+    // Back to the default however this test ends, so no later test sees
+    // the switch off.
+    struct On;
+    impl Drop for On {
+        fn drop(&mut self) {
+            HARDLINKS.store(1, Ordering::Relaxed);
+        }
+    }
+    let _on = On;
     HARDLINKS.store(0, Ordering::Relaxed);
     let off = (proc.check_link(&shadow), proc.check_link(&dir));
     HARDLINKS.store(1, Ordering::Relaxed);

@@ -55,8 +55,11 @@ jobs:
       # say "not checked" and pass. One C file, run as an outside program.
       - name: Build fscrypt-crypt-util
         run: |
+          # Pinned to one xfstests commit and checked against its hash, so
+          # an upstream change cannot alter what runs here.
           curl -sfL --retry 3 -o /tmp/fscrypt-crypt-util.c \
-            'https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git/plain/src/fscrypt-crypt-util.c'
+            'https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git/plain/src/fscrypt-crypt-util.c?id=51346b3cce8c5a8b60b1ad890fa8773b558d0369'
+          echo 'cf4c88b6f9c2cf04b168756743c039924a0f28a9220f644f852e2ebee1c49b16  /tmp/fscrypt-crypt-util.c' | sha256sum -c -
           gcc -O2 -o /tmp/fscrypt-crypt-util /tmp/fscrypt-crypt-util.c
           echo "FSCRYPT_CRYPT_UTIL=/tmp/fscrypt-crypt-util" >> "$GITHUB_ENV"
 
