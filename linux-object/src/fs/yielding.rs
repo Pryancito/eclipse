@@ -154,6 +154,15 @@ fn released() {
     }
 }
 
+/// Between two holds of a lock by the same thread: if anyone waits for a
+/// lock taken here, give the CPU away once, so that a waiter kicked by the
+/// release gets its try in before this thread takes the lock again.
+pub(crate) fn make_way() {
+    if PARKED_CPUS.load(Ordering::Relaxed) != 0 {
+        SyncWait::new().yield_now();
+    }
+}
+
 /// Tries before the CPU is given away: a holder that does not wait for a
 /// disk lets go well before.
 const SPINS: usize = 128;

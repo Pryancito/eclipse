@@ -289,6 +289,10 @@ impl Caller for Kernel<'_> {
         }
     }
 
+    fn pause(&self) {
+        super::yielding::make_way();
+    }
+
     fn dir_changed(&self, ino: u64) {
         self.target.fs.invalidate_dir(ino);
     }
@@ -555,11 +559,18 @@ pub fn eclipsefs_xattr(
     };
     // The POSIX ACLs are the VFS's (`linux-syscall`'s `stored_acl`): it
     // parses and checks them, keeps the mode in step and the registry the
-    // permission checks read; the store is `INode::xattr`.
-    let acl = |n: &str| n == super::acl::ACL_ACCESS || n == super::acl::ACL_DEFAULT;
+    // permission checks read; the store is `INode::xattr`. The same for
+    // `security.capability` (`stored_fcaps`): a value set or read from a
+    // user namespace has its root id converted (`cap_convert_nscap`,
+    // `cap_inode_getsecurity`), through an idmapped mount too, and setting
+    // one asks `CAP_SETFCAP` (generic/633, generic/644: here the raw value
+    // went in and came out).
+    let vfs_owned = |n: &str| {
+        n == super::acl::ACL_ACCESS || n == super::acl::ACL_DEFAULT || n == "security.capability"
+    };
     if let XattrRequest::Get(n) | XattrRequest::Set { name: n, .. } | XattrRequest::Remove(n) = req
     {
-        if acl(n) {
+        if vfs_owned(n) {
             return None;
         }
     }

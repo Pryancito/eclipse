@@ -23,6 +23,7 @@ enum Note {
     DirChanged(u64),
     AllDirsChanged,
     DropCached(Vec<u64>),
+    Pause,
 }
 
 /// The process and mount side of an ioctl.
@@ -68,6 +69,9 @@ impl Caller for Proc {
     }
     fn dir_changed(&self, ino: u64) {
         self.notes.borrow_mut().push(Note::DirChanged(ino));
+    }
+    fn pause(&self) {
+        self.notes.borrow_mut().push(Note::Pause);
     }
     fn all_dirs_changed(&self) {
         self.notes.borrow_mut().push(Note::AllDirsChanged);
@@ -633,6 +637,44 @@ fn ficlone_shares_the_whole_file_and_tells_the_page_cache() {
         p.notes(),
         [Note::Flush(src, 0, len), Note::Reload(dst, 0, len)]
     );
+}
+
+/// A reflink of a big file lets go of the filesystem between pieces, so
+/// that reads of the source are not held up behind all of it (generic/733):
+/// the result is the same as one reflink, the tail to the end of the file
+/// included. A range that ends past the source still fails whole.
+#[test]
+fn a_big_reflink_goes_in_pieces_with_a_pause_between() {
+    let mut p = proc(96);
+    let len = 2 * CLONE_PIECE as usize + 3 * BS as usize + 100;
+    let data = pattern(len, 7);
+    let src = p.file("src", &data);
+    let dst = p.file("dst", b"");
+    let fd = p.open(ro(Some(src)));
+    let mut b = vec![0u8; 4];
+    put32(&mut b, 0, fd as u32);
+    p.notes();
+    p.rw_call(dst, FICLONE, &mut b).unwrap();
+    assert!(p.read_all(dst) == data, "the pieces put it together wrong");
+    assert_eq!(
+        p.notes(),
+        [
+            Note::Flush(src, 0, len as u64),
+            Note::Pause,
+            Note::Pause,
+            Note::Reload(dst, 0, len as u64)
+        ]
+    );
+    // Past the end of the source: refused, and nothing of it done.
+    let other = p.file("other", b"");
+    let mut r = vec![0u8; 32];
+    put64(&mut r, 0, fd);
+    put64(&mut r, 8, 0);
+    put64(&mut r, 16, 3 * CLONE_PIECE);
+    put64(&mut r, 24, 0);
+    assert!(p.rw_call(other, FICLONERANGE, &mut r).is_err());
+    assert!(p.read_all(other).is_empty());
+    assert!(!p.notes().contains(&Note::Pause));
 }
 
 #[test]

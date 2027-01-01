@@ -287,6 +287,9 @@ pub trait Caller {
     /// capabilities go, as a write's would (generic/513). Not for a
     /// dedupe, which leaves the bytes as they were.
     fn remove_privs(&self, _ino: u64) {}
+    /// Between two pieces of a long call that lets go of the filesystem
+    /// in between (a large reflink): others waiting for it may go first.
+    fn pause(&self) {}
     /// The entries of directory `ino` changed.
     fn dir_changed(&self, _ino: u64) {}
     /// What every directory's entries look like may have changed (a key
@@ -1059,10 +1062,41 @@ fn clone_from<C: Caller>(
     }
     c.remove_privs(ino);
     c.flush(src_ino, src_off, len_or_rest);
-    let n = run(c, |fs| fs.clone_range(src_ino, src_off, ino, dst_off, len))?;
+    // A range inside the source goes in pieces, each under the lock on its
+    // own, so that reads of the source are not held up behind a reflink of
+    // a big file for as long as it takes (generic/733, and btrfs and XFS
+    // since they stopped locking the source range). A range that does not
+    // end inside the source goes whole, so that its error is the error of
+    // the whole call and nothing of it is done first.
+    let end = src_off.checked_add(len_or_rest);
+    let pieces = src_off.is_multiple_of(BLOCK)
+        && dst_off.is_multiple_of(BLOCK)
+        && end.is_some_and(|e| e <= src_size)
+        && (len_or_rest.is_multiple_of(BLOCK) || end == Some(src_size));
+    let mut n = 0;
+    if pieces && len_or_rest > CLONE_PIECE {
+        while n < len_or_rest {
+            if n > 0 {
+                c.pause();
+            }
+            let piece = (len_or_rest - n).min(CLONE_PIECE);
+            let got = run(c, |fs| {
+                fs.clone_range(src_ino, src_off + n, ino, dst_off + n, piece)
+            })?;
+            n += got;
+            if got < piece {
+                break;
+            }
+        }
+    } else {
+        n = run(c, |fs| fs.clone_range(src_ino, src_off, ino, dst_off, len))?;
+    }
     c.reload(ino, dst_off, n);
     Ok(())
 }
+
+/// What a reflink does under the lock at a time: 16 MiB.
+const CLONE_PIECE: u64 = 4096 * BLOCK;
 
 /// `copy_file_range(2)` as a reflink, from `src` into file `ino` (opened
 /// as [`Caller::this`] says), when both are on this filesystem and the
