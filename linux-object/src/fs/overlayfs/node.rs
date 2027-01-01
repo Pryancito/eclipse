@@ -1507,6 +1507,13 @@ impl INode for OvlNode {
     /// copied up. The overlay's own (`<prefix>*`) are not shown; one of that
     /// name set through it is kept escaped, as `<prefix>overlay.*`, and
     /// shown by its name (`ovl_xattr_get`, `ovl_listxattr`).
+    /// The upper object's, or the lower one's until it is copied up, as
+    /// [`Self::xattr`] answers; an overlay gone is one that answers, with
+    /// its error.
+    fn keeps_xattrs(&self) -> bool {
+        self.ovl_or().is_err() || self.top().keeps_xattrs()
+    }
+
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
         let fs = match self.ovl_or() {
             Ok(fs) => fs,

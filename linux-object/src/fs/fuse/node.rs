@@ -1167,6 +1167,12 @@ impl INode for Node {
         Some(self.xattr_call(call))
     }
 
+    /// Always: without the `LISTXATTR` round trip to the server the default
+    /// would send before every attribute call.
+    fn keeps_xattrs(&self) -> bool {
+        true
+    }
+
     fn fs(&self) -> Arc<dyn FileSystem> {
         match self.fs.upgrade() {
             Some(fs) => fs,

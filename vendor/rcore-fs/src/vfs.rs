@@ -279,6 +279,14 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// Whether [`Self::xattr`] has a store behind it, without asking it
+    /// for anything: by default, whether a list is answered. A filesystem
+    /// whose list reads every attribute (btrfs walks their items) answers
+    /// this itself, since it is asked before every attribute call.
+    fn keeps_xattrs(&self) -> bool {
+        self.xattr(XattrCall::List).is_some()
+    }
+
     /// The device number of a node that only names a device (`mknod` on a
     /// filesystem that keeps the number and nothing else, as a tmpfs does):
     /// an open of it is an open of that device. `None` for every inode that

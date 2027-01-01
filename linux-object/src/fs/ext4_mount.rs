@@ -802,6 +802,11 @@ impl INode for Ext4MountINode {
         }
     }
 
+    /// Always: without reading the attributes for a list.
+    fn keeps_xattrs(&self) -> bool {
+        true
+    }
+
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
         let mut fs = match self.lock() {
             Ok(fs) => fs,
