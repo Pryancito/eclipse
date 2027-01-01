@@ -42,6 +42,27 @@ jobs:
       - name: Install btrfs-progs
         run: sudo apt-get install -y btrfs-progs || (sudo apt-get update && sudo apt-get install -y btrfs-progs)
 
+      # The dm-thin tests of linux-object compare the pool's metadata with
+      # what `thin_restore`/`thin_check` write and accept, and skip
+      # themselves without them: without this step they never ran here.
+      # e2fsprogs (mkfs.ext4, e2fsck, debugfs) comes with the runner and is
+      # what the ext4 suite checks its volumes with.
+      - name: Install thin-provisioning-tools
+        run: sudo apt-get install -y thin-provisioning-tools || (sudo apt-get update && sudo apt-get install -y thin-provisioning-tools)
+
+      # xfstests' `fscrypt-crypt-util`, the reference the fscrypt suite
+      # compares every mode's ciphertext with. Without it those eight tests
+      # say "not checked" and pass. One C file, run as an outside program.
+      - name: Build fscrypt-crypt-util
+        run: |
+          # Pinned to one xfstests commit and checked against its hash, so
+          # an upstream change cannot alter what runs here.
+          curl -sfL --retry 3 -o /tmp/fscrypt-crypt-util.c \
+            'https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git/plain/src/fscrypt-crypt-util.c?id=51346b3cce8c5a8b60b1ad890fa8773b558d0369'
+          echo 'cf4c88b6f9c2cf04b168756743c039924a0f28a9220f644f852e2ebee1c49b16  /tmp/fscrypt-crypt-util.c' | sha256sum -c -
+          gcc -O2 -o /tmp/fscrypt-crypt-util /tmp/fscrypt-crypt-util.c
+          echo "FSCRYPT_CRYPT_UTIL=/tmp/fscrypt-crypt-util" >> "$GITHUB_ENV"
+
       - name: Run unit test
         run: |
           python3 -m unittest discover -s scripts/tests
@@ -302,6 +323,15 @@ jobs:
           # traits already offer, and once over a real directory through
           # the `StdStorage` it shipped with.
           cargo test -p rcore-fs-sefs --lib
+          # ext4 (the driver the kernel and the served ext4 share), fscrypt
+          # (its encryption) and fs-verity: workspace members since December
+          # with suites of their own, but no line here named them, and the
+          # bare `cargo test` above builds `default-members` alone. ext4's
+          # suite checks what it writes with e2fsck; fscrypt's compares with
+          # `fscrypt-crypt-util` (built above).
+          cargo test -p ext4 --features std
+          cargo test -p fscrypt
+          cargo test -p fsverity
           # The virtio drivers themselves: the virtqueue every one of those
           # devices talks through. The tree vendored them and then built the
           # git revision anyway -- there was no `[patch]` for this one -- so

@@ -193,3 +193,54 @@ fn link_and_rename_from_a_clone_to_its_source_cross_mounts() {
     assert_eq!(rename_out, Err(LxError::EXDEV), "renameat out of the clone");
     assert_eq!(rename_in, Ok(0), "a rename inside the clone is a rename");
 }
+
+/// generic/696: an `O_TMPFILE` opened in a cloned tree is given a name there
+/// by `linkat(AT_FDCWD, "/proc/self/fd/N", clone, name, AT_SYMLINK_FOLLOW)`.
+/// The magic link is on the mount its file was opened from, which the
+/// clone check does not follow, so it must not call the two ends different
+/// mounts; an absolute path that is not one is still `EXDEV` against a name
+/// under the clone's descriptor.
+#[test]
+fn a_descriptor_link_into_a_clone_is_not_judged_a_crossing() {
+    let top = "clmag";
+    let proc = a_process(55_111, top);
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            sys.sys_unshare(CLONE_NEWNS).unwrap();
+            let src = format!("/{}/src", top);
+            mount(sys, Some("t"), &src, Some("tmpfs"), 0).await.unwrap();
+            let dir = FileDesc::from(
+                sys.sys_openat(
+                    FileDesc::from(AT_FDCWD),
+                    at(&Some(c(&src))),
+                    O_PATH | O_DIRECTORY,
+                    0,
+                )
+                .unwrap() as i32,
+            );
+            let clone = FileDesc::from(
+                sys.sys_open_tree(dir, at(&Some(c(""))), OPEN_TREE_CLONE | AT_EMPTY_PATH)
+                    .unwrap(),
+            );
+            let proc = sys.linux_process();
+            let cwd = FileDesc::from(AT_FDCWD);
+            let judge = |from: &str| {
+                crate::file::mount_api::across_clones(proc, (cwd, from), (clone, "name"))
+            };
+            (
+                judge("/proc/self/fd/7"),
+                judge("/proc/thread-self/fd/7"),
+                judge("/proc/1/fd/12"),
+                judge(&format!("{}/f", src)),
+                judge("/proc/self/fdinfo/7"),
+                judge("/proc/self/fd/"),
+            )
+        })
+    });
+    assert_eq!(got.0, Ok(()), "/proc/self/fd/N");
+    assert_eq!(got.1, Ok(()), "/proc/thread-self/fd/N");
+    assert_eq!(got.2, Ok(()), "/proc/<pid>/fd/N");
+    assert_eq!(got.3, Err(LxError::EXDEV), "a plain path out of the clone");
+    assert_eq!(got.4, Err(LxError::EXDEV), "fdinfo is no magic link");
+    assert_eq!(got.5, Err(LxError::EXDEV), "no descriptor number");
+}

@@ -589,3 +589,55 @@ fn a_file_grown_under_its_cache_zeroes_what_its_mapping_stored_past_the_end() {
     vmo.read(300, &mut kept).unwrap();
     assert_eq!(&kept, b"ok");
 }
+
+/// `read_as_vec` keeps what the reads gave and nothing else. A file that
+/// says it is 10 bytes long but answers 4 and then 3 bytes a read (a served
+/// filesystem, or one cut down since its size was asked) is 7 bytes, not
+/// 10 of which 3 are whatever the heap held: zeros under QEMU and the test
+/// harness, a former allocation's bytes on a real machine, and `/etc/fstab`
+/// is read this way at boot.
+#[test]
+fn read_as_vec_keeps_only_the_bytes_a_short_read_gave() {
+    use super::INodeExt;
+    use rcore_fs::vfs::{FileType, FsError, INode, Metadata, PollStatus, Timespec};
+
+    struct Short;
+    impl INode for Short {
+        fn read_at(&self, offset: usize, buf: &mut [u8]) -> rcore_fs::vfs::Result<usize> {
+            let data = b"abcdefg";
+            let n = buf.len().min(4).min(data.len().saturating_sub(offset));
+            buf[..n].copy_from_slice(&data[offset..offset + n]);
+            Ok(n)
+        }
+        fn write_at(&self, _: usize, _: &[u8]) -> rcore_fs::vfs::Result<usize> {
+            Err(FsError::NotSupported)
+        }
+        fn poll(&self) -> rcore_fs::vfs::Result<PollStatus> {
+            Err(FsError::NotSupported)
+        }
+        fn metadata(&self) -> rcore_fs::vfs::Result<Metadata> {
+            let t = Timespec { sec: 0, nsec: 0 };
+            Ok(Metadata {
+                dev: 1,
+                inode: 9,
+                size: 10,
+                blk_size: 4096,
+                blocks: 0,
+                atime: t,
+                mtime: t,
+                ctime: t,
+                type_: FileType::File,
+                mode: 0o644,
+                nlinks: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            })
+        }
+        fn as_any_ref(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+    let inode: &dyn INode = &Short;
+    assert_eq!(inode.read_as_vec().unwrap(), b"abcdefg");
+}

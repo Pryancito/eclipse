@@ -113,3 +113,56 @@ fn the_answer_is_eperm_not_the_eacces_of_the_access_check() {
         Err(LxError::EPERM)
     );
 }
+
+/// `check_link` is what `linkat(2)` asks, and it reads the sysctl:
+/// `fs.protected_hardlinks` = 1 (the default) sends a stranger's file to
+/// the safe-source test, 0 lets anyone link any file but a directory
+/// (`may_linkat`: `if (!sysctl_protected_hardlinks) return 0;`). The
+/// verdicts above never reach the sysctl, so a switch read the wrong way
+/// round, or a value of 1 that did not count as on, passed them all.
+#[test]
+fn check_link_follows_fs_protected_hardlinks() {
+    use crate::fs::protected::HARDLINKS;
+    use core::sync::atomic::Ordering;
+    use rcore_fs_ramfs::RamFS;
+
+    let t = rcore_fs::vfs::Timespec { sec: 0, nsec: 0 };
+    let meta = |type_, mode| Metadata {
+        dev: 0,
+        inode: 0,
+        size: 0,
+        blk_size: 0,
+        blocks: 0,
+        atime: t,
+        mtime: t,
+        ctime: t,
+        type_,
+        mode,
+        nlinks: 1,
+        uid: OWNER as usize,
+        gid: OWNER as usize,
+        rdev: 0,
+    };
+    let proc = LinuxProcess::new(RamFS::new(), 0);
+    proc.inner.lock().credentials = creds(OTHER);
+    let shadow = meta(FileType::File, 0o600);
+    let dir = meta(FileType::Dir, 0o777);
+
+    assert_eq!(HARDLINKS.load(Ordering::Relaxed), 1, "the default is on");
+    assert_eq!(proc.check_link(&shadow), Err(LxError::EPERM), "on");
+    assert_eq!(proc.check_link(&meta(FileType::File, 0o666)), Ok(()));
+    // Back to the default however this test ends, so no later test sees
+    // the switch off.
+    struct On;
+    impl Drop for On {
+        fn drop(&mut self) {
+            HARDLINKS.store(1, Ordering::Relaxed);
+        }
+    }
+    let _on = On;
+    HARDLINKS.store(0, Ordering::Relaxed);
+    let off = (proc.check_link(&shadow), proc.check_link(&dir));
+    HARDLINKS.store(1, Ordering::Relaxed);
+    assert_eq!(off.0, Ok(()), "off: any file");
+    assert_eq!(off.1, Err(LxError::EPERM), "off: still no directory");
+}

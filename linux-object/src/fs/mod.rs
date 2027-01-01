@@ -3259,14 +3259,23 @@ pub trait INodeExt {
 }
 
 impl INodeExt for dyn INode {
-    #[allow(unsafe_code, clippy::uninit_vec)]
+    /// The file's bytes, as many as its reads give: a read may come back
+    /// short (a served filesystem, a file cut down since its size was
+    /// asked), and what it did not fill is not part of the file. The buffer
+    /// used to be uninitialised and kept at the size asked for: under QEMU
+    /// fresh heap is zeros, on a real machine the tail was whatever the
+    /// heap held before, parsed as `/etc/fstab`.
     fn read_as_vec(&self) -> Result<Vec<u8>> {
         let size = self.metadata()?.size;
-        let mut buf = Vec::with_capacity(size);
-        unsafe {
-            buf.set_len(size);
+        let mut buf = alloc::vec![0u8; size];
+        let mut got = 0;
+        while got < size {
+            match self.read_at(got, &mut buf[got..])? {
+                0 => break,
+                n => got += n,
+            }
         }
-        self.read_at(0, buf.as_mut_slice())?;
+        buf.truncate(got);
         Ok(buf)
     }
 
