@@ -941,3 +941,21 @@ fn hwsync_and_xrun_answer_by_state_as_linux_does() {
     assert_eq!(c.pcm.state, STATE_XRUN);
     assert_eq!(c.bare(0x22), Err(EPIPE), "HWSYNC says the underrun");
 }
+
+/// PCM_NEXT_DEVICE walks the card's PCMs as Linux's
+/// `snd_pcm_control_ioctl` does: from -1 the first (device 0), from a
+/// device the next one past it, and -1 past the last. This card has one.
+#[test]
+fn the_next_pcm_device_of_the_card_is_0_and_then_none() {
+    let mut s = Stream::new(Fake::new());
+    let mut ctl = Ctl::default();
+    let mut next = |from: i32| {
+        let mut b = vec![0u8; 4];
+        put(&mut b, &from).unwrap();
+        ctl.control(&mut s, cmd::<i32>(b'U', 0x30), &mut b).unwrap();
+        get::<i32>(&b).unwrap()
+    };
+    assert_eq!(next(-1), 0, "the first");
+    assert_eq!(next(0), -1, "none after device 0");
+    assert_eq!(next(5), -1);
+}
