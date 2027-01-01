@@ -299,23 +299,53 @@ impl VMObjectPaged {
                 }
                 if touched {
                     if let Some((lo, hi)) = run.take() {
-                        gone += self.swap_out_range(lo, hi)?;
+                        gone += self.run_out(lo, hi)?;
                     }
                 } else {
                     run = Some(run.map_or((idx, idx + 1), |(lo, _)| (lo, idx + 1)));
-                    if run.is_some_and(|(lo, hi)| hi - lo + gone >= want) {
-                        at = idx + 1;
-                        break 'sweep;
+                    // What went counts, not what was meant to: another
+                    // sweep of this object (the reclaim worker's, beside a
+                    // fault's) may have taken these pages since the batch
+                    // was read. Counted as gone, they ended the sweep with
+                    // nothing moved, and the fault that asked went to the
+                    // OOM killer with the swap nearly empty.
+                    if let Some((lo, hi)) = run.filter(|(lo, hi)| hi - lo + gone >= want) {
+                        run = None;
+                        gone += self.run_out(lo, hi)?;
+                        if gone >= want {
+                            at = idx + 1;
+                            break 'sweep;
+                        }
                     }
                 }
             }
             at = batch[n - 1] + 1;
         }
         if let Some((lo, hi)) = run {
-            gone += self.swap_out_range(lo, hi)?;
+            gone += self.run_out(lo, hi)?;
         }
         self.swap_hand.store(at, Ordering::Relaxed);
         Ok((gone, looked))
+    }
+
+    /// A run of idle pages a sweep found, out: how many went.
+    fn run_out(&self, lo: usize, hi: usize) -> ZxResult<usize> {
+        #[cfg(test)]
+        before_run_out();
+        self.swap_out_range(lo, hi)
+    }
+}
+
+/// What a test runs before a sweep moves a run it found out.
+#[cfg(test)]
+pub(super) static BEFORE_RUN_OUT: lock::Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
+    lock::Mutex::new(None);
+
+#[cfg(test)]
+fn before_run_out() {
+    let hook = BEFORE_RUN_OUT.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

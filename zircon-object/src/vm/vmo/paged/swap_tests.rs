@@ -541,3 +541,26 @@ fn a_mapping_made_during_a_swap_out_is_not_left_onto_freed_frames() {
         assert_eq!(vmo.test_read(page), page as u8 + 1);
     }
 }
+
+/// A fault that found no frame and the reclaim worker sweep the same object
+/// from the same hand. When the worker moved out the pages the fault's
+/// sweep had just found idle, the sweep counted them as its own and
+/// stopped: nothing moved, and the fault went to the OOM killer with the
+/// swap nearly empty.
+#[test]
+fn a_sweep_whose_pages_another_took_goes_on_to_the_next_idle_ones() {
+    let _swap = install(RamStore::default());
+    let vmo = anon(8);
+    let other = vmo.clone();
+    *BEFORE_RUN_OUT.lock() = Some(alloc::boxed::Box::new(move || {
+        assert_eq!(other.swap_out(0, 2).unwrap(), 2);
+    }));
+    let (gone, _) = vmo.swap_out_idle(2).unwrap();
+    assert!(BEFORE_RUN_OUT.lock().is_none(), "the hook never ran");
+    assert_eq!(gone, 2, "the sweep stopped at pages it did not move");
+    assert!(vmo.committed_paddr(2).is_none() && vmo.committed_paddr(3).is_none());
+    assert!(vmo.committed_paddr(4).is_some());
+    for page in 0..8 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}
