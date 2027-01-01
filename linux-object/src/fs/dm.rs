@@ -993,6 +993,7 @@ fn resume(d: &Arc<DmDevice>, p: &mut Params) -> LxResult {
     // `dm_table_resume_targets`: each target of the table going live may
     // refuse first (a pool smaller than its data), and then nothing
     // changes.
+    let mut stacked = None;
     let going_live = new.clone().or_else(|| d.live_table());
     if let Some(t) = &going_live {
         if let Err(e) = target::check_table_areas(&t.slots) {
@@ -1001,6 +1002,8 @@ fn resume(d: &Arc<DmDevice>, p: &mut Params) -> LxResult {
             }
             return Err(e);
         }
+        // Held until the table is live (or refused): see `stacking::guard`.
+        stacked = Some(super::stacking::guard());
         // A disk under the table that is stacked on this device (dm-1 on
         // dm-0, and dm-0 now going live on dm-1): every request would go
         // round the ring, one call deeper each time, until the kernel
@@ -1033,6 +1036,7 @@ fn resume(d: &Arc<DmDevice>, p: &mut Params) -> LxResult {
         }
         None => None,
     };
+    drop(stacked);
     d.suspended.store(false, Ordering::Release);
     // The old table goes after the swap, outside the lock: its targets'
     // ends (a log's last mark) write to their disks.

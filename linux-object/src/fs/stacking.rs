@@ -10,6 +10,16 @@ use rcore_fs::vfs::FileType;
 
 use super::devfs::BlockDev;
 
+/// Held from a walk's answer until the disk it allowed is stacked: two
+/// stackings checked at once (dm-0 onto dm-1 and dm-1 onto dm-0) would each
+/// see the other's old, harmless table and both go live.
+static STACKING: super::yielding::YieldingMutex<()> = super::yielding::YieldingMutex::new(());
+
+/// Hold off every other stacking until the guard goes.
+pub fn guard() -> super::yielding::MutexGuard<'static, ()> {
+    STACKING.lock()
+}
+
 /// The most disks a walk looks at before it takes the stack for a ring:
 /// more than there can be loop and mapped devices together.
 const MAX_SEEN: usize = 4096;

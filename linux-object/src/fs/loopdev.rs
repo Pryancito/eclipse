@@ -469,6 +469,8 @@ impl LoopBlock {
             return Err(LxError::EINVAL);
         }
         // A loop device on itself, or on a loop device that is on it.
+        // Held until the file is bound: see `stacking::guard`.
+        let _stacked = super::stacking::guard();
         if self.reaches_self(&file.inode) {
             return Err(LxError::EINVAL);
         }
@@ -681,6 +683,8 @@ impl LoopBlock {
         if !matches!(md.type_, FileType::File | FileType::BlockDevice) {
             return Err(LxError::EINVAL);
         }
+        // Held until the file is bound: see `stacking::guard`.
+        let _stacked = super::stacking::guard();
         if self.reaches_self(&file.inode) {
             return Err(LxError::EINVAL);
         }
