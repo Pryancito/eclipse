@@ -1095,6 +1095,8 @@ mod call_tests;
 mod ioctl_tests;
 #[cfg(test)]
 mod loopback_tx_tests;
+#[cfg(test)]
+mod netns_stack_tests;
 /// A card the tests plug in, and the `SIOC*` requests asked of it.
 #[cfg(test)]
 pub(crate) mod test_card;
