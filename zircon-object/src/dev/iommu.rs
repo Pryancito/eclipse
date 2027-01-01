@@ -118,14 +118,19 @@ fn runs(pages: impl Iterator<Item = (PhysAddr, MMUFlags)>) -> Vec<(PhysAddr, usi
 /// to have none. A rewrite that fails takes its pages out too, and marks
 /// them so in `granted`: fail closed, the device never keeps more than the
 /// live grants give it, at worst less until the next grant over the page.
+///
+/// `false` when the unit never confirmed that a page taken out (or
+/// narrowed) is out of the device's reach: the caller must not give such
+/// pages back to the pool.
 fn rewrite(
     domain: &dyn DmaDomain,
     granted: &mut BTreeMap<PhysAddr, Granted>,
     todo: Vec<(PhysAddr, usize, MMUFlags)>,
-) {
+) -> bool {
+    let mut confirmed = true;
     for (start, run, flags) in todo {
         if flags.is_empty() {
-            domain.unmap(start, run);
+            confirmed &= domain.unmap(start, run);
             continue;
         }
         let ok = domain.set_access(start, run, flags).is_ok();
@@ -134,7 +139,7 @@ fn rewrite(
                 "iommu: could not set {flags:?} on {start:#x}..{:#x}: taken out",
                 start + run
             );
-            domain.unmap(start, run);
+            confirmed &= domain.unmap(start, run);
         }
         for page in (start..start + run).step_by(PAGE_SIZE) {
             if let Some(entry) = granted.get_mut(&page) {
@@ -142,6 +147,7 @@ fn rewrite(
             }
         }
     }
+    confirmed
 }
 
 impl_kobject!(Iommu);
@@ -254,7 +260,11 @@ impl Iommu {
                     .take_while(|&&(page, _)| page < end)
                     .map(|&(page, had)| (page, had.unwrap_or(MMUFlags::empty())));
                 let undo = runs(undo);
-                rewrite(domain.as_ref(), &mut granted, undo);
+                if !rewrite(domain.as_ref(), &mut granted, undo) {
+                    // The unit may still reach what this half-made grant
+                    // put in: the caller keeps the pages pinned for good.
+                    return Err(ZxError::IO);
+                }
                 return Err(ZxError::NO_RESOURCES);
             }
         }
@@ -274,9 +284,13 @@ impl Iommu {
     /// When this returns the device can no longer reach the pages no other
     /// grant holds, so they may be unpinned, and can do to the others only
     /// what the grants left on them ask for.
-    pub(super) fn unmap(&self, addr: DevVAddr, len: usize, perms: IommuPerms) {
+    ///
+    /// `false` when the unit never confirmed it: the pages must then stay
+    /// pinned for good, never reused while the device may reach them.
+    #[must_use]
+    pub(super) fn unmap(&self, addr: DevVAddr, len: usize, perms: IommuPerms) -> bool {
         let Some(domain) = &self.domain else {
-            return;
+            return true;
         };
         let flags = commit_flags(perms);
         let held = domain.reserved();
@@ -304,7 +318,7 @@ impl Iommu {
                 todo.push((page, entry.wants()));
             }
         }
-        rewrite(domain.as_ref(), &mut granted, runs(todo.into_iter()));
+        rewrite(domain.as_ref(), &mut granted, runs(todo.into_iter()))
     }
 
     /// How many pages are in the domain now (0 without one).
@@ -571,11 +585,12 @@ mod tests {
             Ok(())
         }
 
-        fn unmap(&self, paddr: PhysAddr, len: usize) {
+        fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
             let mut pages = self.pages.lock();
             for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
                 pages.remove(&page);
             }
+            true
         }
 
         fn reserved(&self) -> &[(PhysAddr, usize)] {
@@ -653,7 +668,7 @@ mod tests {
                 "still read and write"
             );
             assert_eq!(domain.pages.lock().get(&paddr), Some(&MMUFlags::READ));
-            iommu.unmap(addr, len, IommuPerms::PERM_READ);
+            assert!(iommu.unmap(addr, len, IommuPerms::PERM_READ));
             assert_eq!(
                 domain.pages.lock().keys().copied().collect::<Vec<_>>(),
                 [firmware],
@@ -682,7 +697,7 @@ mod tests {
                 Some(&MMUFlags::READ),
                 "the page after the firmware range was taken for firmware too",
             );
-            iommu.unmap(addr, len, IommuPerms::PERM_READ);
+            assert!(iommu.unmap(addr, len, IommuPerms::PERM_READ));
             assert_eq!(
                 domain.pages.lock().keys().copied().collect::<Vec<_>>(),
                 [paddr],
@@ -780,11 +795,12 @@ mod tests {
             Ok(())
         }
 
-        fn unmap(&self, paddr: PhysAddr, len: usize) {
+        fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
             let mut pages = self.pages.lock();
             for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
                 pages.remove(&page);
             }
+            true
         }
 
         fn set_access(
@@ -843,7 +859,7 @@ mod tests {
             let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
             let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
             assert_eq!(domain.at(paddr), Some(MMUFlags::READ | MMUFlags::WRITE));
-            iommu.unmap(write.0, write.1, W);
+            assert!(iommu.unmap(write.0, write.1, W));
             assert_eq!(
                 domain.at(paddr),
                 Some(MMUFlags::READ),
@@ -854,7 +870,7 @@ mod tests {
                 1,
                 "narrowed in place, with its flush"
             );
-            iommu.unmap(read.0, read.1, R);
+            assert!(iommu.unmap(read.0, read.1, R));
             assert!(domain.is_empty());
             assert_eq!(iommu.granted_pages(), 0);
         });
@@ -868,9 +884,9 @@ mod tests {
             let iommu = Iommu::with_domain(domain.clone());
             let read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
             let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
-            iommu.unmap(read.0, read.1, R);
+            assert!(iommu.unmap(read.0, read.1, R));
             assert_eq!(domain.at(paddr), Some(MMUFlags::WRITE));
-            iommu.unmap(write.0, write.1, W);
+            assert!(iommu.unmap(write.0, write.1, W));
             assert!(domain.is_empty());
         });
     }
@@ -900,7 +916,7 @@ mod tests {
                     alloc::vec![0, 1, 2]
                 };
                 for i in order {
-                    iommu.unmap(grants[i].0, grants[i].1, all[i]);
+                    assert!(iommu.unmap(grants[i].0, grants[i].1, all[i]));
                     live.retain(|&j| j != i);
                     let want = live
                         .iter()
@@ -941,7 +957,7 @@ mod tests {
                     Some(MMUFlags::WRITE)
                 ]
             );
-            iommu.unmap(write.0, write.1, W);
+            assert!(iommu.unmap(write.0, write.1, W));
             assert_eq!(
                 (0..4).map(|i| domain.at(page(i))).collect::<Vec<_>>(),
                 [
@@ -951,7 +967,7 @@ mod tests {
                     None
                 ]
             );
-            iommu.unmap(read.0, read.1, R);
+            assert!(iommu.unmap(read.0, read.1, R));
             assert!(domain.is_empty());
         });
     }
@@ -984,10 +1000,10 @@ mod tests {
             *domain.room.lock() = 4;
             let write = iommu.map_contiguous(vmo, 0, 2 * PAGE_SIZE, W).unwrap();
             assert_eq!(domain.at(a), Some(MMUFlags::READ | MMUFlags::WRITE));
-            iommu.unmap(write.0, write.1, W);
+            assert!(iommu.unmap(write.0, write.1, W));
             assert_eq!(domain.at(a), Some(MMUFlags::READ));
             assert_eq!(domain.at(b), None);
-            iommu.unmap(read.0, read.1, R);
+            assert!(iommu.unmap(read.0, read.1, R));
             assert!(domain.is_empty());
         });
     }
@@ -1013,9 +1029,9 @@ mod tests {
                 Some(MMUFlags::READ),
                 "back for its grants"
             );
-            iommu.unmap(again.0, again.1, R);
+            assert!(iommu.unmap(again.0, again.1, R));
             assert_eq!(domain.at(paddr), Some(MMUFlags::READ));
-            iommu.unmap(read.0, read.1, R);
+            assert!(iommu.unmap(read.0, read.1, R));
             assert!(domain.is_empty());
         });
     }
@@ -1030,7 +1046,7 @@ mod tests {
             let _read = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, R).unwrap();
             let write = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
             *domain.refuse_rewrites.lock() = true;
-            iommu.unmap(write.0, write.1, W);
+            assert!(iommu.unmap(write.0, write.1, W));
             assert_eq!(domain.at(paddr), None);
             assert_eq!(iommu.granted_pages(), 1, "the READ grant still names it");
         });
@@ -1045,7 +1061,7 @@ mod tests {
             let iommu = Iommu::with_domain(domain.clone());
             let first = iommu.map_contiguous(vmo.clone(), 0, PAGE_SIZE, W).unwrap();
             let _second = iommu.map_contiguous(vmo, 0, PAGE_SIZE, W).unwrap();
-            iommu.unmap(first.0, first.1, W);
+            assert!(iommu.unmap(first.0, first.1, W));
             assert_eq!(domain.at(paddr), Some(MMUFlags::WRITE));
             assert_eq!(*domain.rewrites.lock(), 0);
         });

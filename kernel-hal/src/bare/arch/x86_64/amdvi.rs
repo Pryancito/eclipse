@@ -65,8 +65,8 @@ impl Unit {
     }
 
     /// Queue `cmds` then a completion wait, and wait for it: when this
-    /// returns the unit has done them all.
-    fn run(&self, cmds: &[[u32; 4]]) {
+    /// answers `true` the unit has done them all.
+    fn run(&self, cmds: &[[u32; 4]]) -> bool {
         let mut tail = self.tail.lock();
         let stamp = self.stamp.fetch_add(1, Ordering::Relaxed) + 1;
         let sem = self.sem.paddr();
@@ -90,7 +90,9 @@ impl Unit {
                 "iommu: amd-vi unit {}: a command never completed",
                 self.index
             );
+            return false;
         }
+        true
     }
 
     /// Write the first two qwords of `rid`'s device table entry (the high
@@ -98,11 +100,12 @@ impl Unit {
     /// and have the unit forget the old one.
     fn set_dte(&self, rid: u16, dte: [u64; 2], old_did: u16) {
         let _entries = self.entries.lock();
-        self.write_dte(rid, dte, old_did);
+        let _ = self.write_dte(rid, dte, old_did);
     }
 
     /// [`set_dte`](Self::set_dte), with `entries` held.
-    fn write_dte(&self, rid: u16, dte: [u64; 2], old_did: u16) {
+    /// Whether the unit said it had done it.
+    fn write_dte(&self, rid: u16, dte: [u64; 2], old_did: u16) -> bool {
         let va = self.dte_va(rid);
         // SAFETY: an entry of the device table.
         unsafe {
@@ -112,7 +115,7 @@ impl Unit {
         self.run(&[
             amdvi::cmd_invalidate_dte(rid),
             amdvi::cmd_invalidate_domain(old_did),
-        ]);
+        ])
     }
 
     /// Where `rid`'s device table entry is, through the linear map.
@@ -130,14 +133,14 @@ impl Unit {
     }
 
     /// [`set_interrupts`](Self::set_interrupts), with `entries` held.
-    fn write_interrupts(&self, rid: u16, qword: u64) {
+    fn write_interrupts(&self, rid: u16, qword: u64) -> bool {
         let va = self.dte_va(rid);
         // SAFETY: an entry of the device table.
         unsafe { write_volatile((va + 16) as *mut u64, qword) };
         self.run(&[
             amdvi::cmd_invalidate_dte(rid),
             amdvi::cmd_invalidate_interrupts(rid),
-        ]);
+        ])
     }
 
     /// Drop every interrupt of `rid` and block its DMA, but only while its
@@ -148,8 +151,9 @@ impl Unit {
     /// the unit forgets every translation of `did` before this returns, so
     /// its tables can go and the id be given out again; and no interrupt
     /// goes through `irt`, the domain's interrupt table if it had one.
-    /// Whether it blocked.
-    fn release(&self, rid: u16, did: u16, irt: Option<PhysAddr>) -> bool {
+    /// Whether it blocked, and whether the unit said it had forgotten them:
+    /// when it did not, neither the tables nor the id may be used again.
+    fn release(&self, rid: u16, did: u16, irt: Option<PhysAddr>) -> (bool, bool) {
         let _entries = self.entries.lock();
         let va = self.dte_va(rid);
         // SAFETY: an entry of the device table; every write to it is under
@@ -166,16 +170,17 @@ impl Unit {
             // them; until then they still go through this one's table,
             // which is about to be freed: dropped rather than read from
             // freed memory.
+            let mut done = true;
             if irt.is_some_and(|base| dte[2] == amdvi::dte_interrupts(base)) {
-                self.write_interrupts(rid, amdvi::dte_no_interrupts());
+                done &= self.write_interrupts(rid, amdvi::dte_no_interrupts());
             }
-            self.run(&[amdvi::cmd_invalidate_domain(did)]);
-            return false;
+            done &= self.run(&[amdvi::cmd_invalidate_domain(did)]);
+            return (false, done);
         }
         // No interrupts either, before the table they went through goes.
-        self.write_interrupts(rid, amdvi::dte_no_interrupts());
-        self.write_dte(rid, amdvi::dte_blocked(PASS_THROUGH_DID), did);
-        true
+        let mut done = self.write_interrupts(rid, amdvi::dte_no_interrupts());
+        done &= self.write_dte(rid, amdvi::dte_blocked(PASS_THROUGH_DID), did);
+        (true, done)
     }
 
     fn take_did(&self) -> Option<u16> {
@@ -301,7 +306,7 @@ impl DmaDomain for Domain {
         Ok(())
     }
 
-    fn unmap(&self, paddr: PhysAddr, len: usize) {
+    fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
         let mut frames = self.tables.lock();
         let mut mem = Tables {
             frames: &mut frames,
@@ -310,7 +315,7 @@ impl DmaDomain for Domain {
             amdvi::unmap_page(&mut mem, self.root, page as u64);
         }
         drop(frames);
-        self.unit.run(&[amdvi::cmd_invalidate_domain(self.did)]);
+        self.unit.run(&[amdvi::cmd_invalidate_domain(self.did)])
     }
 
     fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
@@ -356,7 +361,21 @@ impl Drop for Domain {
         // driver gets a new domain -- and when it already has one, that is
         // left alone.
         let irt = self.interrupts.lock().first().map(|f| f.paddr());
-        let blocked = self.unit.release(self.rid, self.did, irt);
+        let (blocked, forgotten) = self.unit.release(self.rid, self.did, irt);
+        if !forgotten {
+            // Cached entries may still be walked: the tables stay
+            // allocated and the id is never given out again.
+            core::mem::forget(core::mem::take(&mut *self.tables.lock()));
+            core::mem::forget(core::mem::take(&mut *self.interrupts.lock()));
+            crate::klog_err!(
+                "iommu: {:02x}:{:02x}.{}: domain {} never confirmed gone; its tables and id are kept for good",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7,
+                self.did
+            );
+            return;
+        }
         self.unit.give_did(self.did);
         if blocked {
             crate::klog_info!(

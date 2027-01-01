@@ -18,7 +18,6 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
-use zircon_object::object::KernelObject;
 use zircon_object::vm::{swap, VmObject};
 
 const PAGE: usize = 4096;
@@ -54,7 +53,7 @@ fn objects() -> Vec<Weak<VmObject>> {
     let live = crate::process::live_processes();
     let resident = resident(&live);
     for proc in live {
-        if resident.contains(&proc.id()) {
+        if resident.contains(&proc.birth()) {
             continue;
         }
         let mut theirs = Vec::new();
@@ -73,22 +72,26 @@ fn objects() -> Vec<Weak<VmObject>> {
 /// The processes that serve a disk (`block_serve`). None of their memory
 /// goes to swap: reading it back from a disk could take the very process
 /// that serves that disk -- in Linux the driver is the kernel's own, and
-/// never paged out.
-static RESIDENT: lock::Mutex<Vec<zircon_object::object::KoID>> = lock::Mutex::new(Vec::new());
+/// never paged out. By birth ([`Process::birth`]), not pid: a pid goes
+/// back to the pool at reap, and the next process given it was kept out of
+/// swap in the dead server's place until the next reclaim noticed.
+///
+/// [`Process::birth`]: zircon_object::task::Process::birth
+static RESIDENT: lock::Mutex<Vec<u64>> = lock::Mutex::new(Vec::new());
 
-/// Keep the memory of process `pid` out of swap, for as long as it lives.
-pub fn keep_resident(pid: zircon_object::object::KoID) {
+/// Keep the memory of `proc` out of swap, for as long as it lives.
+pub fn keep_resident(proc: &zircon_object::task::Process) {
+    let birth = proc.birth();
     let mut r = RESIDENT.lock();
-    if !r.contains(&pid) && r.try_reserve(1).is_ok() {
-        r.push(pid);
+    if !r.contains(&birth) && r.try_reserve(1).is_ok() {
+        r.push(birth);
     }
 }
 
-/// [`RESIDENT`] among `live`, the ones gone forgotten (a pid is not given
-/// again while its process lives, so one gone may come back as another).
-fn resident(live: &[Arc<zircon_object::task::Process>]) -> Vec<zircon_object::object::KoID> {
+/// [`RESIDENT`] among `live`, the ones gone forgotten.
+fn resident(live: &[Arc<zircon_object::task::Process>]) -> Vec<u64> {
     let mut r = RESIDENT.lock();
-    r.retain(|pid| live.iter().any(|p| p.id() == *pid));
+    r.retain(|birth| live.iter().any(|p| p.birth() == *birth));
     r.clone()
 }
 

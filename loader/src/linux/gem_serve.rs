@@ -33,7 +33,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use kernel_hal::drivers::scheme::gem_mmap::{self, wire, HandleSlice};
-use zircon_object::object::{KernelObject, KoID};
+use zircon_object::object::KoID;
 use zircon_object::task::Process;
 use zircon_object::ZxError;
 
@@ -109,7 +109,8 @@ fn gem_op(proc: &Arc<Process>, args: &[usize; 6]) -> Result<u64, ZxError> {
         args[3] as u64,
         args[4] as u64,
     );
-    let id = proc.id();
+    // By birth, not pid: see `syncobj_serve::driver_gone`.
+    let id = proc.birth();
     let mine = slices_of(id);
     let is_mine = |h: u32| mine.iter().any(|s| s.contains(h));
     let handle = a as u32;
