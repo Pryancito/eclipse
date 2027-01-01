@@ -25,8 +25,8 @@ pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{
-    cache_grew, flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
-    sync_shared_file_vmo,
+    cache_grew, flush_before_stat, grow_cached, msync_shared_file_vmo, punch_cached, resize_cached,
+    sync_page_cache, sync_shared_file_vmo,
 };
 
 bitflags::bitflags! {
@@ -1585,8 +1585,13 @@ fn write_to_inode(
         setid::remove_privs_on_write(inode);
     }
     // The write and its copy into the page cache, apart from a writeback.
+    let direct = flags.contains(OpenFlags::DIRECT);
     let written = writeback::write_mirrored(inode, offset as usize, buf, |buf| {
-        inode.write_at_dense(offset as usize, buf)
+        if direct {
+            inode.write_direct(offset as usize, buf)
+        } else {
+            inode.write_at_dense(offset as usize, buf)
+        }
     })
     .map_err(|e| fs_grow_error(inode, e));
     let written = match inode.downcast_ref::<super::devfs::BlockDev>() {

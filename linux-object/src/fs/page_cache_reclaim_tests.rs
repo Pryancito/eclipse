@@ -398,6 +398,9 @@ static RACER: lock::Mutex<Option<std::thread::JoinHandle<()>>> = lock::Mutex::ne
 struct HookInode {
     inner: Arc<dyn INode>,
     fail: core::sync::atomic::AtomicBool,
+    /// `sync_data` fails: a filesystem that took the pages into its own
+    /// buffer and finds the disk's error only when asked to sync.
+    sync_fails: core::sync::atomic::AtomicBool,
 }
 
 impl INode for HookInode {
@@ -423,6 +426,12 @@ impl INode for HookInode {
     fn metadata(&self) -> Result<Metadata, FsError> {
         self.inner.metadata()
     }
+    fn sync_data(&self) -> Result<(), FsError> {
+        if self.sync_fails.load(Ordering::SeqCst) {
+            return Err(FsError::DeviceError);
+        }
+        Ok(())
+    }
     fn as_any_ref(&self) -> &dyn core::any::Any {
         self
     }
@@ -433,6 +442,7 @@ fn hook_file(content: &[u8]) -> (Arc<dyn INode>, Arc<dyn INode>, Arc<HookInode>)
     let hook = Arc::new(HookInode {
         inner: node.clone(),
         fail: core::sync::atomic::AtomicBool::new(false),
+        sync_fails: core::sync::atomic::AtomicBool::new(false),
     });
     (root, node, hook)
 }
@@ -527,6 +537,29 @@ fn msync_reports_a_failed_writeback() {
     assert!(crate::fs::sync_shared_file_vmo(&mapping).is_err());
     hook.fail.store(false, Ordering::SeqCst);
     assert_eq!(crate::fs::sync_shared_file_vmo(&mapping), Ok(()));
+}
+
+/// `msync(MS_SYNC)` puts the data on the disk (`vfs_fsync_range`), so the
+/// disk's error is its answer even when the filesystem took the pages into
+/// a buffer of its own without one (generic/283, over `dm-error`).
+/// `MS_ASYNC` only hands the pages over.
+#[test]
+fn msync_sync_reports_the_disk_error_the_writeback_did_not_see() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    drain_idle();
+    let (_root, _node, hook) = hook_file(b"old content.....");
+    let wrapper: Arc<dyn INode> = hook.clone();
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    mapping.write(0, b"NEW").unwrap();
+    hook.sync_fails.store(true, Ordering::SeqCst);
+    assert_eq!(
+        crate::fs::msync_shared_file_vmo(&mapping, true),
+        Err(crate::error::LxError::EIO),
+        "MS_SYNC answered success over a disk that refused the data"
+    );
+    assert_eq!(crate::fs::msync_shared_file_vmo(&mapping, false), Ok(()));
+    hook.sync_fails.store(false, Ordering::SeqCst);
+    assert_eq!(crate::fs::msync_shared_file_vmo(&mapping, true), Ok(()));
 }
 
 /// A `write(2)` that lands while the reclaimer writes an entry back is not

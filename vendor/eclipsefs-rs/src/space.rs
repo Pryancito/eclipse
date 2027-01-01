@@ -317,6 +317,16 @@ impl BlockSpace {
         } else {
             self.reserve
         };
+        self.data_room_keeping(reserve)
+    }
+
+    /// [`data_room`](Self::data_room) with the whole reserve kept: what
+    /// `statfs` may promise.
+    pub(crate) fn data_avail(&self) -> u64 {
+        self.data_room_keeping(self.reserve)
+    }
+
+    fn data_room_keeping(&self, reserve: u64) -> u64 {
         if self.vol.is_none() {
             return self.alloc.free_blocks().saturating_sub(reserve);
         }

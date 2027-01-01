@@ -631,9 +631,12 @@ impl CowFs {
                 if self.inline_data(ino)?.is_some() {
                     self.uninline(ino, &mut i)?;
                 }
-                self.share_extents(ino, &mut i, (self.subvol, src), s0, d0, n)?;
+                let stopped = self.share_extents(ino, &mut i, (self.subvol, src), s0, d0, n)?;
                 i.size = i.size.max(off + len);
                 self.put_inode(ino, i)?;
+                if stopped.is_some() {
+                    return Err(Error::Interrupted);
+                }
             }
             CMD_PUNCH => {
                 let ino = r.ino()?;

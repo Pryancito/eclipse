@@ -69,6 +69,35 @@ impl CowFs {
         Ok(Some(s))
     }
 
+    /// [`get_flags`](Self::get_flags) through `&self`; `None` when the
+    /// inode's subvolume is not loaded.
+    pub fn get_flags_shared(&self, h: u64) -> Result<Option<u32>> {
+        let (sv, ino) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        let i = self.inode_shared(root, item, ino)?;
+        Ok(Some(i.flags as u32 & (FL_SETTABLE | FL_ENCRYPT)))
+    }
+
+    /// [`get_xattr`](Self::get_xattr) through `&self`: `Some(None)` when
+    /// the file has no attribute `name`, `None` when the inode's subvolume
+    /// is not loaded.
+    pub fn get_xattr_shared(&self, h: u64, name: &str) -> Result<Option<Option<Vec<u8>>>> {
+        let n = Self::check_xattr_name(name)?;
+        let (sv, ino) = split(h);
+        let Some((root, item)) = self.root_shared(sv) else {
+            return Ok(None);
+        };
+        self.inode_shared(root, item, ino)?;
+        let key = Key::new(ino, XATTR_ITEM, name_hash(n));
+        let list = match self.st.get_shared(root, &key)? {
+            Some(d) => decode_xattrs(&d)?,
+            None => Vec::new(),
+        };
+        Ok(Some(list.into_iter().find(|(k, _)| k == n).map(|(_, v)| v)))
+    }
+
     /// [`atomic_write_supported`](Self::atomic_write_supported) through
     /// `&self`; `None` when the inode's subvolume is not loaded.
     pub fn atomic_write_supported_shared(&self, h: u64) -> Result<Option<bool>> {

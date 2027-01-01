@@ -1101,3 +1101,66 @@ fn a_read_only_mount_leaves_orphans_for_the_next_writable_one() {
     assert_eq!(fs.stat(f).err(), Some(Error::NotFound));
     fs.check().unwrap();
 }
+
+/// generic/035: a directory a program has open, renamed over (or removed),
+/// stays for that program: `fstat` on it says no links, where it said
+/// `ENOENT` because the directory was freed at once. Nothing can be made
+/// in it, the next close frees it, and a crash before that leaves an
+/// image `check` accepts and the next mount cleans.
+#[test]
+fn an_open_directory_renamed_over_lives_to_its_last_close() {
+    let (disk, mut fs) = fresh(8 * MIB);
+    let root = fs.root_ino();
+    let d1 = fs.create(root, "dir1", FileKind::Dir, 0o755, 0).unwrap();
+    let d2 = fs.create(root, "dir2", FileKind::Dir, 0o755, 0).unwrap();
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(d2));
+    let held = open.clone();
+    fs.set_open_check(Some(std::sync::Arc::new(move |h| {
+        h == held.load(std::sync::atomic::Ordering::SeqCst)
+    })));
+    fs.rename(root, "dir1", root, "dir2").unwrap();
+    let st = fs.stat(d2).expect("the open directory is gone");
+    assert_eq!(st.nlink, 0);
+    assert_eq!(st.kind, FileKind::Dir);
+    assert_eq!(fs.lookup(root, "dir2").unwrap(), d1);
+    assert_eq!(fs.stat(root).unwrap().nlink, 3);
+    // Nothing goes into a removed directory.
+    assert_eq!(
+        fs.create(d2, "new", FileKind::Regular, 0o644, 0).err(),
+        Some(Error::NotFound)
+    );
+    assert_eq!(
+        fs.create(d2, "sub", FileKind::Dir, 0o755, 0).err(),
+        Some(Error::NotFound)
+    );
+    let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+    assert_eq!(fs.link(d2, "again", f).err(), Some(Error::NotFound));
+    assert_eq!(fs.rename(root, "f", d2, "f").err(), Some(Error::NotFound));
+    fs.sync().unwrap();
+    fs.check().unwrap();
+    // A crash now: the next mount frees it.
+    let crashed = disk.copy();
+    assert_eq!(fs.purge_orphans(), Ok(0));
+    // rmdir of an open one too.
+    let d3 = fs.create(root, "dir3", FileKind::Dir, 0o755, 0).unwrap();
+    open.store(d3, std::sync::atomic::Ordering::SeqCst);
+    fs.unlink(root, "dir3").unwrap();
+    assert_eq!(fs.stat(d3).unwrap().nlink, 0);
+    assert_eq!(
+        fs.stat(d2).err(),
+        None,
+        "d2 is freed by purge_orphans, not before"
+    );
+    // Closed: both go.
+    open.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fs.purge_orphans(), Ok(2));
+    assert_eq!(fs.stat(d2).err(), Some(Error::NotFound));
+    assert_eq!(fs.stat(d3).err(), Some(Error::NotFound));
+    fs.sync().unwrap();
+    fs.check().unwrap();
+    let mut after = EclipseFS::mount(crashed, false).unwrap();
+    after.sync().unwrap();
+    assert_eq!(after.stat(d2).err(), Some(Error::NotFound));
+    assert_eq!(after.lookup(root, "dir2").unwrap(), d1);
+    after.check().unwrap();
+}

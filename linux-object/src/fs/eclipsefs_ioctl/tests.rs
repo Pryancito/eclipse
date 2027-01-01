@@ -575,6 +575,56 @@ fn fideduperange_reports_same_differs_and_a_bad_fd_per_destination() {
     assert_eq!(ctx.ioctl(s, FIDEDUPERANGE, &mut bad), Err(LxError::EINVAL));
 }
 
+/// generic/158: `FIDEDUPERANGE` makes `generic_remap_checks`'s checks: the
+/// source range inside the source (else the whole call is EINVAL), each
+/// destination range inside its file and both starts on a block (else that
+/// destination's status is -EINVAL), and a FIFO opened from this
+/// filesystem is a file that is not regular (-EINVAL), not one of another
+/// filesystem (-EXDEV). Past the end they all read "extents differ".
+#[test]
+fn fideduperange_refuses_ranges_past_the_end_and_fifos() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(64 << 10, 3);
+    let ctx = Ctx::root();
+    let s = ctx.open(file_with(&root, "s", &data), OpenFlags::RDWR);
+    let d = ctx.open(file_with(&root, "d", &data), OpenFlags::RDWR);
+    let einval = -(LxError::EINVAL as i32);
+    // From past the end of the source: the call itself.
+    let mut arg = dedupe_arg(74 << 10, 4096, &[(d, 0)]);
+    assert_eq!(ctx.ioctl(s, FIDEDUPERANGE, &mut arg), Err(LxError::EINVAL));
+    let mut arg = dedupe_arg(60 << 10, 8192, &[(d, 0)]);
+    assert_eq!(ctx.ioctl(s, FIDEDUPERANGE, &mut arg), Err(LxError::EINVAL));
+    // Into past the end of a destination, from beyond it or across it,
+    // and from a start that is not on a block.
+    let mut arg = dedupe_arg(0, 8192, &[(d, 74 << 10), (d, 60 << 10), (d, 100)]);
+    ctx.ioctl(s, FIDEDUPERANGE, &mut arg).unwrap();
+    for i in 0..3 {
+        assert_eq!(dedupe_result(&arg, i), (0, einval), "destination {i}");
+    }
+    // Into a FIFO of this filesystem.
+    root.create("fifo", FileType::NamedPipe, 0o644).unwrap();
+    let node = root.find("fifo").unwrap();
+    let (end, _) = super::super::Pipe::open_fifo(node, OpenFlags::RDWR).unwrap();
+    let f = ctx.open(Arc::new(end), OpenFlags::RDWR);
+    let mut arg = dedupe_arg(0, 4096, &[(f, 0), (d, 0)]);
+    ctx.ioctl(s, FIDEDUPERANGE, &mut arg).unwrap();
+    assert_eq!(dedupe_result(&arg, 0), (0, einval));
+    // The good one beside them still goes.
+    assert_eq!(dedupe_result(&arg, 1), (4096, FILE_DEDUPE_RANGE_SAME));
+    // Into a device node of this filesystem, opened as its device.
+    let null = root
+        .create2("null", FileType::CharDevice, 0o666, (1 << 8) | 3)
+        .unwrap();
+    let device = rcore_fs_ramfs::RamFS::new().root_inode();
+    let opened = super::super::node_device::wrap(null.clone(), device);
+    let n = ctx.open(opened, OpenFlags::RDWR);
+    let mut arg = dedupe_arg(0, 4096, &[(n, 0)]);
+    ctx.ioctl(s, FIDEDUPERANGE, &mut arg).unwrap();
+    assert_eq!(dedupe_result(&arg, 0), (0, einval));
+}
+
 #[test]
 fn subvolumes_and_snapshots_are_made_listed_and_deleted_by_ioctl() {
     let disk = formatted(32 << 20);
@@ -3400,8 +3450,16 @@ fn an_atomic_write_a_file_cannot_do_is_einval_and_not_eopnotsupp() {
     );
     // And the filesystem's other refusals keep their own errno, so the
     // arm above is about this one error and not about all of them.
-    let gone = root.create("g", FileType::Dir, 0o755).unwrap();
-    root.unlink("g").unwrap();
+    // A file freed (no name and nobody holding it) is ENOENT. A removed
+    // directory still held is no longer one: it stays to its last close.
+    let root_ino = root.metadata().unwrap().inode as u64;
+    let ino = fs
+        .inner
+        .lock()
+        .create(root_ino, "g", eclipsefs::FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.inner.lock().unlink(root_ino, "g").unwrap();
+    let gone: Arc<dyn INode> = fs.inode(ino);
     assert_eq!(
         eclipsefs_write_atomic(&gone, "/efs-test/g", 0, b"x"),
         Some(Err(LxError::ENOENT))
