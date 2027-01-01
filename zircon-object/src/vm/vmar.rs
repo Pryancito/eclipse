@@ -1,4 +1,6 @@
 use super::page_flags::PageFlags;
+#[path = "vmar/dirty_fault.rs"]
+mod dirty_fault;
 #[path = "vmar/discard.rs"]
 mod discard;
 #[path = "vmar/free_area.rs"]
@@ -3501,6 +3503,9 @@ impl VmMapping {
             && FLAT_COW_FORK.load(Ordering::Relaxed)
             && self.reuse_fault(vaddr)
         {
+            return Ok(());
+        }
+        if access_flags.contains(MMUFlags::WRITE) && self.clean_write_fault(vaddr) {
             return Ok(());
         }
         let cow_fault_seq = if access_flags.contains(MMUFlags::WRITE) {

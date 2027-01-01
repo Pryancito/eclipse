@@ -537,9 +537,12 @@ pub(super) fn writeback_shared_vmo(
     let limit = pages.min(size.div_ceil(PAGE_SIZE));
     // The pages stored into since the last writeback, with `WRITE` taken
     // from every mapping of them: a store from now on marks its page again
-    // for the next one. `None`: the cache keeps no such set (something
-    // stores into it past the page tables), and every page is compared.
-    let dirty = vmo.take_dirty(limit);
+    // for the next one. `msync` leaves them marked and writable: a program
+    // calls it between its stores, and each page stored into again would
+    // take a write fault (it wrote every committed page before). `None`:
+    // the cache keeps no such set (something stores into it past the page
+    // tables), and every page is compared.
+    let dirty = vmo.take_dirty(limit, which == WriteBack::NonZero);
     let mut cached = alloc::vec![0u8; PAGE_SIZE];
     let mut on_disk = Vec::new();
     let mut failed = None;

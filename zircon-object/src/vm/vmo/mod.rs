@@ -296,10 +296,16 @@ pub trait VMObjectTrait: Sync + Send {
     /// For a writeback: empty the set into runs `(first page, count)` below
     /// page `limit`, with `WRITE` taken away from every mapping of them
     /// before this returns, so a store from then on marks its page again.
-    /// `None` when no set is kept: every page may differ.
-    fn take_dirty(&self, _limit: usize) -> Option<Vec<(usize, usize)>> {
+    /// With `leave`, or on an object told [`keep_dirty`](Self::keep_dirty),
+    /// the runs only: the set and the entries stay as they are. `None` when
+    /// no set is kept: every page may differ.
+    fn take_dirty(&self, _limit: usize, _leave: bool) -> Option<Vec<(usize, usize)>> {
         None
     }
+
+    /// Writebacks leave the set and `WRITE` as they are (a file in memory:
+    /// `vmo/paged/dirty.rs`).
+    fn keep_dirty(&self) {}
 
     /// [`write`](Self::write) of bytes the object's file already holds (the
     /// copy of a `write(2)` into its page cache): the pages are not marked.

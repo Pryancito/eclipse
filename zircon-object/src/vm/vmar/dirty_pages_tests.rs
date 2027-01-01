@@ -42,7 +42,7 @@ fn mapped_cache(pages: usize) -> (Arc<VmObject>, Arc<VmAddressRegion>, VirtAddr)
         true,
     )
     .unwrap();
-    vmo.take_dirty(pages).unwrap();
+    vmo.take_dirty(pages, false).unwrap();
     let addr = root.addr();
     (vmo, root, addr)
 }
@@ -84,7 +84,7 @@ fn a_store_marks_its_page_and_a_writeback_takes_write_away() {
     store(&root, addr + PAGE_SIZE);
     assert!(writable(&root, addr + PAGE_SIZE));
     assert!(vmo.is_dirty(1) && !vmo.is_dirty(0) && !vmo.is_dirty(2));
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(1, 1)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(1, 1)]));
     assert!(
         !writable(&root, addr + PAGE_SIZE),
         "the writeback left WRITE"
@@ -92,8 +92,8 @@ fn a_store_marks_its_page_and_a_writeback_takes_write_away() {
     assert!(!vmo.is_dirty(1));
     // The next store faults and marks it again.
     store(&root, addr + PAGE_SIZE);
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(1, 1)]));
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(1, 1)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![]));
 }
 
 #[test]
@@ -103,10 +103,10 @@ fn pages_past_the_limit_stay_marked() {
     store(&root, addr + 2 * PAGE_SIZE);
     // A file of two pages: page 2 lies past its end, is not written, and
     // keeps its writable entry, so it must stay marked.
-    assert_eq!(vmo.take_dirty(2), Some(alloc::vec![(0, 1)]));
+    assert_eq!(vmo.take_dirty(2, false), Some(alloc::vec![(0, 1)]));
     assert!(vmo.is_dirty(2));
     assert_rule(&root, &vmo, addr + 2 * PAGE_SIZE, 2);
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(2, 1)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(2, 1)]));
 }
 
 #[test]
@@ -127,12 +127,12 @@ fn a_writeback_reaches_every_mapping_of_the_cache() {
         )
         .unwrap();
     }
-    vmo.take_dirty(1).unwrap();
+    vmo.take_dirty(1, false).unwrap();
     let (a, b) = (root.addr(), root.addr() + 4 * PAGE_SIZE);
     store(&root, a);
     store(&root, b);
     assert!(writable(&root, a) && writable(&root, b));
-    assert_eq!(vmo.take_dirty(1), Some(alloc::vec![(0, 1)]));
+    assert_eq!(vmo.take_dirty(1, false), Some(alloc::vec![(0, 1)]));
     assert!(!writable(&root, a) && !writable(&root, b));
 }
 
@@ -142,6 +142,9 @@ fn a_writeback_reaches_every_mapping_of_the_cache() {
 #[test]
 fn a_writeback_racing_a_write_fault_never_leaves_a_writable_unmarked_page() {
     let (vmo, root, addr) = mapped_cache(1);
+    // Not in the cache, so the fault takes the whole path (a page that is
+    // mapped read-only is made writable in place, with no window).
+    vmo.decommit(0, PAGE_SIZE).unwrap();
     let _turn = hook_turn();
     let (reached_tx, reached_rx) = mpsc::channel::<()>();
     let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -162,12 +165,12 @@ fn a_writeback_racing_a_write_fault_never_leaves_a_writable_unmarked_page() {
         s.spawn(move || store(&root2, addr));
         reached_rx.recv_timeout(Duration::from_secs(60)).unwrap();
         // The writeback finds nothing marked yet.
-        assert_eq!(vmo.take_dirty(1), Some(alloc::vec![]));
+        assert_eq!(vmo.take_dirty(1, false), Some(alloc::vec![]));
         drop(release);
     });
     assert!(writable(&root, addr));
     assert_rule(&root, &vmo, addr, 0);
-    assert_eq!(vmo.take_dirty(1), Some(alloc::vec![(0, 1)]));
+    assert_eq!(vmo.take_dirty(1, false), Some(alloc::vec![(0, 1)]));
     assert!(!writable(&root, addr));
 }
 
@@ -198,10 +201,10 @@ fn the_half_an_unmap_splits_off_is_read_only() {
     // All three were stored into, the unmapped one too: the set keeps them
     // for the writeback.
     assert!(vmo.is_dirty(2));
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(0, 3)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(0, 3)]));
     assert!(!writable(&root, addr));
     store(&root, addr + 2 * PAGE_SIZE);
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(2, 1)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(2, 1)]));
 }
 
 #[test]
@@ -222,9 +225,9 @@ fn a_fork_child_maps_the_cache_read_only() {
 fn a_kernel_store_marks_and_a_mirror_does_not() {
     let (vmo, _root, _addr) = mapped_cache(3);
     vmo.write_mirror(PAGE_SIZE, &[9; 16]).unwrap();
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![]));
     vmo.write(PAGE_SIZE - 8, &[9; 16]).unwrap();
-    assert_eq!(vmo.take_dirty(3), Some(alloc::vec![(0, 2)]));
+    assert_eq!(vmo.take_dirty(3, false), Some(alloc::vec![(0, 2)]));
 }
 
 #[test]
@@ -232,7 +235,7 @@ fn a_pin_stops_the_set() {
     let (vmo, _root, _addr) = mapped_cache(1);
     vmo.pin(0, PAGE_SIZE).unwrap();
     assert!(!vmo.tracks_dirty());
-    assert_eq!(vmo.take_dirty(1), None);
+    assert_eq!(vmo.take_dirty(1, false), None);
     assert!(vmo.is_dirty(0), "an untracked page may always differ");
     vmo.unpin(0, PAGE_SIZE).unwrap();
 }
@@ -241,5 +244,19 @@ fn a_pin_stops_the_set() {
 fn an_anonymous_object_keeps_no_set() {
     let vmo = VmObject::new_paged(1);
     assert!(!vmo.tracks_dirty());
-    assert_eq!(vmo.take_dirty(1), None);
+    assert_eq!(vmo.take_dirty(1, false), None);
+}
+
+/// `msync` (`leave`) and a cache in memory (`keep_dirty`): the pages are
+/// written and stay marked and writable, so the next store takes no fault.
+#[test]
+fn a_writeback_that_leaves_the_set_keeps_write() {
+    let (vmo, root, addr) = mapped_cache(2);
+    store(&root, addr);
+    assert_eq!(vmo.take_dirty(2, true), Some(alloc::vec![(0, 1)]));
+    assert!(writable(&root, addr) && vmo.is_dirty(0));
+    vmo.keep_dirty();
+    assert_eq!(vmo.take_dirty(2, false), Some(alloc::vec![(0, 1)]));
+    assert!(writable(&root, addr) && vmo.is_dirty(0));
+    assert_rule(&root, &vmo, addr, 0);
 }

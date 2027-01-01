@@ -2171,9 +2171,13 @@ impl VMObjectTrait for VMObjectPaged {
         self.dirty.stop();
     }
 
-    fn take_dirty(&self, limit: usize) -> Option<Vec<(usize, usize)>> {
-        let runs = self.dirty.take(limit)?;
-        if runs.is_empty() {
+    fn keep_dirty(&self) {
+        self.dirty.keep();
+    }
+
+    fn take_dirty(&self, limit: usize, leave: bool) -> Option<Vec<(usize, usize)>> {
+        let (runs, emptied) = self.dirty.take(limit, leave)?;
+        if runs.is_empty() || !emptied {
             return Some(runs);
         }
         // With the set emptied first: a fault that marks a page from now on

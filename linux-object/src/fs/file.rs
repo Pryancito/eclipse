@@ -739,6 +739,12 @@ fn inode_cache_vmo(
         Arc::new(FileFrameFiller::new(inode.clone(), 0, usize::MAX));
     let vmo = VmObject::new_paged_cache(pages(vmo_len), source);
     vmo.set_name(path);
+    // A file in memory: its writeback is a copy, cheaper than the write
+    // fault a page made read-only would cost at its next store, so its
+    // writebacks leave the stored pages marked and writable.
+    if inode.fs().info().ftype == rcore_fs::vfs::TMPFS_MAGIC {
+        vmo.keep_dirty();
+    }
 
     // Pass 2: publish it, unless another CPU created one for this inode while
     // we were building ours. Whoever loses hands their VMO back as `loser` and

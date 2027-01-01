@@ -57,6 +57,9 @@ pub(super) struct DirtyPages {
     on: AtomicBool,
     /// One bit a page; `None` once tracking stopped (or never started).
     bits: Mutex<Option<Vec<u64>>>,
+    /// A writeback leaves the set as it is and `WRITE` where it is
+    /// ([`DirtyPages::keep`]).
+    kept: AtomicBool,
 }
 
 impl DirtyPages {
@@ -67,6 +70,14 @@ impl DirtyPages {
         }
         *self.bits.lock() = Some(Vec::new());
         self.on.store(true, Ordering::Release);
+    }
+
+    /// Writebacks of this object write the marked pages and leave them
+    /// marked, and writable: a file in memory (tmpfs), whose writeback is
+    /// a copy cheaper than the write fault that taking `WRITE` away would
+    /// cost each page stored into again (see [`take`](Self::take)).
+    pub(super) fn keep(&self) {
+        self.kept.store(true, Ordering::Release);
     }
 
     /// Whether the set is kept. `false` is also the answer once stopped.
@@ -126,10 +137,18 @@ impl DirtyPages {
     /// end of the file: nothing of them is written) stay in the set: their
     /// entries keep `WRITE`, and a file grown over them later must still
     /// see what is stored there then.
-    pub(super) fn take(&self, limit: usize) -> Option<Vec<(usize, usize)>> {
+    ///
+    /// With `leave` (or an object told to [`keep`](Self::keep) it), the set
+    /// stays as it is: the runs are what a writeback that takes no `WRITE`
+    /// away writes (`msync`, which programs call between their stores, and
+    /// whose next store would then fault on every page; it wrote every
+    /// committed page before there was a set). The second value says
+    /// whether the set was emptied.
+    pub(super) fn take(&self, limit: usize, leave: bool) -> Option<(Vec<(usize, usize)>, bool)> {
         if !self.on() {
             return None;
         }
+        let leave = leave || self.kept.load(Ordering::Acquire);
         // Taken out under the lock, walked with it down: the runs vector
         // grows and the lock stays short.
         let bits = {
@@ -160,6 +179,10 @@ impl DirtyPages {
                 }
             }
         }
+        if leave {
+            self.restore(&bits);
+            return Some((runs, false));
+        }
         // What lies at or past `limit` goes back.
         let first_word = limit / 64;
         if first_word < bits.len() {
@@ -175,7 +198,7 @@ impl DirtyPages {
                 self.restore(&rest);
             }
         }
-        Some(runs)
+        Some((runs, true))
     }
 
     /// Put `old` back into the set (a `take` that could not finish).
