@@ -1,4 +1,6 @@
 use super::page_flags::PageFlags;
+#[path = "vmar/dirty_fault.rs"]
+mod dirty_fault;
 #[path = "vmar/discard.rs"]
 mod discard;
 #[path = "vmar/free_area.rs"]
@@ -2780,6 +2782,10 @@ impl VmMapping {
         let mut found = [(0usize, 0 as PhysAddr, false); FORK_MAP_BATCH];
         let mut batch = [(0 as VirtAddr, 0 as PhysAddr, MMUFlags::empty()); FORK_MAP_BATCH];
         let mut at = vmo_offset;
+        // A file's page cache: writable only once the store marks the page,
+        // so the next one faults (`vmo/paged/dirty.rs`). A writeback may
+        // have missed this mapping, being built.
+        let tracked = self.vmo.tracks_dirty();
         while at < end {
             let (n, next) = self.vmo.committed_paddrs(at, end, &mut found);
             for (slot, &(page, paddr, shared)) in batch.iter_mut().zip(&found[..n]) {
@@ -2787,7 +2793,7 @@ impl VmMapping {
                 let mut flags = inner.flags[i];
                 // A frame shared copy-on-write: the first write faults and
                 // copies it (`vmo/paged/flat_cow.rs`).
-                if shared {
+                if shared || tracked {
                     flags.remove(MMUFlags::WRITE);
                 }
                 *slot = (inner.addr + i * PAGE_SIZE, paddr, flags);
@@ -2876,11 +2882,22 @@ impl VmMapping {
                     continue;
                 }
                 let paddr = commit(vmo_offset + i, inner.flags[i])?;
+                let mut flags = inner.flags[i];
+                if flags.contains(MMUFlags::WRITE) && self.vmo.tracks_dirty() {
+                    // A clean cache page goes in read-only, so the first store
+                    // faults and marks it (`vmo/paged/dirty.rs`). libos has no
+                    // fault path: there the page is marked and stays writable.
+                    if cfg!(feature = "libos") {
+                        self.vmo.mark_dirty(vmo_offset + i, vmo_offset + i + 1);
+                    } else if !self.vmo.is_dirty(vmo_offset + i) {
+                        flags.remove(MMUFlags::WRITE);
+                    }
+                }
                 page_table
                     .map(
                         Page::new_aligned(inner.addr + i * PAGE_SIZE, BASE_PAGE_SIZE),
                         paddr,
-                        leaf_flags(paddr, inner.flags[i]),
+                        leaf_flags(paddr, flags),
                     )
                     .map_err(|_| ZxError::NO_MEMORY)?;
             }
@@ -3044,6 +3061,29 @@ impl VmMapping {
                 new_inner.vmo_offset = inner.vmo_offset + (end - inner.addr);
                 new_inner.size = new_len2;
             }
+            // The half that moves keeps its entries, and a writeback that
+            // took `WRITE` away from the spare while it was still empty, and
+            // from this mapping once it no longer covers them, missed them:
+            // a file's cache page is writable only while marked, so they
+            // go read-only and the next store marks it (`vmo/paged/dirty.rs`).
+            if self.vmo.tracks_dirty() {
+                let mut changed = false;
+                for i in 0..pages(new_len2) {
+                    let va = end + i * PAGE_SIZE;
+                    if let Ok((_, now, _)) = page_table.query(va) {
+                        if now.contains(MMUFlags::WRITE)
+                            && page_table
+                                .update_no_shootdown(va, None, Some(now - MMUFlags::WRITE))
+                                .is_ok()
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    page_table.remote_flush_all();
+                }
+            }
             inner.size = new_len1;
             inner.flags.truncate(pages(new_len1));
             Ok(Some(new_mapping))
@@ -3167,6 +3207,17 @@ impl VmMapping {
                     dropped.push(i);
                 }
             } else {
+                // A clean page of a file's cache stays read-only: its next
+                // store faults and marks it (`vmo/paged/dirty.rs`).
+                let new_flags = if new_flags.contains(MMUFlags::WRITE)
+                    && leaf.is_ok()
+                    && self.vmo.tracks_dirty()
+                    && !self.vmo.is_dirty(vmo_page_idx)
+                {
+                    new_flags - MMUFlags::WRITE
+                } else {
+                    new_flags
+                };
                 let updated = pg_table.update_no_shootdown(va, None, Some(new_flags));
                 // Nothing was mapped here (a page that was never faulted in, or
                 // one `map` skipped because it had no access bits). On hardware
@@ -3461,6 +3512,9 @@ impl VmMapping {
         {
             return Ok(());
         }
+        if access_flags.contains(MMUFlags::WRITE) && self.clean_write_fault(vaddr) {
+            return Ok(());
+        }
         let cow_fault_seq = if access_flags.contains(MMUFlags::WRITE) {
             self.vmo.cow_fault_seq()
         } else {
@@ -3622,6 +3676,14 @@ impl VmMapping {
             {
                 return Ok(());
             }
+            // A store into a file's page cache: the page is marked before
+            // its writable entry exists, under this lock, which a writeback
+            // takes after emptying the set to take `WRITE` away again
+            // (`vmo/paged/dirty.rs`).
+            if flags.contains(MMUFlags::WRITE) && self.vmo.tracks_dirty() {
+                let page = vmo_offset / PAGE_SIZE;
+                self.vmo.mark_dirty(page, page + 1);
+            }
             let mut pg_table = self.page_table.lock();
             let mut res = pg_table.map(Page::new_aligned(vaddr, PageSize::Size4K), paddr, flags);
             if let Err(PagingError::AlreadyMapped) = res {
@@ -3665,7 +3727,7 @@ impl VmMapping {
         // count, and the child of one starts past zero), so no page of it is
         // a share: the ordinary path, at the cost of one load.
         let seq = self.vmo.cow_fault_seq();
-        if seq == 0 || seq & 1 != 0 {
+        if seq == 0 || seq & 1 != 0 || self.vmo.tracks_dirty() {
             return false;
         }
         let decommit = self.vmo.decommit_snapshot();
@@ -4238,6 +4300,9 @@ mod fork_writers_tests;
 
 #[cfg(test)]
 mod two_mappings_zero_tests;
+
+#[cfg(test)]
+mod dirty_pages_tests;
 
 #[cfg(test)]
 mod range_allows_tests;

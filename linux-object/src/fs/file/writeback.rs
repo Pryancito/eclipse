@@ -287,7 +287,7 @@ pub(super) fn zero_past_eof(vmo: &VmObject, eof: usize) {
         return;
     }
     let zeros = [0u8; PAGE_SIZE];
-    let _ = vmo.write(eof, &zeros[..end - eof]);
+    let _ = vmo.write_mirror(eof, &zeros[..end - eof]);
 }
 
 /// The file grew from `old` bytes by a path that does not go through the
@@ -330,7 +330,7 @@ pub(super) fn copy_into(vmo: &VmObject, offset: usize, buf: &[u8]) {
         }
         let s = (page * PAGE_SIZE).max(offset);
         let e = ((page + 1) * PAGE_SIZE).min(end);
-        let _ = vmo.write(s, &buf[s - offset..e - offset]);
+        let _ = vmo.write_mirror(s, &buf[s - offset..e - offset]);
     }
 }
 
@@ -459,7 +459,7 @@ pub fn punch_cached(inode: &Arc<dyn INode>, offset: usize, len: usize) -> Option
             // Only a page that is in the cache: one that is not is read
             // from the file, which has the hole now.
             if vmo.committed_paddr(at / PAGE_SIZE).is_some() {
-                let _ = vmo.write(at, &zeros[..n]);
+                let _ = vmo.write_mirror(at, &zeros[..n]);
             }
             at += n;
         }
@@ -534,33 +534,66 @@ pub(super) fn writeback_shared_vmo(
     let _held = lock(key);
     let md = inode.metadata()?;
     let size = md.size;
+    let limit = pages.min(size.div_ceil(PAGE_SIZE));
+    // The pages stored into since the last writeback, with `WRITE` taken
+    // from every mapping of them: a store from now on marks its page again
+    // for the next one. `msync` leaves them marked and writable: a program
+    // calls it between its stores, and each page stored into again would
+    // take a write fault (it wrote every committed page before). `None`:
+    // the cache keeps no such set (something stores into it past the page
+    // tables), and every page is compared.
+    let dirty = vmo.take_dirty(limit, which == WriteBack::NonZero);
     let mut cached = alloc::vec![0u8; PAGE_SIZE];
     let mut on_disk = Vec::new();
     let mut failed = None;
     let mut wrote = false;
-    for idx in 0..pages.min(size.div_ceil(PAGE_SIZE)) {
+    let mut one = |idx: usize, marked: bool| {
         if vmo.committed_paddr(idx).is_none() {
-            continue;
+            return;
         }
         let offset = idx * PAGE_SIZE;
         let n = PAGE_SIZE.min(size - offset);
         if vmo.read(offset, &mut cached[..n]).is_err() {
-            continue;
+            if marked {
+                vmo.mark_dirty(idx, idx + 1);
+            }
+            return;
         }
+        // A marked page was stored into: written, unless it reads as zeros
+        // (a hole of the file stays one). An unmarked one is compared when
+        // nothing can tell (see above).
         let compare = match which {
-            WriteBack::Changed => true,
-            WriteBack::NonZero => cached[..n].iter().all(|b| *b == 0),
+            WriteBack::Changed if !marked => true,
+            _ => cached[..n].iter().all(|b| *b == 0),
         };
         if compare {
             on_disk.resize(PAGE_SIZE, 0);
             if read_page(inode, offset, &mut on_disk[..n]) && cached[..n] == on_disk[..n] {
-                continue;
+                return;
             }
         }
         match write_page(inode, offset, &cached[..n]) {
             Ok(()) => wrote = true,
             Err(e) => {
+                // The only copy: the next writeback tries it again.
+                if marked {
+                    vmo.mark_dirty(idx, idx + 1);
+                }
                 failed.get_or_insert(e);
+            }
+        }
+    };
+    match &dirty {
+        Some(runs) => {
+            for &(first, count) in runs {
+                for idx in first..first + count {
+                    one(idx, true);
+                }
+            }
+        }
+        None => {
+            for idx in 0..limit {
+                one(idx, false);
             }
         }
     }

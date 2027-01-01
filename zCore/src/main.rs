@@ -640,6 +640,14 @@ fn primary_main(config: kernel_hal::KernelConfig) {
                 spelled
             ),
         }
+        // `DIRTYPAGES=0`: page caches keep no set of the pages stored into
+        // through `MAP_SHARED` mappings, and every writeback (`stat`,
+        // `fsync`, eviction) compares every cached page with its file again
+        // (`zircon-object/src/vm/vmo/paged/dirty.rs`).
+        if kernel_hal::cmdline::is_off(&options.cmdline, "DIRTYPAGES") {
+            zircon_object::vm::set_dirty_pages(false);
+            klog_info!("Eclipse: stored-page tracking of page caches DISABLED (DIRTYPAGES=0)");
+        }
         // Default is the EAGER fork: every committed page is copied
         // (`COW_FORK` and `FLAT_COW_FORK` are both off, see `vmar.rs`).
         // `FORKCOW=flat`: Linux's copy-on-write fork, frames shared and

@@ -739,6 +739,12 @@ fn inode_cache_vmo(
         Arc::new(FileFrameFiller::new(inode.clone(), 0, usize::MAX));
     let vmo = VmObject::new_paged_cache(pages(vmo_len), source);
     vmo.set_name(path);
+    // A file in memory: its writeback is a copy, cheaper than the write
+    // fault a page made read-only would cost at its next store, so its
+    // writebacks leave the stored pages marked and writable.
+    if inode.fs().info().ftype == rcore_fs::vfs::TMPFS_MAGIC {
+        vmo.keep_dirty();
+    }
 
     // Pass 2: publish it, unless another CPU created one for this inode while
     // we were building ours. Whoever loses hands their VMO back as `loser` and
@@ -1055,7 +1061,7 @@ pub(crate) fn cache_reload(inode: &Arc<dyn INode>, offset: usize, len: usize) {
                     Ok(n) => done += n,
                 }
             }
-            let _ = vmo.write(at, &page);
+            let _ = vmo.write_mirror(at, &page);
         }
         at += PAGE_SIZE;
     }
@@ -1134,7 +1140,7 @@ fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
     let tail = keep - new_len;
     if tail > 0 && vmo.committed_paddr(new_len / PAGE_SIZE).is_some() {
         let zeros = [0u8; PAGE_SIZE];
-        let _ = vmo.write(new_len, &zeros[..tail]);
+        let _ = vmo.write_mirror(new_len, &zeros[..tail]);
     }
 }
 

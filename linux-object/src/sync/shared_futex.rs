@@ -160,6 +160,10 @@ pub fn shared_futex_at(vmar: &Arc<VmAddressRegion>, uaddr: usize) -> Option<Arc<
         return None;
     }
     kernel_hal::kstats::note_futex_shared_probe(1, true);
+    // The word is reached through the linear map, and a `FUTEX_LOCK_PI` or
+    // a robust unlock stores into it past every page table: a file's page
+    // cache can no longer tell its stored pages by their write faults.
+    vmo.stop_dirty_tracking();
     // Force the page resident before translating: a lazily mapped word has
     // no page-table entry yet, and `query_vaddr` would simply fail. ONLY
     // then: a read fault on a page that is already there re-installs it
