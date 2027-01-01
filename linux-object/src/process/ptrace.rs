@@ -310,6 +310,34 @@ pub fn leader_traced_by(pid: KoID, tracer: KoID) -> bool {
             .any(|t| t.pid == pid && t.tid == pid && t.tracer == tracer && !t.state.lock().detached)
 }
 
+/// The processes whose `execve` is deciding the new image's credentials
+/// ([`exec_commit`]), which [`attach`] refuses to trace meanwhile.
+static EXEC_COMMITS: Mutex<alloc::collections::BTreeSet<KoID>> =
+    Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Run `commit`, the credential change of an `execve` in process `proc`,
+/// telling it whether a tracer without `CAP_SYS_PTRACE` holds any thread of
+/// it (`LSM_UNSAFE_PTRACE`, `!ptracer_capable`).
+///
+/// Linux holds `cred_guard_mutex` across both `PTRACE_ATTACH`'s permission
+/// check and the exec's: here the exec is marked first and the tracees are
+/// looked at next, while [`attach`] files its tracee and looks for the
+/// mark under one lock, so either the exec sees the tracer or the attach
+/// sees the exec. Not the fast `any_traced` counter: it is read relaxed.
+pub fn exec_commit<R>(proc: KoID, commit: impl FnOnce(bool) -> R) -> R {
+    EXEC_COMMITS.lock().insert(proc);
+    let unsafe_trace = TRACEES.lock().values().any(|t| {
+        if t.pid != proc {
+            return false;
+        }
+        let s = t.state.lock();
+        !s.detached && !s.cap_at_attach
+    });
+    let done = commit(unsafe_trace);
+    EXEC_COMMITS.lock().remove(&proc);
+    done
+}
+
 /// Whether any thread on the machine is traced.
 pub fn any_traced() -> bool {
     TRACED.load(Ordering::Relaxed) != 0
@@ -353,6 +381,11 @@ pub fn attach(
     let mut all = TRACEES.lock();
     if all.contains_key(&thread.id()) {
         return Err(LxError::EPERM);
+    }
+    // `cred_guard_mutex`: an exec deciding its credentials right now has
+    // already asked whether it is traced, and would not see this tracer.
+    if EXEC_COMMITS.lock().contains(&thread.proc().id()) {
+        return Err(LxError::EAGAIN);
     }
     let t = Arc::new(Tracee {
         tid: linux_tid(thread),

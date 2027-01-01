@@ -218,6 +218,17 @@ impl Syscall<'_> {
         let options = if seize { data as u32 } else { 0 };
         let t = ptrace::attach(thread, self.zircon_process().id(), seize, options)?;
         t.state().cap_at_attach = creds.capable(linux_object::process::CAP_SYS_PTRACE);
+        // An exec that changed the target's ids between the check above and
+        // the attach did not see this tracer: judge the target it became.
+        if !LinuxProcess::may_attach_to(
+            &creds,
+            &target_linux.credentials(),
+            false,
+            target_linux.dumpable(),
+        ) {
+            ptrace::detach(&t, 0);
+            return Err(LxError::EPERM);
+        }
         // A job-stopped process re-enters its stop as a group-stop the
         // tracer sees, with no `SIGSTOP` of its own.
         if target_linux.is_job_stopped() {

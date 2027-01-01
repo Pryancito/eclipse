@@ -1992,7 +1992,12 @@ impl Syscall<'_> {
             // and refuses the caller's LD_PRELOAD when it is set. Linux draws
             // the same order: `begin_new_exec()` commits the credentials, and
             // `create_elf_tables()` writes the aux vector afterwards.
-            let privileged = proc.apply_exec_metadata(&credentials_from, may_suid);
+            // `check_unsafe_exec`: traced by a tracer without the
+            // capability, or sharing its `fs_struct` (see `unsafe_exec`).
+            let shared_fs = proc.shares_fs();
+            let privileged = linux_object::process::ptrace::exec_commit(pid, |traced| {
+                proc.apply_exec_metadata_guarded(&credentials_from, may_suid, traced || shared_fs)
+            });
             let load_from = exec_stats::now();
             let loaded = LinuxElfLoader {
                 syscall_entry: self.syscall_entry,
