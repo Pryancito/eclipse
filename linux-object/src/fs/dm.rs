@@ -286,6 +286,17 @@ impl DmDevice {
     pub fn rdev(&self) -> usize {
         rcore_fs::vfs::make_rdev(DM_MAJOR, self.minor)
     }
+    /// The disks its live table maps onto, by number.
+    pub fn lower_rdevs(&self) -> Vec<usize> {
+        let Some(t) = self.live_table() else {
+            return Vec::new();
+        };
+        t.slots
+            .iter()
+            .flat_map(|s| s.target.areas(s.len))
+            .map(|(u, _, _)| u.rdev)
+            .collect()
+    }
     /// The live table, if there is one.
     pub fn live_table(&self) -> Option<Arc<Table>> {
         self.live.read().clone()
@@ -989,6 +1000,21 @@ fn resume(d: &Arc<DmDevice>, p: &mut Params) -> LxResult {
                 *d.inactive.lock() = Some(t);
             }
             return Err(e);
+        }
+        // A disk under the table that is stacked on this device (dm-1 on
+        // dm-0, and dm-0 now going live on dm-1): every request would go
+        // round the ring, one call deeper each time, until the kernel
+        // stack ran out.
+        let ring = t.slots.iter().any(|s| {
+            s.target.areas(s.len).iter().any(|(u, _, _)| {
+                super::stacking::reaches(u.rdev, d.rdev(), super::stacking::lower_of)
+            })
+        });
+        if ring {
+            if let Some(t) = new {
+                *d.inactive.lock() = Some(t);
+            }
+            return Err(LxError::EINVAL);
         }
         for s in &t.slots {
             if let Err(e) = s.target.preresume(d.rdev()) {
