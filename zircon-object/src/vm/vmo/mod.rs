@@ -16,7 +16,8 @@ use {
 mod paged;
 
 pub use paged::{
-    cow_tree_stats, family_lock_held_here, file_read_stats, mapping_list_stats, unlocked_fill_stats,
+    cow_tree_stats, dirty_pages_enabled, family_lock_held_here, file_read_stats,
+    mapping_list_stats, set_dirty_pages, unlocked_fill_stats,
 };
 mod physical;
 mod runs;
@@ -268,6 +269,43 @@ pub trait VMObjectTrait: Sync + Send {
     /// What `swapon` needs of a file's shared mappings, made writable before
     /// the file became swap.
     fn remove_write_all(&self) {}
+
+    /// Keep the set of the pages stored into since their last writeback
+    /// (`vmo/paged/dirty.rs`): a file's page cache, from its creation.
+    fn start_dirty_tracking(&self) {}
+
+    /// Whether this object keeps that set: its pages are then mapped
+    /// writable only once marked ([`mark_dirty`](Self::mark_dirty)).
+    /// Lock-free.
+    fn tracks_dirty(&self) -> bool {
+        false
+    }
+
+    /// Pages `[first, end)` were, or are about to be, stored into.
+    fn mark_dirty(&self, _first: usize, _end: usize) {}
+
+    /// Whether `page` is in the set; `true` when no set is kept.
+    fn is_dirty(&self, _page: usize) -> bool {
+        true
+    }
+
+    /// No set any more (something stores into the frames past every page
+    /// table): each writeback compares every page with the file again.
+    fn stop_dirty_tracking(&self) {}
+
+    /// For a writeback: empty the set into runs `(first page, count)` below
+    /// page `limit`, with `WRITE` taken away from every mapping of them
+    /// before this returns, so a store from then on marks its page again.
+    /// `None` when no set is kept: every page may differ.
+    fn take_dirty(&self, _limit: usize) -> Option<Vec<(usize, usize)>> {
+        None
+    }
+
+    /// [`write`](Self::write) of bytes the object's file already holds (the
+    /// copy of a `write(2)` into its page cache): the pages are not marked.
+    fn write_mirror(&self, offset: usize, buf: &[u8]) -> ZxResult {
+        self.write(offset, buf)
+    }
 
     /// Move the committed pages of `first..end` that nothing pins out to the
     /// swap store ([`crate::vm::swap`]), taking them out of every mapping:
@@ -711,6 +749,8 @@ impl VmObject {
         // Every mapper and `read(2)` see these pages: shared semantics
         // (real page on a read fault, untouched by one mapping's DONTNEED).
         trait_.set_shared();
+        // Nothing stored into it yet: a writeback writes what is marked.
+        trait_.start_dirty_tracking();
         Arc::new(VmObject {
             resizable: true,
             _counter: CountHelper::new(),
@@ -942,6 +982,9 @@ impl VmObject {
     /// Create a child slice as an VMO
     pub fn create_slice(self: &Arc<Self>, offset: usize, p_size: usize) -> ZxResult<Arc<Self>> {
         let size = roundup_pages(p_size);
+        // A slice's mappings store into these frames without this object's
+        // write faults: no set of stored pages can be kept any more.
+        self.trait_.stop_dirty_tracking();
         // why 32 * PAGE_SIZE? Refered to zircon source codes
         if size < p_size || size > usize::MAX & !(32 * PAGE_SIZE) {
             return Err(ZxError::OUT_OF_RANGE);

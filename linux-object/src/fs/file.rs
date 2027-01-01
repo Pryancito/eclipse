@@ -1055,7 +1055,7 @@ pub(crate) fn cache_reload(inode: &Arc<dyn INode>, offset: usize, len: usize) {
                     Ok(n) => done += n,
                 }
             }
-            let _ = vmo.write(at, &page);
+            let _ = vmo.write_mirror(at, &page);
         }
         at += PAGE_SIZE;
     }
@@ -1134,7 +1134,7 @@ fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
     let tail = keep - new_len;
     if tail > 0 && vmo.committed_paddr(new_len / PAGE_SIZE).is_some() {
         let zeros = [0u8; PAGE_SIZE];
-        let _ = vmo.write(new_len, &zeros[..tail]);
+        let _ = vmo.write_mirror(new_len, &zeros[..tail]);
     }
 }
 

@@ -648,6 +648,9 @@ pub struct VMObjectPaged {
     /// Where reclaim's next sweep of this object for idle pages starts
     /// (`swap_out_idle`): the hand of a clock.
     swap_hand: core::sync::atomic::AtomicUsize,
+    /// The pages of a file's page cache stored into since their last
+    /// writeback (`dirty.rs`). Kept only for a cache.
+    dirty: dirty::DirtyPages,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -1073,6 +1076,7 @@ impl VMObjectPaged {
             may_fill: core::sync::atomic::AtomicBool::new(may_fill),
             eof_hint: core::sync::atomic::AtomicUsize::new(0),
             swap_hand: core::sync::atomic::AtomicUsize::new(0),
+            dirty: dirty::DirtyPages::default(),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -1539,6 +1543,17 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn write(&self, offset: usize, buf: &[u8]) -> ZxResult {
+        self.write_mirror(offset, buf)?;
+        // After the store: a writeback that took the set meanwhile read
+        // some of it, and the mark makes the next one write it all.
+        if self.dirty.on() && !buf.is_empty() {
+            let end = offset.saturating_add(buf.len());
+            self.dirty.mark(offset / PAGE_SIZE, end.div_ceil(PAGE_SIZE));
+        }
+        Ok(())
+    }
+
+    fn write_mirror(&self, offset: usize, buf: &[u8]) -> ZxResult {
         // Run again from the start after a page is read from the file: the
         // pages written before it are written again with the same bytes.
         self.filling(|range_changes| {
@@ -1860,6 +1875,8 @@ impl VMObjectTrait for VMObjectPaged {
         if !page_aligned(offset) || !page_aligned(len) {
             return Err(ZxError::INVALID_ARGS);
         }
+        // Frames move into a hidden node the set knows nothing of.
+        self.dirty.stop();
         // The tree moves frames between its nodes, so none may be out in
         // swap: they come back here, with no lock held for a store on disk.
         // One that goes out again before the lock below is taken makes the
@@ -2134,6 +2151,45 @@ impl VMObjectTrait for VMObjectPaged {
         }
     }
 
+    fn start_dirty_tracking(&self) {
+        self.dirty.start();
+    }
+
+    fn tracks_dirty(&self) -> bool {
+        self.dirty.on()
+    }
+
+    fn mark_dirty(&self, first: usize, end: usize) {
+        self.dirty.mark(first, end);
+    }
+
+    fn is_dirty(&self, page: usize) -> bool {
+        self.dirty.is_dirty(page)
+    }
+
+    fn stop_dirty_tracking(&self) {
+        self.dirty.stop();
+    }
+
+    fn take_dirty(&self, limit: usize) -> Option<Vec<(usize, usize)>> {
+        let runs = self.dirty.take(limit)?;
+        if runs.is_empty() {
+            return Some(runs);
+        }
+        // With the set emptied first: a fault that marks a page from now on
+        // does it under its mapping's lock, which the pass below takes, so
+        // the pass either comes after its writable entry and takes WRITE
+        // away, or the page is marked again. The mapping locks are taken
+        // blocking with the family lock down, as `remove_write_all` does.
+        let mappings = self.get_inner().collect_live_mappings().0;
+        for map in mappings {
+            for &(first, count) in &runs {
+                map.range_change_blocking(first, count, RangeChangeOp::RemoveWrite);
+            }
+        }
+        Some(runs)
+    }
+
     fn fault_write_refused(&self, page_idx: usize) -> bool {
         let Some(off) = page_idx.checked_mul(PAGE_SIZE) else {
             return false;
@@ -2227,6 +2283,9 @@ impl VMObjectTrait for VMObjectPaged {
     }
 
     fn pin(&self, offset: usize, len: usize) -> ZxResult {
+        // A device (or `io_uring`) stores into pinned frames past every page
+        // table: no write fault tells which pages.
+        self.dirty.stop();
         // Nothing is pinned until every page is there: a run that stops at a
         // page read from the file has pinned nothing yet.
         self.filling(|range_changes| {
@@ -3905,6 +3964,8 @@ mod swap;
 use crate::vm::swap::SwapEntry;
 mod page_map;
 use page_map::{Entry, PageMap};
+mod dirty;
+pub use dirty::{dirty_pages_enabled, set_dirty_pages};
 
 #[cfg(test)]
 mod tests;

@@ -509,3 +509,75 @@ fn a_cache_mapped_only_read_only_is_not_compared() {
     drop((mapped, writable));
     drop(file);
 }
+
+/// Page caches keep the set of their stored pages while this is alive (off
+/// by default in libos, where nothing faults).
+struct DirtyPagesOn(bool);
+
+impl DirtyPagesOn {
+    fn new() -> Self {
+        let was = zircon_object::vm::dirty_pages_enabled();
+        zircon_object::vm::set_dirty_pages(true);
+        DirtyPagesOn(was)
+    }
+}
+
+impl Drop for DirtyPagesOn {
+    fn drop(&mut self) {
+        zircon_object::vm::set_dirty_pages(self.0);
+    }
+}
+
+/// A cache that a writable `MAP_SHARED` mapping still maps, stored into at
+/// one page: a `stat` or `fsync` writes that page and reads nothing of the
+/// file. It compared every cached page with the file, a filesystem read
+/// per page, at every `stat` while the mapping lived (xfstests generic/670
+/// and 671 map their file read-write and read it while reflinks and direct
+/// writes change it: 1599 and 2382 s under TCG, Linux 483 and 356).
+#[test]
+fn a_writeback_of_a_mapped_cache_writes_the_stored_pages_and_reads_nothing() {
+    let _g = REGISTRY_TEST_LOCK.lock();
+    let _on = DirtyPagesOn::new();
+    let fs = RamFS::new();
+    let node = fs
+        .root_inode()
+        .create("f", FileType::File, 0o644)
+        .expect("create failed");
+    node.write_at(0, &[b'o'; 3 * PAGE_SIZE])
+        .expect("write failed");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let file: Arc<dyn INode> = Arc::new(CountingHandle(node.clone(), reads.clone()));
+    let len = 3 * PAGE_SIZE;
+
+    let vmo = inode_cache_vmo(&file, "d", len, 0, len, Share::Writable).expect("mapping");
+    assert!(vmo.tracks_dirty());
+    // Every page in the cache, as a reader of the mapping leaves it.
+    let mut page = alloc::vec![0u8; PAGE_SIZE];
+    for i in 0..3 {
+        vmo.read(i * PAGE_SIZE, &mut page).unwrap();
+    }
+    vmo.write(PAGE_SIZE, b"NEW")
+        .expect("store through the mapping");
+
+    let before = reads.load(Ordering::SeqCst);
+    writeback::flush_inode(&file).expect("flush");
+    let mut buf = [0u8; 3];
+    node.read_at(PAGE_SIZE, &mut buf).unwrap();
+    assert_eq!(&buf, b"NEW", "the store was not written");
+    for _ in 0..4 {
+        writeback::flush_inode(&file).expect("later flush");
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        before,
+        "the writebacks compared the cache with its file"
+    );
+
+    // A later store is written by the next one.
+    vmo.write(2 * PAGE_SIZE + 8, b"TWO").expect("second store");
+    writeback::flush_inode(&file).expect("flush after the second store");
+    node.read_at(2 * PAGE_SIZE + 8, &mut buf).unwrap();
+    assert_eq!(&buf, b"TWO", "the second store was not written");
+    drop(vmo);
+    drop(file);
+}
