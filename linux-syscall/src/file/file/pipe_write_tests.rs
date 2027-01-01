@@ -135,3 +135,17 @@ fn a_pipe_write_cut_short_by_the_readers_leaving_still_sends_sigpipe() {
     );
     assert!(!sigpipe_after_partial(LxError::EINTR, true));
 }
+
+/// generic/564: a reflinked `copy_file_range` meets `RLIMIT_FSIZE` as a copy
+/// would: `EFBIG` from the limit on, cut short before it.
+#[test]
+fn a_copy_stops_at_rlimit_fsize_and_is_efbig_past_it() {
+    use super::within_fsize;
+    use linux_object::process::RLIM_INFINITY;
+    let (mib, k32) = (1u64 << 20, 32u64 << 10);
+    assert_eq!(within_fsize(8 * mib, 16 * mib, k32), Err(LxError::EFBIG));
+    assert_eq!(within_fsize(8 * mib, 8 * mib, k32), Err(LxError::EFBIG));
+    assert_eq!(within_fsize(8 * mib, 8 * mib - 4096, k32), Ok(4096));
+    assert_eq!(within_fsize(8 * mib, 0, k32), Ok(k32));
+    assert_eq!(within_fsize(RLIM_INFINITY, 1 << 60, k32), Ok(k32));
+}

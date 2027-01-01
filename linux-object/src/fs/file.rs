@@ -638,6 +638,18 @@ pub(crate) fn exec_cache_vmo(
     inode_cache_vmo(inode, path, size, 0, size, Share::Not)
 }
 
+/// How [`inode_cache_vmo`] hands the cache out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Share {
+    /// To `read(2)`, or a `MAP_PRIVATE` mapping: nothing stores into it.
+    Not,
+    /// To a `MAP_SHARED` mapping of a file open read-only, which can never
+    /// be made writable.
+    ReadOnly,
+    /// To a `MAP_SHARED` mapping that may store into it.
+    Writable,
+}
+
 /// Evict registry entries that nothing can reach any more.
 ///
 /// The rule this used to implement -- "drop entries whose backing inode has
@@ -673,18 +685,6 @@ pub(crate) fn exec_cache_vmo(
 /// writeback. Returns `None` when an existing cache is too short for the
 /// requested window (file grew after creation) -- the caller falls back to a
 /// private snapshot exactly as before.
-/// How [`inode_cache_vmo`] hands the cache out.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Share {
-    /// To `read(2)`, or a `MAP_PRIVATE` mapping: nothing stores into it.
-    Not,
-    /// To a `MAP_SHARED` mapping of a file open read-only, which can never
-    /// be made writable.
-    ReadOnly,
-    /// To a `MAP_SHARED` mapping that may store into it.
-    Writable,
-}
-
 fn inode_cache_vmo(
     inode: &Arc<dyn INode>,
     path: &str,

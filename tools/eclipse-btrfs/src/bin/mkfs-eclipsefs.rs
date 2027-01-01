@@ -3,12 +3,16 @@
 //! as the installer and `make image` do (`eclipsefs::mkfs::format`).
 //!
 //! SIZE, if given, uses only the start of the device: a number of KiB, as
-//! `mkfs.ext4` takes it, or bytes with a suffix k, m, g, t. `-f` is
-//! accepted and changes nothing (nothing is asked before formatting, as
-//! `mkfs.vfat`); `-q` prints nothing on success. Exit status: 0 done,
-//! 1 bad arguments or the device could not be formatted.
+//! `mkfs.ext4` takes it, or bytes with a suffix k, m, g, t. A device that
+//! already holds a filesystem (EclipseFS, ext2/3/4, btrfs, xfs, ntfs, vfat
+//! or swap) is left alone unless `-f` is given, as `mkfs.xfs` and
+//! `mkfs.btrfs` do (generic/740); `-q` prints nothing on success. Exit
+//! status: 0 done, 1 bad arguments, a filesystem in the way, or the device
+//! could not be formatted.
 
-use btrfsserve::progs::{error_text, parse_size, parse_uuid, random_uuid, Device};
+use btrfsserve::progs::{
+    device_head, error_text, existing_filesystem, parse_size, parse_uuid, random_uuid, Device,
+};
 use eclipsefs::device::BlockDevice;
 use eclipsefs::format::BLOCK_SIZE;
 use eclipsefs::mkfs::{self, MkfsOptions};
@@ -29,6 +33,7 @@ fn main() {
     let mut label = String::new();
     let mut uuid = None;
     let mut quiet = false;
+    let mut force = false;
     let mut pos = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -37,7 +42,7 @@ fn main() {
                 .unwrap_or_else(|| fail(&format!("{name} needs a value\n{USAGE}")))
         };
         match a.as_str() {
-            "-f" | "--force" => {}
+            "-f" | "--force" => force = true,
             "-q" | "--quiet" => quiet = true,
             "-L" | "--label" => label = value("-L"),
             "-U" | "--uuid" => {
@@ -82,6 +87,14 @@ fn main() {
                 "{}: size {size} is past the end of the device ({} bytes)",
                 dev_path.display(),
                 dev.size()
+            ));
+        }
+    }
+    if !force {
+        if let Some(fs) = existing_filesystem(&device_head(&dev)) {
+            fail(&format!(
+                "{} already holds a filesystem ({fs}); use -f to overwrite it",
+                dev_path.display()
             ));
         }
     }

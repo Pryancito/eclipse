@@ -54,3 +54,22 @@ fn a_file_is_taken_once() {
     assert!(!linkable.take(&(7, 3)));
     assert!(!linkable.take(&(7, 4)));
 }
+
+#[test]
+fn naming_many_files_brings_the_next_sweep_down() {
+    let open = files(5000);
+    let mut linkable = Linkable::new();
+    for (i, f) in open.iter().enumerate() {
+        linkable.insert((1, i), Arc::downgrade(f));
+    }
+    for i in 0..open.len() {
+        assert!(linkable.take(&(1, i)));
+    }
+    // Files now opened and closed at once: their entries go at the next
+    // sweep, which comes soon, not once 10000 of them have piled up.
+    for i in 0..1000 {
+        let f = files(1).pop().unwrap();
+        linkable.insert((2, i), Arc::downgrade(&f));
+    }
+    assert!(linkable.files.len() <= 2 * super::FIRST_SWEEP);
+}

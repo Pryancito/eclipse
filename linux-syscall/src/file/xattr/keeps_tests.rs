@@ -153,3 +153,28 @@ fn a_list_is_one_list() {
     });
     assert_eq!(node.lists.load(Ordering::SeqCst), 1);
 }
+
+/// A `listxattr` on a filesystem that does not say whether it keeps
+/// attributes (the default asks for a list) still makes one list: that
+/// list is the answer, and is not asked for twice.
+#[test]
+fn a_list_on_a_filesystem_that_says_nothing_is_one_list() {
+    let node = counting(false);
+    let proc = Process::create_with_fixed_id_ext(
+        &ROOT_JOB,
+        48_133,
+        "xattr-list-default",
+        LinuxProcess::new(RamFS::new(), 0),
+    )
+    .unwrap();
+    let inode: Arc<dyn INode> = node.clone();
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let mut out = [0u8; 32];
+            let at = out.as_mut_ptr() as usize;
+            sys.stored_xattr(&inode, "/f", XattrRequest::List, at, out.len())
+                .unwrap();
+        })
+    });
+    assert_eq!(node.lists.load(Ordering::SeqCst), 1);
+}
