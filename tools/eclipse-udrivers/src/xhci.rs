@@ -3930,3 +3930,6 @@ mod reset_tests;
 
 #[cfg(test)]
 mod bulk_tests;
+
+#[cfg(test)]
+mod hub_tests;
