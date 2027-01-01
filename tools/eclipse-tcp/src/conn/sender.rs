@@ -91,6 +91,9 @@ impl Flags {
 
 /// `TCP_TIMEOUT_MIN`: two jiffies.
 const TIMEOUT_MIN: Duration = Duration::from_millis(2);
+/// `INT_MAX / (USEC_PER_SEC / TCP_TS_HZ)`: the oldest timestamp echo
+/// `tcp_rtt_tsopt_us` takes as a round trip, in milliseconds.
+const TS_RTT_MAX_MS: u32 = i32::MAX as u32 / 1000;
 
 /// The sender's book, kept in the connection.
 #[derive(Clone, Debug)]
@@ -821,7 +824,10 @@ impl Conn {
             if let Some(ecr) = tsecr.filter(|&e| e != 0) {
                 let sent = ecr.wrapping_sub(self.cfg.ts_offset);
                 let ms = (now.millis() as u32).wrapping_sub(sent);
-                if ms < 0x8000_0000 {
+                // `tcp_rtt_tsopt_us`: an echo older than INT_MAX
+                // microseconds (35 minutes) is no sample -- a peer's
+                // made-up TSecr must not say the path takes days.
+                if ms < TS_RTT_MAX_MS {
                     let us = (ms.max(1) as u64) * 1000;
                     seq_rtt = Some(us);
                     ca_rtt = Some(us);

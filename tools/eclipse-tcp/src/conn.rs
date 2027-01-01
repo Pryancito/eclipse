@@ -1312,9 +1312,15 @@ impl Conn {
         let end = seg.seq + len.saturating_sub(1);
         let lo = self.rcv_nxt;
         let hi = self.rcv_nxt + wnd.max(1);
+        // A FIN with no bytes where the window starts needs no room: a
+        // closed window takes it (`tcp_sequence`, `tcp_data_queue`: "accept
+        // bare FIN packets"), or the end waits for the peer's backed-off
+        // retransmission while the reader is slow.
+        let bare_fin = seg.has(FIN) && !seg.has(SYN) && seg.payload.is_empty();
         match (len, wnd) {
             (0, 0) => start == lo,
             (0, _) => start.within(lo, hi),
+            (1, 0) if bare_fin => start == lo,
             (_, 0) => false,
             _ => start.within(lo, hi) || end.within(lo, hi),
         }
@@ -2414,6 +2420,8 @@ fn copy_out(q: &VecDeque<u8>, off: usize, len: usize) -> Vec<u8> {
     v
 }
 
+#[cfg(test)]
+mod fuzz_tests;
 /// PSH on a segment sent again (packetdrill fast_recovery).
 #[cfg(test)]
 mod psh_resend_tests;

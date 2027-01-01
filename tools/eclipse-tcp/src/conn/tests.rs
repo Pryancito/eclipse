@@ -1019,3 +1019,71 @@ fn a_gro_packet_says_the_mss_of_the_segments_it_joined() {
     assert_eq!(acks[0].ack, Seq(1 + 10000));
     assert_eq!(c.info(t(60)).rcv_mss, 1000);
 }
+
+#[test]
+fn an_echo_older_than_35_minutes_is_no_round_trip() {
+    // A peer that echoes a made-up TSecr, 50 minutes in the past, for a
+    // segment sent again (so only the timestamp can time it): Linux's
+    // `tcp_rtt_tsopt_us` takes no sample past INT_MAX microseconds.
+    let mut c = established(true);
+    c.cfg.tlp = false;
+    c.send(&[7u8; 100]);
+    assert_eq!(outs(&mut c, t(100)).len(), 1);
+    c.poll(t(350));
+    let o = outs(&mut c, t(350));
+    assert_eq!(o.len(), 1, "sent again at the timeout");
+    let (val, _) = o[0].options.timestamp.unwrap();
+    let forged = val.wrapping_sub(50 * 60 * 1000);
+    c.input(
+        &seg(
+            1,
+            ACK,
+            ISS + 101,
+            257,
+            Options {
+                timestamp: Some((130, forged)),
+                ..Options::default()
+            },
+            &[],
+        ),
+        t(400),
+    );
+    assert_eq!(c.take_events(), [Event::Acked(100)]);
+    let info = c.info(t(400));
+    assert!(
+        info.rtt < 1_000_000,
+        "srtt {} us from a forged echo",
+        info.rtt
+    );
+    assert!(c.rto < RTO_MAX, "rto {:?}", c.rto);
+}
+
+#[test]
+fn a_closed_window_takes_a_bare_fin() {
+    // The reader is slow and the window is shut when the peer's FIN
+    // comes: taken all the same, as Linux takes it, and the end is read
+    // after the bytes before it.
+    let mut c = established(false);
+    c.rcv_space = 1000;
+    c.rcv_ssthresh = 1000;
+    c.input(
+        &seg(1, ACK, ISS + 1, 257, Options::default(), &[3u8; 1000]),
+        t(100),
+    );
+    assert_eq!(c.window_now(), 0);
+    outs(&mut c, t(100));
+    c.take_events();
+    c.input(
+        &seg(1001, FIN | ACK, ISS + 1, 257, Options::default(), &[]),
+        t(110),
+    );
+    assert_eq!(c.state(), State::CloseWait);
+    assert_eq!(c.take_events(), [Event::Eof]);
+    let o = outs(&mut c, t(110));
+    assert_eq!(
+        o.last().map(|o| o.ack),
+        Some(Seq(1002)),
+        "the FIN acknowledged"
+    );
+    assert_eq!(c.recv_all().len(), 1000);
+}

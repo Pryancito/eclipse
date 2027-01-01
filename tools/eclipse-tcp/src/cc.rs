@@ -328,7 +328,12 @@ impl Cc {
             let k = b.bic_k as u64;
             let offs = k.abs_diff(t);
             let cube_rtt_scale = (p.bic_scale * 10) as u64;
-            let delta = ((cube_rtt_scale * offs * offs * offs) >> (10 + 3 * BICTCP_HZ)) as u32;
+            // Unsigned 64-bit arithmetic as the C it follows: it wraps there.
+            let cube = cube_rtt_scale
+                .wrapping_mul(offs)
+                .wrapping_mul(offs)
+                .wrapping_mul(offs);
+            let delta = (cube >> (10 + 3 * BICTCP_HZ)) as u32;
             let target = if t < k {
                 b.bic_origin_point.wrapping_sub(delta)
             } else {
