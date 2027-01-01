@@ -124,6 +124,16 @@ impl VMObjectPagedInner {
         }
     }
 
+    /// Whether every live mapping of this object is one of `known`.
+    fn mappings_are(&self, known: &[Arc<VmMapping>]) -> bool {
+        self.mappings.iter().all(|m| {
+            m.strong_count() == 0
+                || known
+                    .iter()
+                    .any(|k| core::ptr::eq(m.as_ptr(), Arc::as_ptr(k)))
+        })
+    }
+
     /// Page counts of this object: out in swap.
     pub(super) fn swapped_len(&self) -> usize {
         self.swapped.len()
@@ -158,6 +168,8 @@ impl VMObjectPaged {
         for map in mappings.iter() {
             map.range_change_blocking(first, end - first, RangeChangeOp::RemoveWrite);
         }
+        #[cfg(test)]
+        after_writers_stopped();
         let decommit = DecommitGuard::begin(self);
         let mut graveyard = Graveyard::new();
         let mut gone = 0;
@@ -166,6 +178,15 @@ impl VMObjectPaged {
         'turns: loop {
             let mut inner = self.get_inner_mut();
             if !may(&inner) {
+                break;
+            }
+            // A mapping made since the writers were stopped (an `mremap`
+            // that moves this memory, a KVM slot over it) may have its
+            // entries onto the frames, writable: its own `map_committed`
+            // ran under this lock, and neither the `WRITE` taken away above
+            // nor the unmap below reaches it. What went out before it came
+            // was never in its reach; nothing more goes.
+            if !inner.mappings_are(&mappings) {
                 break;
             }
             for _ in 0..SWAP_BATCH {
@@ -200,6 +221,20 @@ impl VMObjectPaged {
         drop(graveyard);
         drop(decommit);
         Ok(gone)
+    }
+}
+
+/// What a test runs once the writers of a swap-out are stopped, before any
+/// page goes.
+#[cfg(test)]
+pub(super) static AFTER_WRITERS_STOPPED: lock::Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
+    lock::Mutex::new(None);
+
+#[cfg(test)]
+fn after_writers_stopped() {
+    let hook = AFTER_WRITERS_STOPPED.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

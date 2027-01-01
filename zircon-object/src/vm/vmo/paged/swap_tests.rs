@@ -488,3 +488,56 @@ fn a_page_that_reaches_the_disk_after_may_block_is_read_with_no_lock_held() {
     swap_store::set_store(None);
     drop(serial);
 }
+
+/// A swap-out collects the mappings of the object, takes `WRITE` away
+/// from them and later unmaps them. A mapping made in between (an `mremap`
+/// that moves the memory installs entries for every committed frame at
+/// once) was reached by neither: its entries, writable, went on pointing at
+/// frames the swap-out freed.
+#[test]
+fn a_mapping_made_during_a_swap_out_is_not_left_onto_freed_frames() {
+    let _swap = install(RamStore::default());
+    let vmar = VmAddressRegion::new_root_zircon();
+    let vmo = anon(2);
+    let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    vmar.map_at(0, vmo.clone(), 0, 2 * PAGE_SIZE, rw).unwrap();
+    let base = vmar.addr();
+    for page in 0..2 {
+        vmar.handle_page_fault(base + page * PAGE_SIZE, MMUFlags::WRITE)
+            .unwrap();
+    }
+    let to = base + 0x10_0000;
+    let moved = {
+        let vmar = vmar.clone();
+        move || {
+            let at = vmar
+                .remap_within(
+                    base,
+                    2 * PAGE_SIZE,
+                    2 * PAGE_SIZE,
+                    true,
+                    Some(to),
+                    0,
+                    usize::MAX,
+                )
+                .unwrap();
+            assert_eq!(at, to);
+        }
+    };
+    *AFTER_WRITERS_STOPPED.lock() = Some(alloc::boxed::Box::new(moved));
+    let gone = vmo.swap_out(0, 2).unwrap();
+    assert!(AFTER_WRITERS_STOPPED.lock().is_none(), "the hook never ran");
+    let mapping = vmar.find_mapping(to).unwrap();
+    for page in 0..2 {
+        if let Ok((paddr, _, _)) = mapping.query_vaddr(to + page * PAGE_SIZE) {
+            assert_eq!(
+                vmo.committed_paddr(page),
+                Some(paddr),
+                "page {page} is mapped onto a frame the object no longer holds ({gone} went out)"
+            );
+        }
+    }
+    for page in 0..2 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}
