@@ -265,13 +265,48 @@ impl<'a> RawSocket<'a> {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn process(&mut self, cx: &Context, ip_repr: &IpRepr, payload: &[u8]) -> Result<()> {
+        self.process_tos(cx, ip_repr, payload, 0)
+    }
+
+    /// Eclipse: `process`, with the type of service (IPv4) or traffic
+    /// class (IPv6) the packet came with, which the representation does
+    /// not keep: the header the reader gets is the one that came, its ECN
+    /// codepoint with it (the own TCP reads Congestion Experienced there),
+    /// where it used to say 0.
+    pub(crate) fn process_tos(
+        &mut self,
+        cx: &Context,
+        ip_repr: &IpRepr,
+        payload: &[u8],
+        tos: u8,
+    ) -> Result<()> {
         debug_assert!(self.accepts(ip_repr));
 
         let header_len = ip_repr.buffer_len();
         let total_len = header_len + payload.len();
         let packet_buf = self.rx_buffer.enqueue(total_len, rx_tag())?;
         ip_repr.emit(&mut packet_buf[..header_len], &cx.caps.checksum);
+        if tos != 0 {
+            match ip_repr {
+                #[cfg(feature = "proto-ipv4")]
+                IpRepr::Ipv4(_) => {
+                    let mut packet = Ipv4Packet::new_unchecked(&mut packet_buf[..header_len]);
+                    packet.set_dscp(tos >> 2);
+                    packet.set_ecn(tos & 3);
+                    if cx.caps.checksum.ipv4.tx() {
+                        packet.fill_checksum();
+                    }
+                }
+                #[cfg(feature = "proto-ipv6")]
+                IpRepr::Ipv6(_) => {
+                    Ipv6Packet::new_unchecked(&mut packet_buf[..header_len]).set_traffic_class(tos);
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
         packet_buf[header_len..].copy_from_slice(payload);
 
         net_trace!(
