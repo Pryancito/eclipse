@@ -26,12 +26,12 @@ pub const OS_TYPE: &str = "Eclipse";
 /// runtime) refuse to run with "FATAL: kernel too old", and tests that ask
 /// for a Linux version (gVisor's `NonConsumingWaitPrefersGroupExitStatus`
 /// wants 5.16) skip themselves. Newer glibcs no longer check.
-pub const ECLIPSE_VERSION: &str = "0.9.0";
+pub const ECLIPSE_VERSION: &str = "0.9.1";
 #[cfg(target_os = "none")]
-pub const OS_RELEASE: &str = "0.9.0";
+pub const OS_RELEASE: &str = "0.9.1";
 /// LibOS builds keep their distinguishing suffix, still in parseable form.
 #[cfg(not(target_os = "none"))]
-pub const OS_RELEASE: &str = "0.9.0-libos";
+pub const OS_RELEASE: &str = "0.9.1-libos";
 
 /// Maximum length of a host or domain name, per POSIX HOST_NAME_MAX on Linux
 /// (`sethostname(2)` answers EINVAL above this).
