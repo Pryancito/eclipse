@@ -75,8 +75,14 @@ impl VMObjectPagedInner {
             PhysFrame::new_user()
         };
         let frame = frame.ok_or(ZxError::NO_MEMORY)?;
+        // `may_block` said no, but a store on a disk can have written the
+        // page out and let its copy in memory go since: then it is read
+        // as above, with no lock held, and never here.
         if !blank {
-            entry.load(frame.paddr())?;
+            match entry.load_now(frame.paddr()) {
+                Some(r) => r?,
+                None => return Err(range_changes.need_swap(self, page_idx)),
+            }
         }
         self.swapped.remove(&page_idx);
         let paddr = frame.paddr();
@@ -118,6 +124,16 @@ impl VMObjectPagedInner {
         }
     }
 
+    /// Whether every live mapping of this object is one of `known`.
+    fn mappings_are(&self, known: &[Arc<VmMapping>]) -> bool {
+        self.mappings.iter().all(|m| {
+            m.strong_count() == 0
+                || known
+                    .iter()
+                    .any(|k| core::ptr::eq(m.as_ptr(), Arc::as_ptr(k)))
+        })
+    }
+
     /// Page counts of this object: out in swap.
     pub(super) fn swapped_len(&self) -> usize {
         self.swapped.len()
@@ -152,6 +168,8 @@ impl VMObjectPaged {
         for map in mappings.iter() {
             map.range_change_blocking(first, end - first, RangeChangeOp::RemoveWrite);
         }
+        #[cfg(test)]
+        after_writers_stopped();
         let decommit = DecommitGuard::begin(self);
         let mut graveyard = Graveyard::new();
         let mut gone = 0;
@@ -160,6 +178,15 @@ impl VMObjectPaged {
         'turns: loop {
             let mut inner = self.get_inner_mut();
             if !may(&inner) {
+                break;
+            }
+            // A mapping made since the writers were stopped (an `mremap`
+            // that moves this memory, a KVM slot over it) may have its
+            // entries onto the frames, writable: its own `map_committed`
+            // ran under this lock, and neither the `WRITE` taken away above
+            // nor the unmap below reaches it. What went out before it came
+            // was never in its reach; nothing more goes.
+            if !inner.mappings_are(&mappings) {
                 break;
             }
             for _ in 0..SWAP_BATCH {
@@ -194,6 +221,20 @@ impl VMObjectPaged {
         drop(graveyard);
         drop(decommit);
         Ok(gone)
+    }
+}
+
+/// What a test runs once the writers of a swap-out are stopped, before any
+/// page goes.
+#[cfg(test)]
+pub(super) static AFTER_WRITERS_STOPPED: lock::Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
+    lock::Mutex::new(None);
+
+#[cfg(test)]
+fn after_writers_stopped() {
+    let hook = AFTER_WRITERS_STOPPED.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -258,23 +299,53 @@ impl VMObjectPaged {
                 }
                 if touched {
                     if let Some((lo, hi)) = run.take() {
-                        gone += self.swap_out_range(lo, hi)?;
+                        gone += self.run_out(lo, hi)?;
                     }
                 } else {
                     run = Some(run.map_or((idx, idx + 1), |(lo, _)| (lo, idx + 1)));
-                    if run.is_some_and(|(lo, hi)| hi - lo + gone >= want) {
-                        at = idx + 1;
-                        break 'sweep;
+                    // What went counts, not what was meant to: another
+                    // sweep of this object (the reclaim worker's, beside a
+                    // fault's) may have taken these pages since the batch
+                    // was read. Counted as gone, they ended the sweep with
+                    // nothing moved, and the fault that asked went to the
+                    // OOM killer with the swap nearly empty.
+                    if let Some((lo, hi)) = run.filter(|(lo, hi)| hi - lo + gone >= want) {
+                        run = None;
+                        gone += self.run_out(lo, hi)?;
+                        if gone >= want {
+                            at = idx + 1;
+                            break 'sweep;
+                        }
                     }
                 }
             }
             at = batch[n - 1] + 1;
         }
         if let Some((lo, hi)) = run {
-            gone += self.swap_out_range(lo, hi)?;
+            gone += self.run_out(lo, hi)?;
         }
         self.swap_hand.store(at, Ordering::Relaxed);
         Ok((gone, looked))
+    }
+
+    /// A run of idle pages a sweep found, out: how many went.
+    fn run_out(&self, lo: usize, hi: usize) -> ZxResult<usize> {
+        #[cfg(test)]
+        before_run_out();
+        self.swap_out_range(lo, hi)
+    }
+}
+
+/// What a test runs before a sweep moves a run it found out.
+#[cfg(test)]
+pub(super) static BEFORE_RUN_OUT: lock::Mutex<Option<alloc::boxed::Box<dyn Fn() + Send>>> =
+    lock::Mutex::new(None);
+
+#[cfg(test)]
+fn before_run_out() {
+    let hook = BEFORE_RUN_OUT.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 

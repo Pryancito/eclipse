@@ -312,6 +312,11 @@ impl SwapStore for DiskSwap {
     fn may_block(&self, slot: u64) -> bool {
         !self.front.holds(slot as usize)
     }
+
+    fn load_now(&self, slot: u64, dst: PhysAddr) -> Option<ZxResult> {
+        // The writer may have put it on the disk since `may_block`.
+        self.front.load_held(slot as usize, dst)
+    }
 }
 
 #[cfg(test)]

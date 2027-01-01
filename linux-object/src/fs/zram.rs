@@ -2,8 +2,8 @@
 //!
 //! Set up as Linux's is: `echo 1G > /sys/block/zram0/disksize`, then
 //! `mkswap /dev/zram0` and `swapon /dev/zram0`, or a file system on it.
-//! Each 4 KiB page written is compressed with LZO1X and kept in the
-//! [`pool`]; a page of zeros is kept as a mark and no bytes. Reads give the
+//! Each 4 KiB page written is compressed ([`Algo`]: LZ4 unless
+//! `comp_algorithm` asked for LZO first) and kept in the [`pool`]; a page of zeros is kept as a mark and no bytes. Reads give the
 //! page back. `echo 1 > reset` lets everything go (and the size), refused
 //! while the device is swap or mounted.
 //!
@@ -22,8 +22,48 @@ use zircon_object::{vm::swap::SwapStore, ZxError, ZxResult};
 
 use crate::error::{LxError, LxResult};
 
+mod lz4;
 mod pool;
 use pool::{Handle, Pool, PAGE};
+
+/// How a device packs its pages (`comp_algorithm`, chosen before
+/// `disksize`).
+///
+/// LZ4 by default: `lzokay` packs as LZO1X-999 does, searching long hash
+/// chains for the best match, and took about 1 ms for a page of a regular
+/// pattern on a host CPU (3 ms in QEMU) where LZ4 takes 3 us. Reclaim
+/// packs with the object's lock held, so each page out stopped that
+/// process's faults as long: filling past the RAM fell to 0.35 MB/s, and a
+/// fault waiting behind it gave up and called the OOM killer with most of
+/// the swap still free. Linux's LZO backends are LZO1X-1, one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algo {
+    Lz4,
+    /// `lzo` or `lzo-rle`, as written: both read back as LZO1X here.
+    Lzo(bool),
+}
+
+impl Algo {
+    /// The names `comp_algorithm` lists, in its order.
+    pub const NAMES: [&'static str; 3] = ["lzo", "lzo-rle", "lz4"];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Algo::Lz4 => "lz4",
+            Algo::Lzo(false) => "lzo",
+            Algo::Lzo(true) => "lzo-rle",
+        }
+    }
+
+    pub fn by_name(name: &str) -> Option<Algo> {
+        match name {
+            "lz4" => Some(Algo::Lz4),
+            "lzo" => Some(Algo::Lzo(false)),
+            "lzo-rle" => Some(Algo::Lzo(true)),
+            _ => None,
+        }
+    }
+}
 
 /// zram's block major: the first one `register_blkdev(0, ..)` hands out
 /// after the ones Linux reserves, which is what a desktop's `ls -l
@@ -59,16 +99,20 @@ struct Inner {
     stats: Stats,
     /// Most bytes the pool may hold, 0 for no bound (`mem_limit`).
     mem_limit: usize,
-    /// LZO's dictionary and the buffers of one page in and out, made with
-    /// the device (`disksize`): nothing is allocated per page.
+    /// The compressor's scratch and the buffers of one page in and out,
+    /// made with the device (`disksize`): nothing is allocated per page.
     work: Option<Work>,
+    algo: Algo,
     /// A page that does not compress is kept whole for reclaim too: the
     /// front of a disk area, which writes it out soon after.
     whole_ok: bool,
 }
 
 struct Work {
-    dict: Box<lzokay::compress::Dict>,
+    /// LZO's dictionary, with [`Algo::Lzo`].
+    dict: Option<Box<lzokay::compress::Dict>>,
+    /// LZ4's table of positions ([`lz4::TABLE`] entries).
+    table: Vec<u16>,
     page: Vec<u8>,
     out: Vec<u8>,
 }
@@ -140,6 +184,7 @@ impl Zram {
                 stats: Stats::default(),
                 mem_limit: 0,
                 work: None,
+                algo: Algo::Lz4,
                 whole_ok: false,
             }),
             disksize: AtomicUsize::new(0),
@@ -156,6 +201,22 @@ impl Zram {
 
     pub fn disksize(&self) -> usize {
         self.disksize.load(Ordering::Acquire)
+    }
+
+    /// `comp_algorithm`.
+    pub fn algo(&self) -> Algo {
+        self.inner.lock().algo
+    }
+
+    /// `comp_algorithm` written: `EBUSY` once the size is set, as Linux's
+    /// `comp_algorithm_store`.
+    pub fn set_algo(&self, algo: Algo) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        if self.disksize() != 0 {
+            return Err(LxError::EBUSY);
+        }
+        inner.algo = algo;
+        Ok(())
     }
 
     /// `disksize`: `EBUSY` once set, `ENOMEM` when its page table cannot be
@@ -180,12 +241,18 @@ impl Zram {
         let mut page = Vec::new();
         let mut out = Vec::new();
         page.try_reserve_exact(PAGE).map_err(|_| LxError::ENOMEM)?;
-        out.try_reserve_exact(lzokay::compress::compress_worst_size(PAGE))
-            .map_err(|_| LxError::ENOMEM)?;
+        let worst = lzokay::compress::compress_worst_size(PAGE).max(lz4::worst_size(PAGE));
+        out.try_reserve_exact(worst).map_err(|_| LxError::ENOMEM)?;
         page.resize(PAGE, 0);
-        out.resize(lzokay::compress::compress_worst_size(PAGE), 0);
+        out.resize(worst, 0);
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(lz4::TABLE)
+            .map_err(|_| LxError::ENOMEM)?;
+        positions.resize(lz4::TABLE, 0);
         inner.work = Some(Work {
-            dict: lzokay::compress::Dict::new(),
+            dict: matches!(inner.algo, Algo::Lzo(_)).then(lzokay::compress::Dict::new),
+            table: positions,
             page,
             out,
         });
@@ -371,11 +438,11 @@ impl Inner {
             self.set(idx, ZERO);
             return true;
         }
-        let packed =
-            match lzokay::compress::compress_no_alloc(&work.page, &mut work.out, &mut work.dict) {
-                Ok(n) if n <= pool::MAX_PACKED => Some(n),
-                _ => None,
-            };
+        let packed = match work.dict.as_mut() {
+            Some(dict) => lzokay::compress::compress_no_alloc(&work.page, &mut work.out, dict).ok(),
+            None => lz4::compress(&work.page, &mut work.out, &mut work.table),
+        }
+        .filter(|&n| n <= pool::MAX_PACKED);
         // Kept whole for reclaim it frees nothing -- unless it is only
         // waiting to be written to a disk (`whole_ok`), which frees it then.
         if reclaim && packed.is_none() && !self.whole_ok {
@@ -411,8 +478,15 @@ impl Inner {
                     self.pool.get(h, &mut work.page);
                 } else {
                     self.pool.get(h, &mut work.out);
-                    match lzokay::decompress::decompress(&work.out[..h.len()], &mut work.page) {
-                        Ok(PAGE) => {}
+                    let got = match work.dict {
+                        Some(_) => {
+                            lzokay::decompress::decompress(&work.out[..h.len()], &mut work.page)
+                                .ok()
+                        }
+                        None => lz4::decompress(&work.out[..h.len()], &mut work.page),
+                    };
+                    match got {
+                        Some(PAGE) => {}
                         _ => {
                             self.stats.failed_reads += 1;
                             return Err(());

@@ -39,6 +39,17 @@ pub trait SwapStore: Send + Sync {
     fn may_block(&self, _slot: u64) -> bool {
         false
     }
+
+    /// [`load`](Self::load) only if it need not wait for a disk: `None`
+    /// when it would, and nothing is read. Asked with the family lock held,
+    /// after [`may_block`](Self::may_block) said `false`: a store whose
+    /// pages move to a disk on their own (a writer behind zswap) may have
+    /// moved this one since, and its `load` would then wait for the disk
+    /// with the lock held and interrupts off. The caller reads it with no
+    /// lock held instead. A store in memory just loads.
+    fn load_now(&self, slot: u64, dst: PhysAddr) -> Option<ZxResult> {
+        Some(self.load(slot, dst))
+    }
 }
 
 static STORE: Mutex<Option<Arc<dyn SwapStore>>> = Mutex::new(None);
@@ -103,6 +114,16 @@ impl SwapEntry {
         self.store.load(self.slot, dst)?;
         INS.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// [`load`](Self::load) if no disk has to be waited for
+    /// ([`SwapStore::load_now`]): `None` when one would.
+    pub(crate) fn load_now(&self, dst: PhysAddr) -> Option<ZxResult> {
+        let r = self.store.load_now(self.slot, dst)?;
+        if r.is_ok() {
+            INS.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(r)
     }
 
     /// Another entry for the same slot: a `fork` child's copy of a page

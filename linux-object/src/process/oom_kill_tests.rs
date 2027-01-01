@@ -580,3 +580,13 @@ fn only_a_heap_kill_is_judged_on_the_heap() {
     assert_eq!(DYING.lock().heap_room_at_kill, None);
     clear_dying();
 }
+
+#[test]
+fn a_fault_whose_pages_the_worker_moved_out_waits_instead_of_killing() {
+    // The fault's own sweep gave nothing, but pages went to swap meanwhile:
+    // frames were freed, so it faults again rather than kill.
+    assert!(swap_moved(0, 10, 42));
+    assert!(swap_moved(4096, 10, 10));
+    // Nothing went anywhere: now the killer.
+    assert!(!swap_moved(0, 10, 10));
+}

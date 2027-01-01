@@ -469,7 +469,9 @@ pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     }
     // Idle anonymous memory goes to swap before anyone dies, as Linux's
     // direct reclaim does before `out_of_memory`.
-    if crate::swap_reclaim::reclaim(FAULT_SWAP_BYTES) > 0 {
+    let outs = zircon_object::vm::swap::swap_counts().0;
+    let got = crate::swap_reclaim::reclaim(FAULT_SWAP_BYTES);
+    if swap_moved(got, outs, zircon_object::vm::swap::swap_counts().0) {
         return FaultOom::Retry;
     }
     // And the pages of files nothing can reach any more: a memfd whose last
@@ -510,6 +512,16 @@ pub fn heap_out_of_memory(attempt: u32) -> FaultOom {
         Some(outcome) => fault_oom_after(outcome),
         None => FaultOom::Retry,
     }
+}
+
+/// Whether memory went to swap while a fault reclaimed: its own `got`
+/// bytes, or pages anyone moved out meanwhile (`outs` counted before and
+/// after). The reclaim worker sweeping the same objects may take the very
+/// pages the fault found idle; the fault's sweep then gives nothing though
+/// frames were freed, and a kill then takes a process for a shortage that
+/// was already being met.
+fn swap_moved(got: usize, outs_before: u64, outs_after: u64) -> bool {
+    got > 0 || outs_after > outs_before
 }
 
 /// The decision of [`pagefault_out_of_memory`] once the killer has run.

@@ -47,18 +47,52 @@ impl VmAddressRegion {
     /// anywhere in this region tree, appended to `out`: what
     /// reclaim may move out to swap. `NO_MEMORY` when `out` cannot grow.
     pub fn anon_objects(&self, out: &mut Vec<Arc<VmObject>>) -> ZxResult {
+        self.anon_objects_except(out, &|_, _| false)
+    }
+
+    /// [`anon_objects`](Self::anon_objects) less every object a mapping
+    /// shows in a range `kept(start, end)` says must stay in memory
+    /// (`mlock`): such an object is left out whole, whatever else of it is
+    /// mapped elsewhere.
+    pub fn anon_objects_except(
+        &self,
+        out: &mut Vec<Arc<VmObject>>,
+        kept: &dyn Fn(VirtAddr, VirtAddr) -> bool,
+    ) -> ZxResult {
+        let mut held = Vec::new();
+        self.collect_anon(out, &mut held, kept)?;
+        if !held.is_empty() {
+            out.retain(|v| !held.iter().any(|h| Arc::ptr_eq(h, v)));
+        }
+        Ok(())
+    }
+
+    fn collect_anon(
+        &self,
+        out: &mut Vec<Arc<VmObject>>,
+        held: &mut Vec<Arc<VmObject>>,
+        kept: &dyn Fn(VirtAddr, VirtAddr) -> bool,
+    ) -> ZxResult {
         let children: Vec<_> = {
             let guard = self.inner.lock();
             let Some(inner) = guard.as_ref() else {
                 return Ok(());
             };
             for map in inner.mappings.values() {
+                if !map.vmo.is_anon_private() {
+                    continue;
+                }
+                if kept(map.addr(), map.end_addr()) {
+                    if !held.iter().any(|v| Arc::ptr_eq(v, &map.vmo)) {
+                        held.try_reserve(1).map_err(|_| ZxError::NO_MEMORY)?;
+                        held.push(map.vmo.clone());
+                    }
+                    continue;
+                }
                 // The pieces of one object an `munmap` or `mprotect` cut
                 // apart lie next to each other: only the last is compared,
                 // and an object seen twice is only scanned twice.
-                if map.vmo.is_anon_private()
-                    && !out.last().is_some_and(|v| Arc::ptr_eq(v, &map.vmo))
-                {
+                if !out.last().is_some_and(|v| Arc::ptr_eq(v, &map.vmo)) {
                     out.try_reserve(1).map_err(|_| ZxError::NO_MEMORY)?;
                     out.push(map.vmo.clone());
                 }
@@ -66,7 +100,7 @@ impl VmAddressRegion {
             inner.children.to_vec()
         };
         for child in children {
-            child.anon_objects(out)?;
+            child.collect_anon(out, held, kept)?;
         }
         Ok(())
     }

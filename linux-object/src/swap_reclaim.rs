@@ -13,6 +13,7 @@
 //! once. Processes are taken in turn, from where the last call stopped, so
 //! the same one is not always the first to lose pages.
 
+use crate::process::ProcessExt;
 use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
@@ -49,15 +50,33 @@ const SWEEPS: usize = 2;
 /// not when the pass ends. Held strongly, the memory of a `fork` child
 /// that exited under pressure stayed taken for as long as reclaim went on.
 fn objects() -> Vec<Weak<VmObject>> {
+    objects_of_live(true)
+}
+
+/// [`objects`], or with `may_go` false every private anonymous object of
+/// every live process, the ones that may not go to swap included: what
+/// `swapoff` brings back. One locked after some of its pages went (an
+/// `MLOCK_ONFAULT` range is not faulted in), or a disk server that gave
+/// pages to `MADV_PAGEOUT`, still has pages out there.
+fn objects_of_live(may_go: bool) -> Vec<Weak<VmObject>> {
     let mut out = Vec::new();
     let live = crate::process::live_processes();
-    let resident = resident(&live);
+    let resident = if may_go { resident(&live) } else { Vec::new() };
     for proc in live {
         if resident.contains(&proc.birth()) {
             continue;
         }
         let mut theirs = Vec::new();
-        let full = proc.vmar().anon_objects(&mut theirs).is_err();
+        let full = if may_go {
+            let Some(linux) = proc.try_linux() else {
+                continue;
+            };
+            let (locked, all) =
+                linux.with_mm_attrs(|a| (a.locked.pieces(0, usize::MAX), a.lock_future.is_some()));
+            unlocked_objects(&proc.vmar(), &locked, all, &mut theirs).is_err()
+        } else {
+            proc.vmar().anon_objects(&mut theirs).is_err()
+        };
         if out.try_reserve(theirs.len()).is_err() {
             break;
         }
@@ -67,6 +86,25 @@ fn objects() -> Vec<Weak<VmObject>> {
         }
     }
     out
+}
+
+/// The private anonymous objects of `vmar` that may go to swap, into
+/// `out`: none of one a `locked` range (`mlock`) shows, and none at all with
+/// `all` (`mlockall(MCL_FUTURE)`: whatever it maps is born locked). Linux
+/// keeps locked pages off its LRU lists as unevictable: a key that `gpg` or
+/// `ssh-agent` locked must not reach a swap disk.
+fn unlocked_objects(
+    vmar: &zircon_object::vm::VmAddressRegion,
+    locked: &[(usize, usize, crate::process::vm_attrs::LockKind)],
+    all: bool,
+    out: &mut Vec<Arc<VmObject>>,
+) -> zircon_object::ZxResult {
+    if all {
+        return Ok(());
+    }
+    vmar.anon_objects_except(out, &|start, end| {
+        locked.iter().any(|&(s, e, _)| s < end && start < e)
+    })
 }
 
 /// The processes that serve a disk (`block_serve`). None of their memory
@@ -174,7 +212,7 @@ fn reclaim_from(objects: &[Weak<VmObject>], want: usize) -> usize {
 /// Every page out in swap back in memory, as far as there is room: what
 /// `swapoff` does before it lets an area go (`try_to_unuse`).
 pub fn bring_back_all() {
-    for vmo in objects().iter().filter_map(Weak::upgrade) {
+    for vmo in objects_of_live(false).iter().filter_map(Weak::upgrade) {
         let _ = vmo.swap_in_all();
     }
 }

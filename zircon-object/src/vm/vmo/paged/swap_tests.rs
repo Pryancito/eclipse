@@ -412,3 +412,155 @@ fn a_page_on_disk_let_go_of_during_its_read_is_not_put_back() {
     *disk.watched.lock().unwrap() = None;
     swap_store::set_store(None);
 }
+
+/// A store in front of a disk, as `swap_disk`'s zswap front: each page is
+/// in memory when `may_block` is asked, and its writer puts it on the disk
+/// and lets the copy in memory go right after that answer. Its loads are
+/// counted as made with or without the family lock of `watched` held.
+struct Racing {
+    disk: Disk,
+    /// Slots whose copy in memory went after `may_block` said no.
+    gone: StdMutex<alloc::collections::BTreeSet<u64>>,
+}
+
+impl SwapStore for Racing {
+    fn store(&self, src: PhysAddr) -> Option<u64> {
+        self.disk.store(src)
+    }
+    fn load(&self, slot: u64, dst: PhysAddr) -> ZxResult {
+        self.disk.load(slot, dst)
+    }
+    fn free(&self, slot: u64) {
+        self.gone.lock().unwrap().remove(&slot);
+        self.disk.free(slot)
+    }
+    fn may_block(&self, slot: u64) -> bool {
+        // In memory now; on the disk an instant later.
+        !self.gone.lock().unwrap().insert(slot)
+    }
+    fn load_now(&self, slot: u64, dst: PhysAddr) -> Option<ZxResult> {
+        if self.gone.lock().unwrap().contains(&slot) {
+            return None;
+        }
+        Some(self.disk.load(slot, dst))
+    }
+}
+
+/// `may_block` and the load after it are two looks at the store: a page
+/// that went to the disk between them was read with the family lock held
+/// (interrupts off, a spin lock) as if it were still in memory.
+#[test]
+fn a_page_that_reaches_the_disk_after_may_block_is_read_with_no_lock_held() {
+    let serial = swap_store::ram::serial();
+    let store = Arc::new(Racing {
+        disk: Disk {
+            ram: RamStore::default(),
+            watched: StdMutex::new(None),
+            locked: AtomicUsize::new(0),
+            unlocked: AtomicUsize::new(0),
+        },
+        gone: StdMutex::new(Default::default()),
+    });
+    swap_store::set_store(Some(store.clone() as Arc<dyn SwapStore>));
+    let vmo = VMObjectPaged::new(3);
+    for page in 0..3 {
+        vmo.write(page * PAGE_SIZE, &[page as u8 + 1]).unwrap();
+    }
+    assert_eq!(vmo.swap_out(0, 3).unwrap(), 3);
+    *store.disk.watched.lock().unwrap() = Some(vmo.clone());
+    let mut b = [0];
+    vmo.read(0, &mut b).unwrap();
+    assert_eq!(b[0], 1);
+    vmo.commit_page(1, MMUFlags::WRITE).unwrap();
+    VMObjectTrait::swap_in_all(&*vmo).unwrap();
+    assert_eq!(
+        store.disk.locked.load(Ordering::Relaxed),
+        0,
+        "a disk read under the family lock"
+    );
+    assert_eq!(store.disk.unlocked.load(Ordering::Relaxed), 3);
+    assert_eq!(store.disk.ram.kept(), 0, "a slot outlived its page");
+    for page in 0..3 {
+        vmo.read(page * PAGE_SIZE, &mut b).unwrap();
+        assert_eq!(b[0], page as u8 + 1);
+    }
+    *store.disk.watched.lock().unwrap() = None;
+    swap_store::set_store(None);
+    drop(serial);
+}
+
+/// A swap-out collects the mappings of the object, takes `WRITE` away
+/// from them and later unmaps them. A mapping made in between (an `mremap`
+/// that moves the memory installs entries for every committed frame at
+/// once) was reached by neither: its entries, writable, went on pointing at
+/// frames the swap-out freed.
+#[test]
+fn a_mapping_made_during_a_swap_out_is_not_left_onto_freed_frames() {
+    let _swap = install(RamStore::default());
+    let vmar = VmAddressRegion::new_root_zircon();
+    let vmo = anon(2);
+    let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    vmar.map_at(0, vmo.clone(), 0, 2 * PAGE_SIZE, rw).unwrap();
+    let base = vmar.addr();
+    for page in 0..2 {
+        vmar.handle_page_fault(base + page * PAGE_SIZE, MMUFlags::WRITE)
+            .unwrap();
+    }
+    let to = base + 0x10_0000;
+    let moved = {
+        let vmar = vmar.clone();
+        move || {
+            let at = vmar
+                .remap_within(
+                    base,
+                    2 * PAGE_SIZE,
+                    2 * PAGE_SIZE,
+                    true,
+                    Some(to),
+                    0,
+                    usize::MAX,
+                )
+                .unwrap();
+            assert_eq!(at, to);
+        }
+    };
+    *AFTER_WRITERS_STOPPED.lock() = Some(alloc::boxed::Box::new(moved));
+    let gone = vmo.swap_out(0, 2).unwrap();
+    assert!(AFTER_WRITERS_STOPPED.lock().is_none(), "the hook never ran");
+    let mapping = vmar.find_mapping(to).unwrap();
+    for page in 0..2 {
+        if let Ok((paddr, _, _)) = mapping.query_vaddr(to + page * PAGE_SIZE) {
+            assert_eq!(
+                vmo.committed_paddr(page),
+                Some(paddr),
+                "page {page} is mapped onto a frame the object no longer holds ({gone} went out)"
+            );
+        }
+    }
+    for page in 0..2 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}
+
+/// A fault that found no frame and the reclaim worker sweep the same object
+/// from the same hand. When the worker moved out the pages the fault's
+/// sweep had just found idle, the sweep counted them as its own and
+/// stopped: nothing moved, and the fault went to the OOM killer with the
+/// swap nearly empty.
+#[test]
+fn a_sweep_whose_pages_another_took_goes_on_to_the_next_idle_ones() {
+    let _swap = install(RamStore::default());
+    let vmo = anon(8);
+    let other = vmo.clone();
+    *BEFORE_RUN_OUT.lock() = Some(alloc::boxed::Box::new(move || {
+        assert_eq!(other.swap_out(0, 2).unwrap(), 2);
+    }));
+    let (gone, _) = vmo.swap_out_idle(2).unwrap();
+    assert!(BEFORE_RUN_OUT.lock().is_none(), "the hook never ran");
+    assert_eq!(gone, 2, "the sweep stopped at pages it did not move");
+    assert!(vmo.committed_paddr(2).is_none() && vmo.committed_paddr(3).is_none());
+    assert!(vmo.committed_paddr(4).is_some());
+    for page in 0..8 {
+        assert_eq!(vmo.test_read(page), page as u8 + 1);
+    }
+}

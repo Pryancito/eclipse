@@ -202,3 +202,66 @@ fn the_memory_of_a_process_that_serves_a_disk_never_goes_to_swap() {
         "a gone server stays listed"
     );
 }
+
+/// `mlock`ed memory is never offered to swap (Linux keeps it unevictable):
+/// a key `gpg` or `ssh-agent` locked into RAM must not reach a swap disk.
+/// Reclaim took every private anonymous object of every process.
+#[test]
+fn locked_memory_never_goes_to_swap() {
+    use crate::process::{vm_attrs::LockKind, LinuxProcess, ProcessExt};
+    use zircon_object::task::Process;
+    use zircon_object::vm::MMUFlags;
+    let _one = SERIAL.lock();
+    const PID: zircon_object::object::KoID = 57_812;
+    let proc = Process::create_with_fixed_id_ext(
+        &zircon_object::task::ROOT_JOB,
+        PID,
+        "gpg-agent",
+        LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0),
+    )
+    .unwrap();
+    let (key, other) = (anon(2, 7), anon(2, 8));
+    let rw = MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER;
+    // Mapped lazily, at places of this test's own (see above).
+    let (at_key, at_other) = (0x3_d7b0_0000, 0x3_d7c0_0000);
+    for (at, vmo) in [(at_key, &key), (at_other, &other)] {
+        proc.vmar()
+            .map_ext(
+                Some(at),
+                vmo.clone(),
+                0,
+                2 * PAGE,
+                rw,
+                rw,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+    }
+    // One page of the key's mapping is locked: the object stays whole.
+    proc.linux().with_mm_attrs(|a| {
+        a.locked
+            .set(at_key + PAGE, at_key + 2 * PAGE, Some(LockKind::Locked))
+    });
+    let has = |vmo: &Arc<VmObject>| {
+        objects()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|o| Arc::ptr_eq(&o, vmo))
+    };
+    assert!(has(&other), "an unlocked object was not offered");
+    assert!(!has(&key), "locked memory was offered to swap");
+    // `mlockall(MCL_FUTURE)`: nothing of the process goes.
+    proc.linux()
+        .with_mm_attrs(|a| a.lock_future = Some(LockKind::Locked));
+    assert!(!has(&other), "memory of an mlockall process was offered");
+    // What went out before the lock still comes back at `swapoff`.
+    let store = Arc::new(Bytes::default());
+    swap::set_store(Some(store.clone()));
+    assert_eq!(key.swap_out(0, 2).unwrap(), 2);
+    bring_back_all();
+    assert_eq!(key.swapped_pages(), 0, "swapoff left a locked page out");
+    swap::set_store(None);
+    proc.exit(0);
+}

@@ -152,8 +152,25 @@ impl Attr {
             "disksize" => format!("{}\n", dev.disksize()),
             "initstate" => format!("{}\n", (dev.disksize() != 0) as u8),
             // Linux 6.x lists every algorithm built in, the one in use in
-            // brackets: only LZO here.
-            "comp_algorithm" => String::from("[lzo] lzo-rle\n"),
+            // brackets.
+            "comp_algorithm" => {
+                let now = dev.algo().name();
+                let mut out = String::new();
+                for name in zram::Algo::NAMES {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    if name == now {
+                        out.push('[');
+                        out.push_str(name);
+                        out.push(']');
+                    } else {
+                        out.push_str(name);
+                    }
+                }
+                out.push('\n');
+                out
+            }
             "max_comp_streams" => format!("{}\n", kernel_hal::cpu::cpu_count().max(1)),
             "mem_limit" => format!("{}\n", dev.mem_limit()),
             "mem_used_max" => format!("{}\n", s.max_frames * 4096),
@@ -193,8 +210,7 @@ impl Attr {
             },
             "comp_algorithm" => match text.trim() {
                 _ if dev.disksize() != 0 => Err(LxError::EBUSY),
-                "lzo" | "lzo-rle" => Ok(()),
-                _ => Err(LxError::EINVAL),
+                name => dev.set_algo(zram::Algo::by_name(name).ok_or(LxError::EINVAL)?),
             },
             "max_comp_streams" => text
                 .trim()

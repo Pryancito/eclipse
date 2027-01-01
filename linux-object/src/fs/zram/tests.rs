@@ -188,3 +188,119 @@ fn the_store_stops_before_the_kernel_heap_runs_short() {
     // A heap of unknown size stops nothing.
     assert!(!heap_short(10, 0, 0));
 }
+
+/// A page of the kind a memory hog fills: a counter per page and a ramp
+/// of bytes.
+fn ramp(page: usize) -> Vec<u8> {
+    let mut out = alloc::vec![0u8; PAGE];
+    for (k, w) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let v = match k {
+            0 => page * PAGE,
+            1 => (page * PAGE) ^ 0x5a5a,
+            k => (page * PAGE * 31 + k) & 0xff,
+        };
+        w.copy_from_slice(&(v as u64).to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn pages_of_every_kind_come_back_through_lz4() {
+    let mut table = alloc::vec![0u16; lz4::TABLE];
+    let mut packed = alloc::vec![0u8; lz4::worst_size(PAGE)];
+    let mut back = alloc::vec![0u8; PAGE];
+    let mut runs = alloc::vec![0u8; PAGE];
+    // Runs longer than 15 and 255 of literals and of matches, back to back.
+    let mut at = 0;
+    for (i, len) in [1usize, 14, 15, 16, 270, 3, 600, 19, 1]
+        .iter()
+        .cycle()
+        .enumerate()
+    {
+        if at >= PAGE {
+            break;
+        }
+        let end = (at + len).min(PAGE);
+        let fill = if i % 2 == 0 { 0xaa } else { i as u8 };
+        runs[at..end].fill(fill);
+        at = end;
+    }
+    let mut pages = alloc::vec![pattern(1), noise(3), ramp(0), ramp(77), runs];
+    pages.push(alloc::vec![7u8; PAGE]);
+    // A match that reaches the very end, and one of the last bytes only.
+    let mut tail = noise(9);
+    tail[PAGE - 64..].fill(1);
+    pages.push(tail);
+    for (n, page) in pages.iter().enumerate() {
+        let len = lz4::compress(page, &mut packed, &mut table).unwrap();
+        assert_eq!(
+            lz4::decompress(&packed[..len], &mut back),
+            Some(PAGE),
+            "page {} did not unpack",
+            n
+        );
+        assert_eq!(&back[..], &page[..], "page {} came back changed", n);
+    }
+    // Short inputs are literals only, and still a block.
+    for n in 0..20 {
+        let src = &pattern(5)[..n];
+        let len = lz4::compress(src, &mut packed, &mut table).unwrap();
+        assert_eq!(lz4::decompress(&packed[..len], &mut back), Some(n));
+        assert_eq!(&back[..n], src);
+    }
+    // No room: refused, not cut.
+    assert_eq!(
+        lz4::compress(&noise(4), &mut packed[..PAGE], &mut table),
+        None
+    );
+    // What is not a block is refused.
+    assert_eq!(lz4::decompress(&[0xf0, 0xff], &mut back), None);
+}
+
+#[test]
+fn a_page_goes_into_zram_in_microseconds_not_milliseconds() {
+    extern crate std;
+    // The pages of a memory hog packed with lzokay (LZO1X-999) took about
+    // 1 ms each even optimized: reclaim, which packs with the object's lock
+    // held, then stopped that process's faults for seconds and the OOM
+    // killer ran with the swap nearly empty. A debug build of LZ4 takes
+    // well under a tenth of that.
+    let d = dev(4 << 20);
+    let pages: Vec<_> = (0..64).map(ramp).collect();
+    let t0 = std::time::Instant::now();
+    for (i, p) in pages.iter().enumerate() {
+        d.write_block(i * 8, p).unwrap();
+    }
+    let each = t0.elapsed() / pages.len() as u32;
+    assert!(
+        each < std::time::Duration::from_micros(500),
+        "a page took {:?} to pack",
+        each
+    );
+    assert!(
+        d.stats().compressed < 64 * PAGE / 2,
+        "the pages did not pack"
+    );
+    let mut out = alloc::vec![0u8; PAGE];
+    for (i, p) in pages.iter().enumerate() {
+        d.read_block(i * 8, &mut out).unwrap();
+        assert_eq!(&out, p);
+    }
+}
+
+#[test]
+fn comp_algorithm_picks_lzo_before_the_size_and_lz4_is_the_default() {
+    let d = Arc::new(Zram::new(8));
+    assert_eq!(d.algo(), Algo::Lz4);
+    d.set_algo(Algo::by_name("lzo-rle").unwrap()).unwrap();
+    d.set_disksize(1 << 20).unwrap();
+    assert_eq!(d.set_algo(Algo::Lz4), Err(LxError::EBUSY));
+    assert_eq!(d.algo().name(), "lzo-rle");
+    let p = ramp(3);
+    d.write_block(0, &p).unwrap();
+    let mut out = alloc::vec![0u8; PAGE];
+    d.read_block(0, &mut out).unwrap();
+    assert_eq!(out, p);
+    assert!(d.stats().compressed < PAGE / 2);
+    assert_eq!(Algo::by_name("zstd"), None);
+}
