@@ -12,6 +12,7 @@ use core::fmt::Write;
 
 use lock::Mutex;
 
+use super::send_signal::send_signal_to;
 use super::send_signal_to_process;
 use crate::error::LxResult;
 use crate::signal::Signal;
@@ -44,9 +45,16 @@ pub fn kill_hung_server(
     let proc = server.upgrade().ok_or(crate::error::LxError::ESRCH)?;
     let pid = proc.id();
     match zircon_object::task::ROOT_JOB.find_process(pid) {
-        Some(now) if alloc::sync::Arc::ptr_eq(&now, &proc) => kill_hung(pid as usize, what),
-        _ => Err(crate::error::LxError::ESRCH),
+        Some(now) if alloc::sync::Arc::ptr_eq(&now, &proc) => {}
+        _ => return Err(crate::error::LxError::ESRCH),
     }
+    // From here on the process itself is signalled, never its pid again: it
+    // may leave, and its pid be handed on, between the look above and the
+    // kill, and the kill must not follow the number to the next process.
+    let at_ms = (kernel_hal::timer::timer_now().as_nanos() / 1_000_000) as u64;
+    note_hung(pid as usize, what, at_ms);
+    say_where(&proc, what);
+    send_signal_to(&proc, Signal::SIGKILL)
 }
 
 /// Kill `pid`, a server found hung serving `what` ("disk vda", "/dev/dsp"),
@@ -58,14 +66,18 @@ pub fn kill_hung(pid: usize, what: &str) -> LxResult<()> {
     send_signal_to_process(pid, Signal::SIGKILL)
 }
 
+fn say_where_it_waits(pid: usize, what: &str) {
+    if let Some(process) = zircon_object::task::ROOT_JOB.find_process(pid as _) {
+        say_where(&process, what);
+    }
+}
+
 /// One log line per thread of the hung server, before it is killed: what
 /// each was doing (its state, the syscall it is in, the CPU it last ran
 /// on), so that a hang leaves more behind than its kill.
-fn say_where_it_waits(pid: usize, what: &str) {
+fn say_where(process: &zircon_object::task::Process, what: &str) {
     use zircon_object::object::KernelObject;
-    let Some(process) = zircon_object::task::ROOT_JOB.find_process(pid as _) else {
-        return;
-    };
+    let pid = process.id();
     for t in process.threads() {
         let info = t.get_thread_info();
         warn!(
@@ -182,6 +194,33 @@ mod server_tests {
                 .any(|l| l.split('\t').next() == Some(&alloc::format!("{pid}"))),
             "and nothing is noted as killed"
         );
+    }
+
+    #[test]
+    fn the_process_a_dead_servers_pid_was_handed_to_is_left_alone() {
+        use zircon_object::task::Job;
+        let server = Process::create(&ROOT_JOB, "served-test").unwrap();
+        let pid = server.id();
+        let weak = Arc::downgrade(&server);
+        // The server leaves its job but is still held (the link keeps it),
+        // and its pid is somebody else's now.
+        server.exit(0);
+        let job = Job::create_child(&ROOT_JOB).unwrap();
+        let next = Process::create_with_fixed_id_ext(&job, pid, "next", ()).unwrap();
+        assert!(Arc::ptr_eq(&ROOT_JOB.find_process(pid).unwrap(), &next));
+        assert_eq!(
+            kill_hung_server(&weak, "test"),
+            Err(crate::error::LxError::ESRCH),
+            "the next holder of the pid is not killed for the server"
+        );
+        assert!(
+            !hung_text()
+                .lines()
+                .any(|l| l.split('\t').next() == Some(&alloc::format!("{pid}"))),
+            "nor noted as hung"
+        );
+        assert!(!next.has_exited(), "and not killed");
+        next.exit(0);
     }
 
     #[test]
