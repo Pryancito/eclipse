@@ -35,6 +35,9 @@ const PI: usize = 0x0c;
 const GHC_AE: u32 = 1 << 31;
 const GHC_IE: u32 = 1 << 1;
 const CAP_S64A: u32 = 1 << 31;
+/// Staggered spin-up (§3.1.1): `PxCMD.SUD` is then the driver's to set, and
+/// an HBA reset clears it.
+const CAP_SSS: u32 = 1 << 27;
 
 // Port registers, by byte offset from the port's (§3.3).
 const PORTS: usize = 0x100;
@@ -52,7 +55,11 @@ const P_SERR: usize = 0x30;
 const P_CI: usize = 0x38;
 
 const CMD_ST: u32 = 1 << 0;
+const CMD_SUD: u32 = 1 << 1;
 const CMD_FRE: u32 = 1 << 4;
+/// `PxCMD.ICC` (bits 31:28): 1 asks the link to go to active.
+const CMD_ICC_MASK: u32 = 0xf << 28;
+const CMD_ICC_ACTIVE: u32 = 1 << 28;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const TFD_ERR: u32 = 1 << 0;
@@ -144,6 +151,17 @@ impl Regs {
     /// sees one (`DET` 1) gets a second to talk.
     pub fn disks(&self) -> Vec<usize> {
         let pi = self.read(PI);
+        // What QEMU never shows and a real machine may: a port whose
+        // device was never spun up (staggered spin-up, and `SUD` cleared
+        // by the HBA reset the kernel does for a driver that died) has no
+        // link at all, and a link the firmware left in partial or slumber
+        // is up but not active. Both are woken as Linux's
+        // `ahci_power_up` wakes them, before any link is looked at.
+        let cap = self.read(CAP);
+        for p in (0..32).filter(|p| pi & (1 << p) != 0) {
+            let cmd = self.port(p, P_CMD);
+            self.write(cmd, power_up(cap, self.read(cmd)));
+        }
         let det = |p: usize| self.read(self.port(p, P_SSTS)) & 0xf;
         let down: Vec<usize> = (0..32)
             .filter(|p| pi & (1 << p) != 0 && det(*p) != 3)
@@ -175,9 +193,7 @@ impl Regs {
                 // the device's first FIS, which after a reset is when
                 // its driver starts receiving: an ATAPI drive is left
                 // out here when it is known, and by `Port::new` when not.
-                ssts & 0xf == 3
-                    && (ssts >> 8) & 0xf == 1
-                    && self.read(self.port(p, P_SIG)) != SIG_ATAPI
+                link_up(ssts) && self.read(self.port(p, P_SIG)) != SIG_ATAPI
             })
             .collect()
     }
@@ -187,6 +203,25 @@ impl Regs {
         self.write(IS, u32::MAX);
         self.write(GHC, self.read(GHC) | GHC_IE);
     }
+}
+
+/// `PxCMD` as Linux's `ahci_power_up` leaves it: the device spun up when
+/// the HBA staggers spin-up (`SUD` is read-only 1 otherwise), and the link
+/// asked to go active. Nothing else of the register changes.
+fn power_up(cap: u32, cmd: u32) -> u32 {
+    let mut cmd = cmd & !CMD_ICC_MASK;
+    if cap & CAP_SSS != 0 {
+        cmd |= CMD_SUD;
+    }
+    cmd | CMD_ICC_ACTIVE
+}
+
+/// Whether `PxSSTS` says a device is there and talking: `DET` 3, as
+/// Linux's `ata_phys_link_online` has it. The power state (`IPM`) is not
+/// asked: a link in partial or slumber is up, and the first command
+/// issued wakes it.
+fn link_up(ssts: u32) -> bool {
+    ssts & 0xf == 3
 }
 
 /// What wakes a port's thread: the interrupt's thread counts each
@@ -656,6 +691,61 @@ pub fn joined(ios: &[Io]) -> usize {
 mod tests {
     use super::*;
     use crate::blk::{check, Msg, OP_FLUSH, OP_READ, OP_WRITE};
+
+    /// A staggered spin-up HBA after its reset leaves `SUD` clear, and the
+    /// disk behind it never links: the driver sets it, and asks the link
+    /// to go active, changing no other bit of `PxCMD`.
+    #[test]
+    fn every_port_is_spun_up_and_its_link_asked_to_go_active() {
+        // SSS: SUD set, ICC active, FRE and the rest kept.
+        assert_eq!(power_up(CAP_SSS, CMD_FRE), CMD_FRE | CMD_SUD | 1 << 28);
+        // ICC is replaced, not ORed: a slumber request (6) left by the
+        // firmware would read as 7, a reserved value.
+        assert_eq!(power_up(CAP_SSS, 6 << 28), CMD_SUD | 1 << 28);
+        // Without SSS, SUD is the HBA's (read-only 1): not written.
+        assert_eq!(power_up(0, 0), 1 << 28);
+        assert_eq!(power_up(0, 1 << 2 | 1 << 20), 1 << 2 | 1 << 20 | 1 << 28);
+    }
+
+    /// `DET` 3 is a link, whatever power state the firmware left it in:
+    /// QEMU's links are always active (`IPM` 1), a real disk's under
+    /// link power management may be partial (2) or slumber (6).
+    #[test]
+    fn a_link_in_partial_or_slumber_is_a_link() {
+        for ipm in [1, 2, 6] {
+            assert!(link_up(ipm << 8 | 3 << 4 | 3), "IPM {ipm}");
+        }
+        // A device seen but no phy communication, and no device.
+        assert!(!link_up(1 << 8 | 1));
+        assert!(!link_up(0));
+        assert!(!link_up(4), "phy offline");
+    }
+
+    /// The scan on registers in memory: a staggered spin-up HBA with one
+    /// disk whose link the firmware left in slumber is found, and its port
+    /// was spun up and woken.
+    #[test]
+    fn a_disk_left_in_slumber_on_a_staggered_hba_is_found_and_woken() {
+        let mut mem = vec![0u32; (PORTS + 2 * PORT_SIZE) / 4];
+        mem[CAP / 4] = CAP_SSS;
+        mem[PI / 4] = 0b11;
+        let port = |p: usize, r: usize| (PORTS + p * PORT_SIZE + r) / 4;
+        // Port 0: a disk, link up, slumber. Port 1: nothing there, but the
+        // reset dance is skipped when DET already reads 3, so give port 1
+        // DET 3 too with an ATAPI signature: left out for that reason only.
+        mem[port(0, P_SSTS)] = 6 << 8 | 3 << 4 | 3;
+        mem[port(0, P_SIG)] = 0x0000_0101;
+        mem[port(1, P_SSTS)] = 1 << 8 | 3 << 4 | 3;
+        mem[port(1, P_SIG)] = SIG_ATAPI;
+        // SAFETY: a buffer as long as every register the scan touches.
+        let regs = unsafe { Regs::new(mem.as_mut_ptr().cast()) };
+        assert_eq!(regs.disks(), vec![0]);
+        for p in 0..2 {
+            let cmd = mem[port(p, P_CMD)];
+            assert_eq!(cmd & CMD_SUD, CMD_SUD, "port {p} spun up");
+            assert_eq!(cmd & CMD_ICC_MASK, CMD_ICC_ACTIVE, "port {p} woken");
+        }
+    }
 
     #[test]
     fn a_command_fis_carries_the_command_the_lba_and_the_count() {

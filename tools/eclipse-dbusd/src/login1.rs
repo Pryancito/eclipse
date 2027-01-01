@@ -133,16 +133,17 @@ impl Failure {
 /// name once, put back in [`WHATS`] order so two callers that asked for the
 /// same set are the same set.
 ///
-/// An EMPTY `what` is accepted and means "nothing", exactly as logind takes
-/// it: `gdbus call ... Inhibit "" ...` is a lock that holds nothing off but is
-/// still a lock, and refusing it would break a caller that builds the string
-/// from an empty list of its own.
+/// An EMPTY `what`, or an empty name between two colons, is refused, as
+/// logind refuses it (`inhibit_what_from_string` splits with
+/// `EXTRACT_DONT_COALESCE_SEPARATORS`, so `sleep::idle` carries an empty
+/// word, and `method_inhibit` answers `InvalidArgs` for a `what` of no
+/// bits): a lock on nothing would hold a descriptor and protect nothing.
 pub fn parse_what(text: &str) -> Result<Vec<String>, Failure> {
     let mut seen: Vec<&str> = Vec::new();
+    if text.is_empty() {
+        return Err(Failure::invalid("Invalid what specification "));
+    }
     for part in text.split(':') {
-        if part.is_empty() {
-            continue;
-        }
         if !WHATS.contains(&part) {
             return Err(Failure::invalid(&format!(
                 "Invalid what specification {part}"
@@ -189,10 +190,21 @@ pub fn plan_inhibit(args: &[Arg], uid: u32, pid: u32, held: usize) -> Result<Inh
     };
     let what = parse_what(&what)?;
     let mode = parse_mode(&mode)?;
+    // logind: "Delay is only supported for shutdown/sleep". A delay lock on
+    // anything else would be listed in `DelayInhibited` and nothing would
+    // ever wait for it.
+    if mode == Mode::Delay && what.iter().any(|w| w != "shutdown" && w != "sleep") {
+        return Err(Failure::invalid(
+            "Delay inhibitors only supported for shutdown and sleep",
+        ));
+    }
     if held >= MAX_INHIBITORS {
+        // logind's own error for the same wall (`SD_BUS_ERROR_LIMITS_EXCEEDED`).
         return Err(Failure {
-            name: "org.freedesktop.login1.OperationInProgress".to_string(),
-            text: format!("Too many inhibitors held ({MAX_INHIBITORS})"),
+            name: "org.freedesktop.DBus.Error.LimitsExceeded".to_string(),
+            text: format!(
+                "Maximum number of inhibitors ({MAX_INHIBITORS}) reached, refusing further inhibitors."
+            ),
         });
     }
     Ok(Inhibitor {
@@ -1512,8 +1524,43 @@ mod tests {
         assert_eq!(parse_what("idle:sleep").unwrap(), ["sleep", "idle"]);
         assert_eq!(parse_what("sleep:idle").unwrap(), ["sleep", "idle"]);
         assert_eq!(parse_what("sleep:sleep").unwrap(), ["sleep"]);
-        assert_eq!(parse_what("").unwrap(), Vec::<String>::new());
-        assert_eq!(parse_what(":::").unwrap(), Vec::<String>::new());
+    }
+
+    /// logind refuses a `what` that names nothing (`w <= 0` in
+    /// `method_inhibit`) and, splitting without coalescing the colons, an
+    /// empty name between two of them: such a lock would hold a descriptor
+    /// and protect nothing.
+    #[test]
+    fn a_what_that_names_nothing_is_refused_the_way_logind_refuses_it() {
+        for what in ["", ":", ":::", "sleep::idle", "sleep:", ":sleep"] {
+            let bad = parse_what(what).unwrap_err();
+            assert_eq!(
+                bad.name, "org.freedesktop.DBus.Error.InvalidArgs",
+                "{what:?}"
+            );
+        }
+    }
+
+    /// A delay lock is only for shutdown and sleep: nothing waits on a delay
+    /// of `idle` or of a key, so logind refuses it instead of listing it.
+    #[test]
+    fn a_delay_lock_is_only_for_shutdown_and_sleep() {
+        let call = |what: &str, mode: &str| {
+            let args = [
+                Arg::Str(what.into()),
+                Arg::Str("w".into()),
+                Arg::Str("y".into()),
+                Arg::Str(mode.into()),
+            ];
+            plan_inhibit(&args, 0, 1, 0)
+        };
+        assert!(call("shutdown:sleep", "delay").is_ok());
+        assert!(call("sleep", "delay").is_ok());
+        for what in ["idle", "sleep:idle", "handle-lid-switch"] {
+            let bad = call(what, "delay").unwrap_err();
+            assert_eq!(bad.name, "org.freedesktop.DBus.Error.InvalidArgs", "{what}");
+            assert!(call(what, "block").is_ok(), "{what} as a block lock");
+        }
     }
 
     /// A `what` nobody honours is an error, not a lock: logind refuses it, and
@@ -1563,7 +1610,10 @@ mod tests {
         ];
         assert!(plan_inhibit(&args, 0, 1, MAX_INHIBITORS - 1).is_ok());
         let over = plan_inhibit(&args, 0, 1, MAX_INHIBITORS).unwrap_err();
-        assert!(over.text.contains("Too many"), "{}", over.text);
+        // logind's name for it: a caller that retries on `LimitsExceeded`
+        // must not see `OperationInProgress`, which means something else.
+        assert_eq!(over.name, "org.freedesktop.DBus.Error.LimitsExceeded");
+        assert!(over.text.contains("Maximum number"), "{}", over.text);
     }
 
     /// `block` and `delay` are separate sets. A session manager reads

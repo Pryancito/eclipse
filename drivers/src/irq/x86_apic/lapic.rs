@@ -111,6 +111,48 @@ pub fn highest_in_service() -> Option<u8> {
     None
 }
 
+/// Task priority: written 0 at init, so no vector is held off by what the
+/// firmware left there.
+const REG_TPR: (u32, u32) = (0x808, 0x080);
+
+/// What a firmware or a boot loader may leave in a Local APIC and QEMU's
+/// reset one never holds: vectors still in service (an interrupt whose EOI
+/// never came before the hand-over) block every vector of their priority
+/// class and below until this CPU ends them, and a task priority above 0
+/// holds vectors off for good. Linux's `setup_local_APIC` writes the TPR
+/// and then `apic_pending_intr_clear` EOIs until the ISR is empty; so does
+/// this, at most one EOI per vector. Returns the EOIs written.
+fn clear_stale_state(
+    mut highest_in_service: impl FnMut() -> Option<u8>,
+    mut eoi: impl FnMut(),
+    write_tpr: impl FnOnce(u32),
+) -> usize {
+    write_tpr(0);
+    let mut acked = 0;
+    while acked < 256 && highest_in_service().is_some() {
+        eoi();
+        acked += 1;
+    }
+    acked
+}
+
+/// [`clear_stale_state`] on this CPU's Local APIC. Only once its mode is
+/// published and, for xAPIC, `APIC_BASE` is (both read by `read_reg`).
+unsafe fn clear_stale_state_here() {
+    let acked = clear_stale_state(
+        highest_in_service,
+        || unsafe { write_reg(REG_EOI, 0) },
+        |v| unsafe { write_reg(REG_TPR, v) },
+    );
+    if acked > 0 {
+        crate::klog_warn!(
+            "[lapic] cpu {}: {} vector(s) left in service before the kernel took the Local APIC; ended",
+            lock::current_cpu_id(),
+            acked
+        );
+    }
+}
+
 /// Index of this CPU's slot in [`LOCAL_APICS`].
 fn slot_index() -> usize {
     let id = lock::current_cpu_id() as usize;
@@ -218,6 +260,7 @@ impl LocalApic {
                 .add(slot_index());
             slot.write(Some(LocalApic { inner }));
             APIC_BASE.store(base_vaddr, Ordering::Release);
+            clear_stale_state_here();
             Self::get().snapshot();
         }
     }
@@ -246,6 +289,7 @@ impl LocalApic {
                 .cast::<Option<LocalApic>>()
                 .add(slot_index());
             slot.write(Some(LocalApic { inner }));
+            clear_stale_state_here();
             Self::get().snapshot();
         }
     }
@@ -437,5 +481,49 @@ impl LocalApic {
     /// the TSC at boot to measure the rate the timer actually counts at.
     pub fn timer_current(&self) -> u32 {
         unsafe { self.inner.timer_current() }
+    }
+}
+
+#[cfg(test)]
+mod stale_state_tests {
+    use super::clear_stale_state;
+    use alloc::{vec, vec::Vec};
+    use core::cell::{Cell, RefCell};
+
+    /// An ISR as a set of vectors: an EOI ends the highest one in service,
+    /// as the Local APIC does.
+    fn run(in_service: &[u8], tpr: u32) -> (usize, Vec<u8>, u32) {
+        let isr = RefCell::new(in_service.to_vec());
+        let tpr = Cell::new(tpr);
+        let acked = clear_stale_state(
+            || isr.borrow().iter().copied().max(),
+            || {
+                let mut v = isr.borrow_mut();
+                if let Some(i) = (0..v.len()).max_by_key(|&i| v[i]) {
+                    v.remove(i);
+                }
+            },
+            |t| tpr.set(t),
+        );
+        (acked, isr.into_inner(), tpr.get())
+    }
+
+    /// A timer and a disk interrupt the firmware never ended are ended
+    /// before the kernel's first interrupt, and a TPR it raised is put back
+    /// to 0: QEMU's Local APIC comes up with neither.
+    #[test]
+    fn what_the_firmware_left_in_service_is_ended_and_the_priority_cleared() {
+        assert_eq!(run(&[0x30, 0xef], 0xf0), (2, vec![], 0));
+        assert_eq!(run(&[], 0x20), (0, vec![], 0), "nothing in service");
+        assert_eq!(run(&[], 0), (0, vec![], 0));
+    }
+
+    /// An ISR that never empties (a Local APIC that ignores the EOI) is
+    /// given one EOI per vector and left, not spun on forever.
+    #[test]
+    fn an_isr_that_never_empties_is_given_up_on() {
+        let eois = Cell::new(0usize);
+        let acked = clear_stale_state(|| Some(0x40), || eois.set(eois.get() + 1), |_| {});
+        assert_eq!((acked, eois.get()), (256, 256));
     }
 }
