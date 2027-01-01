@@ -961,16 +961,20 @@ impl CowFs {
         }
         self.store_root(REFS_TREE, self.refs_root)?;
         self.store_root(CSUM_TREE, self.csum_root)?;
-        // The transaction's data first, before any of its nodes are handed
-        // over: a disk that refuses it (a bad sector, `dm-error` for a
-        // while) fails this commit with the trees still whole in memory and
-        // the data still buffered, and the next commit writes both. Only a
-        // refused node, below, aborts the mount (generic/484: a failed
-        // `fdatasync`, then the disk works again and `syncfs` succeeds).
-        self.raw.sync()?;
         // New nodes first, made durable before the superblock points at them.
         let nodes = self.st.take_dirty();
-        if let Err(e) = write_home(&*self.raw, &nodes).and_then(|_| self.raw.sync()) {
+        let written = write_home(&*self.raw, &nodes);
+        let synced = written.and_then(|_| self.raw.sync());
+        // A device that keeps what it could not write (the kernel's write
+        // buffer) still holds every node when its flush fails, data of the
+        // transaction included: the commit fails, the superblock stays
+        // where it was, and the next flush writes them all. So a disk that
+        // refuses writes for a while (a bad sector, `dm-error`) fails this
+        // commit without stopping the mount (generic/484: a failed
+        // `fdatasync`, then the disk works again and `syncfs` succeeds).
+        if written.is_ok() && self.raw.keeps_unwritten() {
+            synced?;
+        } else if let Err(e) = synced {
             warn!(
                 "eclipsefs: writing the tree nodes of a commit failed ({:?}); no more commits on this mount",
                 e
@@ -2729,6 +2733,21 @@ impl CowFs {
     /// Free the orphans made since mount that are no longer open; returns
     /// how many. Whoever mounted calls it after files close (the kernel,
     /// from its commit timer).
+    /// See [`EclipseFS::reclaim_space`](crate::EclipseFS): the closed
+    /// orphans freed, and a commit if that or an earlier free holds
+    /// blocks back until one. Whether anything may have come free.
+    pub fn reclaim_space(&mut self) -> Result<bool> {
+        if self.read_only || self.aborted || self.nested {
+            return Ok(false);
+        }
+        let freed = self.purge_orphans()? > 0;
+        if !freed && self.sp.alloc.deferred_blocks() == 0 {
+            return Ok(false);
+        }
+        self.flush()?;
+        Ok(true)
+    }
+
     pub fn purge_orphans(&mut self) -> Result<usize> {
         if self.read_only {
             return Ok(0);
@@ -4150,10 +4169,10 @@ impl CowFs {
         }
         let mut out = Vec::new();
         let end = start.saturating_add(len);
-        if len == 0 || start >= inode.size {
+        if len == 0 {
             return Ok(out);
         }
-        if inode.size <= INLINE_MAX as u64 {
+        if inode.size <= INLINE_MAX as u64 && start < inode.size {
             if let Some(v) = self.inline_data(ino)? {
                 out.push(FileMapping {
                     logical: 0,
@@ -4166,7 +4185,9 @@ impl CowFs {
                 return Ok(out);
             }
         }
-        let last_blk = inode.size.div_ceil(BS);
+        // Past the end too: space preallocated there (`fallocate -k`) is
+        // the file's, and Linux reports it (generic/483).
+        let last_blk = u64::MAX / BS;
         let to = end.div_ceil(BS).min(last_blk);
         let mut cur = start / BS;
         while cur < to {

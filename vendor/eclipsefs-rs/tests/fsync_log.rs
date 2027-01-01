@@ -812,3 +812,35 @@ fn data_in_a_chunk_made_since_the_commit_survives_the_crash() {
         after.check().unwrap();
     }
 }
+
+/// Bytes of `ino` mapped past `from`, as `fiemap` answers them.
+fn mapped_past(fs: &mut EclipseFS, ino: u64, from: u64) -> u64 {
+    fs.fiemap(ino, 0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|m| (m.logical + m.length).saturating_sub(m.logical.max(from)))
+        .sum()
+}
+
+/// Blocks preallocated past the end (`fallocate -k`) and then fsynced are
+/// still the file's after a power cut, and `fiemap` shows them there as
+/// Linux does (generic/483), also when the file was first cut back to its
+/// size.
+#[test]
+fn preallocation_past_the_end_survives_a_crash_after_fsync() {
+    let (disk, mut fs) = fresh(64 * MIB);
+    let a = committed_file(&mut fs, "a", &pattern(1, 256 << 10));
+    let b = committed_file(&mut fs, "b", &pattern(2, 256 << 10));
+    fs.sync().unwrap();
+    fs.fallocate(a, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20).unwrap();
+    fs.fsync(a).unwrap();
+    fs.truncate(b, 256 << 10).unwrap();
+    fs.fallocate(b, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20).unwrap();
+    fs.fsync(b).unwrap();
+    let mut after = crash(&disk);
+    for f in [a, b] {
+        assert_eq!(after.stat(f).unwrap().size, 256 << 10);
+        assert_eq!(mapped_past(&mut after, f, 256 << 10), 1 << 20, "file {f}");
+    }
+    after.check().unwrap();
+}

@@ -913,3 +913,28 @@ fn the_blocks_a_write_back_lands_are_kept_up_to_the_limit() {
     assert_eq!(wb.dirty_bytes(), 0, "the run landed");
     assert_eq!(wb.kept_bytes(), 2 * 4096, "and no more than the limit");
 }
+
+/// A commit the disk refuses (generic/484, `dm-error` for a while) keeps
+/// everything in the buffer: once the disk works again the next commit
+/// goes through, and a fresh mount sees the file.
+#[test]
+fn a_commit_the_disk_refused_goes_through_once_it_works_again() {
+    let (disk, mut fs) = mounted(64 << 20);
+    let root = fs.root_ino();
+    let ino = fs
+        .create(root, "f", eclipsefs::FileKind::Regular, 0o644, 0)
+        .unwrap();
+    fs.write(ino, 0, &[0x5a; 20000]).unwrap();
+    *disk.fail_writes.lock() = true;
+    assert!(fs.sync().is_err());
+    *disk.fail_writes.lock() = false;
+    fs.sync().unwrap();
+    drop(fs);
+    let mut again =
+        eclipsefs::EclipseFS::mount(disk.clone() as Arc<dyn BlockDevice>, true).unwrap();
+    again.check().unwrap();
+    let ino = again.lookup(again.root_ino(), "f").unwrap();
+    let mut back = [0u8; 20000];
+    assert_eq!(again.read(ino, 0, &mut back).unwrap(), 20000);
+    assert!(back.iter().all(|&b| b == 0x5a));
+}

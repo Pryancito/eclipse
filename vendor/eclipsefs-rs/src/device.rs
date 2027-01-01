@@ -26,6 +26,14 @@ pub trait BlockDevice: Send + Sync {
     /// a device that keeps them in memory may answer them as verified from
     /// now on, for as long as what it keeps is still these very bytes.
     fn mark_verified(&self, _offset: u64, _data: &[u8]) {}
+
+    /// Whether a write that fails at [`sync`](Self::sync) stays with the
+    /// device, to be written by the next one: a write buffer that keeps
+    /// the blocks the disk refused. A device that answers `true` loses
+    /// nothing of a failed flush, and the filesystem may go on after it.
+    fn keeps_unwritten(&self) -> bool {
+        false
+    }
 }
 
 impl BlockDevice for Arc<dyn BlockDevice> {
@@ -46,6 +54,9 @@ impl BlockDevice for Arc<dyn BlockDevice> {
     }
     fn mark_verified(&self, offset: u64, data: &[u8]) {
         (**self).mark_verified(offset, data)
+    }
+    fn keeps_unwritten(&self) -> bool {
+        (**self).keeps_unwritten()
     }
 }
 

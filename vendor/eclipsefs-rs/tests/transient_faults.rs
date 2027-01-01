@@ -75,6 +75,9 @@ impl BlockDevice for Flaky {
     fn size(&self) -> u64 {
         self.disk.size()
     }
+    fn keeps_unwritten(&self) -> bool {
+        true
+    }
 }
 
 const SIZE: u64 = 4 * MIB as u64;
