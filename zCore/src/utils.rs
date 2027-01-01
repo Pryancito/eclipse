@@ -90,7 +90,7 @@ pub fn boot_options() -> BootOptions {
 fn exit_status(raw: Option<i64>) -> i32 {
     let code = match raw {
         None => -1,
-        Some(sig) if sig < 0 => 128 + ((-sig) & 0x7f),
+        Some(sig) if sig < 0 => 128 + (sig.unsigned_abs() & 0x7f) as i64,
         Some(code) => code,
     };
     code.clamp(i32::MIN as i64, i32::MAX as i64) as i32
@@ -374,7 +374,10 @@ mod exit_status_tests {
     /// the kernel down on its way out.
     #[test]
     fn an_absurd_raw_code_saturates_instead_of_overflowing() {
-        assert_eq!(exit_status(Some(i64::MIN)), i32::MAX);
+        // A negative code is a signal, the 0x80 core-dump bit masked off
+        // (`128 + n`): `-i64::MIN` has no low bits, so it reads as signal 0.
+        assert_eq!(exit_status(Some(i64::MIN)), 128);
+        assert_eq!(exit_status(Some(-(0x80 | 11))), 128 + 11);
         assert_eq!(exit_status(Some(i64::MAX)), i32::MAX);
         assert_eq!(exit_status(Some(i32::MAX as i64 + 1)), i32::MAX);
     }
