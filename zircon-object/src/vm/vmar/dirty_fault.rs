@@ -29,7 +29,10 @@ impl VmMapping {
             let Some(&recorded) = inner.flags.get(idx) else {
                 return false;
             };
-            ((vaddr - inner.addr + inner.vmo_offset) / PAGE_SIZE, recorded)
+            (
+                (vaddr - inner.addr + inner.vmo_offset) / PAGE_SIZE,
+                recorded,
+            )
         };
         // A store the file cannot give room to is `SIGBUS`: the ordinary
         // path says so. Asked with no lock held, as there.
