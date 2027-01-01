@@ -157,15 +157,48 @@ fn the_memory_of_a_process_that_serves_a_disk_never_goes_to_swap() {
         ours(&objects()),
         "the shape this test turns on: a swappable object"
     );
-    keep_resident(PID);
+    keep_resident(&proc);
     assert!(
         !ours(&objects()),
         "a disk server's memory was offered to swap"
     );
+    // Another process wearing the same number (the server's, reaped, given
+    // again) is no disk server.
+    let job = zircon_object::task::ROOT_JOB.create_child().unwrap();
+    let same_pid = Process::create_with_fixed_id_ext(
+        &job,
+        PID,
+        "not-a-disk",
+        LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0),
+    )
+    .unwrap();
+    let theirs = anon(4, 9);
+    same_pid
+        .vmar()
+        .map_ext(
+            Some(0x3_d7b0_0000),
+            theirs.clone(),
+            0,
+            4 * PAGE,
+            rw,
+            rw,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    assert!(
+        objects()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|o| Arc::ptr_eq(&o, &theirs)),
+        "a process was kept out of swap for the pid it was given"
+    );
+    same_pid.exit(0);
     proc.exit(0);
     let _ = resident(&crate::process::live_processes());
     assert!(
-        !RESIDENT.lock().contains(&PID),
+        !RESIDENT.lock().contains(&proc.birth()),
         "a gone server stays listed"
     );
 }
