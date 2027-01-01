@@ -217,13 +217,24 @@ impl LogicalIdMap {
     ///
     /// The registered set is authoritative and costs one relaxed load of a
     /// line that is read-only in the steady state.
+    ///
+    /// Before anything is registered only the boot CPU runs, and it is
+    /// logical 0 by definition, so 0 is the only id worth believing there.
+    /// That window is not one where "the publisher is all we have": it is the
+    /// one where the publisher has not been *written* yet. On x86_64 the boot
+    /// CPU reaches its first lock (`primary_init_early` logs) before
+    /// `trapframe::init` points `GSBASE` at its region, so `gs:` reads
+    /// whatever the firmware left at that address; on aarch64 `TPIDR_EL1`
+    /// holds whatever reset left. A real-hardware boot read 99 there and
+    /// stopped on "cpu 99 has no logical id". Refusing it sends the caller to
+    /// [`Self::resolve`], which answers 0 in this window.
     #[inline]
     pub fn accepts_published(&self, logical: u8) -> bool {
         let registered = self.registered.load(Ordering::Relaxed);
-        // `registered == 0` is the pre-SMP window, where the publisher is all
-        // we have.
-        registered == 0
-            || ((logical as usize) < MAX_CORE_NUM && registered & (1u64 << logical) != 0)
+        if registered == 0 {
+            return logical == 0;
+        }
+        (logical as usize) < MAX_CORE_NUM && registered & (1u64 << logical) != 0
     }
 
     /// Record a logical id that [`Self::accepts_published`] rejected. No
@@ -456,9 +467,9 @@ mod logical_id_tests {
     #[test]
     fn a_published_id_is_believed_only_while_it_names_a_registered_cpu() {
         let map = LogicalIdMap::new();
-        // Pre-SMP the publisher is all we have.
+        // Pre-SMP only the boot CPU runs: 0 is believed, nothing else is.
         assert!(map.accepts_published(0));
-        assert!(map.accepts_published(48));
+        assert!(!map.accepts_published(48));
         map.register(0, 0);
         map.register(1, 1);
         assert!(map.accepts_published(0));
@@ -603,6 +614,27 @@ mod logical_id_tests {
             NO_CPU,
             "the AP that never started still answers as a live CPU"
         );
+    }
+
+    #[test]
+    fn an_unwritten_publisher_before_any_registration_is_the_boot_cpu() {
+        // The boot CPU takes its first locks before it has written its own
+        // publisher: x86 `GS` still points wherever the firmware left it, and
+        // a real machine read 99 out of it. Believing that number indexed a
+        // per-CPU slot that does not exist and stopped the boot. Nothing is
+        // registered yet, so the answer is 0 -- the one CPU that runs.
+        let map = LogicalIdMap::new();
+        for garbage in [1u8, 63, 99, 0x80, NO_CPU] {
+            assert!(
+                !map.accepts_published(garbage),
+                "pre-SMP publisher {} believed",
+                garbage
+            );
+        }
+        // Refused, the caller falls back to the hardware id, which answers
+        // the boot CPU in this window whatever it is.
+        assert_eq!(map.resolve(0x63), 0);
+        assert!(map.accepts_published(0));
     }
 
     #[test]
