@@ -712,6 +712,25 @@ fn bring_up(index: usize, base: u64) -> Result<Unit, &'static str> {
     if !unit.gcmd(gcmd::TE, true) {
         return Err("translation would not turn on");
     }
+    // A firmware with pre-boot DMA protection leaves its protected memory
+    // regions on, and DMA into them stays blocked behind the translation
+    // (Linux turns them off right after enabling translation, in
+    // `init_dmars`). QEMU's unit has none.
+    if caps.protected_regions() {
+        let pmen = unit.r32(reg::PMEN);
+        if pmen & vtd::PMEN_EPM != 0 {
+            crate::klog_warn!(
+                "iommu: vt-d unit {index}: the firmware left protected memory regions on; turning them off"
+            );
+            unit.w32(reg::PMEN, vtd::pmen_off(pmen));
+            if !(0..SPINS).any(|_| unit.r32(reg::PMEN) & vtd::PMEN_PRS == 0) {
+                crate::klog_err!(
+                    "iommu: vt-d unit {index}: the protected memory regions stayed on (PMEN {:#x})",
+                    unit.r32(reg::PMEN)
+                );
+            }
+        }
+    }
     Ok(unit)
 }
 

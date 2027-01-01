@@ -298,6 +298,8 @@ pub mod reg {
     pub const CCMD: usize = 0x28;
     pub const FSTS: usize = 0x34;
     pub const FECTL: usize = 0x38;
+    /// Protected memory enable (EPM bit 31, PRS status bit 0).
+    pub const PMEN: usize = 0x64;
     /// Invalidation queue head, tail and address; completion status.
     pub const IQH: usize = 0x80;
     pub const IQT: usize = 0x88;
@@ -333,6 +335,20 @@ pub fn gcmd_value(gsts: u32, command: u32, on: bool) -> u32 {
     }
 }
 
+/// `PMEN`: enable protected memory (31) and its status (0). A firmware
+/// with pre-boot DMA protection leaves the protected regions on; QEMU's
+/// unit has none and reads 0, so nothing there shows a kernel that forgot
+/// them.
+pub const PMEN_EPM: u32 = 1 << 31;
+pub const PMEN_PRS: u32 = 1;
+
+/// The `PMEN` value that turns the protected regions off, as Linux's
+/// `iommu_disable_protect_mem_regions` writes it: EPM clear, every other
+/// bit as it read.
+pub fn pmen_off(pmen: u32) -> u32 {
+    pmen & !PMEN_EPM
+}
+
 /// What a unit can do, from its CAP and ECAP registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
@@ -346,6 +362,11 @@ impl Caps {
         1 << (4 + 2 * (self.cap & 7))
     }
     /// The write buffer has to be flushed before an invalidation.
+    /// Protected low / high memory regions (PLMR bit 5, PHMR bit 6): a
+    /// unit with either has a `PMEN` a firmware may have left on.
+    pub fn protected_regions(&self) -> bool {
+        self.cap & (1 << 5 | 1 << 6) != 0
+    }
     pub fn rwbf(&self) -> bool {
         self.cap & (1 << 4) != 0
     }
@@ -1013,6 +1034,23 @@ mod tests {
             gcmd_value(gcmd::SRTP | gcmd::TE, gcmd::WBF, true),
             gcmd::TE | gcmd::WBF
         );
+    }
+
+    /// The protected memory regions a firmware left on are turned off the
+    /// way Linux turns them off, once translation is on: EPM cleared and
+    /// nothing else; and only a unit whose CAP says it has them (PLMR bit
+    /// 5, PHMR bit 6) has the register at all.
+    #[test]
+    fn the_protected_memory_regions_the_firmware_left_are_turned_off() {
+        assert_eq!(reg::PMEN, 0x64);
+        assert_eq!(pmen_off(0x8000_0001), 0x0000_0001);
+        assert_eq!(pmen_off(0x8000_0000), 0);
+        assert_eq!(pmen_off(0), 0);
+        let c = |cap: u64| Caps { cap, ecap: 0 }.protected_regions();
+        assert!(c(1 << 5), "PLMR");
+        assert!(c(1 << 6), "PHMR");
+        assert!(!c(0), "none");
+        assert!(!c(1 << 4 | 1 << 7), "the neighbours are RWBF and CM");
     }
 
     /// Each capability field from its own bits, with the neighbour bit
