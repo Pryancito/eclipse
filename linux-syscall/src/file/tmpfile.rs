@@ -18,7 +18,54 @@ use rcore_fs::vfs::{FileType, INode};
 pub(super) const O_TMPFILE_BIT: usize = 0o20000000;
 
 /// The unnamed files that may still be given a name, by `(dev, inode)`.
-static LINKABLE: Mutex<BTreeMap<(usize, usize), Weak<dyn INode>>> = Mutex::new(BTreeMap::new());
+static LINKABLE: Mutex<Linkable> = Mutex::new(Linkable::new());
+
+/// [`LINKABLE`]: the files by `(dev, inode)`, each held weakly, so that a
+/// file closed without a name leaves an entry that is dropped later.
+///
+/// Those entries go in a sweep, and a sweep at every open walked every
+/// file still open: with the 200000 that generic/531 keeps open, opening
+/// them all cost a walk of billions of entries. A sweep now comes only
+/// once the map has doubled since the last one left it, so what the
+/// sweeps walk stays within a few times the number of files opened.
+pub(super) struct Linkable {
+    files: BTreeMap<(usize, usize), Weak<dyn INode>>,
+    /// The size at which the next sweep comes.
+    sweep_at: usize,
+    /// How many entries the sweeps have looked at, in all.
+    swept: usize,
+}
+
+/// The size of the first sweep, and the least a sweep leaves to the next.
+const FIRST_SWEEP: usize = 64;
+
+impl Linkable {
+    pub(super) const fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            sweep_at: FIRST_SWEEP,
+            swept: 0,
+        }
+    }
+
+    /// Keep `inode` as one that may be given a name.
+    pub(super) fn insert(&mut self, key: (usize, usize), inode: Weak<dyn INode>) {
+        if self.files.len() >= self.sweep_at {
+            self.swept += self.files.len();
+            self.files.retain(|_, w| w.strong_count() > 0);
+            self.sweep_at = (self.files.len() * 2).max(FIRST_SWEEP);
+        }
+        self.files.insert(key, inode);
+    }
+
+    /// Take the file at `key`: whether it was there to be named.
+    pub(super) fn take(&mut self, key: &(usize, usize)) -> bool {
+        self.files.remove(key).is_some()
+    }
+}
+
+#[cfg(test)]
+mod linkable_tests;
 
 /// A different name each time, for the moment the file has one.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -43,7 +90,7 @@ pub(super) fn take_linkable(inode: &Arc<dyn INode>) -> bool {
     let Ok(m) = inode.metadata() else {
         return false;
     };
-    LINKABLE.lock().remove(&(m.dev, m.inode)).is_some()
+    LINKABLE.lock().take(&(m.dev, m.inode))
 }
 
 impl Syscall<'_> {
@@ -86,9 +133,9 @@ impl Syscall<'_> {
         let open =
             OpenFlags::from_bits_truncate(flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()));
         if !open.contains(OpenFlags::EXCLUSIVE) {
-            let mut linkable = LINKABLE.lock();
-            linkable.retain(|_, w| w.strong_count() > 0);
-            linkable.insert((metadata.dev, metadata.inode), Arc::downgrade(&inode));
+            LINKABLE
+                .lock()
+                .insert((metadata.dev, metadata.inode), Arc::downgrade(&inode));
         }
         // `d_tmpfile` names it `#<ino>`, which `/proc/self/fd` shows.
         let shown = alloc::format!("{}/#{}", at.trim_end_matches('/'), metadata.inode);

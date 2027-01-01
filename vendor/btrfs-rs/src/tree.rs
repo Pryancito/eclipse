@@ -447,16 +447,23 @@ impl<'a> Tree<'a> {
 
     fn header_template(&self, tree: u64, bytenr: u64, generation: u64, level: u8) -> Vec<u8> {
         let mut b = alloc::vec![0u8; self.vol.nodesize];
+        self.set_header(&mut b, tree, bytenr, generation, level);
+        b
+    }
+
+    /// The header every block this code writes gets, all but `nritems`;
+    /// the checksum is left zero, for the flush to fill.
+    fn set_header(&self, b: &mut [u8], tree: u64, bytenr: u64, generation: u64, level: u8) {
+        b[header::OFF_CSUM..header::OFF_FSID].fill(0);
         let fsid = self.vol.sb.fsid();
         b[header::OFF_FSID..header::OFF_FSID + 16].copy_from_slice(&fsid);
         b[header::OFF_CHUNK_TREE_UUID..header::OFF_CHUNK_TREE_UUID + 16]
             .copy_from_slice(&self.vol.chunk_tree_uuid);
-        header::set_bytenr(&mut b, bytenr);
-        header::set_flags(&mut b, HEADER_FLAG_WRITTEN | BACKREF_REV_MIXED);
-        header::set_generation(&mut b, generation);
-        header::set_owner(&mut b, tree);
-        header::set_level(&mut b, level);
-        b
+        header::set_bytenr(b, bytenr);
+        header::set_flags(b, HEADER_FLAG_WRITTEN | BACKREF_REV_MIXED);
+        header::set_generation(b, generation);
+        header::set_owner(b, tree);
+        header::set_level(b, level);
     }
 
     fn write_leaf(
@@ -526,6 +533,33 @@ impl<'a> Tree<'a> {
             node::set_generation(&mut b, slot, *gen);
         }
         self.vol.write_block(bytenr, b)
+    }
+
+    /// Make `edit` to node `bytenr` in its block as it stands, with the
+    /// header [`Self::write_node`] gives: `false`, and nothing written,
+    /// when it is an insert into a full node, which has to split.
+    ///
+    /// The rebuild this replaces read every pointer of the node into a
+    /// list and wrote them all back, at every level of every insert and
+    /// delete: with a few hundred pointers a node, that was most of what a
+    /// small insert cost (generic/531, 20000 `O_TMPFILE` files).
+    fn edit_node(
+        &mut self,
+        tree: u64,
+        bytenr: u64,
+        generation: u64,
+        level: u8,
+        edit: NodeEdit,
+    ) -> Result<bool> {
+        let block = self.vol.read_block(bytenr)?;
+        let mut b = (*block).clone();
+        drop(block);
+        if !edit_node_into(&mut b, self.vol.nodesize, edit) {
+            return Ok(false);
+        }
+        self.set_header(&mut b, tree, bytenr, generation, level);
+        self.vol.write_block(bytenr, b)?;
+        Ok(true)
     }
 
     fn items_size(items: &[(Key, Vec<u8>)]) -> usize {
@@ -638,8 +672,22 @@ impl<'a> Tree<'a> {
             node::key(&child_block, 0)
         };
         drop(child_block);
-        let mut ptrs = self.node_ptrs(bytenr)?;
         let generation = self.vol.transid;
+        let edit = match split {
+            None => NodeEdit::Key(slot, child_key0),
+            Some((key, ptr)) => NodeEdit::Insert {
+                slot,
+                key0: child_key0,
+                key,
+                ptr,
+                generation,
+            },
+        };
+        if self.edit_node(tree, bytenr, generation, level, edit)? {
+            return Ok((None, inserted));
+        }
+        // A full node: split, from its pointers.
+        let mut ptrs = self.node_ptrs(bytenr)?;
         ptrs[slot].0 = child_key0;
 
         let result = if let Some((new_key, new_ptr)) = split {
@@ -798,14 +846,13 @@ impl<'a> Tree<'a> {
         let child = self.cow_child(tree, bytenr, slot, level - 1)?;
 
         let outcome = self.delete_rec(tree, child, level - 1, key)?;
-        let mut ptrs = self.node_ptrs(bytenr)?;
         let generation = self.vol.transid;
-        match outcome {
+        let edit = match outcome {
             DeleteOutcome::Empty => {
                 self.alloc
                     .free_tree_block(child, tree, level - 1, self.meta_flags(tree))?;
                 self.vol.forget_block(child);
-                ptrs.remove(slot);
+                NodeEdit::Remove(slot)
             }
             DeleteOutcome::Done => {
                 let child_block = self.vol.read_block(child)?;
@@ -815,11 +862,13 @@ impl<'a> Tree<'a> {
                     node::key(&child_block, 0)
                 };
                 drop(child_block);
-                ptrs[slot].0 = child_key0;
+                NodeEdit::Key(slot, child_key0)
             }
-        }
-        self.write_node(tree, bytenr, generation, level, &ptrs)?;
-        Ok(if ptrs.is_empty() {
+        };
+        // A removal never needs room, so the edit is always made.
+        self.edit_node(tree, bytenr, generation, level, edit)?;
+        let left = header::nritems(&self.vol.read_block(bytenr)?);
+        Ok(if left == 0 {
             DeleteOutcome::Empty
         } else {
             DeleteOutcome::Done
@@ -1045,5 +1094,59 @@ fn leaf_slot(block: &[u8], key: &Key) -> core::result::Result<usize, usize> {
     Err(lo)
 }
 
+/// What a descent changes in a node on its way back up.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NodeEdit {
+    /// The child at the slot starts at this key now.
+    Key(usize, Key),
+    /// The child at `slot` starts at `key0` now, and split: its new right
+    /// sibling, which starts at `key`, goes right after it.
+    Insert {
+        slot: usize,
+        key0: Key,
+        key: Key,
+        ptr: u64,
+        generation: u64,
+    },
+    /// The child at the slot went.
+    Remove(usize),
+}
+
+/// Make `edit` to the pointers of node block `b`, as a rebuild from the
+/// list of them would write them, the slots past the last left zero:
+/// `false`, and `b` unchanged, for an insert into a full node.
+pub(crate) fn edit_node_into(b: &mut [u8], nodesize: usize, edit: NodeEdit) -> bool {
+    let n = header::nritems(b) as usize;
+    let at = |slot: usize| HEADER_SIZE + slot * KEY_PTR_SIZE;
+    match edit {
+        NodeEdit::Key(slot, key) => node::set_key(b, slot, &key),
+        NodeEdit::Insert {
+            slot,
+            key0,
+            key,
+            ptr,
+            generation,
+        } => {
+            if n >= node::max_items(nodesize) {
+                return false;
+            }
+            node::set_key(b, slot, &key0);
+            b.copy_within(at(slot + 1)..at(n), at(slot + 2));
+            node::set_key(b, slot + 1, &key);
+            node::set_blockptr(b, slot + 1, ptr);
+            node::set_generation(b, slot + 1, generation);
+            header::set_nritems(b, n as u32 + 1);
+        }
+        NodeEdit::Remove(slot) => {
+            b.copy_within(at(slot + 1)..at(n), at(slot));
+            b[at(n - 1)..at(n)].fill(0);
+            header::set_nritems(b, n as u32 - 1);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod leaf_edit_tests;
+#[cfg(test)]
+mod node_edit_tests;
