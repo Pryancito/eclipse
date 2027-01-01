@@ -3568,23 +3568,6 @@ fn a_clone_past_the_end_zeroes_what_a_mapping_stored_past_the_old_end() {
 /// file capabilities go; a dedupe, which changes no byte, keeps them.
 #[test]
 fn a_reflink_takes_the_destinations_capabilities_and_a_dedupe_does_not() {
-    use rcore_fs::vfs::{XattrCall, XattrOut};
-    let has_caps = |f: &Arc<dyn INode>| {
-        matches!(
-            f.xattr(XattrCall::Get("security.capability")),
-            Some(Ok(XattrOut::Value(_)))
-        )
-    };
-    let give_caps = |f: &Arc<dyn INode>| {
-        let mut v = alloc::vec![0u8; 20];
-        v[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
-        let set = f.xattr(XattrCall::Set {
-            name: "security.capability",
-            value: &v,
-            flags: 0,
-        });
-        assert_eq!(set, Some(Ok(XattrOut::Done)));
-    };
     let disk = formatted(32 << 20);
     let fs = mount(&disk);
     let root = fs.root_inode();
@@ -3599,4 +3582,71 @@ fn a_reflink_takes_the_destinations_capabilities_and_a_dedupe_does_not() {
     assert!(has_caps(&dst), "the dedupe took the capabilities");
     ctx.ioctl(d, FICLONE, &mut s.to_le_bytes()).unwrap();
     assert!(!has_caps(&dst), "the reflink left the capabilities on");
+}
+
+fn has_caps(f: &Arc<dyn INode>) -> bool {
+    use rcore_fs::vfs::{XattrCall, XattrOut};
+    matches!(
+        f.xattr(XattrCall::Get("security.capability")),
+        Some(Ok(XattrOut::Value(_)))
+    )
+}
+
+/// A v2 `vfs_cap_data` on `f`, as `setcap` writes it.
+fn give_caps(f: &Arc<dyn INode>) {
+    use rcore_fs::vfs::{XattrCall, XattrOut};
+    let mut v = alloc::vec![0u8; 20];
+    v[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+    let set = f.xattr(XattrCall::Set {
+        name: "security.capability",
+        value: &v,
+        flags: 0,
+    });
+    assert_eq!(set, Some(Ok(XattrOut::Done)));
+    assert!(has_caps(f));
+}
+
+/// generic/683-688: an fallocate of any mode takes the file capabilities,
+/// as a write does.
+#[test]
+fn an_fallocate_takes_the_files_capabilities() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let inode = file_with(&root, "f", &pattern(2 * BS, 6));
+    let file = File::new(inode.clone(), OpenFlags::RDWR, String::from("/efs-test/f"));
+    for mode in [0, 0x1, 0x3, 0x10] {
+        give_caps(&inode);
+        eclipsefs_fallocate(&file, mode, 0, BS as u64)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !has_caps(&inode),
+            "mode {:#x} left the capabilities on",
+            mode
+        );
+    }
+}
+
+/// generic/628: a reflink into a file opened `O_DSYNC` is on the disk when
+/// the call returns: a power cut right after it keeps the shared data.
+#[test]
+fn a_reflink_into_a_sync_file_is_on_the_disk_when_it_returns() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(4 * BS, 8);
+    file_with(&root, "a", &data);
+    file_with(&root, "b", b"");
+    fs.sync().unwrap();
+    let ctx = Ctx::root();
+    let s = ctx.open(root.find("a").unwrap(), OpenFlags::RDONLY);
+    let d = ctx.open(root.find("b").unwrap(), OpenFlags::RDWR | OpenFlags::DSYNC);
+    ctx.ioctl(d, FICLONE, &mut s.to_le_bytes()).unwrap();
+    // The disk as a power cut now leaves it.
+    let cut = Arc::new(RamDisk {
+        bytes: Mutex::new(disk.bytes.lock().clone()),
+    });
+    let after = mount(&cut);
+    assert_eq!(read_all(&after.root_inode().find("b").unwrap()), data);
 }
