@@ -1304,3 +1304,66 @@ fn a_node_taken_over_waits_again_while_its_opens_are_opened_again() {
     assert_eq!(echo.node.0.until.load(Ordering::Acquire), 0);
     assert_eq!(ready(&open), (false, false, true, true));
 }
+
+#[test]
+fn an_open_the_dead_server_answered_after_the_take_over_is_asked_of_the_next() {
+    let mut echo = input_echo();
+    // A server that holds the answer to one open until told to give it,
+    // naming it 8, as the next echo server names its first open too.
+    let (ours, theirs) = Fifo::create(SLOTS * 2, MSG);
+    let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
+    let slow = Arc::new(Link::new(ours, window).unwrap());
+    let (asked_tx, asked_rx) = std::sync::mpsc::channel::<()>();
+    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
+    let slow_server = thread::spawn(move || {
+        let mut m = [0u8; MSG];
+        loop {
+            match theirs.read(MSG, &mut m, 1) {
+                Ok(_) => break,
+                Err(ZxError::SHOULD_WAIT) => thread::yield_now(),
+                Err(e) => panic!("{:?}", e),
+            }
+        }
+        let req = Msg::decode(&m);
+        assert_eq!(req.op, OP_OPEN);
+        asked_tx.send(()).unwrap();
+        answer_rx.recv().unwrap();
+        send(
+            &theirs,
+            Msg {
+                op: req.op,
+                reqid: req.reqid,
+                fh: 8,
+                a: POLLOUT,
+                ..Msg::default()
+            },
+        );
+        // Kept open until the test is done with the link.
+        theirs
+    });
+    echo.kill();
+    let _ = echo.server.take().unwrap().join();
+    echo.node.0.take_over(slow);
+    opened_again(&echo);
+    let node = echo.node.clone();
+    let opener = thread::spawn(move || node.open_client(2));
+    asked_rx.recv().unwrap();
+    // While that server holds its answer, the next server takes over.
+    let (link, _released, server, _servers) = echo_server();
+    echo.node.0.take_over(link);
+    echo.server = Some(server);
+    opened_again(&echo);
+    answer_tx.send(()).unwrap();
+    let open = opener.join().unwrap().expect("the next server opens it");
+    let _theirs = slow_server.join().unwrap();
+    // The open is the next server's: it answers for it, and its name in
+    // the node's map is that server's.
+    assert_eq!(open.write_at(0, b"hi"), Ok(2));
+    let mut buf = [0u8; 4];
+    assert_eq!(open.read_at(0, &mut buf), Ok(2));
+    assert_eq!(&buf[..2], b"hi");
+    assert_eq!(echo.node.0.opens.lock().len(), 1);
+    let other = echo.node.open_client(2).unwrap();
+    assert_eq!(other.write_at(0, b"x"), Ok(1));
+    assert_eq!(ready(&open), (false, true, false, false), "not the other's");
+}
