@@ -468,8 +468,8 @@ fn alloc_error(layout: Layout) -> ! {
             }
         } else {
             emit(format_args!(
-                "call sites: no sampled block is live (sampling arms at the first \
-                 heap-pressure level)\n"
+                "call sites: no sampled block is live (sampling arms once the heap holds an \
+                 eighth of its ceiling)\n"
             ));
         }
     }

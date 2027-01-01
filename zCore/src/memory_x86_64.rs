@@ -700,6 +700,24 @@ fn heap_release_room(total: usize, in_use: usize) -> usize {
 #[cfg_attr(feature = "libos", allow(dead_code))]
 const HEAP_GROW_AT_PCT: usize = 70;
 
+/// Bytes held from which the heap's small blocks are sampled by call
+/// site, for a heap whose ceiling is `ceiling`: an eighth of it, and
+/// never under 256 MiB, which a desktop session holds from its first
+/// minutes and which says nothing. Early enough that the growth
+/// which ends at the ceiling is in the sample -- the report off a
+/// 64 GiB machine, armed only at its 7.7 GiB ceiling, named 4 MiB of
+/// holders -- and late enough that a machine that never strays far
+/// from its boot-time heap never pays for it. Pure.
+#[allow(dead_code)] // the hosted (libos) heap has no site table
+pub(crate) const fn sites_arm_at(ceiling: usize) -> usize {
+    let eighth = ceiling / 8;
+    if eighth < 256 * 1024 * 1024 {
+        256 * 1024 * 1024
+    } else {
+        eighth
+    }
+}
+
 /// Heap pressure watermarks, in percent of the heap's total.
 ///
 /// The heap filling up used to be silent until the machine died in
@@ -1433,18 +1451,58 @@ cfg_if! {
 
         static HEAP_PRESSURE_REPORTED: AtomicUsize = AtomicUsize::new(0);
 
-        /// Live small blocks by allocating call site. Armed by the first
-        /// pressure report and not before: see [`alloc_sites`]. Until then
-        /// the alloc and free paths pay one relaxed load of
-        /// `HEAP_PRESSURE_REPORTED` -- a counter `note_heap_pressure` was
-        /// already reading on every allocation anyway.
+        /// Live small blocks by allocating call site. Armed once the heap
+        /// holds [`sites_arm_at`] bytes, or by the first pressure report if
+        /// that comes first: see [`alloc_sites`]. Until then the alloc and
+        /// free paths pay one relaxed load.
         static ALLOC_SITES: alloc_sites::Table = alloc_sites::Table::new();
 
-        /// Whether the site table is collecting. One load, shared with the
-        /// pressure check on the alloc path.
+        /// Every live vmalloc block under [`BIG_ALLOC_MIN`] by call site,
+        /// NOT sampled. Those blocks (1 to 2 MiB) are served from
+        /// `kernel_hal::vmalloc` before the heap's bookkeeping sees them, so
+        /// neither [`ALLOC_SITES`] nor `BIG_TRACK` ever named one: a hardware
+        /// report had 2697 MiB of vmalloc with only 418 MiB in blocks of
+        /// 2 MiB or more, and nothing said whose the other 2.3 GiB were.
+        /// Allocations this large are rare, so recording each costs nothing
+        /// that shows.
+        static VMALLOC_SITES: alloc_sites::Table = alloc_sites::Table::new();
+
+        /// Live vmalloc blocks under 2 MiB per call site, heaviest first, and
+        /// the ones that found no slot. Counts are exact (scale 1).
+        pub fn heap_vmalloc_sites() -> ([alloc_sites::Row; alloc_sites::SITES], usize) {
+            VMALLOC_SITES.rows()
+        }
+
+        /// Charge a vmalloc block to its caller. Same chain as
+        /// [`record_alloc_site`], one frame deeper (this function).
+        #[cold]
+        #[inline(never)]
+        fn record_vmalloc_site(ptr: usize, sz: usize) {
+            let chain = caller_chain();
+            let mut frames = [0usize; alloc_sites::FRAMES];
+            let mut n = 0;
+            for v in chain.iter().skip(1) {
+                if n == frames.len() {
+                    break;
+                }
+                if kernel_hal::kaddr::is_kernel_text(*v as u64) {
+                    frames[n] = *v;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                VMALLOC_SITES.record(ptr, sz, frames);
+            }
+        }
+
+        /// Set once, never cleared: the table is collecting.
+        static ALLOC_SITES_ARMED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
+        /// Whether the site table is collecting. One load.
         #[inline]
         fn alloc_sites_armed() -> bool {
-            HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed) > 0
+            ALLOC_SITES_ARMED.load(Ordering::Relaxed)
         }
 
         /// Live sampled blocks per call site, heaviest first; the count of
@@ -1542,13 +1600,18 @@ cfg_if! {
         #[inline]
         fn note_heap_pressure(occupied: usize, ptr: usize, sz: usize) {
             let reported = HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed);
+            let mut armed = alloc_sites_armed();
+            if !armed && (reported > 0 || occupied >= sites_arm_at(heap_max_total())) {
+                ALLOC_SITES_ARMED.store(true, Ordering::Relaxed);
+                armed = true;
+            }
             // Not the big blocks: `BIG_TRACK` already names every one of
             // those EXACTLY, and a sampled one here comes out multiplied by
             // the sampling rate -- one executor stack sampled read as
             // `~2686976 KiB`, which is three times the heap and the first
             // row of the report. The table is for what the big-block table
             // cannot reach.
-            if reported > 0 && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled() {
+            if armed && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled_on(percpu_counter::this_slot()) {
                 record_alloc_site(ptr, sz);
             }
             if reported >= HEAP_PRESSURE_LEVELS.len() {
@@ -3071,6 +3134,8 @@ cfg_if! {
                     if let Some(p) = kernel_hal::vmalloc::alloc(sz) {
                         if sz >= BIG_ALLOC_MIN {
                             track_big_alloc(p, sz);
+                        } else {
+                            record_vmalloc_site(p, sz);
                         }
                         kernel_hal::kstats::note_heap_alloc(if prof {
                             core::arch::x86_64::_rdtsc().wrapping_sub(t0)
@@ -3263,6 +3328,8 @@ cfg_if! {
                 if kernel_hal::vmalloc::owns(ptr as usize) {
                     if sz >= BIG_ALLOC_MIN {
                         untrack_big_alloc(ptr as usize);
+                    } else {
+                        VMALLOC_SITES.forget(ptr as usize);
                     }
                     if !kernel_hal::vmalloc::free(ptr as usize) {
                         emit(format_args!(

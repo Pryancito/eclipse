@@ -608,7 +608,7 @@ impl KernelHandler for ZcoreKernelHandler {
             }
             alloc::string::String::from(&sym[start..])
         };
-        let (rows, _, scale) = memory::heap_alloc_sites();
+        let (rows, missed, scale) = memory::heap_alloc_sites();
         let mut shown = 0;
         for (live, bytes, frames) in rows.iter().filter(|r| r.0 > 0).take(3) {
             let _ = write!(
@@ -623,6 +623,41 @@ impl KernelHandler for ZcoreKernelHandler {
             let _ = writeln!(s);
             shown += 1;
         }
+        // The size classes that hold the most, whoever holds them: the
+        // histogram counts every live block, sampled or not, so it names
+        // the shape of the heap even where the site table cannot name the
+        // owner.
+        // Top three by bytes, picked without allocating: this runs with the
+        // heap at its ceiling.
+        let mut top = [(0usize, 0usize, 0usize); 3];
+        for (i, n) in memory::heap_live_histogram().iter().enumerate() {
+            let c = (n.saturating_mul(1usize << i), 1usize << i, *n);
+            if let Some(at) = top.iter().position(|t| c.0 > t.0) {
+                top.copy_within(at..2, at + 1);
+                top[at] = c;
+            }
+        }
+        if top[0].0 > 0 {
+            let _ = write!(s, "  heaviest classes:");
+            for (bytes, size, n) in top.iter().filter(|t| t.0 > 0) {
+                let _ = write!(s, " <={}B x{} ({} MiB)", size, n, bytes / MIB);
+            }
+            let _ = writeln!(s);
+        }
+        // The vmalloc blocks under 2 MiB, which no other table names.
+        let (vrows, _) = memory::heap_vmalloc_sites();
+        if let Some((live, bytes, frames)) = vrows.iter().find(|r| r.0 > 0) {
+            let _ = write!(
+                s,
+                "  vmalloc <2 MiB ~{} MiB in {} blocks:",
+                bytes / MIB,
+                live
+            );
+            for f in frames.iter().filter(|f| **f != 0).take(2) {
+                let _ = write!(s, " {}", short(*f));
+            }
+            let _ = writeln!(s);
+        }
         let (big, _) = memory::heap_big_blocks();
         let big_bytes: usize = big.iter().map(|b| b.0).sum();
         if let Some(top) = big.iter().max_by_key(|b| b.0).filter(|b| b.0 > 0) {
@@ -636,6 +671,13 @@ impl KernelHandler for ZcoreKernelHandler {
         }
         if shown == 0 {
             let _ = writeln!(s, "  holders: none sampled yet (`cat /proc/kheap`)");
+        }
+        if missed > 0 {
+            let _ = writeln!(
+                s,
+                "  ({} samples found no room: the holders above are under)",
+                missed
+            );
         }
         s
     }
@@ -840,8 +882,8 @@ impl KernelHandler for ZcoreKernelHandler {
         // blocks of <= 1 KiB"; this says which code asked for them, which is
         // the question a leak hunt actually has and the one the big-block
         // table (>= 2 MiB) cannot reach. Sampled, and collecting only once
-        // the heap has crossed its first pressure level -- before that it is
-        // empty on purpose and says so.
+        // the heap holds an eighth of its ceiling -- before that it is empty
+        // on purpose and says so.
         let (sites, missed, scale) = memory::heap_alloc_sites();
         if sites.iter().any(|(live, _, _)| *live > 0) {
             let _ = writeln!(
@@ -872,9 +914,25 @@ impl KernelHandler for ZcoreKernelHandler {
         } else {
             let _ = writeln!(
                 s,
-                "call sites: no sampled block is live (sampling arms at the first \
-                 heap-pressure level)"
+                "call sites: no sampled block is live (sampling arms once the heap holds an \
+                 eighth of its ceiling)"
             );
+        }
+        // The vmalloc blocks under 2 MiB, every one of them: neither table
+        // above reaches them.
+        let (vrows, vmissed) = memory::heap_vmalloc_sites();
+        if vrows.iter().any(|r| r.0 > 0) {
+            let _ = writeln!(s, "live vmalloc blocks under 2 MiB by call site (exact):");
+            for (live, bytes, frames) in vrows.iter().filter(|r| r.0 > 0) {
+                let _ = write!(s, "  {:>8} KiB in {} blocks <-", bytes >> 10, live);
+                for f in frames.iter().filter(|f| **f != 0) {
+                    let _ = write!(s, " {}", kernel_hal::ksyms::Addr(*f as u64));
+                }
+                let _ = writeln!(s);
+            }
+            if vmissed > 0 {
+                let _ = writeln!(s, "  ({} blocks found no slot)", vmissed);
+            }
         }
         let _ = writeln!(s, "hot exact sizes:");
         for (size, live) in memory::heap_hot_sizes() {

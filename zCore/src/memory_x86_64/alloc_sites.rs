@@ -8,8 +8,13 @@
 //! cache with no ceiling, and the report said only how many, never who.
 //!
 //! A call-chain walk per allocation is out of the question on this path. So
-//! nothing here runs until the heap crosses its first pressure level, and
-//! from then on one allocation in `1 << SAMPLE_SHIFT` records its chain. The
+//! nothing here runs until the heap holds an eighth of the most it may ever
+//! reach (`memory_x86_64::sites_arm_at`), and from then on one allocation in
+//! `1 << SAMPLE_SHIFT` records its chain. Not from the first pressure level:
+//! that is a share of the heap's size NOW, and the heap grows ahead of it, so
+//! on a 64 GiB machine it was first crossed at the ceiling -- the report off
+//! that machine named ~4 MiB of holders in a 7 GiB heap, the blocks taken in
+//! the last seconds, because everything older was never sampled. The
 //! sampled block's pointer goes in a direct-mapped table so that its *free*
 //! can find the site again: what this prints is LIVE blocks per site, not
 //! allocations, and that distinction is the whole point -- a cache that
@@ -84,8 +89,19 @@ pub struct Table {
     size_of: [AtomicUsize; SAMPLES],
     /// Samples dropped for want of a site slot.
     missed: AtomicUsize,
-    seq: AtomicUsize,
+    /// One sample counter per CPU slot ([`SEQ_SLOTS`]), a cache line each:
+    /// the table is armed long before the heap is in trouble (see
+    /// `memory_x86_64::sites_arm_at`), so this is paid by every small
+    /// allocation for the rest of the boot, and one counter shared by every
+    /// CPU would bounce its line between them on each one.
+    seq: [Seq; SEQ_SLOTS],
 }
+
+/// Sample counters: one per CPU slot, wrapping past this many CPUs.
+pub const SEQ_SLOTS: usize = 64;
+
+#[repr(align(64))]
+struct Seq(AtomicUsize);
 
 impl Table {
     pub const fn new() -> Self {
@@ -95,15 +111,29 @@ impl Table {
             site_of: [const { AtomicUsize::new(0) }; SAMPLES],
             size_of: [const { AtomicUsize::new(0) }; SAMPLES],
             missed: AtomicUsize::new(0),
-            seq: AtomicUsize::new(0),
+            seq: [const { Seq(AtomicUsize::new(0)) }; SEQ_SLOTS],
         }
     }
 
     /// One allocation in `1 << SAMPLE_SHIFT`. The counter is the only
     /// thing the alloc path pays once the table is armed.
     #[inline]
+    #[cfg(test)]
     pub fn sampled(&self) -> bool {
-        self.seq.fetch_add(1, Ordering::Relaxed) & ((1 << SAMPLE_SHIFT) - 1) == 0
+        self.sampled_on(0)
+    }
+
+    /// [`sampled`](Self::sampled), counted on CPU slot `slot`'s own counter.
+    /// Still one allocation in `1 << SAMPLE_SHIFT` overall: each counter
+    /// samples one in that many of the allocations made on its slot.
+    #[inline]
+    pub fn sampled_on(&self, slot: usize) -> bool {
+        // The LAST of every `1 << SAMPLE_SHIFT`, not the first: with the
+        // first, every slot's very first allocation was a sample, so a burst
+        // spread over many CPUs sampled far more than the rate the report
+        // scales by.
+        const MASK: usize = (1 << SAMPLE_SHIFT) - 1;
+        self.seq[slot % SEQ_SLOTS].0.fetch_add(1, Ordering::Relaxed) & MASK == MASK
     }
 
     /// Whether `ptr` is one of the sampled blocks. One load and a compare:
