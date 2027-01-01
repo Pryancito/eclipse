@@ -60,7 +60,11 @@ impl Linkable {
 
     /// Take the file at `key`: whether it was there to be named.
     pub(super) fn take(&mut self, key: &(usize, usize)) -> bool {
-        self.files.remove(key).is_some()
+        let taken = self.files.remove(key).is_some();
+        // The next sweep follows the map down as files are named, or dead
+        // entries could pile up to twice the largest it ever was.
+        self.sweep_at = self.sweep_at.min((self.files.len() * 2).max(FIRST_SWEEP));
+        taken
     }
 }
 

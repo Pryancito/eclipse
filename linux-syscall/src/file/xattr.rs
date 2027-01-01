@@ -256,8 +256,9 @@ impl Syscall<'_> {
         // Whether the filesystem keeps attributes at all. Not by listing
         // them: on btrfs a list reads every attribute's item, and
         // generic/449 sets them one by one into the thousands, each set
-        // paying for a list of all the others.
-        if !inode.keeps_xattrs() {
+        // paying for a list of all the others. A `listxattr` lists anyway,
+        // and answers the same question with its one list.
+        if !matches!(request, XattrRequest::List) && !inode.keeps_xattrs() {
             return xattr_answer(op);
         }
         let proc = self.linux_process();
