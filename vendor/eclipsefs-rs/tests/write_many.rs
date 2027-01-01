@@ -78,6 +78,19 @@ fn same_as_writes(seed: u64, quota: bool) {
                     };
                     runs.push((at, pattern(len, step * 64 + k)));
                 }
+                if step % 2 == 0 {
+                    // In file order without overlaps, as the kernel's kept
+                    // writes come: the short gaps between them get joined.
+                    runs.sort_by_key(|r| r.0);
+                    let mut end = 0;
+                    runs.retain(|(o, d)| {
+                        let keep = *o >= end;
+                        if keep {
+                            end = *o + d.len() as u64;
+                        }
+                        keep
+                    });
+                }
                 let refs: Vec<(u64, &[u8])> =
                     runs.iter().map(|(o, d)| (*o, d.as_slice())).collect();
                 a.write_many(fa, &refs, None).unwrap();

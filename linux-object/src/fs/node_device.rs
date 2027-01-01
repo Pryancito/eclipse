@@ -38,6 +38,7 @@ impl INode for NodeDevice {
             fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize>;
             fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize>;
             fn write_at_dense(&self, offset: usize, buf: &[u8]) -> Result<usize>;
+            fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize>;
             fn poll(&self) -> Result<PollStatus>;
             fn sync_all(&self) -> Result<()>;
             fn sync_data(&self) -> Result<()>;

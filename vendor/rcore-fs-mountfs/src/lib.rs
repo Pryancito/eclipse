@@ -859,6 +859,10 @@ impl INode for MNode {
         self.inode.write_out()
     }
 
+    fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.inode.write_direct(offset, buf)
+    }
+
     fn privs_to_kill(&self) -> bool {
         self.inode.privs_to_kill()
     }

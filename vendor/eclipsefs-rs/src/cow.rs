@@ -65,6 +65,12 @@ const PURGE_BATCH: usize = 1024;
 /// whole file (truncate, `lseek(SEEK_DATA)`, FIEMAP, reflinks, defrag); see
 /// [`CowFs::extents_upto`].
 const EXTENT_BATCH: usize = 1024;
+/// Longest gap between two kept writes of a file that
+/// [`bridge_gaps`](CowFs::bridge_gaps) fills to join them: 8 blocks.
+const GAP_FILL: u64 = 8;
+/// Free blocks that gap filling never takes: it is an optimisation, and
+/// must not be what runs a nearly full volume out of room.
+const GAP_FILL_RESERVE: u64 = 4096;
 
 /// The smallest key greater than `k`, or `None` when `k` is [`Key::MAX`].
 ///
@@ -202,8 +208,13 @@ pub struct CowFs {
     /// A write that must not stop short ([`write_atomic`](Self::write_atomic)
     /// checked the room up front, and its size is bounded).
     atomic: bool,
+    /// An `O_DIRECT` write is under way ([`write_direct`](Self::write_direct)):
+    /// its data blocks are on the device before the extents point at them.
+    direct: bool,
     pending_ops: u32,
     clock: Option<fn() -> (u64, u32)>,
+    /// See [`set_interrupt`](Self::set_interrupt).
+    interrupt: Option<fn() -> bool>,
     /// `compress=`: what new data of every file is compressed with.
     compress: Option<Compression>,
     /// The last compressed extent read: its first block and contents.
@@ -624,6 +635,8 @@ impl CowFs {
             settled: 0,
             nested: false,
             atomic: false,
+            direct: false,
+            interrupt: None,
             pending_ops: 0,
             clock: None,
             compress: None,
@@ -675,6 +688,13 @@ impl CowFs {
     pub fn drop_caches(&mut self) {
         self.st.drop_clean();
         self.zcache = None;
+    }
+
+    /// What says the caller is being killed (the kernel's
+    /// `fatal_signal_pending`): a reflink stops between batches of extents
+    /// once it answers true.
+    pub fn set_interrupt(&mut self, interrupt: fn() -> bool) {
+        self.interrupt = Some(interrupt);
     }
 
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
@@ -751,6 +771,7 @@ impl CowFs {
             total_bytes: total * BS,
             bytes_used: (total - self.sp.alloc.free_blocks() - self.sp.alloc.deferred_blocks())
                 * BS,
+            avail_bytes: (self.sp.data_avail() + (total - self.sp.alloc.total_blocks())) * BS,
         }
     }
 
@@ -2117,7 +2138,18 @@ impl CowFs {
             if let Some(k) = &keys {
                 k.encrypt_blocks(lb, &mut buf, BS as usize);
             }
-            self.raw.write_at(pblk * BS, &buf)?;
+            // A block the device refuses is mapped nowhere: the new blocks
+            // go back (they were leaked until a repair), and what was
+            // written before them stays a short write.
+            if let Err(e) = self.put_data(pblk, &buf) {
+                if in_place.is_none() {
+                    self.sp_decref(pblk, got)?;
+                }
+                if written_to > off {
+                    break;
+                }
+                return Err(e);
+            }
             for (i, block) in buf.chunks(BS as usize).enumerate() {
                 let c = (!nocow).then(|| crc32c(block));
                 self.sp.csums.insert(pblk + i as u64, c);
@@ -2203,6 +2235,18 @@ impl CowFs {
         Ok((pos - off) as usize)
     }
 
+    /// Data blocks from `pblk` on the device: buffered as any write, or,
+    /// for an `O_DIRECT` write, on the device when this returns, so that
+    /// the device's error comes back here, before any extent points at
+    /// blocks that never got their data.
+    fn put_data(&mut self, pblk: u64, buf: &[u8]) -> Result<()> {
+        self.raw.write_at(pblk * BS, buf)?;
+        if self.direct {
+            self.raw.sync()?;
+        }
+        Ok(())
+    }
+
     /// Remember file bytes `off..off+n` of `ino` for compression at commit.
     fn pend(&mut self, ino: u64, off: u64, n: usize) {
         if n > 0 {
@@ -2234,7 +2278,10 @@ impl CowFs {
             return Ok(false);
         };
         self.zcache = None;
-        self.raw.write_at(pb * BS, &p)?;
+        if let Err(e) = self.put_data(pb, &p) {
+            self.sp_decref(pb, need)?;
+            return Err(e);
+        }
         for (i, block) in p.chunks(BS as usize).enumerate() {
             self.sp.csums.insert(pb + i as u64, Some(crc32c(block)));
         }
@@ -2463,6 +2510,10 @@ impl CowFs {
         if d.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
+        if d.nlink == 0 {
+            // A directory removed while open (see `drop_link`).
+            return Err(Error::NotFound);
+        }
         let index = match at {
             Some(i) if (2..u64::MAX).contains(&i) => i,
             Some(_) => return Err(Error::Invalid),
@@ -2623,7 +2674,18 @@ impl CowFs {
             let mut p = self.inode(dir)?;
             p.nlink = p.nlink.saturating_sub(1).max(2);
             self.put_inode(dir, p)?;
-            return self.purge(ino);
+            if !self.is_open(self.out(ino)) {
+                return self.purge(ino);
+            }
+            // Still open (`rename` over a directory a program has open,
+            // generic/035): it stays, empty and with no links, until its
+            // last close, as an open file does; nothing is made in it.
+            i.nlink = 0;
+            i.ctime = self.now();
+            self.put_inode(ino, i)?;
+            self.upsert(Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM, ino), Vec::new())?;
+            self.orphans.insert(self.out(ino));
+            return Ok(());
         }
         if i.nlink > 1 {
             i.nlink -= 1;
@@ -2759,7 +2821,13 @@ impl CowFs {
     ) -> Result<()> {
         self.growable()?;
         let mut i = self.inode(ino)?;
-        permit(frozen(&i))?;
+        // An append-only file takes new times (`utime(path, NULL)`: the
+        // VFS refuses explicit ones before this) but no new mode or owner;
+        // an immutable one takes nothing (generic/079).
+        let owner_or_mode = mode.is_some_and(|m| m & 0o7777 != i.mode & 0o7777)
+            || uid.is_some_and(|u| u != i.uid)
+            || gid.is_some_and(|g| g != i.gid);
+        permit(immutable(&i) || frozen(&i) && owner_or_mode)?;
         if let Some(m) = mode {
             i.mode = (i.mode & 0o170000) | (m & 0o7777);
         }
@@ -2834,6 +2902,9 @@ impl CowFs {
             return Err(Error::Exists);
         }
         let d = self.inode(dir)?;
+        if d.kind() == FileKind::Dir && d.nlink == 0 {
+            return Err(Error::NotFound);
+        }
         permit(immutable(&d))?;
         let ino = self.fs_item.next_ino;
         // Past INO_MASK a number reads as another subvolume's handle: the
@@ -2965,7 +3036,11 @@ impl CowFs {
         if self.dir_lookup(dir, name)?.is_some() {
             return Err(Error::Exists);
         }
-        permit(frozen(&i) || immutable(&self.inode(dir)?))?;
+        let d = self.inode(dir)?;
+        if d.kind() == FileKind::Dir && d.nlink == 0 {
+            return Err(Error::NotFound);
+        }
+        permit(frozen(&i) || immutable(&d))?;
         self.add_entry(dir, name, ino, i.kind())?;
         i.nlink += 1;
         i.ctime = self.now();
@@ -3011,8 +3086,12 @@ impl CowFs {
                 || frozen(&self.inode(new_dir)?)
                 || !moving_subvol && frozen(&self.inode(e.ino)?),
         )?;
-        if self.inode(new_dir)?.kind() != FileKind::Dir {
+        let nd = self.inode(new_dir)?;
+        if nd.kind() != FileKind::Dir {
             return Err(Error::NotDir);
+        }
+        if nd.nlink == 0 {
+            return Err(Error::NotFound);
         }
         if is_dir && !moving_subvol && old_dir != new_dir {
             let mut cur = new_dir;
@@ -3744,7 +3823,15 @@ impl CowFs {
             }
             None => {
                 let src = (split(src).0, s_ino);
-                self.share_extents(d_ino, &mut di, src, s0, d0, blocks)
+                match self.share_extents(d_ino, &mut di, src, s0, d0, blocks) {
+                    // Stopped for a kill: what was shared stays, and the
+                    // file grows to cover it, as far as its end.
+                    Ok(Some(done)) => {
+                        di.size = di.size.max(d_end.min(dst_off + done * BS));
+                        Err(Error::Interrupted)
+                    }
+                    r => r.map(|_| ()),
+                }
             }
         };
         if r.is_ok() {
@@ -3761,7 +3848,8 @@ impl CowFs {
     /// Map file blocks `d0..d0+blocks` of `ino` (in the current subvolume)
     /// to the blocks that file `src` (`(subvolume, inode)`) maps at `s0..`,
     /// as one more owner of them (holes stay holes). The ranges do not
-    /// overlap.
+    /// overlap. `Some(blocks done)` when it stopped part way for a caller
+    /// being killed ([`set_interrupt`](Self::set_interrupt)).
     ///
     /// The source extents are read a batch at a time, each with the source
     /// subvolume entered: a reflinked copy of a large file (`cp`, through
@@ -3774,7 +3862,7 @@ impl CowFs {
         s0: u64,
         d0: u64,
         blocks: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         if self.inline_data(ino)?.is_some() {
             self.uninline(ino, inode)?;
         }
@@ -3782,6 +3870,9 @@ impl CowFs {
         let dst_sv = self.subvol;
         let mut cur = s0;
         while cur < s0 + blocks {
+            if cur > s0 && self.interrupt.is_some_and(|killed| killed()) {
+                return Ok(Some(cur - s0));
+            }
             self.enter(src.0)?;
             let batch = self.extents_upto(src.1, cur, s0 + blocks, EXTENT_BATCH);
             self.enter(dst_sv)?;
@@ -3792,7 +3883,7 @@ impl CowFs {
             cur = last.lblk + last.blocks;
             self.share_batch(ino, inode, &batch, s0, d0, blocks)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn share_batch(
@@ -4754,6 +4845,36 @@ impl CowFs {
         self.set_attr_l(ino, mode, uid, gid, atime, mtime)
     }
 
+    /// Whether a store of `len` bytes at `offset` of regular file `h`,
+    /// written back later, will find room: every block of a file is
+    /// written to a new place (copy on write), so it takes as many free
+    /// blocks as the range covers. Linux's `page_mkwrite`, whose `ENOSPC`
+    /// makes a store through a shared mapping `SIGBUS` (generic/173).
+    pub fn can_store(&mut self, h: u64, offset: u64, len: u64) -> Result<bool> {
+        let ino = self.at(h)?;
+        if self.inode(ino)?.kind() != FileKind::Regular {
+            return Ok(true);
+        }
+        let end = offset.saturating_add(len.max(1));
+        let need = end.div_ceil(BS) - offset / BS;
+        Ok(self.sp.ensure_data_room(need))
+    }
+
+    /// A read moved the access time of `h` to `t` (`touch_atime`): no
+    /// change time with it, and nothing on a file with `FL_NOATIME`
+    /// (`chattr +A`) or an immutable one.
+    pub fn touch_atime(&mut self, h: u64, t: (u64, u32)) -> Result<()> {
+        let ino = self.at_rw(h)?;
+        self.growable()?;
+        let mut i = self.inode(ino)?;
+        if frozen(&i) || i.flags & FL_NOATIME as u64 != 0 || i.atime == t {
+            return Ok(());
+        }
+        i.atime = t;
+        self.put_inode(ino, i)?;
+        self.commit()
+    }
+
     pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
         let d = self.at(dir)?;
         let ino = self.lookup_l(d, name.as_ref())?;
@@ -4872,6 +4993,19 @@ impl CowFs {
         self.write_l(ino, offset, data, None)
     }
 
+    /// [`write`](Self::write) for `O_DIRECT`: the data is on the device
+    /// when this returns. Where the device refuses it, the write fails (or
+    /// is short) and the file keeps what it had there, as Linux's direct
+    /// I/O leaves an extent that failed unwritten (generic/250): a buffered
+    /// write would map the new blocks first and find the error only at the
+    /// commit.
+    pub fn write_direct(&mut self, h: u64, offset: u64, data: &[u8]) -> Result<usize> {
+        self.direct = true;
+        let r = self.write(h, offset, data);
+        self.direct = false;
+        r
+    }
+
     /// [`write`](Self::write), with `at` as the file's new modification
     /// and change time instead of now: for a write the caller took at `at`
     /// and hands over later (the kernel's kept writes), whose file must not
@@ -4898,7 +5032,101 @@ impl CowFs {
         at: Option<(u64, u32)>,
     ) -> Result<()> {
         let ino = self.at_rw(h)?;
-        self.write_many_l(ino, runs, at)
+        match self.bridge_gaps(ino, runs)? {
+            Some(joined) => {
+                let runs: Vec<(u64, &[u8])> = joined.iter().map(|(o, d)| (*o, &d[..])).collect();
+                self.write_many_l(ino, &runs, at)
+            }
+            None => self.write_many_l(ino, runs, at),
+        }
+    }
+
+    /// `runs` (kept writes, in file order) with the short gaps between them
+    /// filled with what the file holds there, so that they land as one run
+    /// of new blocks: `None` when no gap is worth it. Every write here goes
+    /// to new blocks (copy on write), so random 4 KiB writes over a file
+    /// left it in as many extents as writes, the old blocks in between
+    /// (generic/301: a reflinked 8 MiB file rewritten at random ended in
+    /// 1410 extents of 2048). XFS bounds this with its CoW extent size
+    /// hint, btrfs with autodefrag. A gap is filled only when it is at most
+    /// [`GAP_FILL`] blocks, block-aligned, and wholly mapped by written
+    /// blocks (a hole or a preallocated range stays one), and only while
+    /// the volume has ample room for the extra copies. No-COW files write
+    /// in place and keep their layout, and encrypted ones are left alone.
+    fn bridge_gaps(
+        &mut self,
+        ino: u64,
+        runs: &[(u64, &[u8])],
+    ) -> Result<Option<Vec<(u64, Vec<u8>)>>> {
+        // Only runs in file order that do not overlap, as kept writes come:
+        // a gap is read before any run is written, so a run written earlier
+        // in the list into a later gap would be undone by its old bytes.
+        let ordered = runs
+            .windows(2)
+            .all(|w| w[0].0 + w[0].1.len() as u64 <= w[1].0);
+        if runs.len() < 2 || !ordered {
+            return Ok(None);
+        }
+        let i = self.inode(ino)?;
+        if i.kind() != FileKind::Regular
+            || i.flags & (FL_NOCOW | FL_ENCRYPT) as u64 != 0
+            || immutable(&i)
+            || frozen(&i)
+        {
+            return Ok(None);
+        }
+        let mut gaps = Vec::new();
+        let mut room = self.sp.data_avail().saturating_sub(GAP_FILL_RESERVE);
+        for w in runs.windows(2) {
+            let (end, next) = (w[0].0 + w[0].1.len() as u64, w[1].0);
+            if next <= end || next - end > GAP_FILL * BS || end % BS != 0 || next % BS != 0 {
+                continue;
+            }
+            if next > i.size {
+                continue;
+            }
+            let (from, to) = (end / BS, next / BS);
+            if to - from > room {
+                break;
+            }
+            let exts = self.extents(ino, from, to)?;
+            let written = exts
+                .iter()
+                .filter(|e| !e.prealloc)
+                .map(|e| e.lblk.max(from)..(e.lblk + e.blocks).min(to))
+                .map(|r| r.end.saturating_sub(r.start))
+                .sum::<u64>();
+            if written == to - from {
+                room -= to - from;
+                gaps.push((end, next));
+            }
+        }
+        if gaps.is_empty() {
+            return Ok(None);
+        }
+        let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut gap = gaps.iter().peekable();
+        for &(off, data) in runs {
+            let joins = out.last().is_some_and(|(o, d)| *o + d.len() as u64 == off);
+            if joins {
+                out.last_mut().unwrap().1.extend_from_slice(data);
+            } else {
+                out.push((off, data.to_vec()));
+            }
+            let end = off + data.len() as u64;
+            if let Some(&&(s, e)) = gap.peek() {
+                if s == end {
+                    gap.next();
+                    let mut old = vec![0u8; (e - s) as usize];
+                    let n = self.read_l(ino, s, &mut old)?;
+                    if n != old.len() {
+                        return Ok(None);
+                    }
+                    out.last_mut().unwrap().1.extend_from_slice(&old);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     pub fn truncate(&mut self, h: u64, new_size: u64) -> Result<()> {
@@ -5317,10 +5545,11 @@ impl CowFs {
         if xattr_owners.iter().any(|o| !inodes.contains_key(o)) {
             return Err(Error::Corrupt("fsck: xattr of a missing inode"));
         }
-        if orphans
-            .iter()
-            .any(|o| inodes.get(o).is_none_or(|i| i.kind() == FileKind::Dir))
-        {
+        if orphans.iter().any(|o| {
+            inodes
+                .get(o)
+                .is_none_or(|i| i.kind() == FileKind::Dir && i.nlink != 0)
+        }) {
             return Err(Error::Corrupt("fsck: orphan item of no file"));
         }
         let root = item.root_dir;
@@ -5330,7 +5559,10 @@ impl CowFs {
             }
             let n = names.get(&ino).copied().unwrap_or(0);
             let r = refs.get(&ino).copied().unwrap_or(0);
-            let ok = if i.kind() == FileKind::Dir {
+            let ok = if i.kind() == FileKind::Dir && orphans.contains(&ino) {
+                // Removed while open: no name, no links, nothing in it.
+                n == 0 && i.nlink == 0 && subdirs.get(&ino).is_none()
+            } else if i.kind() == FileKind::Dir {
                 n == u32::from(ino != root)
                     && i.nlink == 2 + subdirs.get(&ino).copied().unwrap_or(0)
             } else {
@@ -5365,7 +5597,7 @@ impl CowFs {
         }
         let dirs: Vec<u64> = inodes
             .iter()
-            .filter(|(_, i)| i.kind() == FileKind::Dir)
+            .filter(|(n, i)| i.kind() == FileKind::Dir && !orphans.contains(n))
             .map(|(&n, _)| n)
             .collect();
         for &d in &dirs {

@@ -45,6 +45,16 @@ pub trait INode: Any + Sync + Send {
         Ok(())
     }
 
+    /// An `O_DIRECT` write: [`Self::write_at_dense`] (then
+    /// [`Self::write_out`]) where the filesystem has nothing better. One
+    /// that buffers its data on the way to the disk writes it through here
+    /// before its metadata points at it, so that a block the disk refuses
+    /// fails this call and leaves the file as it was there, as Linux's
+    /// direct I/O does.
+    fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.write_at_dense(offset, buf)
+    }
+
     /// Whether a write may have privileges to take off this file (a
     /// set-id bit, `security.capability`): `false` lets it skip the
     /// lookups (Linux's `S_NOSEC`).
@@ -1128,8 +1138,8 @@ pub trait FileSystem: Sync + Send {
     /// Whether a read here moves the file's access time at all.
     ///
     /// The mount reports what the filesystem does with it: a mount of one
-    /// that never writes an access time back (an EclipseFS or btrfs volume,
-    /// a filesystem served by a process) is `noatime` in `statfs(2)` and in
+    /// that never writes an access time back (a filesystem served by a
+    /// process) is `noatime` in `statfs(2)` and in
     /// `/proc/mounts` whatever it was asked for, because that is what it is.
     /// The default is `false`, so a filesystem is not taken to keep access
     /// times until it says it does; a wrapper forwards the question.

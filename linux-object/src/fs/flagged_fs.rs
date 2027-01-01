@@ -399,6 +399,11 @@ impl INode for FlaggedINode {
         self.inner.write_at_dense(offset, buf)
     }
 
+    fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.check_write()?;
+        self.inner.write_direct(offset, buf)
+    }
+
     // find re-wraps so the returned child also carries the mount flags.
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         Ok(self.wrap(self.inner.find(name)?))

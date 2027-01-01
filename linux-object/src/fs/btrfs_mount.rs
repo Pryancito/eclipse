@@ -285,7 +285,7 @@ pub(super) fn map_err(e: BtrfsError) -> FsError {
 }
 
 /// Whether the calling thread is being killed: a long clone stops then.
-fn fatal_signal_pending() -> bool {
+pub(super) fn fatal_signal_pending() -> bool {
     kernel_hal::thread::get_current_thread()
         .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
         .is_some_and(|t| crate::process::fatal_signal_pending(&t))

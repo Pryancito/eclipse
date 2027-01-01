@@ -755,14 +755,32 @@ fn an_eclipsefs() -> Arc<dyn FileSystem> {
     EclipseMountFs::open(&MountBackend::Block(formatted(4 * 1024 * 1024)), false).unwrap()
 }
 
-/// EclipseFS never writes an access time back: a read moves nothing on it,
-/// whatever the mount says. A mount of it that called itself `relatime` --
-/// as every mount does by default -- was a promise nothing kept, so it is
-/// `noatime` in `statfs` and in `/proc/mounts`, which is what it does.
+/// A filesystem that keeps no access times of its own (a ramfs behind a
+/// wrapper that does not forward the question, as one served by a process
+/// answers).
+struct NoAtimes(Arc<dyn FileSystem>);
+
+impl FileSystem for NoAtimes {
+    fn sync(&self) -> rcore_fs::vfs::Result<()> {
+        self.0.sync()
+    }
+    fn root_inode(&self) -> Arc<dyn INode> {
+        self.0.root_inode()
+    }
+    fn info(&self) -> FsInfo {
+        self.0.info()
+    }
+}
+
+/// A filesystem that never writes an access time back: a read moves
+/// nothing on it, whatever the mount says. A mount of it that called itself
+/// `relatime` -- as every mount does by default -- was a promise nothing
+/// kept, so it is `noatime` in `statfs` and in `/proc/mounts`, which is
+/// what it does.
 #[test]
 fn a_filesystem_that_keeps_no_access_times_is_mounted_noatime() {
     let w = world();
-    let (fs, state) = super::prepare_fs(an_eclipsefs(), 0, "");
+    let (fs, state) = super::prepare_fs(Arc::new(NoAtimes(RamFS::new())), 0, "");
     resolve_from(&w.root, "/a").unwrap().mount(fs).unwrap();
     record_mount(
         &mut w.table.lock(),
@@ -794,10 +812,13 @@ fn a_filesystem_that_keeps_no_access_times_is_mounted_noatime() {
 }
 
 /// A ramfs keeps them, under relatime: its mount is `relatime`, the default.
+/// So does an EclipseFS volume (generic/003).
 #[test]
 fn a_filesystem_that_keeps_access_times_is_mounted_relatime() {
     let (_, state) = super::prepare_fs(RamFS::new(), 0, "");
     assert_eq!(state.statfs_flags() & 0x1c00, 0x1000, "ST_RELATIME");
+    let (_, state) = super::prepare_fs(an_eclipsefs(), 0, "");
+    assert_eq!(state.statfs_flags() & 0x1c00, 0x1000, "EclipseFS");
     let (_, state) = super::prepare_fs(RamFS::new(), 1024, "");
     assert_eq!(state.statfs_flags() & 0x1c00, 0x400, "asked for noatime");
 }

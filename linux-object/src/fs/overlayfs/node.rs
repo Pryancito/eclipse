@@ -1065,6 +1065,10 @@ impl INode for OvlNode {
         self.top().write_out()
     }
 
+    fn write_direct(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.upper_for_data()?.write_direct(offset, buf)
+    }
+
     fn privs_to_kill(&self) -> bool {
         self.top().privs_to_kill()
     }

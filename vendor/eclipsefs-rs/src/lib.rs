@@ -128,6 +128,11 @@ pub enum Error {
     /// to a filesystem mounted read-only (`EROFS`, as `mnt_want_write`
     /// answers). As `Unsupported` the second reached the kernel as `ENOSYS`.
     ReadOnly,
+    /// A long operation stopped part way because its caller is being
+    /// killed (`EINTR`): a reflink of many extents checks between batches,
+    /// as btrfs's clone checks `fatal_signal_pending` (generic/297). What
+    /// was done before it stays done.
+    Interrupted,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

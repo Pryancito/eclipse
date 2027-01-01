@@ -505,6 +505,7 @@ impl EclipseFsV3 {
             total_bytes: total * BLOCK_SIZE,
             bytes_used: (total - self.alloc.free_blocks() - self.alloc.deferred_blocks())
                 * BLOCK_SIZE,
+            avail_bytes: self.alloc.free_blocks() * BLOCK_SIZE,
         }
     }
 

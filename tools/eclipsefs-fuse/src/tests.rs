@@ -380,3 +380,17 @@ fn setting_the_readahead_of_a_missing_mountpoint_fails_cleanly() {
     let missing = Path::new("/nonexistent/eclipsefs-fuse-test");
     assert!(set_readahead(missing, 0, 2048).is_err());
 }
+
+/// pjdfstest (`*/02.t`): a name of 256 bytes is `ENAMETOOLONG` for every
+/// call that takes one, the 255 of `NAME_MAX` is not. Without the check
+/// EclipseFS refused the long name as `EINVAL` (create, rename, link) or
+/// did not find it (`ENOENT` on lookup), which no program expects.
+#[test]
+fn a_name_past_name_max_is_too_long() {
+    let ok = OsString::from_vec(vec![b'a'; 255]);
+    let long = OsString::from_vec(vec![b'a'; 256]);
+    assert!(!too_long(&[ok.as_os_str()]));
+    assert!(too_long(&[long.as_os_str()]));
+    assert!(too_long(&[ok.as_os_str(), long.as_os_str()]));
+    assert!(!too_long(&[OsStr::new("x"), ok.as_os_str()]));
+}

@@ -91,6 +91,15 @@ fn now() -> (u64, u32) {
 // Translation between EclipseFS and FUSE
 // ---------------------------------------------------------------------------
 
+/// A name longer than EclipseFS keeps (`MAX_NAME_LEN`, 255 bytes as
+/// Linux's `NAME_MAX`) is `ENAMETOOLONG`, as on ext4, not the `EINVAL` (or,
+/// looking it up, the `ENOENT`) of a name the filesystem refuses.
+fn too_long(names: &[&OsStr]) -> bool {
+    names
+        .iter()
+        .any(|n| n.as_bytes().len() > eclipsefs::format::MAX_NAME_LEN)
+}
+
 fn errno(e: Error) -> i32 {
     match e {
         Error::Io | Error::Corrupt(_) => libc::EIO,
@@ -106,6 +115,7 @@ fn errno(e: Error) -> i32 {
         Error::NoKey => libc::ENOKEY,
         Error::CrossDevice => libc::EXDEV,
         Error::ReadOnly => libc::EROFS,
+        Error::Interrupted => libc::EINTR,
     }
 }
 
@@ -293,6 +303,9 @@ impl Fuse {
         mode: u32,
         rdev: u64,
     ) -> Result<FileAttr, i32> {
+        if too_long(&[name]) {
+            return Err(libc::ENAMETOOLONG);
+        }
         let name = name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         let ino = fs
@@ -324,6 +337,9 @@ impl Filesystem for Fuse {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        if too_long(&[name]) {
+            return reply.error(libc::ENAMETOOLONG);
+        }
         let name = name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         match fs
@@ -451,6 +467,9 @@ impl Filesystem for Fuse {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if too_long(&[name]) {
+            return reply.error(libc::ENAMETOOLONG);
+        }
         let name = name.as_bytes();
         let dir = self.ino(parent);
         let mut fs = self.fs.write().unwrap();
@@ -484,6 +503,9 @@ impl Filesystem for Fuse {
         target: &Path,
         reply: ReplyEntry,
     ) {
+        if too_long(&[link_name]) {
+            return reply.error(libc::ENAMETOOLONG);
+        }
         let name = link_name.as_bytes();
         let mut fs = self.fs.write().unwrap();
         let r = fs
@@ -513,6 +535,9 @@ impl Filesystem for Fuse {
         if flags != 0 {
             return reply.error(libc::EINVAL);
         }
+        if too_long(&[name, newname]) {
+            return reply.error(libc::ENAMETOOLONG);
+        }
         let (name, newname) = (name.as_bytes(), newname.as_bytes());
         let (from, to) = (self.ino(parent), self.ino(newparent));
         match self.fs.write().unwrap().rename(from, name, to, newname) {
@@ -529,6 +554,9 @@ impl Filesystem for Fuse {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        if too_long(&[newname]) {
+            return reply.error(libc::ENAMETOOLONG);
+        }
         let newname = newname.as_bytes();
         let ino = self.ino(ino);
         let mut fs = self.fs.write().unwrap();
@@ -668,7 +696,16 @@ impl Filesystem for Fuse {
         let bs = st.block_size.max(1);
         let blocks = st.total_bytes / bs;
         let free = st.total_bytes.saturating_sub(st.bytes_used) / bs;
-        reply.statfs(blocks, free, free, 0, 0, bs as u32, 255, bs as u32);
+        reply.statfs(
+            blocks,
+            free,
+            st.avail_bytes / bs,
+            0,
+            0,
+            bs as u32,
+            255,
+            bs as u32,
+        );
     }
 
     fn create(

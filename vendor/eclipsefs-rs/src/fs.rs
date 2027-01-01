@@ -170,6 +170,9 @@ pub struct FsStat {
     pub block_size: u64,
     pub total_bytes: u64,
     pub bytes_used: u64,
+    /// What file data may still take (`statfs`'s `f_bavail`): the free
+    /// space less the blocks kept back for the tree.
+    pub avail_bytes: u64,
 }
 
 /// What [`EclipseFS::check`] verified.
@@ -467,6 +470,15 @@ impl EclipseFS {
     }
 
     /// Clock used for timestamps (seconds, nanoseconds since the epoch).
+    /// What says the caller is being killed: a long reflink stops between
+    /// batches of extents with [`Error::Interrupted`] once it answers true.
+    /// v0.3 has no reflinks.
+    pub fn set_interrupt(&mut self, interrupt: fn() -> bool) {
+        if let Driver::V4(fs) = &mut self.driver {
+            fs.set_interrupt(interrupt);
+        }
+    }
+
     pub fn set_clock(&mut self, clock: fn() -> (u64, u32)) {
         match &mut self.driver {
             Driver::V3(fs) => fs.set_clock(clock),
@@ -601,6 +613,21 @@ impl EclipseFS {
         mtime: Option<(u64, u32)>,
     ) -> Result<()> {
         dispatch!(self, fs => fs.set_attr(ino, mode, uid, gid, atime, mtime))
+    }
+
+    /// Whether a later write of `len` bytes at `offset` of `ino` will find
+    /// room (`page_mkwrite`). A v0.3 image writes in place: always.
+    pub fn can_store(&mut self, ino: u64, offset: u64, len: u64) -> Result<bool> {
+        match &mut self.driver {
+            Driver::V3(_) => Ok(true),
+            Driver::V4(fs) => fs.guard(|fs| fs.can_store(ino, offset, len)),
+        }
+    }
+
+    /// A read moved the access time of `ino` to `t`: no change time with
+    /// it. A v0.3 image keeps the times it has.
+    pub fn touch_atime(&mut self, ino: u64, t: (u64, u32)) -> Result<()> {
+        self.v4(|fs| fs.touch_atime(ino, t))
     }
 
     pub fn lookup(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
@@ -782,6 +809,16 @@ impl EclipseFS {
         dispatch!(self, fs => fs.write(ino, offset, data))
     }
 
+    /// [`write`](Self::write) for `O_DIRECT`: on the device when it
+    /// returns, and a block the device refuses leaves the file as it was
+    /// there. v0.3 writes through its own device as for any write.
+    pub fn write_direct(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
+        match &mut self.driver {
+            Driver::V3(fs) => fs.write(ino, offset, data),
+            Driver::V4(fs) => fs.write_direct(ino, offset, data),
+        }
+    }
+
     /// [`write`](Self::write), with `at` as the file's modification and
     /// change time instead of now: for a write taken at `at` and handed
     /// over later (see [`write_check_shared`](Self::write_check_shared)).
@@ -947,6 +984,25 @@ impl EclipseFS {
     /// Inode flags (`FS_IOC_GETFLAGS`, Linux `FS_*_FL` values).
     pub fn get_flags(&mut self, ino: u64) -> Result<u32> {
         self.v4(|fs| fs.get_flags(ino))
+    }
+
+    /// [`get_flags`](Self::get_flags) through `&self`; `Ok(None)` as for
+    /// [`read_shared`](Self::read_shared).
+    pub fn get_flags_shared(&self, ino: u64) -> Result<Option<u32>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(None),
+            Driver::V4(fs) => fs.get_flags_shared(ino),
+        }
+    }
+
+    /// [`get_xattr`](Self::get_xattr) through `&self`: `Some(None)` when
+    /// there is no such attribute (a v0.3 image keeps none), `None` to ask
+    /// again exclusively.
+    pub fn get_xattr_shared(&self, ino: u64, name: &str) -> Result<Option<Option<Vec<u8>>>> {
+        match &self.driver {
+            Driver::V3(_) => Ok(Some(None)),
+            Driver::V4(fs) => fs.get_xattr_shared(ino, name),
+        }
     }
 
     /// `FS_IOC_SETFLAGS` (chattr): immutable, append-only, no-COW, ...
