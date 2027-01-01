@@ -370,3 +370,40 @@ fn a_store_on_a_full_volume_is_refused_before_it_is_made() {
     fs.sync().unwrap();
     assert_eq!(fs.can_store(f, 0, 4096), Ok(true));
 }
+
+/// The space of files removed a moment ago is there for the next write and
+/// `fallocate` (generic/371): one removed while open and closed since, and
+/// one whose blocks the last commit still holds, are given back before the
+/// disk is said to be full.
+#[test]
+fn a_full_disk_first_gives_back_what_removed_files_still_hold() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_disk, mut fs) = fresh(64 * MIB);
+    let root = fs.root_ino();
+    let open = std::sync::Arc::new(AtomicBool::new(true));
+    let held = open.clone();
+    let mut big = 0;
+    let room = |fs: &mut EclipseFS| fs.fsinfo().avail_bytes;
+    let half = room(&mut fs) / 2 / BLOCK as u64 * BLOCK as u64;
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    fs.fallocate(a, 0, 0, half).unwrap();
+    fs.set_open_check(Some(std::sync::Arc::new(move |h| {
+        h == a && held.load(Ordering::SeqCst)
+    })));
+    fs.sync().unwrap();
+    fs.unlink(root, "a").unwrap();
+    open.store(false, Ordering::SeqCst);
+    let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+    fs.fallocate(b, 0, 0, half).unwrap();
+    fs.sync().unwrap();
+    fs.unlink(root, "b").unwrap();
+    let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+    fs.fallocate(c, 0, 0, half).unwrap();
+    let chunk = vec![0x5au8; MIB];
+    let d = fs.create(root, "d", FileKind::Regular, 0o644, 0).unwrap();
+    while big + (MIB as u64) < half {
+        assert_eq!(fs.write(d, big, &chunk).unwrap(), MIB, "at {big}");
+        big += MIB as u64;
+    }
+    fs.check().unwrap();
+}

@@ -620,7 +620,10 @@ impl EclipseFS {
     pub fn can_store(&mut self, ino: u64, offset: u64, len: u64) -> Result<bool> {
         match &mut self.driver {
             Driver::V3(_) => Ok(true),
-            Driver::V4(fs) => fs.guard(|fs| fs.can_store(ino, offset, len)),
+            Driver::V4(fs) => match fs.guard(|fs| fs.can_store(ino, offset, len)) {
+                Ok(false) if self.reclaim_space() => self.v4(|fs| fs.can_store(ino, offset, len)),
+                r => r,
+            },
         }
     }
 
@@ -806,17 +809,60 @@ impl EclipseFS {
     }
 
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
-        dispatch!(self, fs => fs.write(ino, offset, data))
+        let r = dispatch!(self, fs => fs.write(ino, offset, data));
+        self.rest_after_reclaim(r, offset, data, |fs, off, d| {
+            dispatch!(fs, fs => fs.write(ino, off, d))
+        })
+    }
+
+    /// Space that files removed while open, or removed since the last
+    /// commit, still hold, given back now (v0.4): the closed ones among
+    /// the first are freed and the transaction commits. Whether anything
+    /// may have come free. A write or `fallocate` that finds the disk full
+    /// asks this before it says so: the space of a file removed a moment
+    /// ago is the caller's (generic/371).
+    fn reclaim_space(&mut self) -> bool {
+        match &mut self.driver {
+            Driver::V3(_) => false,
+            Driver::V4(fs) => fs.guard(|fs| fs.reclaim_space()).unwrap_or(false),
+        }
+    }
+
+    /// A write `r` of `data` at `offset` that ran out of space: once more,
+    /// for what it did not write, if [`reclaim_space`](Self::reclaim_space)
+    /// found some.
+    fn rest_after_reclaim(
+        &mut self,
+        r: Result<usize>,
+        offset: u64,
+        data: &[u8],
+        again: impl FnOnce(&mut Self, u64, &[u8]) -> Result<usize>,
+    ) -> Result<usize> {
+        let done = match r {
+            Err(Error::NoSpace) => 0,
+            Ok(n) if n < data.len() => n,
+            r => return r,
+        };
+        if !self.reclaim_space() {
+            return r;
+        }
+        match again(self, offset + done as u64, &data[done..]) {
+            Ok(n) => Ok(done + n),
+            Err(_) if done > 0 => Ok(done),
+            Err(e) => Err(e),
+        }
     }
 
     /// [`write`](Self::write) for `O_DIRECT`: on the device when it
     /// returns, and a block the device refuses leaves the file as it was
     /// there. v0.3 writes through its own device as for any write.
     pub fn write_direct(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
-        match &mut self.driver {
-            Driver::V3(fs) => fs.write(ino, offset, data),
-            Driver::V4(fs) => fs.write_direct(ino, offset, data),
-        }
+        let direct = |fs: &mut Self, off: u64, d: &[u8]| match &mut fs.driver {
+            Driver::V3(fs) => fs.write(ino, off, d),
+            Driver::V4(fs) => fs.write_direct(ino, off, d),
+        };
+        let r = direct(self, offset, data);
+        self.rest_after_reclaim(r, offset, data, direct)
     }
 
     /// [`write`](Self::write), with `at` as the file's modification and
@@ -830,10 +876,12 @@ impl EclipseFS {
         data: &[u8],
         at: (u64, u32),
     ) -> Result<usize> {
-        match &mut self.driver {
-            Driver::V3(fs) => fs.write(ino, offset, data),
-            Driver::V4(fs) => fs.write_at_time(ino, offset, data, at),
-        }
+        let timed = |fs: &mut Self, off: u64, d: &[u8]| match &mut fs.driver {
+            Driver::V3(fs) => fs.write(ino, off, d),
+            Driver::V4(fs) => fs.write_at_time(ino, off, d, at),
+        };
+        let r = timed(self, offset, data);
+        self.rest_after_reclaim(r, offset, data, timed)
     }
 
     /// Every run `(offset, data)` of `runs` written whole, in order: the
@@ -1013,7 +1061,12 @@ impl EclipseFS {
     /// fallocate(2): reserve blocks (`0` or `FALLOC_FL_KEEP_SIZE`), punch a
     /// hole (`PUNCH_HOLE | KEEP_SIZE`) or zero a range (`ZERO_RANGE`).
     pub fn fallocate(&mut self, ino: u64, mode: u32, offset: u64, len: u64) -> Result<()> {
-        self.v4(|fs| fs.fallocate(ino, mode, offset, len))
+        match self.v4(|fs| fs.fallocate(ino, mode, offset, len)) {
+            Err(Error::NoSpace) if self.reclaim_space() => {
+                self.v4(|fs| fs.fallocate(ino, mode, offset, len))
+            }
+            r => r,
+        }
     }
 
     /// `compress=` mount option: compress new data of every file (not the

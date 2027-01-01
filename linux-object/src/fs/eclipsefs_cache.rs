@@ -833,6 +833,12 @@ impl BlockDevice for BufferCache {
     fn size(&self) -> u64 {
         self.inner.size()
     }
+
+    /// A flush that fails keeps every block the disk did not take, dirty,
+    /// for the next one (see `flush`).
+    fn keeps_unwritten(&self) -> bool {
+        true
+    }
 }
 
 impl Drop for BufferCache {
