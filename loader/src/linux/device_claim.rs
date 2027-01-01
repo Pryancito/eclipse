@@ -291,11 +291,18 @@ const THREADS_STEP: Duration = Duration::from_millis(1);
 /// until the device is taken back.
 /// Who holds what: the holder, the device's kind and index, and its PCI
 /// identity (what tells apart two `pci` functions of the same index).
-static HOLDERS: lock::Mutex<Vec<(KoID, &'static str, usize, u32)>> = lock::Mutex::new(Vec::new());
+///
+/// The holder is known by its birth ([`Process::birth`]), not its pid: a
+/// pid goes back to the pool when its process is reaped, which may be
+/// before its devices are taken back (the reset waits for its threads),
+/// and the next process given that number would pass for their holder --
+/// and map what the dead driver pinned, or its device's BARs.
+static HOLDERS: lock::Mutex<Vec<(u64, &'static str, usize, u32)>> = lock::Mutex::new(Vec::new());
 
 /// Each holder's bus transaction initiator: what it pinned through it is
 /// its own memory, which it may name to the kernel ([`owns_memory`]).
-static PINS: lock::Mutex<Vec<(KoID, alloc::sync::Weak<BusTransactionInitiator>)>> =
+/// By the holder's birth, as [`HOLDERS`].
+static PINS: lock::Mutex<Vec<(u64, alloc::sync::Weak<BusTransactionInitiator>)>> =
     lock::Mutex::new(Vec::new());
 
 /// Each claimed device's interrupt, by its device, from the claim until
@@ -324,7 +331,7 @@ fn device_gone(device: &user::UserDevice) {
 
 /// Whether `proc` holds an HD Audio controller (`udrv-hda`).
 pub(super) fn holds_hda(proc: &Arc<Process>) -> bool {
-    let id = proc.id();
+    let id = proc.birth();
     HOLDERS
         .lock()
         .iter()
@@ -334,7 +341,7 @@ pub(super) fn holds_hda(proc: &Arc<Process>) -> bool {
 /// The indices of the devices of `kind` that `proc` holds, in the order
 /// it claimed them.
 pub(super) fn held_indices(proc: &Arc<Process>, kind: &str) -> Vec<usize> {
-    let id = proc.id();
+    let id = proc.birth();
     HOLDERS
         .lock()
         .iter()
@@ -346,7 +353,7 @@ pub(super) fn held_indices(proc: &Arc<Process>, kind: &str) -> Vec<usize> {
 /// Whether `proc` holds a GPU: a device of kind `nvidia`, or a PCI
 /// function by identity (what `udrv-nvidia check` claims).
 pub(super) fn holds_gpu(proc: &Arc<Process>) -> bool {
-    let id = proc.id();
+    let id = proc.birth();
     HOLDERS
         .lock()
         .iter()
@@ -358,7 +365,7 @@ pub(super) fn holds_gpu(proc: &Arc<Process>) -> bool {
 /// `Some(true)` for one of that device's memory BARs (device memory, to be
 /// mapped write-combining), `None` for memory that is not its own.
 pub(super) fn owns_memory(proc: &Arc<Process>, phys: u64, len: u64) -> Option<bool> {
-    let id = proc.id();
+    let id = proc.birth();
     let end = phys.checked_add(len)?;
     let pins: Vec<_> = PINS
         .lock()
@@ -414,7 +421,7 @@ pub(super) fn pinned_vmo(
     phys: u64,
     len: usize,
 ) -> Option<(Arc<VmObject>, usize)> {
-    let id = proc.id();
+    let id = proc.birth();
     let pins: Vec<_> = PINS
         .lock()
         .iter()
@@ -441,7 +448,7 @@ pub(super) fn lend_to_devices(
     writable: bool,
 ) -> Option<GpuLoan> {
     use zircon_object::dev::IommuPerms;
-    let id = proc.id();
+    let id = proc.birth();
     let btis: Vec<_> = PINS
         .lock()
         .iter()
@@ -502,7 +509,7 @@ impl GpuLoan {
 /// ones of that kind. What a driver serves to the kernel is known by this:
 /// the next driver of the same device is the same disk's.
 pub(super) fn held_by(proc: &Arc<Process>, kind: &str) -> Option<usize> {
-    let id = proc.id();
+    let id = proc.birth();
     let holders = HOLDERS.lock();
     holders
         .iter()
@@ -518,7 +525,7 @@ pub(super) fn held_device(
     index: usize,
     pci_id: u32,
 ) -> Option<Arc<user::UserDevice>> {
-    let id = proc.id();
+    let id = proc.birth();
     let held = HOLDERS.lock().iter().any(|&(holder, k, i, p)| {
         holder == id && k == kind && i == index && (kind != user::PCI || p == pci_id)
     });
@@ -561,8 +568,11 @@ pub(super) fn kind_of(number: usize) -> Option<&'static str> {
 /// What a driver was given of its device, kept by the kernel as well so it
 /// outlasts the driver.
 struct Held {
-    /// The process it was handed to.
+    /// The process it was handed to: its pid, what the servers it may
+    /// have named fences, displays and GEM objects to know it by...
     holder: KoID,
+    /// ...and its birth, what [`HOLDERS`] and [`PINS`] know it by.
+    birth: u64,
     device: Arc<user::UserDevice>,
     /// Through this the driver pinned what the device reads and writes; the
     /// pins live as long as it does.
@@ -623,9 +633,9 @@ impl Held {
         let pci_id = self.device.pci_id;
         HOLDERS
             .lock()
-            .retain(|held| *held != (self.holder, kind, index, pci_id));
+            .retain(|held| *held != (self.birth, kind, index, pci_id));
         PINS.lock().retain(|(holder, bti)| {
-            *holder != self.holder || bti.upgrade().is_some_and(|b| !Arc::ptr_eq(&b, &self.bti))
+            *holder != self.birth || bti.upgrade().is_some_and(|b| !Arc::ptr_eq(&b, &self.bti))
         });
         if let Some(interrupt) = &self.interrupt {
             LINES.lock().retain(|(_, irq)| !Arc::ptr_eq(irq, interrupt));
@@ -750,6 +760,7 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     }
     let held = Held {
         holder: proc.id(),
+        birth: proc.birth(),
         bti: BusTransactionInitiator::create(view, 0),
         interrupt: device_interrupt(&device),
         device: device.clone(),
@@ -828,8 +839,8 @@ pub(super) fn claim_device(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     }
     HOLDERS
         .lock()
-        .push((held.holder, device.kind, device.index, device.pci_id));
-    PINS.lock().push((held.holder, Arc::downgrade(&held.bti)));
+        .push((held.birth, device.kind, device.index, device.pci_id));
+    PINS.lock().push((held.birth, Arc::downgrade(&held.bti)));
     if let Some(interrupt) = &held.interrupt {
         static HOOKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         if !HOOKED.swap(true, core::sync::atomic::Ordering::AcqRel) {
