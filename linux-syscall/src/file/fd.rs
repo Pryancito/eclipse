@@ -1782,6 +1782,7 @@ impl Syscall<'_> {
         if pid != -1 && !perf_target_is_alive(pid) {
             return Err(LxError::ESRCH);
         }
+        self.may_perf_target(pid)?;
         let uprobe = self.uprobe_target(&attr_bytes)?;
         let event = PerfEvent::new(&attr_bytes, pid, cpu, plan.open_flags | OpenFlags::RDWR);
         if let Some((file, offset, ret)) = uprobe {
@@ -1807,6 +1808,13 @@ impl Syscall<'_> {
         if !cfg!(target_arch = "x86_64") || pmu != linux_object::uprobe::PMU_TYPE {
             return Ok(None);
         }
+        // `perf_uprobe_event_init`: `if (!perfmon_capable()) return
+        // -EACCES;`. A probe goes into the text of every process that maps
+        // the file, root's included, whatever `perf_event_paranoid` says.
+        let lp = self.linux_process();
+        if !lp.capable(CAP_PERFMON) && !lp.capable(linux_object::process::CAP_SYS_ADMIN) {
+            return Err(LxError::EACCES);
+        }
         let (config, path, offset) = (word(8), word(56), word(64));
         let path = UserInPtr::<u8>::from(path as usize).as_c_str()?;
         let meta = self.linux_process().lookup_inode(&path)?.metadata()?;
@@ -1816,6 +1824,40 @@ impl Syscall<'_> {
         }
         let ret = config & (1 << linux_object::uprobe::RETPROBE_BIT) != 0;
         Ok(Some(((meta.dev as u64, meta.inode as u64), offset, ret)))
+    }
+}
+
+/// `CAP_PERFMON`.
+const CAP_PERFMON: u32 = 38;
+
+impl Syscall<'_> {
+    /// `perf_check_permission` -> `ptrace_may_access(task,
+    /// PTRACE_MODE_READ_REALCREDS)`: an event on another process samples
+    /// where it runs (`EACCES` when the caller may not read it), at every
+    /// `perf_event_paranoid`. `pid` is a live process or thread, or -1.
+    fn may_perf_target(&self, pid: i32) -> LxResult<()> {
+        let Ok(id) = u64::try_from(pid) else {
+            return Ok(());
+        };
+        let Some(proc) = linux_object::process::find_task(id)
+            .or_else(|| linux_object::process::find_thread(id).map(|(p, _)| p))
+        else {
+            return Err(LxError::ESRCH);
+        };
+        if proc.id() == self.zircon_process().id() {
+            return Ok(());
+        }
+        let target = proc.try_linux().ok_or(LxError::ESRCH)?;
+        if !linux_object::process::LinuxProcess::may_attach_to(
+            &self.linux_process().credentials(),
+            &target.credentials(),
+            false,
+            target.dumpable(),
+        ) || !linux_object::landlock::may_ptrace_process(&proc)
+        {
+            return Err(LxError::EACCES);
+        }
+        Ok(())
     }
 }
 
