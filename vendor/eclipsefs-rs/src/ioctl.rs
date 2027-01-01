@@ -282,6 +282,11 @@ pub trait Caller {
     /// The bytes of `ino` in `off..off + len` changed underneath what is
     /// cached of them.
     fn reload(&self, _ino: u64, _off: u64, _len: u64) {}
+    /// A reflink is about to change file `ino` (`file_modified` in
+    /// `generic_remap_file_range_prep`): its set-id bits and file
+    /// capabilities go, as a write's would (generic/513). Not for a
+    /// dedupe, which leaves the bytes as they were.
+    fn remove_privs(&self, _ino: u64) {}
     /// The entries of directory `ino` changed.
     fn dir_changed(&self, _ino: u64) {}
     /// What every directory's entries look like may have changed (a key
@@ -1052,6 +1057,7 @@ fn clone_from<C: Caller>(
     if src_ino == ino && src_off < dst_off + len_or_rest && dst_off < src_off + len_or_rest {
         return Err(EINVAL);
     }
+    c.remove_privs(ino);
     c.flush(src_ino, src_off, len_or_rest);
     let n = run(c, |fs| fs.clone_range(src_ino, src_off, ino, dst_off, len))?;
     c.reload(ino, dst_off, n);
@@ -1088,6 +1094,7 @@ pub fn copy_reflink<C: Caller>(
     if n == 0 || (src_ino == ino && src_off < dst_off + n && dst_off < src_off + n) {
         return None;
     }
+    c.remove_privs(ino);
     c.flush(src_ino, src_off, n);
     let done = run(c, |fs| fs.clone_range(src_ino, src_off, ino, dst_off, n)).ok()?;
     c.reload(ino, dst_off, done);

@@ -3779,6 +3779,21 @@ impl CowFs {
         dst_off: u64,
         len: u64,
     ) -> Result<u64> {
+        self.remap(src, src_off, dst, dst_off, len, true)
+    }
+
+    /// [`clone_range`](Self::clone_range); `stamp` false for a dedupe,
+    /// which leaves the destination's times as they were: its bytes did
+    /// not change (generic/408).
+    fn remap(
+        &mut self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+        stamp: bool,
+    ) -> Result<u64> {
         let s_ino = self.at(src)?;
         let si = self.inode(s_ino)?;
         match si.kind() {
@@ -3862,9 +3877,11 @@ impl CowFs {
         };
         if r.is_ok() {
             di.size = di.size.max(d_end);
-            let now = self.now();
-            di.mtime = now;
-            di.ctime = now;
+            if stamp {
+                let now = self.now();
+                di.mtime = now;
+                di.ctime = now;
+            }
         }
         self.put_inode(d_ino, di)?;
         self.commit()?;
@@ -3960,7 +3977,25 @@ impl CowFs {
         if n != len as usize || m != len as usize || a != b {
             return Ok(0);
         }
-        self.clone_range(src, src_off, dst, dst_off, len)
+        // A last block shared only when it ends both files; otherwise the
+        // whole blocks are, and the bytes past them, the same in both
+        // files, count as deduplicated all the same, as on btrfs
+        // (generic/517: a source whose size is not a multiple of a block).
+        let ends_both = |h: u64, off: u64, fs: &mut Self| -> Result<bool> {
+            let ino = fs.at(h)?;
+            Ok(off + len == fs.inode(ino)?.size)
+        };
+        let share = if len.is_multiple_of(BS)
+            || (ends_both(src, src_off, self)? && ends_both(dst, dst_off, self)?)
+        {
+            len
+        } else {
+            len - len % BS
+        };
+        if share > 0 {
+            self.remap(src, src_off, dst, dst_off, share, false)?;
+        }
+        Ok(len)
     }
 
     // -----------------------------------------------------------------------

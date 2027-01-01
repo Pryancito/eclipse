@@ -3563,3 +3563,40 @@ fn a_clone_past_the_end_zeroes_what_a_mapping_stored_past_the_old_end() {
         "the gap is not zeros"
     );
 }
+
+/// generic/513: a reflink into a file changes it as a write would, so its
+/// file capabilities go; a dedupe, which changes no byte, keeps them.
+#[test]
+fn a_reflink_takes_the_destinations_capabilities_and_a_dedupe_does_not() {
+    use rcore_fs::vfs::{XattrCall, XattrOut};
+    let has_caps = |f: &Arc<dyn INode>| {
+        matches!(
+            f.xattr(XattrCall::Get("security.capability")),
+            Some(Ok(XattrOut::Value(_)))
+        )
+    };
+    let give_caps = |f: &Arc<dyn INode>| {
+        let mut v = alloc::vec![0u8; 20];
+        v[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+        let set = f.xattr(XattrCall::Set {
+            name: "security.capability",
+            value: &v,
+            flags: 0,
+        });
+        assert_eq!(set, Some(Ok(XattrOut::Done)));
+    };
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(4 * BS, 5);
+    let ctx = Ctx::root();
+    let s = ctx.open(file_with(&root, "s", &data), OpenFlags::RDONLY);
+    let dst = file_with(&root, "d", &data);
+    let d = ctx.open(dst.clone(), OpenFlags::RDWR);
+    give_caps(&dst);
+    let mut arg = dedupe_arg(0, (4 * BS) as u64, &[(d, 0)]);
+    ctx.ioctl(s, FIDEDUPERANGE, &mut arg).unwrap();
+    assert!(has_caps(&dst), "the dedupe took the capabilities");
+    ctx.ioctl(d, FICLONE, &mut s.to_le_bytes()).unwrap();
+    assert!(!has_caps(&dst), "the reflink left the capabilities on");
+}

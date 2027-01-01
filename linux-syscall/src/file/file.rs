@@ -1435,8 +1435,16 @@ impl Syscall<'_> {
                     Some(off) => off,
                     None => dst.seek(SeekFrom::Current(0))?,
                 };
-                let reflinked =
-                    linux_object::fs::copy_reflink(src, src_pos, dst, dst_pos, count as u64);
+                // `generic_write_check_limits`: a copy starting at or past
+                // `RLIMIT_FSIZE` is `EFBIG` (and the dispatcher's `SIGXFSZ`),
+                // and one that would cross it stops there; a reflink does
+                // not escape the limit a copy would meet (generic/564).
+                let limit = self
+                    .linux_process()
+                    .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)?
+                    .cur;
+                let count = within_fsize(limit, dst_pos, count as u64)?;
+                let reflinked = linux_object::fs::copy_reflink(src, src_pos, dst, dst_pos, count);
                 if let Some(res) = reflinked {
                     let n = res?;
                     match read_offset {
@@ -3531,6 +3539,19 @@ pub(crate) fn writes_a_file(sys: &crate::Sys) -> bool {
             | Sys::COPY_FILE_RANGE
             | Sys::SPLICE
     )
+}
+
+/// How much of a copy of `count` bytes to `pos` a `RLIMIT_FSIZE` of `limit`
+/// lets through (`generic_write_check_limits`): none at or past it, which
+/// is `EFBIG`, and up to it otherwise.
+pub(crate) fn within_fsize(limit: u64, pos: u64, count: u64) -> LxResult<u64> {
+    if limit == linux_object::process::RLIM_INFINITY {
+        return Ok(count);
+    }
+    if pos >= limit {
+        return Err(LxError::EFBIG);
+    }
+    Ok(count.min(limit - pos))
 }
 
 /// Whether setting a file of `size` bytes to `new_len` breaks a
