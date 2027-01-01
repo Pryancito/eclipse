@@ -144,10 +144,32 @@ impl PipeData {
         }
         if self.buf.is_empty() {
             self.eventbus.clear(Event::READABLE);
+            // A pipe that once held a burst kept the block it grew for as
+            // long as it lived, charged to nobody once the bytes were read:
+            // a 1 MiB pipe (`F_SETPIPE_SZ`) that filled once is 1 MiB of
+            // kernel vmalloc at rest, which is what a hardware report with
+            // 2.3 GiB of unattributed 1-2 MiB blocks pointed at. Dropped
+            // whole rather than shrunk, as the unix sockets do
+            // (`net::unix::BUFFER_KEPT`): `shrink_to` allocates the smaller
+            // block first, under this lock; an empty queue allocates nothing.
+            if self.buf.capacity() > BUF_KEPT {
+                self.buf = VecDeque::new();
+            }
+            if self.segs.capacity() > SEGS_KEPT {
+                self.segs = VecDeque::new();
+            }
         }
         self.publish_room();
     }
 }
+
+/// The most an emptied pipe keeps of the byte block it grew: the default
+/// capacity, so a pipe used at its usual size never reallocates.
+const BUF_KEPT: usize = PIPE_DEFAULT_CAPACITY;
+
+/// The same for the packet-boundary queue (`O_DIRECT` pipes): one slot per
+/// page of the default capacity.
+const SEGS_KEPT: usize = PIPE_DEFAULT_CAPACITY / PIPE_BUF;
 
 /// pipe struct
 pub struct Pipe {
@@ -899,6 +921,40 @@ mod tests {
         assert!(
             matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(s)) if s.error),
             "a writer waiting on a full pipe wakes once its reader goes"
+        );
+    }
+
+    /// A pipe that filled a raised capacity once gives the block back when
+    /// it is read empty: it used to keep 1 MiB of kernel memory for as long
+    /// as it lived, charged to nobody. One at its default size keeps its
+    /// block, so the usual pipe never reallocates.
+    #[test]
+    fn an_emptied_pipe_gives_back_the_block_a_burst_grew() {
+        let (r, w) = Pipe::create_pair();
+        assert_eq!(w.set_capacity(1 << 20), Ok(()));
+        fill(&w, 1 << 20);
+        assert!(w.data.lock().buf.capacity() >= 1 << 20);
+        let mut out = alloc::vec![0u8; 1 << 16];
+        let mut read = 0;
+        while read < 1 << 20 {
+            read += r.read_at(0, &mut out).unwrap();
+            if read < 1 << 20 {
+                // Still holding bytes: nothing is taken away under them.
+                assert!(w.data.lock().buf.capacity() >= (1 << 20) - read);
+            }
+        }
+        assert!(w.data.lock().buf.capacity() <= BUF_KEPT);
+        // It still works after: the next burst grows a new block.
+        assert_eq!(w.write_at(0, b"again"), Ok(5));
+        assert_eq!(r.read_at(0, &mut out), Ok(5));
+        assert_eq!(&out[..5], b"again");
+
+        let (r, w) = Pipe::create_pair();
+        fill(&w, PIPE_DEFAULT_CAPACITY);
+        while r.read_at(0, &mut out).unwrap() > 0 && !w.data.lock().buf.is_empty() {}
+        assert!(
+            w.data.lock().buf.capacity() >= PIPE_DEFAULT_CAPACITY,
+            "a pipe at its default size keeps its block"
         );
     }
 

@@ -1457,6 +1457,44 @@ cfg_if! {
         /// free paths pay one relaxed load.
         static ALLOC_SITES: alloc_sites::Table = alloc_sites::Table::new();
 
+        /// Every live vmalloc block under [`BIG_ALLOC_MIN`] by call site,
+        /// NOT sampled. Those blocks (1 to 2 MiB) are served from
+        /// `kernel_hal::vmalloc` before the heap's bookkeeping sees them, so
+        /// neither [`ALLOC_SITES`] nor `BIG_TRACK` ever named one: a hardware
+        /// report had 2697 MiB of vmalloc with only 418 MiB in blocks of
+        /// 2 MiB or more, and nothing said whose the other 2.3 GiB were.
+        /// Allocations this large are rare, so recording each costs nothing
+        /// that shows.
+        static VMALLOC_SITES: alloc_sites::Table = alloc_sites::Table::new();
+
+        /// Live vmalloc blocks under 2 MiB per call site, heaviest first, and
+        /// the ones that found no slot. Counts are exact (scale 1).
+        pub fn heap_vmalloc_sites() -> ([alloc_sites::Row; alloc_sites::SITES], usize) {
+            VMALLOC_SITES.rows()
+        }
+
+        /// Charge a vmalloc block to its caller. Same chain as
+        /// [`record_alloc_site`], one frame deeper (this function).
+        #[cold]
+        #[inline(never)]
+        fn record_vmalloc_site(ptr: usize, sz: usize) {
+            let chain = caller_chain();
+            let mut frames = [0usize; alloc_sites::FRAMES];
+            let mut n = 0;
+            for v in chain.iter().skip(1) {
+                if n == frames.len() {
+                    break;
+                }
+                if kernel_hal::kaddr::is_kernel_text(*v as u64) {
+                    frames[n] = *v;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                VMALLOC_SITES.record(ptr, sz, frames);
+            }
+        }
+
         /// Set once, never cleared: the table is collecting.
         static ALLOC_SITES_ARMED: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
@@ -3095,6 +3133,8 @@ cfg_if! {
                     if let Some(p) = kernel_hal::vmalloc::alloc(sz) {
                         if sz >= BIG_ALLOC_MIN {
                             track_big_alloc(p, sz);
+                        } else {
+                            record_vmalloc_site(p, sz);
                         }
                         kernel_hal::kstats::note_heap_alloc(if prof {
                             core::arch::x86_64::_rdtsc().wrapping_sub(t0)
@@ -3287,6 +3327,8 @@ cfg_if! {
                 if kernel_hal::vmalloc::owns(ptr as usize) {
                     if sz >= BIG_ALLOC_MIN {
                         untrack_big_alloc(ptr as usize);
+                    } else {
+                        VMALLOC_SITES.forget(ptr as usize);
                     }
                     if !kernel_hal::vmalloc::free(ptr as usize) {
                         emit(format_args!(
