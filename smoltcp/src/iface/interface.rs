@@ -4197,7 +4197,7 @@ mod test {
     #[cfg(all(feature = "socket-raw", feature = "medium-ip"))]
     fn raw_round_trip(version: crate::wire::IpVersion, tos: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
         use crate::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer};
-        use crate::wire::{IpVersion, Ipv4Packet};
+        use crate::wire::IpVersion;
 
         let (mut iface, mut sockets) = create_loopback_ip();
         let buffer = || RawSocketBuffer::new(vec![RawPacketMetadata::EMPTY; 4], vec![0; 512]);
@@ -4205,7 +4205,9 @@ mod test {
         let handle = sockets.add(raw);
         let mut bytes;
         match version {
+            #[cfg(feature = "proto-ipv4")]
             IpVersion::Ipv4 => {
+                use crate::wire::Ipv4Packet;
                 let repr = Ipv4Repr {
                     src_addr: Ipv4Address([127, 0, 0, 1]),
                     dst_addr: Ipv4Address([127, 0, 0, 1]),
@@ -4220,7 +4222,8 @@ mod test {
                 packet.set_ecn(tos & 3);
                 packet.fill_checksum();
             }
-            _ => {
+            #[cfg(feature = "proto-ipv6")]
+            IpVersion::Ipv6 => {
                 let repr = Ipv6Repr {
                     src_addr: Ipv6Address::LOOPBACK,
                     dst_addr: Ipv6Address::LOOPBACK,
@@ -4233,6 +4236,7 @@ mod test {
                 repr.emit(&mut packet);
                 packet.set_traffic_class(tos);
             }
+            _ => unreachable!(),
         }
         sockets.get::<RawSocket>(handle).send_slice(&bytes).unwrap();
         iface.poll(&mut sockets, Instant::from_millis(0)).unwrap();
@@ -4256,11 +4260,11 @@ mod test {
         use crate::wire::{IpVersion, Ipv4Packet};
         for tos in [0u8, 0xb9, 0x03, 0x02, 0xfc] {
             let (sent, got) = raw_round_trip(IpVersion::Ipv4, tos);
-            assert_eq!(got.len(), 1, "tos {tos:#x}");
+            assert_eq!(got.len(), 1, "tos {:#x}", tos);
             let packet = Ipv4Packet::new_checked(&got[0][..]).unwrap();
-            assert_eq!((packet.dscp() << 2) | packet.ecn(), tos, "tos {tos:#x}");
-            assert!(packet.verify_checksum(), "tos {tos:#x}");
-            assert_eq!(got[0], sent, "tos {tos:#x}");
+            assert_eq!((packet.dscp() << 2) | packet.ecn(), tos, "tos {:#x}", tos);
+            assert!(packet.verify_checksum(), "tos {:#x}", tos);
+            assert_eq!(got[0], sent, "tos {:#x}", tos);
         }
     }
 
@@ -4271,10 +4275,10 @@ mod test {
         use crate::wire::IpVersion;
         for class in [0u8, 0xb9, 0x01] {
             let (sent, got) = raw_round_trip(IpVersion::Ipv6, class);
-            assert_eq!(got.len(), 1, "class {class:#x}");
+            assert_eq!(got.len(), 1, "class {:#x}", class);
             let packet = Ipv6Packet::new_checked(&got[0][..]).unwrap();
             assert_eq!(packet.traffic_class(), class);
-            assert_eq!(got[0], sent, "class {class:#x}");
+            assert_eq!(got[0], sent, "class {:#x}", class);
         }
     }
 
@@ -4338,12 +4342,23 @@ mod test {
             let reply = iface.inner.process_ipv4(&cx, &mut sockets, &frame);
             let answered = matches!(
                 reply,
-                Ok(Some(IpPacket::Tcp((_, TcpRepr { control: TcpControl::Rst, .. }))))
+                Ok(Some(IpPacket::Tcp((
+                    _,
+                    TcpRepr {
+                        control: TcpControl::Rst,
+                        ..
+                    }
+                ))))
             );
-            assert_eq!(answered, raw != Some(true), "raw {raw:?}: {reply:?}");
+            assert_eq!(answered, raw != Some(true), "raw {:?}: {:?}", raw, reply);
             if let Some(handle) = handle {
                 let mut socket = sockets.get::<RawSocket>(handle);
-                assert_eq!(socket.recv().map(|p| p.to_vec()), Ok(bytes.clone()), "raw {raw:?}");
+                assert_eq!(
+                    socket.recv().map(|p| p.to_vec()),
+                    Ok(bytes.clone()),
+                    "raw {:?}",
+                    raw
+                );
             }
         }
     }
