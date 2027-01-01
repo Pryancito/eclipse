@@ -4277,4 +4277,74 @@ mod test {
             assert_eq!(got[0], sent, "class {class:#x}");
         }
     }
+
+    /// Eclipse: TCP that arrives goes to smoltcp's TCP (a closed port
+    /// answers RST) unless a raw socket claims TCP
+    /// (`RawSocket::set_claims`, the own TCP's): then it is that socket's
+    /// alone and smoltcp says nothing. A raw socket of TCP that does not
+    /// claim it (a sniffer) gets a copy and changes nothing. Every
+    /// connection of the default TCP goes through this choice.
+    #[test]
+    #[cfg(all(feature = "proto-ipv4", feature = "socket-raw", feature = "socket-tcp"))]
+    fn test_tcp_goes_to_a_raw_socket_only_when_it_claims_tcp() {
+        use crate::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer};
+        use crate::wire::{IpVersion, Ipv4Packet, TcpPacket};
+
+        let (src, dst) = (Ipv4Address([127, 0, 0, 2]), Ipv4Address([127, 0, 0, 1]));
+        let syn = TcpRepr {
+            src_port: 49152,
+            dst_port: 5000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 64,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            payload: &[],
+        };
+        let ipv4_repr = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            protocol: IpProtocol::Tcp,
+            hop_limit: 64,
+            payload_len: syn.buffer_len(),
+        };
+        let mut bytes = vec![0u8; ipv4_repr.buffer_len() + syn.buffer_len()];
+        ipv4_repr.emit(
+            &mut Ipv4Packet::new_unchecked(&mut bytes),
+            &ChecksumCapabilities::default(),
+        );
+        syn.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes[ipv4_repr.buffer_len()..]),
+            &src.into(),
+            &dst.into(),
+            &ChecksumCapabilities::default(),
+        );
+        let frame = Ipv4Packet::new_unchecked(&bytes[..]);
+
+        for raw in [None, Some(false), Some(true)] {
+            let (mut iface, mut sockets) = create_loopback();
+            let handle = raw.map(|claims| {
+                let buffer =
+                    || RawSocketBuffer::new(vec![RawPacketMetadata::EMPTY; 2], vec![0; 256]);
+                let mut socket =
+                    RawSocket::new(IpVersion::Ipv4, IpProtocol::Tcp, buffer(), buffer());
+                socket.set_claims(claims);
+                sockets.add(socket)
+            });
+            let cx = iface.context(Instant::from_millis(0));
+            let reply = iface.inner.process_ipv4(&cx, &mut sockets, &frame);
+            let answered = matches!(
+                reply,
+                Ok(Some(IpPacket::Tcp((_, TcpRepr { control: TcpControl::Rst, .. }))))
+            );
+            assert_eq!(answered, raw != Some(true), "raw {raw:?}: {reply:?}");
+            if let Some(handle) = handle {
+                let mut socket = sockets.get::<RawSocket>(handle);
+                assert_eq!(socket.recv().map(|p| p.to_vec()), Ok(bytes.clone()), "raw {raw:?}");
+            }
+        }
+    }
 }
