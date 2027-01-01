@@ -50,6 +50,15 @@ pub(in crate::fs) struct Registry {
     /// (`read(2)` and `write(2)` go to the file and are mirrored), so a
     /// `stat` or `fsync` of one has nothing to write.
     clean: BTreeSet<Key>,
+    /// Shared entries handed out to a mapping that may store: of a file
+    /// open for writing. A `MAP_SHARED` mapping of a read-only one can
+    /// never be made writable (`VM_MAYWRITE`, see `sys_mmap`), so a cache
+    /// only such mappings ever reached holds what its file holds, and a
+    /// `stat` or `fsync` of it has nothing to compare. generic/670 reads a
+    /// file through one such mapping while reflinks go into the file: each
+    /// `xfs_io` that opened it read the whole cache back from btrfs to
+    /// compare, longer as the reader faulted more of it in.
+    stores: BTreeSet<Key>,
 }
 
 impl Registry {
@@ -58,14 +67,19 @@ impl Registry {
             map: SharedVmoMap::new(),
             shared: BTreeSet::new(),
             clean: BTreeSet::new(),
+            stores: BTreeSet::new(),
         }
     }
 
-    /// `key`'s entry was handed out `MAP_SHARED`.
-    pub(super) fn mark_shared(&mut self, key: Key) {
+    /// `key`'s entry was handed out `MAP_SHARED`, to a mapping that may
+    /// store into it when `may_store`.
+    pub(super) fn mark_shared(&mut self, key: Key, may_store: bool) {
         self.clean.remove(&key);
         if let Some((_, _, ever_shared)) = self.map.get_mut(&key) {
             *ever_shared = true;
+            if may_store {
+                self.stores.insert(key);
+            }
             if self.shared.insert(key) {
                 SHARED_KEYS.store(self.shared.len(), Ordering::Release);
                 SHARED_BITS[bit(key) / 64].fetch_or(1 << (bit(key) % 64), Ordering::Release);
@@ -86,9 +100,11 @@ impl Registry {
         }
     }
 
-    /// Whether `key`'s entry is known to hold what its file holds.
+    /// Whether `key`'s entry is known to hold what its file holds: written
+    /// back since it was last handed out, or never handed out to a mapping
+    /// that may store.
     pub(super) fn is_clean(&self, key: &Key) -> bool {
-        self.clean.contains(key)
+        self.clean.contains(key) || !self.stores.contains(key)
     }
 
     /// The keys of the entries ever handed out `MAP_SHARED`.
@@ -100,6 +116,7 @@ impl Registry {
     pub(super) fn take(&mut self, key: &Key) -> Option<super::SharedVmoEntry> {
         let entry = self.map.remove(key)?;
         self.clean.remove(key);
+        self.stores.remove(key);
         if self.shared.remove(key) {
             SHARED_KEYS.store(self.shared.len(), Ordering::Release);
             // Every word is written whole from the keys still shared, so a

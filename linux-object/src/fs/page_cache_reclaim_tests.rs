@@ -11,7 +11,7 @@
 extern crate std;
 
 use super::*;
-use crate::fs::file::{inode_cache_vmo, REGISTRY_TEST_LOCK};
+use crate::fs::file::{inode_cache_vmo, Share, REGISTRY_TEST_LOCK};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use rcore_fs::vfs::{FileSystem, FileType, FsError, Metadata, PollStatus};
 use rcore_fs_ramfs::RamFS;
@@ -100,8 +100,15 @@ fn probe_file(content: &[u8]) -> ProbeFile {
 /// only writeback can reconcile them.
 fn cache_one_page(inode: &Arc<dyn INode>, shared: bool, dirty: Option<&[u8]>) {
     let size = inode.metadata().unwrap().size;
-    let vmo = inode_cache_vmo(inode, "probe", size, 0, PAGE_SIZE, shared)
-        .expect("the cache vmo should have been created");
+    let vmo = inode_cache_vmo(
+        inode,
+        "probe",
+        size,
+        0,
+        PAGE_SIZE,
+        if shared { Share::Writable } else { Share::Not },
+    )
+    .expect("the cache vmo should have been created");
     if let Some(bytes) = dirty {
         vmo.write(0, bytes).expect("dirtying the cache failed");
     } else {
@@ -124,7 +131,7 @@ fn cache_one_page(inode: &Arc<dyn INode>, shared: bool, dirty: Option<&[u8]>) {
 /// prunable either.
 fn settle_registry() -> (Arc<dyn INode>, Arc<VmObject>) {
     let (_root, _node, wrapper, _) = probe_file(b"settle");
-    let vmo = inode_cache_vmo(&wrapper, "settle", 6, 0, PAGE_SIZE, false)
+    let vmo = inode_cache_vmo(&wrapper, "settle", 6, 0, PAGE_SIZE, Share::Not)
         .expect("the cache vmo should have been created");
     (wrapper, vmo)
 }
@@ -159,7 +166,7 @@ fn an_entry_that_is_still_mapped_is_left_alone() {
     let (_root, _node, wrapper, _) = probe_file(&[1u8; PAGE_SIZE]);
     let size = wrapper.metadata().unwrap().size;
     // The live handle IS the mapping, as far as the registry can tell.
-    let mapped = inode_cache_vmo(&wrapper, "mapped", size, 0, PAGE_SIZE, false)
+    let mapped = inode_cache_vmo(&wrapper, "mapped", size, 0, PAGE_SIZE, Share::Not)
         .expect("the cache vmo should have been created");
     let mut buf = [0u8; 8];
     mapped.read(0, &mut buf).unwrap();
@@ -352,7 +359,7 @@ fn caches_with_nothing_in_them_or_no_name_go_and_let_their_files_go() {
     // Mapped, never touched, removed.
     let (root, node, wrapper, _) = probe_file(b"never touched");
     let size = wrapper.metadata().unwrap().size;
-    drop(inode_cache_vmo(&wrapper, "empty", size, 0, PAGE_SIZE, false).unwrap());
+    drop(inode_cache_vmo(&wrapper, "empty", size, 0, PAGE_SIZE, Share::Not).unwrap());
     drop(wrapper);
     root.unlink("f").unwrap();
     let empty = Arc::downgrade(&node);
@@ -375,7 +382,7 @@ fn caches_with_nothing_in_them_or_no_name_go_and_let_their_files_go() {
             break;
         }
         let (_root, _node, wrapper, _) = probe_file(b"x");
-        drop(inode_cache_vmo(&wrapper, "x", 1, 0, PAGE_SIZE, false).unwrap());
+        drop(inode_cache_vmo(&wrapper, "x", 1, 0, PAGE_SIZE, Share::Not).unwrap());
     }
     assert_eq!(empty.strong_count(), 0, "an empty cache kept its file");
     assert_eq!(nameless.strong_count(), 0, "a removed file's cache kept it");
@@ -531,7 +538,7 @@ fn msync_reports_a_failed_writeback() {
     drain_idle();
     let (_root, _node, hook) = hook_file(b"old content.....");
     let wrapper: Arc<dyn INode> = hook.clone();
-    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, Share::Writable).unwrap();
     mapping.write(0, b"NEW").unwrap();
     hook.fail.store(true, Ordering::SeqCst);
     assert!(crate::fs::sync_shared_file_vmo(&mapping).is_err());
@@ -549,7 +556,7 @@ fn msync_sync_reports_the_disk_error_the_writeback_did_not_see() {
     drain_idle();
     let (_root, _node, hook) = hook_file(b"old content.....");
     let wrapper: Arc<dyn INode> = hook.clone();
-    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, Share::Writable).unwrap();
     mapping.write(0, b"NEW").unwrap();
     hook.sync_fails.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -612,7 +619,7 @@ fn fsync_writes_back_shared_mapping_stores() {
     drain_idle();
     let (_root, node, wrapper, _) = probe_file(b"old content.....");
     let size = wrapper.metadata().unwrap().size;
-    let mapping = inode_cache_vmo(&wrapper, "m", size, 0, PAGE_SIZE, true).unwrap();
+    let mapping = inode_cache_vmo(&wrapper, "m", size, 0, PAGE_SIZE, Share::Writable).unwrap();
     mapping.write(0, b"NEW").unwrap();
     let file = crate::fs::File::new(
         wrapper.clone(),
@@ -637,7 +644,7 @@ fn sync_writes_back_shared_mapping_stores() {
     let _g = REGISTRY_TEST_LOCK.lock();
     drain_idle();
     let (_root, node, wrapper, _) = probe_file(b"old content.....");
-    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, true).unwrap();
+    let mapping = inode_cache_vmo(&wrapper, "m", 16, 0, PAGE_SIZE, Share::Writable).unwrap();
     mapping.write(0, b"NEW").unwrap();
     assert_eq!(crate::fs::sync_page_cache(None), Ok(()));
     let mut buf = [0u8; 3];
@@ -657,7 +664,7 @@ fn a_clean_shared_entry_is_not_rewritten() {
     drain_idle();
     let (_root, _node, wrapper, writes) = probe_file(&[1u8; 4 * PAGE_SIZE]);
     let size = wrapper.metadata().unwrap().size;
-    let vmo = inode_cache_vmo(&wrapper, "ro", size, 0, size, true).unwrap();
+    let vmo = inode_cache_vmo(&wrapper, "ro", size, 0, size, Share::Writable).unwrap();
     let mut buf = alloc::vec![0u8; size];
     vmo.read(0, &mut buf).unwrap();
     drop(vmo);
@@ -676,14 +683,14 @@ fn a_read_sees_a_store_through_a_mapping_made_after_the_cache() {
     let _g = REGISTRY_TEST_LOCK.lock();
     drain_idle();
     let (_root, _node, wrapper, _) = probe_file(b"old content.....");
-    let private = inode_cache_vmo(&wrapper, "p", 16, 0, PAGE_SIZE, false).unwrap();
+    let private = inode_cache_vmo(&wrapper, "p", 16, 0, PAGE_SIZE, Share::Not).unwrap();
     let mut buf = *b"from the inode..";
     crate::fs::cache_overlay_read(&*wrapper, 0, &mut buf);
     assert_eq!(
         &buf, b"from the inode..",
         "a private cache overrode the read"
     );
-    let shared = inode_cache_vmo(&wrapper, "s", 16, 0, PAGE_SIZE, true).unwrap();
+    let shared = inode_cache_vmo(&wrapper, "s", 16, 0, PAGE_SIZE, Share::Writable).unwrap();
     shared.write(0, b"NEW").unwrap();
     crate::fs::cache_overlay_read(&*wrapper, 0, &mut buf);
     assert_eq!(
