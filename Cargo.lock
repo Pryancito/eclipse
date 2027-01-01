@@ -1705,6 +1705,7 @@ dependencies = [
  "linux-vdso",
  "lock",
  "log",
+ "lz4_flex",
  "lzokay",
  "nfs3",
  "numeric-enum-macro",

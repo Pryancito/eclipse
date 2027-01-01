@@ -38,6 +38,7 @@ btrfs = { path = "../vendor/btrfs-rs" }
 # zram compresses pages with LZO1X, the same crate btrfs reads and writes
 # its lzo extents with.
 lzokay = { version = "2.0.1", default-features = false, features = ["alloc", "compress", "decompress"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "checked-decode"] }
 # fs-verity: the Merkle tree, the descriptor and the check of each block.
 fsverity = { path = "../fsverity" }
 # The `asymmetric` key type's PKCS#8 parser: the same RSA fsverity uses.
