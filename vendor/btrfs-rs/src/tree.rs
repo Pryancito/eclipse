@@ -490,50 +490,10 @@ impl<'a> Tree<'a> {
     /// the cost of an insert or delete into a full leaf. `Ok(false)` when
     /// the edited items do not fit in one leaf (nothing written).
     fn edit_leaf(&mut self, tree: u64, bytenr: u64, edit: LeafEdit<'_>) -> Result<bool> {
-        let nodesize = self.vol.nodesize;
         let old = self.vol.read_block(bytenr)?;
-        let n = header::nritems(&old) as usize;
-        let mut used = 0usize;
-        for slot in 0..n {
-            used += ITEM_SIZE + leaf::data_size(&old, slot);
-        }
-        let (new_n, used) = match edit {
-            LeafEdit::Insert(_, _, d) => (n + 1, used + ITEM_SIZE + d.len()),
-            LeafEdit::Remove(s) => (n - 1, used - ITEM_SIZE - leaf::data_size(&old, s)),
-            LeafEdit::Replace(s, d) => (n, used - leaf::data_size(&old, s) + d.len()),
-        };
-        if used > self.leaf_capacity() {
-            return Ok(false);
-        }
         let mut b = self.header_template(tree, bytenr, self.vol.transid, 0);
-        header::set_nritems(&mut b, new_n as u32);
-        let mut data_off = nodesize - HEADER_SIZE;
-        let mut put = |b: &mut [u8], slot: usize, key: &Key, data: &[u8]| {
-            data_off -= data.len();
-            leaf::set_key(b, slot, key);
-            leaf::set_data_off(b, slot, data_off);
-            leaf::set_data_size(b, slot, data.len());
-            b[HEADER_SIZE + data_off..HEADER_SIZE + data_off + data.len()].copy_from_slice(data);
-        };
-        let mut out = 0usize;
-        for slot in 0..=n {
-            if let LeafEdit::Insert(at, key, d) = edit {
-                if at == slot {
-                    put(&mut b, out, &key, d);
-                    out += 1;
-                }
-            }
-            if slot == n {
-                break;
-            }
-            match edit {
-                LeafEdit::Remove(s) if s == slot => continue,
-                LeafEdit::Replace(s, d) if s == slot => {
-                    put(&mut b, out, &leaf::key(&old, slot), d);
-                }
-                _ => put(&mut b, out, &leaf::key(&old, slot), leaf::data(&old, slot)),
-            }
-            out += 1;
+        if !edit_leaf_into(&old, &mut b, edit) {
+            return Ok(false);
         }
         drop(old);
         self.vol.write_block(bytenr, b)?;
@@ -915,6 +875,151 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// `edit` applied to the leaf `old`, written into `b`: a zeroed block that
+/// carries the new header but its item count. `false`, with `b` left as it
+/// was, when the edited items do not fit.
+///
+/// A leaf whose data sit packed at the end in slot order -- every leaf this
+/// code or Linux writes -- is edited by moving the runs of item headers and
+/// data on either side of the slot in one copy each, and rewriting the
+/// offsets of the items after it. Rebuilding it item by item (any other
+/// leaf) parsed and wrote every key of the leaf for every edit: a sixth of
+/// the kernel's instructions under four fsstress writers (generic/476), all
+/// of it under the filesystem's one lock.
+fn edit_leaf_into(old: &[u8], b: &mut [u8], edit: LeafEdit<'_>) -> bool {
+    let cap = b.len() - HEADER_SIZE;
+    let n = header::nritems(old) as usize;
+    // Packed, and where the data start: one pass over the offsets.
+    let mut low = cap;
+    let mut packed = true;
+    for slot in 0..n {
+        let (off, size) = (leaf::data_off(old, slot), leaf::data_size(old, slot));
+        if off + size != low {
+            packed = false;
+            break;
+        }
+        low = off;
+    }
+    if !packed {
+        return rebuild_leaf_into(old, b, edit);
+    }
+    let used = n * ITEM_SIZE + (cap - low);
+    let (new_n, new_used) = match edit {
+        LeafEdit::Insert(_, _, d) => (n + 1, used + ITEM_SIZE + d.len()),
+        LeafEdit::Remove(s) => (n - 1, used - ITEM_SIZE - leaf::data_size(old, s)),
+        LeafEdit::Replace(s, d) => (n, used - leaf::data_size(old, s) + d.len()),
+    };
+    if new_used > cap {
+        return false;
+    }
+    header::set_nritems(b, new_n as u32);
+    let item = |slot: usize| HEADER_SIZE + slot * ITEM_SIZE;
+    let data = |off: usize| HEADER_SIZE + off;
+    // The end of the data of the items before `slot`.
+    let end_before = |slot: usize| {
+        if slot == 0 {
+            cap
+        } else {
+            leaf::data_off(old, slot - 1)
+        }
+    };
+    // Item headers `from..to` of `old` into slots starting at `at`, their
+    // data `shift` bytes lower.
+    let move_items = |b: &mut [u8], from: usize, to: usize, at: usize, shift: isize| {
+        b[item(at)..item(at + to - from)].copy_from_slice(&old[item(from)..item(to)]);
+        if shift != 0 {
+            for slot in at..at + to - from {
+                let off = leaf::data_off(b, slot) as isize - shift;
+                leaf::set_data_off(b, slot, off as usize);
+            }
+        }
+    };
+    match edit {
+        LeafEdit::Insert(at, key, d) => {
+            let l = d.len();
+            let end = end_before(at);
+            move_items(b, 0, at, 0, 0);
+            leaf::set_key(b, at, &key);
+            leaf::set_data_off(b, at, end - l);
+            leaf::set_data_size(b, at, l);
+            move_items(b, at, n, at + 1, l as isize);
+            b[data(end)..data(cap)].copy_from_slice(&old[data(end)..data(cap)]);
+            b[data(end - l)..data(end)].copy_from_slice(d);
+            b[data(low - l)..data(end - l)].copy_from_slice(&old[data(low)..data(end)]);
+        }
+        LeafEdit::Remove(s) => {
+            let (off, size) = (leaf::data_off(old, s), leaf::data_size(old, s));
+            let end = off + size;
+            move_items(b, 0, s, 0, 0);
+            move_items(b, s + 1, n, s, -(size as isize));
+            b[data(end)..data(cap)].copy_from_slice(&old[data(end)..data(cap)]);
+            b[data(low + size)..data(end)].copy_from_slice(&old[data(low)..data(off)]);
+        }
+        LeafEdit::Replace(s, d) => {
+            let (off, size) = (leaf::data_off(old, s), leaf::data_size(old, s));
+            let (end, l) = (off + size, d.len());
+            move_items(b, 0, s + 1, 0, 0);
+            leaf::set_data_off(b, s, end - l);
+            leaf::set_data_size(b, s, l);
+            move_items(b, s + 1, n, s + 1, l as isize - size as isize);
+            b[data(end)..data(cap)].copy_from_slice(&old[data(end)..data(cap)]);
+            b[data(end - l)..data(end)].copy_from_slice(d);
+            let moved = low + size - l;
+            b[data(moved)..data(end - l)].copy_from_slice(&old[data(low)..data(off)]);
+        }
+    }
+    true
+}
+
+/// [`edit_leaf_into`] item by item, packing the data anew: for a leaf
+/// whose data are not packed in slot order.
+fn rebuild_leaf_into(old: &[u8], b: &mut [u8], edit: LeafEdit<'_>) -> bool {
+    let cap = b.len() - HEADER_SIZE;
+    let n = header::nritems(old) as usize;
+    let mut used = 0usize;
+    for slot in 0..n {
+        used += ITEM_SIZE + leaf::data_size(old, slot);
+    }
+    let (new_n, used) = match edit {
+        LeafEdit::Insert(_, _, d) => (n + 1, used + ITEM_SIZE + d.len()),
+        LeafEdit::Remove(s) => (n - 1, used - ITEM_SIZE - leaf::data_size(old, s)),
+        LeafEdit::Replace(s, d) => (n, used - leaf::data_size(old, s) + d.len()),
+    };
+    if used > cap {
+        return false;
+    }
+    header::set_nritems(b, new_n as u32);
+    let mut data_off = cap;
+    let mut put = |b: &mut [u8], slot: usize, key: &Key, data: &[u8]| {
+        data_off -= data.len();
+        leaf::set_key(b, slot, key);
+        leaf::set_data_off(b, slot, data_off);
+        leaf::set_data_size(b, slot, data.len());
+        b[HEADER_SIZE + data_off..HEADER_SIZE + data_off + data.len()].copy_from_slice(data);
+    };
+    let mut out = 0usize;
+    for slot in 0..=n {
+        if let LeafEdit::Insert(at, key, d) = edit {
+            if at == slot {
+                put(b, out, &key, d);
+                out += 1;
+            }
+        }
+        if slot == n {
+            break;
+        }
+        match edit {
+            LeafEdit::Remove(s) if s == slot => continue,
+            LeafEdit::Replace(s, d) if s == slot => {
+                put(b, out, &leaf::key(old, slot), d);
+            }
+            _ => put(b, out, &leaf::key(old, slot), leaf::data(old, slot)),
+        }
+        out += 1;
+    }
+    true
+}
+
 /// One change [`Tree::edit_leaf`] makes to a leaf's items.
 #[derive(Clone, Copy)]
 enum LeafEdit<'a> {
@@ -939,3 +1044,6 @@ fn leaf_slot(block: &[u8], key: &Key) -> core::result::Result<usize, usize> {
     }
     Err(lo)
 }
+
+#[cfg(test)]
+mod leaf_edit_tests;
