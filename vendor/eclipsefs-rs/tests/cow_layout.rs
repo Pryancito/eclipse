@@ -97,3 +97,36 @@ fn a_no_cow_file_is_rewritten_where_it_is() {
     assert!(got == want);
     fs.check().unwrap();
 }
+
+/// A write lands in one run of free blocks where there is one, not in the
+/// first small holes that copied tree nodes leave near the goal
+/// (generic/702: a 128 KiB write fsynced in two halves, after other files
+/// were written and reflinked, came back as three extents).
+#[test]
+fn a_write_takes_one_free_run_over_the_holes_near_its_goal() {
+    let (_disk, mut fs) = fresh(256 * MIB);
+    let root = fs.root_ino();
+    let k = 128 << 10;
+    let two_halves = |fs: &mut EclipseFS, name: &str| {
+        let f = fs.create(root, name, FileKind::Regular, 0o644, 0).unwrap();
+        for half in 0..2u64 {
+            fs.write(f, half * k as u64, &vec![0xcd; k]).unwrap();
+            fs.fsync(f).unwrap();
+        }
+        f
+    };
+    let foo = two_halves(&mut fs, "foo");
+    let bar = fs.create(root, "bar", FileKind::Regular, 0o644, 0).unwrap();
+    fs.clone_range(foo, 0, bar, 0, k as u64).unwrap();
+    let foo2 = two_halves(&mut fs, "foo2");
+    let first_half = fs
+        .fiemap(foo2, 0, k as u64)
+        .unwrap()
+        .iter()
+        .filter(|m| m.logical < k as u64)
+        .count();
+    assert_eq!(
+        first_half, 1,
+        "the first 128 KiB is in {first_half} extents"
+    );
+}

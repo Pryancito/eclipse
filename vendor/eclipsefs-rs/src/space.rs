@@ -18,6 +18,10 @@ use crate::format::GROUP_BLOCKS;
 use crate::volume::{Chunk, ChunkKind, Profile, Tier, Volume, MIN_CHUNK};
 use crate::{Error, Result};
 
+/// The longest request [`Space::alloc_data`] first looks for in one piece
+/// (1 MiB of 4 KiB blocks); a longer one takes runs of at least this.
+const CONTIG_WANT: u64 = 256;
+
 /// Set of block ranges (start -> length), merged when adjacent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RangeSet(BTreeMap<u64, u64>);
@@ -348,6 +352,16 @@ impl BlockSpace {
 
     /// Up to `max` contiguous data blocks near `goal`.
     pub fn alloc_data(&mut self, goal: Option<u64>, max: u64) -> Option<(u64, u64)> {
+        // The whole request in one run where one is free, before the first
+        // free blocks at the goal: the small holes that copied tree nodes
+        // leave behind split one write into several extents (generic/702:
+        // a 128 KiB write in three pieces), each read and mapped apart.
+        let want = max.min(CONTIG_WANT);
+        if want > 1 {
+            if let Some(p) = self.alloc_data_run(goal, want) {
+                return Some((p, want));
+            }
+        }
         if let Some(t) = self.target() {
             for attempt in 0..2 {
                 let room = self.data_room();

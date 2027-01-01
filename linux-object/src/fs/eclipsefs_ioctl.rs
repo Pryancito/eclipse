@@ -401,8 +401,25 @@ impl<'a> Target<'a> {
         match cmd {
             BTRFS_IOC_SEND => self.send(buf, ctx).map(|_| 0),
             EFS_IOC_RECEIVE => self.receive(buf, ctx).map(|_| 0),
+            FICLONE | FICLONERANGE => {
+                let n = shared::ioctl(&self.caller(Some(ctx)), self.ino, cmd, buf).map_err(lx)?;
+                self.sync_if_asked()?;
+                Ok(n)
+            }
             _ => shared::ioctl(&self.caller(Some(ctx)), self.ino, cmd, buf).map_err(lx),
         }
+    }
+
+    /// A reflink into a file opened `O_SYNC`/`O_DSYNC`, or marked `chattr
+    /// +S`, is on the disk when the call returns, as btrfs's is
+    /// (generic/628).
+    fn sync_if_asked(&self) -> LxResult<()> {
+        let inode = self.file.inode();
+        let sync_inode = inode.fs_flags().is_some_and(|f| f & 0x8 != 0);
+        if self.file.flags().contains(super::OpenFlags::DSYNC) || sync_inode {
+            inode.sync_all()?;
+        }
+        Ok(())
     }
 
     /// `BTRFS_IOC_SEND` of this read-only snapshot into a regular file.
@@ -612,6 +629,10 @@ pub fn eclipsefs_fallocate(file: &File, mode: u32, offset: u64, len: u64) -> Opt
         target.want_write()?;
         let old = file.inode().metadata().map_or(usize::MAX, |m| m.size);
         target.with(|fs| fs.fallocate(target.ino, mode, offset, len))?;
+        // `file_modified`: any mode takes the set-id bits and the file
+        // capabilities, as a write does (generic/683-688); the syscall
+        // does it for the other filesystems, after this one has answered.
+        super::file::setid::remove_privs(&file.inode());
         // Grown: nothing a `MAP_SHARED` store left past the old end shows.
         cache_grew(&file.inode(), old);
         if mode & FALLOC_ZEROES != 0 {
@@ -653,7 +674,8 @@ pub fn eclipsefs_copy_reflink(
     let caller = target.caller(None);
     // The source as an open file the caller names, kept to flush it by.
     let src = caller.open_of(src);
-    shared::copy_reflink(&caller, &src, src_off, target.ino, dst_off, len).map(Ok)
+    let n = shared::copy_reflink(&caller, &src, src_off, target.ino, dst_off, len)?;
+    Some(target.sync_if_asked().map(|()| n))
 }
 
 #[cfg(test)]
