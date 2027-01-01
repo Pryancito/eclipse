@@ -78,6 +78,19 @@ fn map_err(e: EfsError) -> FsError {
     }
 }
 
+/// `name` as the bytes of a directory entry: at most the format's
+/// [`MAX_NAME_LEN`](eclipsefs::format::MAX_NAME_LEN) of them. A longer one
+/// is `ENAMETOOLONG`, as ext4 and btrfs answer in lookup and every create;
+/// the driver refuses it as invalid, which reached userspace as `EINVAL`
+/// (stress-ng's filename stressor probes the longest name by that errno).
+fn entry_name(name: &str) -> Result<alloc::borrow::Cow<'_, [u8]>> {
+    let bytes = on_disk(name);
+    if bytes.len() > eclipsefs::format::MAX_NAME_LEN {
+        return Err(FsError::NameTooLong);
+    }
+    Ok(bytes)
+}
+
 fn wall_clock() -> (u64, u32) {
     let now = kernel_hal::timer::wall_clock_now();
     (now.as_secs(), now.subsec_nanos())
@@ -819,7 +832,7 @@ impl EclipseMountFs {
         if let Some(fs) = self.inner.shared() {
             let found = match name {
                 ".." => fs.parent_shared(dir),
-                name => fs.lookup_shared(dir, &*on_disk(name)),
+                name => fs.lookup_shared(dir, &*entry_name(name)?),
             };
             if let Some(ino) = found.map_err(map_err)? {
                 return Ok(ino);
@@ -828,7 +841,7 @@ impl EclipseMountFs {
         let mut fs = self.inner.lock();
         match name {
             ".." => fs.parent(dir),
-            name => fs.lookup(dir, &*on_disk(name)),
+            name => fs.lookup(dir, &*entry_name(name)?),
         }
         .map_err(map_err)
     }
@@ -1266,7 +1279,7 @@ impl INode for EclipseMountINode {
             .lock()
             .create(
                 self.ino,
-                &*on_disk(name),
+                &*entry_name(name)?,
                 efs_kind(type_),
                 mode,
                 data as u64,
@@ -1280,7 +1293,7 @@ impl INode for EclipseMountINode {
         self.fs
             .inner
             .lock()
-            .unlink(self.ino, &*on_disk(name))
+            .unlink(self.ino, &*entry_name(name)?)
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -1291,7 +1304,7 @@ impl INode for EclipseMountINode {
         self.fs
             .inner
             .lock()
-            .link(self.ino, &*on_disk(name), other.ino)
+            .link(self.ino, &*entry_name(name)?, other.ino)
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -1304,9 +1317,9 @@ impl INode for EclipseMountINode {
             .lock()
             .rename(
                 self.ino,
-                &*on_disk(old_name),
+                &*entry_name(old_name)?,
                 target.ino,
-                &*on_disk(new_name),
+                &*entry_name(new_name)?,
             )
             .map_err(map_err)?;
         self.fs.invalidate_dir(self.ino);
@@ -2059,7 +2072,17 @@ mod tests {
         let longer = "n".repeat(info.namemax + 1);
         assert_eq!(
             root.create(&longer, FileType::File, 0o644).err(),
-            Some(FsError::InvalidParam)
+            Some(FsError::NameTooLong)
+        );
+        // ENAMETOOLONG from every call that takes a name, as on ext4 and
+        // btrfs, not EINVAL (stress-ng's filename stressor stops at it).
+        assert_eq!(root.find(&longer).err(), Some(FsError::NameTooLong));
+        assert_eq!(root.unlink(&longer).err(), Some(FsError::NameTooLong));
+        let f = root.find(&longest).unwrap();
+        assert_eq!(root.link(&longer, &f).err(), Some(FsError::NameTooLong));
+        assert_eq!(
+            root.move_(&longest, &root, &longer).err(),
+            Some(FsError::NameTooLong)
         );
     }
 
