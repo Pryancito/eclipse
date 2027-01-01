@@ -673,7 +673,7 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     let cstime = (cstime_ns / NS_PER_TICK) as i64;
     let starttime = proc
         .try_linux()
-        .map(|lp| (lp.start_time_ns() / NS_PER_TICK) as i64)
+        .map(|lp| starttime_ticks(lp.start_time_ns(), &crate::process::time_ns::current()))
         .unwrap_or(0);
     // `rss` is the page table's count, as `VmRSS:` is (see `status.rs`):
     // the committed pages of the objects mapped include cache this process
@@ -3707,6 +3707,20 @@ fn proc_net_route_content() -> String {
         }
     }
     s
+}
+
+/// Field 22 of `/proc/<pid>/stat`: a birth `start_ns` on the machine's boot
+/// clock, in ticks of the boot clock the reader's time namespace `ns` moves
+/// (`timens_add_boottime_ns`), as `/proc/uptime` is. Without the move `ps -o
+/// etime` in a container, which subtracts this from `/proc/uptime`, was off
+/// by the namespace's offset.
+fn starttime_ticks(start_ns: u64, ns: &crate::process::time_ns::TimeNamespace) -> i64 {
+    let own = ns.from_host(
+        Some(crate::process::time_ns::TimensClock::Boottime),
+        core::time::Duration::from_nanos(start_ns),
+    );
+    // 1 / USER_HZ (100), as the other tick fields of `stat`.
+    (own.as_nanos() as u64 / 10_000_000) as i64
 }
 
 fn proc_uptime_content() -> String {

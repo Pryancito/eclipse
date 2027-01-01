@@ -34,10 +34,38 @@ pub fn must_park(proc: &Process) -> bool {
 
 /// Tell the threads of `proc` its frozen state changed.
 pub fn wake(proc: &Arc<Process>) {
-    if must_park(proc) {
-        proc.signal_clear(FREEZE_WAKE);
-    } else {
-        proc.signal_set(FREEZE_WAKE);
+    settle_wake(
+        || must_park(proc),
+        |set| {
+            if set {
+                proc.signal_set(FREEZE_WAKE);
+            } else {
+                proc.signal_clear(FREEZE_WAKE);
+            }
+        },
+    );
+}
+
+/// Make [`FREEZE_WAKE`] say what `must_park` says, and keep saying it while
+/// the state moves under us: `apply(true)` sets the signal, `apply(false)`
+/// clears it.
+///
+/// [`wake`] runs outside the tree lock, after its writer changed the state,
+/// and so do [`signal_sent`] and other writers: one wake could read "frozen",
+/// a thaw (or a `SIGKILL` making the process run to die) land and set the
+/// signal, and the first wake then clear it. The parked threads then waited
+/// for a signal nobody would set again: a thawed cgroup stayed asleep, and a
+/// killed frozen process never died. The other order left the signal set
+/// while frozen, so a parked thread spun through its wait loop. Reading the
+/// state again after the write, and writing again when it moved, ends with
+/// the signal matching the last state whoever wrote it.
+fn settle_wake(must_park: impl Fn() -> bool, mut apply: impl FnMut(bool)) {
+    loop {
+        let park = must_park();
+        apply(!park);
+        if must_park() == park {
+            return;
+        }
     }
 }
 
@@ -102,7 +130,7 @@ pub fn signal_sent(proc: &Arc<Process>, signal: LinuxSignal) {
             && lp.signal_action(signal).handler == crate::signal::SIG_DFL);
     if fatal {
         link.thaw_to_die_flag().store(true, Ordering::Release);
-        proc.signal_set(FREEZE_WAKE);
+        wake(proc);
     }
 }
 
@@ -136,4 +164,57 @@ pub async fn park(thread: &CurrentThread) {
         )
         .await;
     cg.refresh_up();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle_wake;
+    use core::cell::Cell;
+
+    /// A thaw lands between a freeze's read of the state and its write of
+    /// the signal: the thaw sets the signal, then the freeze clears it. The
+    /// signal must end set, since nothing is frozen any more.
+    #[test]
+    fn a_thaw_landing_inside_a_freeze_s_wake_leaves_the_threads_woken() {
+        let frozen = Cell::new(true);
+        let signal = Cell::new(false);
+        let raced = Cell::new(false);
+        settle_wake(
+            || frozen.get(),
+            |set| {
+                if !raced.replace(true) {
+                    // The thaw, whole, between the read and this write.
+                    frozen.set(false);
+                    signal.set(true);
+                }
+                signal.set(set);
+            },
+        );
+        assert!(!frozen.get());
+        assert!(
+            signal.get(),
+            "thawed, yet the parked threads wait for a signal left cleared"
+        );
+    }
+
+    /// The other order: a freeze lands inside a thaw's wake. The signal must
+    /// end cleared, or a parked thread spins through its wait.
+    #[test]
+    fn a_freeze_landing_inside_a_thaw_s_wake_leaves_the_signal_cleared() {
+        let frozen = Cell::new(false);
+        let signal = Cell::new(true);
+        let raced = Cell::new(false);
+        settle_wake(
+            || frozen.get(),
+            |set| {
+                if !raced.replace(true) {
+                    frozen.set(true);
+                    signal.set(false);
+                }
+                signal.set(set);
+            },
+        );
+        assert!(frozen.get());
+        assert!(!signal.get(), "frozen, yet the signal stays set");
+    }
 }

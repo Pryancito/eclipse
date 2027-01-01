@@ -489,3 +489,23 @@ fn a_thread_stat_carries_the_name_that_thread_gave_itself() {
     let comm = &line[line.find('(').unwrap() + 1..line.rfind(')').unwrap()];
     assert_eq!(comm, "servidor", "{:?}", line);
 }
+
+/// A reader in a time namespace sees a process born on ITS boot clock, the
+/// one its `/proc/uptime` counts: `ps -o etime` is the difference of the two.
+#[test]
+fn starttime_is_on_the_reader_s_boot_clock_in_a_time_namespace() {
+    use crate::process::time_ns::{TimeNamespace, TimensClock};
+    let ns = TimeNamespace::new_from(
+        &TimeNamespace::initial(),
+        crate::process::UserNamespace::initial(),
+    );
+    ns.set_offsets(
+        &[(TimensClock::Boottime, 100, 0)],
+        core::time::Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    let born = 3_000_000_000u64;
+    assert_eq!(super::starttime_ticks(born, &TimeNamespace::initial()), 300);
+    assert_eq!(super::starttime_ticks(born, &ns), 10_300);
+}
