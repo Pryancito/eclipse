@@ -580,3 +580,32 @@ fn a_client_that_stops_does_not_take_another_clients_focus() {
     second.clear_timer_focus();
     assert!(card.timer_focus.lock().is_none(), "and its own it drops");
 }
+
+/// HWSYNC (`_IO('A', 0x22)`) and XRUN (`_IO('A', 0x48)`) answer by state as
+/// Linux's `do_pcm_hwsync` and `snd_pcm_xrun` do: HWSYNC refuses a stream
+/// with no parameters and says an underrun; XRUN takes a running stream
+/// there, is a no-op on one already there, and refuses the rest.
+#[test]
+fn hwsync_and_xrun_answer_by_state_as_linux_does() {
+    const HWSYNC: u32 = (b'A' as u32) << 8 | 0x22;
+    const XRUN: u32 = (b'A' as u32) << 8 | 0x48;
+    let (sink, pcm) = stream(128);
+    pcm.st.lock().state = STATE_OPEN;
+    assert!(pcm.io_control(HWSYNC, 0).is_err(), "no hw_params");
+    assert!(pcm.io_control(XRUN, 0).is_err(), "no hw_params");
+    pcm.st.lock().state = STATE_PREPARED;
+    assert_eq!(pcm.io_control(HWSYNC, 0), Ok(0));
+    assert!(pcm.io_control(XRUN, 0).is_err(), "not running");
+    sink.queue(128);
+    pcm.st.lock().state = STATE_RUNNING;
+    pcm.st.lock().appl_ptr = 128;
+    assert_eq!(pcm.io_control(HWSYNC, 0), Ok(0));
+    assert_eq!(pcm.io_control(XRUN, 0), Ok(0));
+    assert_eq!(pcm.st.lock().state, STATE_XRUN);
+    assert_eq!(pcm.io_control(XRUN, 0), Ok(0), "already there");
+    assert_eq!(pcm.st.lock().state, STATE_XRUN);
+    assert!(
+        pcm.io_control(HWSYNC, 0).is_err(),
+        "HWSYNC says the underrun"
+    );
+}

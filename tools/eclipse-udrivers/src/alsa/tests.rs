@@ -919,3 +919,43 @@ fn a_tick_publishes_the_room_it_tells_of() {
     assert_eq!(w(lean::W_HW_PTR), 3000, "with where the controller is now");
     assert_eq!(w(lean::W_HW_PTR), c.pcm.hw_ptr(&c.s));
 }
+
+/// HWSYNC and XRUN answer by state as Linux's `do_pcm_hwsync` and
+/// `snd_pcm_xrun` do: HWSYNC refuses a stream with no parameters and says
+/// an underrun; XRUN takes a running stream there, is a no-op on one
+/// already there, and refuses the rest.
+#[test]
+fn hwsync_and_xrun_answer_by_state_as_linux_does() {
+    let mut c = Card::new();
+    assert_eq!(c.bare(0x22), Err(EBADFD), "HWSYNC with no hw_params");
+    assert_eq!(c.bare(0x48), Err(EBADFD), "XRUN with no hw_params");
+    c.setup(|p| pin(p, IV_PERIOD_SIZE, 1024));
+    assert_eq!(c.bare(0x22), Ok(()), "HWSYNC of a prepared stream");
+    assert_eq!(c.bare(0x48), Err(EBADFD), "XRUN of a prepared stream");
+    c.writei(1024, 5, false).unwrap();
+    assert_eq!(c.pcm.state, STATE_RUNNING);
+    assert_eq!(c.bare(0x22), Ok(()), "HWSYNC of a running stream");
+    assert_eq!(c.bare(0x48), Ok(()));
+    assert_eq!(c.pcm.state, STATE_XRUN);
+    assert_eq!(c.bare(0x48), Ok(()), "already there");
+    assert_eq!(c.pcm.state, STATE_XRUN);
+    assert_eq!(c.bare(0x22), Err(EPIPE), "HWSYNC says the underrun");
+}
+
+/// PCM_NEXT_DEVICE walks the card's PCMs as Linux's
+/// `snd_pcm_control_ioctl` does: from -1 the first (device 0), from a
+/// device the next one past it, and -1 past the last. This card has one.
+#[test]
+fn the_next_pcm_device_of_the_card_is_0_and_then_none() {
+    let mut s = Stream::new(Fake::new());
+    let mut ctl = Ctl::default();
+    let mut next = |from: i32| {
+        let mut b = vec![0u8; 4];
+        put(&mut b, &from).unwrap();
+        ctl.control(&mut s, cmd::<i32>(b'U', 0x30), &mut b).unwrap();
+        get::<i32>(&b).unwrap()
+    };
+    assert_eq!(next(-1), 0, "the first");
+    assert_eq!(next(0), -1, "none after device 0");
+    assert_eq!(next(5), -1);
+}

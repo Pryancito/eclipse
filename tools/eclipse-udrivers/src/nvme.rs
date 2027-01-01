@@ -1064,6 +1064,100 @@ mod tests {
         }
     }
 
+    /// An `Nvme` over a DMA area in memory, for what builds commands and
+    /// touches no register.
+    fn over(mem: &mut [u8], daddr: u64) -> Nvme {
+        let dma = mem.as_mut_ptr();
+        // SAFETY: the pointers are inside `mem`; nothing here rings a
+        // doorbell or reads a register.
+        unsafe {
+            Nvme {
+                regs: Regs(core::ptr::null_mut()),
+                admin: Pair::new(dma.add(DMA_ASQ), dma.add(DMA_ACQ), ADMIN_DEPTH, 0, 4),
+                io: Pair::new(dma.add(DMA_IOSQ), dma.add(DMA_IOCQ), IO_DEPTH, 1, 4),
+                dma,
+                daddr,
+                interrupt: None,
+                look: Hybrid::new(true),
+                max_xfer: DATA_MAX,
+                capacity: 0,
+                has_flush: false,
+            }
+        }
+    }
+
+    /// What a program passes through reaches the controller as it asked,
+    /// opcode, namespace, dwords 2-3 and 10-15, and nothing of it that
+    /// would make the controller read or write where the driver does not
+    /// say: its CID, FUSE and PSDT bits, metadata pointer and PRPs are the
+    /// program's numbers, not the driver's memory.
+    #[test]
+    fn a_passed_through_command_keeps_the_programs_dwords_and_the_drivers_pointers() {
+        let daddr = 0x4000_0000u64;
+        let mut mem = vec![0u8; DMA_SIZE];
+        let mut nvme = over(&mut mem, daddr);
+        let mut d = [0u32; 16];
+        // Read, FUSE 3, PSDT 2 (SGL), CID 0xabcd.
+        d[0] = 0x02 | 3 << 8 | 2 << 14 | 0xabcd << 16;
+        d[1] = 5;
+        d[2] = 0x11;
+        d[3] = 0x22;
+        // Metadata pointer and PRPs of the program's own address space.
+        d[4..10].copy_from_slice(&[0xdead_0000, 0xdead, 0xbeef_0000, 0xbeef, 0xcafe_0000, 0xcafe]);
+        d[10..16].copy_from_slice(&[10, 11, 12, 13, 14, 15]);
+        let sink = daddr + DMA_SINK as u64;
+        let sink_list = daddr + DMA_SINK_LIST as u64;
+        let pass = daddr + DMA_PASS as u64;
+
+        let e = nvme.passthru_command(&d, 0).encode();
+        assert_eq!(e[0], 0x02, "opcode only: no CID, FUSE or PSDT");
+        assert_eq!(&e[1..4], &[5, 0x11, 0x22]);
+        assert_eq!((e[4], e[5]), (0, 0), "no metadata pointer");
+        assert_eq!(&e[10..16], &[10, 11, 12, 13, 14, 15]);
+        // No data: whatever the controller moves goes to the sink.
+        let prp = |e: &[u32; 16]| (e[6] as u64 | (e[7] as u64) << 32, e[8] as u64 | (e[9] as u64) << 32);
+        assert_eq!(prp(&e), (sink, sink_list));
+
+        // One page, two, and three (a list in command 0's page).
+        let e = nvme.passthru_command(&d, 512).encode();
+        assert_eq!(prp(&e), (pass, sink_list));
+        let e = nvme.passthru_command(&d, 2 * PAGE).encode();
+        assert_eq!(prp(&e), (pass, pass + P));
+        let e = nvme.passthru_command(&d, 3 * PAGE).encode();
+        assert_eq!(prp(&e), (pass, daddr + DMA_PRP as u64));
+        let list = |i: usize| {
+            let at = DMA_PRP + 8 * i;
+            u64::from_le_bytes(mem[at..at + 8].try_into().unwrap())
+        };
+        assert_eq!((list(0), list(1)), (pass + P, pass + 2 * P));
+        assert_eq!(list(2), sink, "past the data, the list points at the sink");
+        let sinks = |i: usize| {
+            let at = DMA_SINK_LIST + 8 * i;
+            u64::from_le_bytes(mem[at..at + 8].try_into().unwrap())
+        };
+        assert!((0..PAGE / 8).all(|i| sinks(i) == sink), "the sink list is all sink");
+    }
+
+    /// A flush names the namespace (an NSID of 0 is refused, and
+    /// `FFFFFFFFh` would flush every one), and a write piece is the write
+    /// of its sectors from its place in the window.
+    #[test]
+    fn the_driver_s_own_commands_name_namespace_1_and_the_window() {
+        let daddr = 0x4000_0000u64;
+        let mut mem = vec![0u8; DMA_SIZE];
+        let mut nvme = over(&mut mem, daddr);
+        let flush = io(OP_FLUSH, 0, 0, 0);
+        let e = nvme.command(&flush, (0, 0, 0), 0).encode();
+        assert_eq!((e[0], e[1]), (NVM_FLUSH as u32, 1));
+        assert_eq!(&e[6..10], &[0, 0, 0, 0], "a flush moves no data");
+        let w = io(OP_WRITE, 0x1_0002, 8, 4096);
+        let e = nvme.command(&w, (0x1_0002, 4096, 4096), 3).encode();
+        assert_eq!((e[0] as u8, e[1]), (NVM_WRITE, 1));
+        assert_eq!((e[10], e[11], e[12]), (0x1_0002, 0, 7));
+        let at = daddr + (DMA_DATA + 4096) as u64;
+        assert_eq!((e[6] as u64 | (e[7] as u64) << 32, e[8]), (at, 0));
+    }
+
     #[test]
     fn a_completion_carries_its_two_result_dwords() {
         let c = Completion::decode([0x1234_5678, 0x9abc_def0, 0, 0x0001_0000]);

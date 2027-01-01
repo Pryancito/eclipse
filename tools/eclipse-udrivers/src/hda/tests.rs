@@ -659,6 +659,19 @@ fn the_clock_bounds_what_a_position_says_was_played() {
         sane_advance(b(17), ms(2066), 48000),
         Some(3 * lap + b(17) as u64)
     );
+    // The NEAREST count, not the count rounded down: 1.68 laps unseen by
+    // the position are two laps, not one (a lap of samples played twice).
+    assert_eq!(
+        sane_advance(b(17), ms(1161), 48000),
+        Some(2 * lap + b(17) as u64)
+    );
+    // A read a quarter of a lap past the clock is still believed; one
+    // byte further is not.
+    assert_eq!(
+        sane_advance(b(10) + RING_LEN / 4, ms(10), 48000),
+        Some((b(10) + RING_LEN / 4) as u64)
+    );
+    assert_eq!(sane_advance(b(10) + RING_LEN / 4 + 1, ms(10), 48000), None);
     // 192 kHz: a lap is 170 ms, and a follow 100 ms apart is still one read.
     let b192 = |n: u64| (192 * 4 * n) as usize;
     assert_eq!(
@@ -678,6 +691,23 @@ fn a_lap_played_zeroes_the_whole_ring_once() {
     assert_eq!(r.played, 3 * RING_LEN as u64 + 8);
     assert!(ring.iter().all(|b| *b == 0));
     assert_eq!(r.ahead(8), 0);
+}
+
+/// Played across the end of the ring: the tail and the head are zeroed,
+/// and nothing between them, which still holds what is queued. The
+/// position read past the end is measured from where it was, round the
+/// ring.
+#[test]
+fn played_across_the_end_of_the_ring_zeroes_the_tail_and_the_head_only() {
+    let mut ring = vec![7u8; RING_LEN];
+    let mut r = Ring::default();
+    r.played_by(&mut ring, RING_LEN as u64 - 100);
+    ring.fill(7);
+    assert_eq!(r.ahead(50), 150, "round the end of the ring");
+    assert_eq!(r.played_to(&mut ring, 50), 150);
+    assert!(ring[RING_LEN - 100..].iter().all(|b| *b == 0), "the tail");
+    assert!(ring[..50].iter().all(|b| *b == 0), "the head");
+    assert!(ring[50..RING_LEN - 100].iter().all(|b| *b == 7), "the rest");
 }
 
 /// An HDMI codec as a GPU's: [`qemu_output`] with its converter digital

@@ -407,6 +407,10 @@ fn what_is_written_goes_to_every_reader_and_a_led_to_the_device() {
         kinds(&events(&mut dev, b)),
         [(EV_LED, LED_CAPSL, 1), (EV_SYN, SYN_REPORT, 0)]
     );
+    // What the driver reads back to light the keyboard's own LEDs (and
+    // to light them again on a keyboard plugged in later).
+    assert!(dev.led(LED_CAPSL));
+    assert!(!dev.led(0), "num lock was never lit");
     // Lit already: nothing to tell the device.
     dev.write(a, &led(1).to_bytes()).unwrap();
     assert!(dev.take_outgoing().is_empty());
@@ -581,4 +585,22 @@ fn a_device_back_on_another_port_answers_where_it_is_now() {
     let n = dev.ioctl(fh, ioc(IOC_READ, 0x07, 64), 0, &mut d).unwrap();
     assert_eq!(n, (19, 19));
     assert_eq!(&d[..19], b"usb-xhci0-7/input0\0");
+}
+
+/// A key high in the map goes up with the rest when the device goes: the
+/// walk covers every bit of the key map, not only its first bytes.
+#[test]
+fn a_device_gone_lets_go_of_a_key_at_the_top_of_the_map_too() {
+    const KEY_TOP: u16 = 0x2fe;
+    let mut info = Info::default();
+    info.bits.insert(EV_KEY, map(&[KEY_A, KEY_TOP], 96));
+    let mut dev = Evdev::new(info, ticking);
+    let (fh, _) = dev.open();
+    press(&mut dev, KEY_TOP, 1);
+    events(&mut dev, fh);
+    dev.release_keys();
+    assert_eq!(
+        kinds(&events(&mut dev, fh)),
+        [(EV_KEY, KEY_TOP, 0), (EV_SYN, SYN_REPORT, 0)]
+    );
 }

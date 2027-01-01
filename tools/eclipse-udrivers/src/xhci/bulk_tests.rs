@@ -140,3 +140,46 @@ fn a_bulk_endpoint_context_carries_its_kind_its_burst_and_its_packet() {
         8
     );
 }
+
+/// A disk in the configuration a USB 3 disk really has: alternate setting
+/// 0 bulk-only, alternate setting 1 UAS with endpoints of its own. The
+/// driver speaks bulk-only, so it is setting 0's two endpoints it takes,
+/// and never UAS's; and an interface that is storage but not SCSI over
+/// bulk-only (UAS alone, or another subclass) is no disk for it.
+#[test]
+fn only_a_scsi_bulk_only_interface_is_a_disk_and_its_own_endpoints_are_taken() {
+    let uas_alt = [
+        9, 4, 0, 1, 4, 8, 6, 0x62, 0, // interface 0, alternate 1: UAS
+        7, 5, 0x83, 2, 0, 4, 0, // bulk IN 3
+        7, 5, 0x04, 2, 0, 4, 0, // bulk OUT 4
+    ];
+    let mut c = Vec::from(&SS_DISK[..]);
+    c.extend_from_slice(&uas_alt);
+    c[2] = c.len() as u8;
+    let f = disk_interface(&c).expect("a disk");
+    assert_eq!((f.bulk_in.0, f.bulk_out.0), (0x81, 0x02));
+
+    // UAS alone, and SFF-8070i over bulk-only: no disk for this driver.
+    for (subclass, protocol) in [(6, 0x62), (5, 0x50), (6, 0x00)] {
+        let mut c = Vec::from(&SS_DISK[..]);
+        c[9 + 6] = subclass;
+        c[9 + 7] = protocol;
+        assert_eq!(disk_interface(&c), None, "{subclass:#x}/{protocol:#x}");
+    }
+    let mut c = Vec::from(&SS_DISK[..]);
+    c[9 + 5] = 3;
+    assert_eq!(disk_interface(&c), None, "a HID interface");
+}
+
+/// An interrupt endpoint, in either direction, before the bulk ones of a
+/// bulk-only interface is neither of the disk's pipes.
+#[test]
+fn an_interrupt_endpoint_is_not_a_disk_pipe() {
+    let mut c = Vec::from(&SS_DISK[..18]);
+    c.extend_from_slice(&[7, 5, 0x85, 3, 8, 0, 4]); // interrupt IN 5
+    c.extend_from_slice(&[7, 5, 0x06, 3, 8, 0, 4]); // interrupt OUT 6
+    c.extend_from_slice(&SS_DISK[18..]);
+    c[2] = c.len() as u8;
+    let f = disk_interface(&c).expect("a disk");
+    assert_eq!((f.bulk_in.0, f.bulk_out.0), (0x81, 0x02));
+}
