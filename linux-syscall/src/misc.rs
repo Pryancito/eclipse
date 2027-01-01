@@ -698,12 +698,15 @@ impl Syscall<'_> {
                     let timeout = crate::narrow::narrow_get_if_not_null(abi32, &timeout_addr)?
                         .map(|timeout| timeout.try_into_duration())
                         .transpose()?;
+                    // One reading of the machine's clock for both, so the
+                    // time between two readings is not added to the wait.
+                    let host_now = timer_now();
                     let now = futex_clock_now(
                         cmd == FUTEX_LOCK_PI || op & FUTEX_CLOCK_REALTIME != 0,
                         &linux_object::process::time_ns::current(),
-                        timer_now(),
+                        host_now,
                     );
-                    futex_deadline(timer_now(), timeout, Some(now))
+                    futex_deadline(host_now, timeout, Some(now))
                 };
                 let mut handed_off = false;
                 let mut retry = false;
@@ -912,11 +915,14 @@ impl Syscall<'_> {
                 let future = futex.wait_bitset(val as _, mask);
                 // FUTEX_WAIT takes a RELATIVE timeout; FUTEX_WAIT_BITSET takes
                 // an ABSOLUTE one on the clock FUTEX_CLOCK_REALTIME selects.
+                // One reading of the machine's clock for the caller's clock
+                // and the deadline below (see the PI path).
+                let host_now = timer_now();
                 let on_clock = (cmd == FUTEX_WAIT_BITSET).then(|| {
                     futex_clock_now(
                         op & FUTEX_CLOCK_REALTIME != 0,
                         &linux_object::process::time_ns::current(),
-                        timer_now(),
+                        host_now,
                     )
                 });
                 // ALWAYS through `blocking_run`, even with no timeout: see
@@ -998,7 +1004,7 @@ impl Syscall<'_> {
                     uaddr as u64,
                     val as i32 as i64,
                 );
-                let deadline = futex_deadline(timer_now(), timeout, on_clock);
+                let deadline = futex_deadline(host_now, timeout, on_clock);
                 let res: ZxResult = loop {
                     // [diag] Every 5 s of an untimed wait, look at the word:
                     // a word that moved while this waiter sleeps is a lost
