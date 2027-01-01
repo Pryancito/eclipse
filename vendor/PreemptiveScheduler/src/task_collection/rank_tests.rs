@@ -4,7 +4,7 @@
 //! a throttled CPU ordering its real-time tasks as fair ones.
 //!
 //! The rank count is global, so every test puts each rank it raised back to
-//! `RANK_NORMAL` before it ends (CI runs this crate with one test thread).
+//! `RANK_NORMAL` before it ends (and takes `serial_for_tests`, so they pass on several test threads too).
 
 extern crate std;
 
@@ -65,6 +65,7 @@ fn take(tc: &TaskCollection) -> Key {
 
 #[test]
 fn real_time_runs_before_fair_and_fair_before_idle_whatever_the_slot_order() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let mut ranks = Ranked { cells: Vec::new() };
     let tc = TaskCollection::new(0);
     let idle = add(&tc, &mut ranks, RANK_IDLE);
@@ -86,6 +87,7 @@ fn real_time_runs_before_fair_and_fair_before_idle_whatever_the_slot_order() {
 
 #[test]
 fn a_hand_off_does_not_jump_a_higher_rank() {
+    let _serial = crate::rt_rank::serial_for_tests();
     // The supervisor of seccomp_bpf's addfd_send_interrupted wakes its
     // SCHED_IDLE tracee on its own CPU and blocks; the SCHED_FIFO helper
     // it forked must run first.
@@ -106,6 +108,7 @@ fn a_hand_off_does_not_jump_a_higher_rank() {
 
 #[test]
 fn a_hand_off_to_the_top_rank_is_still_taken() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let mut ranks = Ranked { cells: Vec::new() };
     let tc = TaskCollection::new(0);
     let a = add(&tc, &mut ranks, rank_of(FIFO, 10));
@@ -122,6 +125,7 @@ fn a_hand_off_to_the_top_rank_is_still_taken() {
 
 #[test]
 fn an_idle_task_gets_a_turn_after_the_quota() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let mut ranks = Ranked { cells: Vec::new() };
     let tc = TaskCollection::new(0);
     let fair = add(&tc, &mut ranks, RANK_NORMAL);
@@ -142,6 +146,7 @@ fn an_idle_task_gets_a_turn_after_the_quota() {
 
 #[test]
 fn without_a_ranked_thread_the_queue_is_round_robin_as_before() {
+    let _serial = crate::rt_rank::serial_for_tests();
     // No rank raised anywhere: an idle-ranked cell is never written through
     // `set_rank`, so the pick ignores ranks and keeps slot order.
     let tc = TaskCollection::new(0);
@@ -158,6 +163,7 @@ fn without_a_ranked_thread_the_queue_is_round_robin_as_before() {
 
 #[test]
 fn a_throttled_cpu_orders_real_time_tasks_as_fair_ones() {
+    let _serial = crate::rt_rank::serial_for_tests();
     let mut ranks = Ranked { cells: Vec::new() };
     let tc = TaskCollection::new(0);
     let fair = add(&tc, &mut ranks, RANK_NORMAL);
