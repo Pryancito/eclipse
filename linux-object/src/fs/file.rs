@@ -363,7 +363,8 @@ impl Drop for File {
             state.add_writer(false);
         }
         super::loopdev::closed(&*self.inner.get_mut().inode);
-        super::ublk::closed(&*self.inner.get_mut().inode);
+        let path_only = self.inner.get_mut().flags.is_path();
+        super::ublk::closed(&*self.inner.get_mut().inode, path_only);
         drop_unmapped_disk_cache(&self.inner.get_mut().inode);
     }
 }
@@ -1793,7 +1794,7 @@ impl File {
             state.add_writer(true);
         }
         super::loopdev::opened(&*inode);
-        super::ublk::opened(&*inode);
+        super::ublk::opened(&*inode, flags.is_path());
         // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
         // under (`ETXTBSY`).
         if flags.writable() {

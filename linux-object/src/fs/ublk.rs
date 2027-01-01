@@ -328,8 +328,11 @@ pub struct UblkDev {
     /// Tags fetched for the first time, for `START_DEV` to wait on.
     ready: AtomicUsize,
     changed: Notify,
-    /// Opens of `/dev/ublkcN`.
+    /// Opens of `/dev/ublkcN` (`O_PATH` ones left out: they open nothing).
     opens: AtomicUsize,
+    /// `/dev/ublkcN` is open (`UB_STATE_OPEN`): its server's, the one open
+    /// it may have.
+    claimed: AtomicBool,
     next_queue: AtomicUsize,
 }
 
@@ -444,6 +447,7 @@ impl UblkDev {
             ready: AtomicUsize::new(0),
             changed: Notify::default(),
             opens: AtomicUsize::new(0),
+            claimed: AtomicBool::new(false),
             next_queue: AtomicUsize::new(0),
         }))
     }
@@ -1026,8 +1030,13 @@ pub async fn control_wait(nr: u32, cmd: &CtrlCmd, caller: Caller) -> LxResult<us
     Ok(0)
 }
 
-/// An open of `/dev/ublkcN` made (`File::new`).
-pub fn opened(inode: &dyn INode) {
+/// An open of `/dev/ublkcN` made (`File::new`). An `O_PATH` one does not
+/// count: it opens nothing, and held past the server it would keep a dead
+/// server's device from stopping.
+pub fn opened(inode: &dyn INode, path_only: bool) {
+    if path_only {
+        return;
+    }
     if let Some(c) = inode.downcast_ref::<UblkChar>() {
         c.dev.opens.fetch_add(1, Ordering::AcqRel);
     }
@@ -1035,10 +1044,14 @@ pub fn opened(inode: &dyn INode) {
 
 /// An open of `/dev/ublkcN` closed: the last one is the server gone
 /// (`ublk_ch_release`), and the device stops.
-pub fn closed(inode: &dyn INode) {
+pub fn closed(inode: &dyn INode, path_only: bool) {
+    if path_only {
+        return;
+    }
     if let Some(c) = inode.downcast_ref::<UblkChar>() {
         if c.dev.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
             c.dev.stop();
+            c.dev.claimed.store(false, Ordering::Release);
         }
     }
 }
@@ -1168,6 +1181,18 @@ impl UblkChar {
 
     pub fn device(&self) -> &Arc<UblkDev> {
         &self.dev
+    }
+
+    /// An open of the node (`ublk_ch_open`): one at a time, `EBUSY` for a
+    /// second. A second opener would share the server's tags, and, still
+    /// holding the node when the server died, keep the device from
+    /// stopping: every request to its disk would wait for good.
+    pub fn claim(&self) -> LxResult {
+        self.dev
+            .claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| LxError::EBUSY)
     }
 
     /// The descriptor table of the queue at `offset` (`ublk_ch_mmap`): only

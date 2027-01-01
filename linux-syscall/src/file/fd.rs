@@ -108,6 +108,10 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult
             pts.open().ok_or(LxError::EIO)?
         } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::devfs::PtmxINode>() {
             ptmx.open_master().map_err(LxError::from)?
+        } else if let Some(c) = inode.downcast_ref::<linux_object::fs::ublk::UblkChar>() {
+            // `/dev/ublkcN`: its server's, one open at a time.
+            c.claim()?;
+            inode
         } else if let Some(pcm) = inode.downcast_ref::<linux_object::fs::devfs::PcmDev>() {
             // Raw ALSA hw PCMs are single-client: while one fd owns
             // `/dev/snd/pcmC*D0p`, the next open must fail with EBUSY.
