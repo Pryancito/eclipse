@@ -3532,3 +3532,34 @@ fn a_reflinked_copy_reads_each_offset_at_the_end_it_belongs_to() {
     want[BS..2 * BS].copy_from_slice(&data[3 * BS..4 * BS]);
     assert_eq!(read_all(&dst_inode), want);
 }
+
+/// fsx `-e` (generic/363): a clone past the end grows the file, and what
+/// a `MAP_SHARED` store had put past its old end reads as zeros after it,
+/// not as the store.
+#[test]
+fn a_clone_past_the_end_zeroes_what_a_mapping_stored_past_the_old_end() {
+    let _lock = super::super::file::REGISTRY_TEST_LOCK.lock();
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let s = ctx.open(file_with(&root, "s", &pattern(BS, 4)), OpenFlags::RDONLY);
+    let dst = file_with(&root, "d", &[7u8; 100]);
+    let d = ctx.open(dst.clone(), OpenFlags::RDWR);
+    let (vmo, _) = ctx.fd(d).get_vmo_shared(0, BS).unwrap();
+    vmo.write(200, b"junk").unwrap();
+    let mut arg = [0u8; 32];
+    arg[0..8].copy_from_slice(&(s as i64).to_le_bytes());
+    arg[16..24].copy_from_slice(&(BS as u64).to_le_bytes());
+    arg[24..32].copy_from_slice(&(2 * BS as u64).to_le_bytes());
+    ctx.ioctl(d, FICLONERANGE, &mut arg).unwrap();
+    let mut back = [1u8; 4];
+    vmo.read(200, &mut back).unwrap();
+    assert_eq!(back, [0; 4], "the store past the old end came back");
+    let all = read_all(&dst);
+    assert_eq!(all.len(), 3 * BS);
+    assert!(
+        all[100..2 * BS].iter().all(|&b| b == 0),
+        "the gap is not zeros"
+    );
+}
