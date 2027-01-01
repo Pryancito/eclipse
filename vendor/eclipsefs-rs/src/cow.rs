@@ -961,6 +961,13 @@ impl CowFs {
         }
         self.store_root(REFS_TREE, self.refs_root)?;
         self.store_root(CSUM_TREE, self.csum_root)?;
+        // The transaction's data first, before any of its nodes are handed
+        // over: a disk that refuses it (a bad sector, `dm-error` for a
+        // while) fails this commit with the trees still whole in memory and
+        // the data still buffered, and the next commit writes both. Only a
+        // refused node, below, aborts the mount (generic/484: a failed
+        // `fdatasync`, then the disk works again and `syncfs` succeeds).
+        self.raw.sync()?;
         // New nodes first, made durable before the superblock points at them.
         let nodes = self.st.take_dirty();
         if let Err(e) = write_home(&*self.raw, &nodes).and_then(|_| self.raw.sync()) {

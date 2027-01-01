@@ -431,6 +431,9 @@ impl CowFs {
                 if !area && !self.log.off && !self.make_log_area()? {
                     self.log_off();
                 }
+                // The new area is a whole change: a commit the disk refuses
+                // leaves the transaction open, not aborted (see `guard`).
+                self.settled = self.st.mods;
                 return self.sync();
             }
         }

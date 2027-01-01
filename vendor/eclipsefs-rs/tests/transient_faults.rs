@@ -172,3 +172,23 @@ fn a_write_the_disk_refuses_gives_its_new_blocks_back() {
     assert_eq!(r.bitmap_blocks_fixed, 0, "{:?}", r);
     let _ = ino;
 }
+
+/// A buffered write whose data the disk refuses at the commit (generic/484):
+/// the `fsync` fails, and once the disk works again the next commit goes
+/// through with the data, instead of every commit of the mount failing.
+#[test]
+fn a_commit_whose_data_the_disk_refuses_goes_through_once_it_works_again() {
+    let (disk, dev, mut fs, ino) = setup();
+    fs.write(ino, 0, &[0x5a; 4096]).unwrap();
+    dev.refusing.store(true, Ordering::SeqCst);
+    assert!(matches!(fs.fsync(ino), Err(Error::Io)));
+    dev.refusing.store(false, Ordering::SeqCst);
+    fs.sync().unwrap();
+    fs.write(ino, 4096, &[0x5b; 4096]).unwrap();
+    fs.fsync(ino).unwrap();
+    drop(fs);
+    let mut want = as_it_was();
+    want[..4096].fill(0x5a);
+    want[4096..8192].fill(0x5b);
+    assert!(after(disk, ino) == want, "the data did not reach the disk");
+}
