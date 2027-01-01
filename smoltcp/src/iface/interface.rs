@@ -1288,6 +1288,7 @@ impl<'a> InterfaceInner<'a> {
         sockets: &mut SocketSet,
         ip_repr: &IpRepr,
         ip_payload: &'frame [u8],
+        tos: u8,
     ) -> bool {
         let mut handled_by_raw_socket = false;
 
@@ -1297,7 +1298,7 @@ impl<'a> InterfaceInner<'a> {
                 continue;
             }
 
-            match raw_socket.process(cx, ip_repr, ip_payload) {
+            match raw_socket.process_tos(cx, ip_repr, ip_payload, tos) {
                 // The packet is valid and handled by socket.
                 Ok(()) => handled_by_raw_socket = true,
                 // The socket buffer is full or the packet was truncated
@@ -1353,8 +1354,13 @@ impl<'a> InterfaceInner<'a> {
         let ip_payload = ipv6_packet.payload();
 
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket =
-            self.raw_socket_filter(cx, sockets, &ipv6_repr.into(), ip_payload);
+        let handled_by_raw_socket = self.raw_socket_filter(
+            cx,
+            sockets,
+            &ipv6_repr.into(),
+            ip_payload,
+            ipv6_packet.traffic_class(),
+        );
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 
@@ -1447,7 +1453,13 @@ impl<'a> InterfaceInner<'a> {
         let ip_repr = IpRepr::Ipv4(ipv4_repr);
 
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(cx, sockets, &ip_repr, ip_payload);
+        let handled_by_raw_socket = self.raw_socket_filter(
+            cx,
+            sockets,
+            &ip_repr,
+            ip_payload,
+            (ipv4_packet.dscp() << 2) | ipv4_packet.ecn(),
+        );
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 
@@ -4177,6 +4189,177 @@ mod test {
                 socket.recv(),
                 Ok((&UDP_PAYLOAD[..], IpEndpoint::new(src_addr.into(), 67)))
             );
+        }
+    }
+
+    /// Eclipse: a raw socket that sends one packet round the loopback
+    /// and reads it back, the header it wrote given `tos`.
+    #[cfg(all(feature = "socket-raw", feature = "medium-ip"))]
+    fn raw_round_trip(version: crate::wire::IpVersion, tos: u8) -> (Vec<u8>, Vec<Vec<u8>>) {
+        use crate::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer};
+        use crate::wire::IpVersion;
+
+        let (mut iface, mut sockets) = create_loopback_ip();
+        let buffer = || RawSocketBuffer::new(vec![RawPacketMetadata::EMPTY; 4], vec![0; 512]);
+        let raw = RawSocket::new(version, IpProtocol::Udp, buffer(), buffer());
+        let handle = sockets.add(raw);
+        let mut bytes;
+        match version {
+            #[cfg(feature = "proto-ipv4")]
+            IpVersion::Ipv4 => {
+                use crate::wire::Ipv4Packet;
+                let repr = Ipv4Repr {
+                    src_addr: Ipv4Address([127, 0, 0, 1]),
+                    dst_addr: Ipv4Address([127, 0, 0, 1]),
+                    protocol: IpProtocol::Udp,
+                    hop_limit: 64,
+                    payload_len: 8,
+                };
+                bytes = vec![0u8; repr.buffer_len() + 8];
+                let mut packet = Ipv4Packet::new_unchecked(&mut bytes[..]);
+                repr.emit(&mut packet, &ChecksumCapabilities::default());
+                packet.set_dscp(tos >> 2);
+                packet.set_ecn(tos & 3);
+                packet.fill_checksum();
+            }
+            #[cfg(feature = "proto-ipv6")]
+            IpVersion::Ipv6 => {
+                let repr = Ipv6Repr {
+                    src_addr: Ipv6Address::LOOPBACK,
+                    dst_addr: Ipv6Address::LOOPBACK,
+                    next_header: IpProtocol::Udp,
+                    hop_limit: 64,
+                    payload_len: 8,
+                };
+                bytes = vec![0u8; repr.buffer_len() + 8];
+                let mut packet = Ipv6Packet::new_unchecked(&mut bytes[..]);
+                repr.emit(&mut packet);
+                packet.set_traffic_class(tos);
+            }
+            _ => unreachable!(),
+        }
+        sockets.get::<RawSocket>(handle).send_slice(&bytes).unwrap();
+        iface.poll(&mut sockets, Instant::from_millis(0)).unwrap();
+        let mut got = Vec::new();
+        let mut raw = sockets.get::<RawSocket>(handle);
+        while let Ok(p) = raw.recv() {
+            got.push(p.to_vec());
+        }
+        (bytes, got)
+    }
+
+    /// Eclipse: the type of service a raw socket's writer put in its IPv4
+    /// header (DSCP and ECN: `IP_TOS`, `IP_HDRINCL`, ping `-Q`, the own
+    /// TCP's ECT) leaves with the packet, and a raw socket that receives
+    /// a packet reads the one it came with, its header checksum right.
+    /// It left as 0, and it read as 0 whatever came: the own TCP never
+    /// saw a Congestion Experienced mark.
+    #[test]
+    #[cfg(all(feature = "proto-ipv4", feature = "socket-raw", feature = "medium-ip"))]
+    fn test_raw_socket_keeps_the_tos_both_ways() {
+        use crate::wire::{IpVersion, Ipv4Packet};
+        for tos in [0u8, 0xb9, 0x03, 0x02, 0xfc] {
+            let (sent, got) = raw_round_trip(IpVersion::Ipv4, tos);
+            assert_eq!(got.len(), 1, "tos {:#x}", tos);
+            let packet = Ipv4Packet::new_checked(&got[0][..]).unwrap();
+            assert_eq!((packet.dscp() << 2) | packet.ecn(), tos, "tos {:#x}", tos);
+            assert!(packet.verify_checksum(), "tos {:#x}", tos);
+            assert_eq!(got[0], sent, "tos {:#x}", tos);
+        }
+    }
+
+    /// Eclipse: the same for IPv6's traffic class.
+    #[test]
+    #[cfg(all(feature = "proto-ipv6", feature = "socket-raw", feature = "medium-ip"))]
+    fn test_raw_socket_keeps_the_traffic_class_both_ways() {
+        use crate::wire::IpVersion;
+        for class in [0u8, 0xb9, 0x01] {
+            let (sent, got) = raw_round_trip(IpVersion::Ipv6, class);
+            assert_eq!(got.len(), 1, "class {:#x}", class);
+            let packet = Ipv6Packet::new_checked(&got[0][..]).unwrap();
+            assert_eq!(packet.traffic_class(), class);
+            assert_eq!(got[0], sent, "class {:#x}", class);
+        }
+    }
+
+    /// Eclipse: TCP that arrives goes to smoltcp's TCP (a closed port
+    /// answers RST) unless a raw socket claims TCP
+    /// (`RawSocket::set_claims`, the own TCP's): then it is that socket's
+    /// alone and smoltcp says nothing. A raw socket of TCP that does not
+    /// claim it (a sniffer) gets a copy and changes nothing. Every
+    /// connection of the default TCP goes through this choice.
+    #[test]
+    #[cfg(all(feature = "proto-ipv4", feature = "socket-raw", feature = "socket-tcp"))]
+    fn test_tcp_goes_to_a_raw_socket_only_when_it_claims_tcp() {
+        use crate::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer};
+        use crate::wire::{IpVersion, Ipv4Packet, TcpPacket};
+
+        let (src, dst) = (Ipv4Address([127, 0, 0, 2]), Ipv4Address([127, 0, 0, 1]));
+        let syn = TcpRepr {
+            src_port: 49152,
+            dst_port: 5000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 64,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            payload: &[],
+        };
+        let ipv4_repr = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            protocol: IpProtocol::Tcp,
+            hop_limit: 64,
+            payload_len: syn.buffer_len(),
+        };
+        let mut bytes = vec![0u8; ipv4_repr.buffer_len() + syn.buffer_len()];
+        ipv4_repr.emit(
+            &mut Ipv4Packet::new_unchecked(&mut bytes),
+            &ChecksumCapabilities::default(),
+        );
+        syn.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes[ipv4_repr.buffer_len()..]),
+            &src.into(),
+            &dst.into(),
+            &ChecksumCapabilities::default(),
+        );
+        let frame = Ipv4Packet::new_unchecked(&bytes[..]);
+
+        for raw in [None, Some(false), Some(true)] {
+            let (mut iface, mut sockets) = create_loopback();
+            let handle = raw.map(|claims| {
+                let buffer =
+                    || RawSocketBuffer::new(vec![RawPacketMetadata::EMPTY; 2], vec![0; 256]);
+                let mut socket =
+                    RawSocket::new(IpVersion::Ipv4, IpProtocol::Tcp, buffer(), buffer());
+                socket.set_claims(claims);
+                sockets.add(socket)
+            });
+            let cx = iface.context(Instant::from_millis(0));
+            let reply = iface.inner.process_ipv4(&cx, &mut sockets, &frame);
+            let answered = matches!(
+                reply,
+                Ok(Some(IpPacket::Tcp((
+                    _,
+                    TcpRepr {
+                        control: TcpControl::Rst,
+                        ..
+                    }
+                ))))
+            );
+            assert_eq!(answered, raw != Some(true), "raw {:?}: {:?}", raw, reply);
+            if let Some(handle) = handle {
+                let mut socket = sockets.get::<RawSocket>(handle);
+                assert_eq!(
+                    socket.recv().map(|p| p.to_vec()),
+                    Ok(bytes.clone()),
+                    "raw {:?}",
+                    raw
+                );
+            }
         }
     }
 }

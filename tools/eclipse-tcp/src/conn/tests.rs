@@ -519,6 +519,8 @@ fn output_each_says_what_output_all_says() {
     }
 }
 
+#[path = "accept_tests.rs"]
+mod accept_tests;
 #[path = "ecn_tests.rs"]
 mod ecn_tests;
 #[path = "mtup_tests.rs"]

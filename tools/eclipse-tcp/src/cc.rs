@@ -405,6 +405,9 @@ fn cubic_root(a: u64) -> u32 {
 }
 
 #[cfg(test)]
+mod cubic_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
