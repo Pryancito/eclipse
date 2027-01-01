@@ -608,7 +608,7 @@ impl KernelHandler for ZcoreKernelHandler {
             }
             alloc::string::String::from(&sym[start..])
         };
-        let (rows, _, scale) = memory::heap_alloc_sites();
+        let (rows, missed, scale) = memory::heap_alloc_sites();
         let mut shown = 0;
         for (live, bytes, frames) in rows.iter().filter(|r| r.0 > 0).take(3) {
             let _ = write!(
@@ -623,6 +623,27 @@ impl KernelHandler for ZcoreKernelHandler {
             let _ = writeln!(s);
             shown += 1;
         }
+        // The size classes that hold the most, whoever holds them: the
+        // histogram counts every live block, sampled or not, so it names
+        // the shape of the heap even where the site table cannot name the
+        // owner.
+        // Top three by bytes, picked without allocating: this runs with the
+        // heap at its ceiling.
+        let mut top = [(0usize, 0usize, 0usize); 3];
+        for (i, n) in memory::heap_live_histogram().iter().enumerate() {
+            let c = (n.saturating_mul(1usize << i), 1usize << i, *n);
+            if let Some(at) = top.iter().position(|t| c.0 > t.0) {
+                top.copy_within(at..2, at + 1);
+                top[at] = c;
+            }
+        }
+        if top[0].0 > 0 {
+            let _ = write!(s, "  heaviest classes:");
+            for (bytes, size, n) in top.iter().filter(|t| t.0 > 0) {
+                let _ = write!(s, " <={}B x{} ({} MiB)", size, n, bytes / MIB);
+            }
+            let _ = writeln!(s);
+        }
         let (big, _) = memory::heap_big_blocks();
         let big_bytes: usize = big.iter().map(|b| b.0).sum();
         if let Some(top) = big.iter().max_by_key(|b| b.0).filter(|b| b.0 > 0) {
@@ -636,6 +657,12 @@ impl KernelHandler for ZcoreKernelHandler {
         }
         if shown == 0 {
             let _ = writeln!(s, "  holders: none sampled yet (`cat /proc/kheap`)");
+        } else if missed > 0 {
+            let _ = writeln!(
+                s,
+                "  ({} samples found no room: the holders above are under)",
+                missed
+            );
         }
         s
     }
@@ -872,8 +899,8 @@ impl KernelHandler for ZcoreKernelHandler {
         } else {
             let _ = writeln!(
                 s,
-                "call sites: no sampled block is live (sampling arms at the first \
-                 heap-pressure level)"
+                "call sites: no sampled block is live (sampling arms once the heap holds an \
+                 eighth of its ceiling)"
             );
         }
         let _ = writeln!(s, "hot exact sizes:");

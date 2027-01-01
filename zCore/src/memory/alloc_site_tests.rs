@@ -8,7 +8,7 @@
 //! block from the direct-mapped table, which is the case nobody would think
 //! to write and the one that silently inflates every row if it is wrong.
 
-use super::alloc_sites::{key_of, slot_of, Table, FRAMES, SAMPLES, SAMPLE_SHIFT, SITES};
+use super::alloc_sites::{key_of, slot_of, Table, FRAMES, SAMPLES, SAMPLE_SHIFT, SEQ_SLOTS, SITES};
 
 /// A heap-looking pointer. `distintos` below is what keeps a test from
 /// accidentally testing eviction instead of what it says.
@@ -284,4 +284,32 @@ fn dos_cpus_en_el_mismo_hueco_no_dejan_un_bloque_cargado() {
     assert_eq!(vivos, 0, "quedo un bloque cargado a un sitio");
     let bytes: usize = rows.iter().map(|(_, b, _)| *b).sum();
     assert_eq!(bytes, 0);
+}
+
+#[test]
+fn cada_cpu_cuenta_su_muestreo_y_el_total_sigue_siendo_uno_de_mil() {
+    let t = Table::new();
+    let n = 1 << SAMPLE_SHIFT;
+    // Two CPUs alternating: each samples one in `n` of its own, so the
+    // whole still comes out at one in `n`, and no allocation is lost.
+    let cogidos = (0..8 * n).filter(|i| t.sampled_on(i % 2)).count();
+    assert_eq!(cogidos, 8);
+    // A slot past the counters wraps onto one of them rather than indexing
+    // out of the table.
+    assert!(t.sampled_on(SEQ_SLOTS + 5));
+}
+
+/// The sample starts while the heap still has far to grow: an eighth of the
+/// ceiling on a big machine. The hardware heap that prompted this reached
+/// its 7718 MiB ceiling with the table armed only there, and the report
+/// named 4 MiB of holders.
+#[test]
+fn el_muestreo_se_arma_en_un_octavo_del_techo() {
+    const MIB: usize = 1024 * 1024;
+    let arm = super::sites_arm_at(7718 * MIB);
+    assert_eq!(arm, 7718 * MIB / 8);
+    assert!(arm < 1024 * MIB);
+    // A small machine's ceiling: never below what a session holds at boot.
+    assert_eq!(super::sites_arm_at(2048 * MIB), 256 * MIB);
+    assert_eq!(super::sites_arm_at(0), 256 * MIB);
 }

@@ -700,6 +700,24 @@ fn heap_release_room(total: usize, in_use: usize) -> usize {
 #[cfg_attr(feature = "libos", allow(dead_code))]
 const HEAP_GROW_AT_PCT: usize = 70;
 
+/// Bytes held from which the heap's small blocks are sampled by call
+/// site, for a heap whose ceiling is `ceiling`: an eighth of it, and
+/// never under 256 MiB, which a desktop session holds from its first
+/// minutes and which says nothing. Early enough that the growth
+/// which ends at the ceiling is in the sample -- the report off a
+/// 64 GiB machine, armed only at its 7.7 GiB ceiling, named 4 MiB of
+/// holders -- and late enough that a machine that never strays far
+/// from its boot-time heap never pays for it. Pure.
+#[allow(dead_code)] // the hosted (libos) heap has no site table
+pub(crate) const fn sites_arm_at(ceiling: usize) -> usize {
+    let eighth = ceiling / 8;
+    if eighth < 256 * 1024 * 1024 {
+        256 * 1024 * 1024
+    } else {
+        eighth
+    }
+}
+
 /// Heap pressure watermarks, in percent of the heap's total.
 ///
 /// The heap filling up used to be silent until the machine died in
@@ -1433,18 +1451,20 @@ cfg_if! {
 
         static HEAP_PRESSURE_REPORTED: AtomicUsize = AtomicUsize::new(0);
 
-        /// Live small blocks by allocating call site. Armed by the first
-        /// pressure report and not before: see [`alloc_sites`]. Until then
-        /// the alloc and free paths pay one relaxed load of
-        /// `HEAP_PRESSURE_REPORTED` -- a counter `note_heap_pressure` was
-        /// already reading on every allocation anyway.
+        /// Live small blocks by allocating call site. Armed once the heap
+        /// holds [`sites_arm_at`] bytes, or by the first pressure report if
+        /// that comes first: see [`alloc_sites`]. Until then the alloc and
+        /// free paths pay one relaxed load.
         static ALLOC_SITES: alloc_sites::Table = alloc_sites::Table::new();
 
-        /// Whether the site table is collecting. One load, shared with the
-        /// pressure check on the alloc path.
+        /// Set once, never cleared: the table is collecting.
+        static ALLOC_SITES_ARMED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
+        /// Whether the site table is collecting. One load.
         #[inline]
         fn alloc_sites_armed() -> bool {
-            HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed) > 0
+            ALLOC_SITES_ARMED.load(Ordering::Relaxed)
         }
 
         /// Live sampled blocks per call site, heaviest first; the count of
@@ -1542,13 +1562,17 @@ cfg_if! {
         #[inline]
         fn note_heap_pressure(occupied: usize, ptr: usize, sz: usize) {
             let reported = HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed);
+            let armed = alloc_sites_armed();
+            if !armed && (reported > 0 || occupied >= sites_arm_at(heap_max_total())) {
+                ALLOC_SITES_ARMED.store(true, Ordering::Relaxed);
+            }
             // Not the big blocks: `BIG_TRACK` already names every one of
             // those EXACTLY, and a sampled one here comes out multiplied by
             // the sampling rate -- one executor stack sampled read as
             // `~2686976 KiB`, which is three times the heap and the first
             // row of the report. The table is for what the big-block table
             // cannot reach.
-            if reported > 0 && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled() {
+            if armed && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled_on(percpu_counter::this_slot()) {
                 record_alloc_site(ptr, sz);
             }
             if reported >= HEAP_PRESSURE_LEVELS.len() {
