@@ -70,6 +70,8 @@ struct Stack {
     started: Duration,
     /// Starts in a row of stacks that died within [`STACK_STEADY`].
     restarts: u32,
+    /// A start is under way: whoever else finds no stack leaves it to it.
+    starting: bool,
 }
 
 impl Default for Stack {
@@ -78,6 +80,7 @@ impl Default for Stack {
             proc: Weak::<()>::new(),
             started: Duration::ZERO,
             restarts: 0,
+            starting: false,
         }
     }
 }
@@ -171,13 +174,22 @@ pub fn stack_gone(link: &StackLink) {
         .values()
         .filter_map(Weak::upgrade)
         .find(|ns| ns.link.as_deref().is_some_and(|l| core::ptr::eq(l, link)));
-    let Some(ns) = ns else { return };
+    if let Some(ns) = ns {
+        restart_later(&ns);
+    }
+}
+
+/// Start `ns`'s stack after [`NetNamespace::restart_wait`]; a start that
+/// fails (no memory, no init) is tried again after the next, longer wait.
+fn restart_later(ns: &Arc<NetNamespace>) {
     let wait = ns.restart_wait();
-    let ns = Arc::downgrade(&ns);
+    let ns = Arc::downgrade(ns);
     kernel_hal::thread::spawn(async move {
         kernel_hal::thread::sleep_until(kernel_hal::timer::timer_now() + wait).await;
         if let Some(ns) = ns.upgrade() {
-            ns.start_again();
+            if !ns.start_again() {
+                restart_later(&ns);
+            }
         }
     });
 }
@@ -256,16 +268,40 @@ impl NetNamespace {
         self.stack.lock().process().filter(|p| !p.has_exited())
     }
 
-    fn start_stack(&self) {
-        let Some(starter) = *STARTER.lock() else {
-            warn!("netns: {:?} has a card and no way to start its stack", self);
-            return;
-        };
-        match starter(self.inum) {
-            // The starter said it with `note_server` before it ran.
-            Some(proc) => info!("netns: process {} is the stack of {:?}", proc.id(), self),
-            None => warn!("netns: the stack of {:?} could not be started", self),
+    /// Start its stack, unless one runs or is being started: whether one
+    /// does now. The check and the start are one step for every caller (a
+    /// card that comes up, a restart), so that two never make two stacks.
+    fn start_stack(&self) -> bool {
+        {
+            let mut stack = self.stack.lock();
+            let live = stack.process().is_some_and(|p| !p.has_exited());
+            if live || stack.starting {
+                return true;
+            }
+            stack.starting = true;
         }
+        let starter = *STARTER.lock();
+        // Not under the lock: the starter says the process with
+        // `note_server`, which takes it.
+        let started = match starter {
+            // The starter said it with `note_server` before it ran.
+            Some(starter) => match starter(self.inum) {
+                Some(proc) => {
+                    info!("netns: process {} is the stack of {:?}", proc.id(), self);
+                    true
+                }
+                None => {
+                    warn!("netns: the stack of {:?} could not be started", self);
+                    false
+                }
+            },
+            None => {
+                warn!("netns: {:?} has a card and no way to start its stack", self);
+                false
+            }
+        };
+        self.stack.lock().starting = false;
+        started
     }
 
     /// How long to wait before the stack that just died is started again:
@@ -287,15 +323,21 @@ impl NetNamespace {
         self.restart_wait()
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_again_for_test(&self) -> bool {
+        self.start_again()
+    }
+
     /// Start the stack that died again, if none runs: the sockets it left
     /// are still here (a listener goes on listening), and it borrows the
     /// namespace's cards that are up.
-    fn start_again(&self) {
+    /// Whether a stack runs after it (`false`: to be tried again).
+    fn start_again(&self) -> bool {
         if self.live_stack().is_some() || self.link().serves_now() {
-            return;
+            return true;
         }
         warn!("netns: the stack of {:?} died: starting it again", self);
-        self.start_stack();
+        self.start_stack()
     }
 
     /// Whether it is the machine's.
