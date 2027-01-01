@@ -172,8 +172,28 @@ fn send_to_process(
     how: SharedSend,
     prefer: Option<KoID>,
 ) -> LxResult<()> {
+    match ROOT_JOB.find_process(pid as KoID) {
+        Some(process) => send_to(&process, signal, how, prefer),
+        None => Err(LxError::ESRCH),
+    }
+}
+
+/// [`send_signal_to_process`] to the process itself, not to whoever its pid
+/// names when the signal is sent: for a caller that already holds the one
+/// it means ([`super::kill_hung_server`]), so that a pid handed on to
+/// another process between the look and the send does not take it.
+pub(super) fn send_signal_to(process: &Arc<Process>, signal: LinuxSignal) -> LxResult<()> {
+    send_to(process, signal, SharedSend::Counted(None), None)
+}
+
+fn send_to(
+    process: &Arc<Process>,
+    signal: LinuxSignal,
+    how: SharedSend,
+    prefer: Option<KoID>,
+) -> LxResult<()> {
     use crate::thread::ThreadExt;
-    if let Some(process) = ROOT_JOB.find_process(pid as KoID) {
+    {
         if signal_trace_worthy(signal) {
             // Who signals whom: a process that exits on a handled SIGTERM/
             // SIGINT/SIGHUP leaves no other trace (the `[exit]` line only
@@ -184,7 +204,7 @@ fn send_to_process(
                 "[signal] {:?} -> pid {} ({}) from pid {} ({})",
                 signal,
                 process.id(),
-                trace_name(&process),
+                trace_name(process),
                 spid,
                 sname
             );
@@ -204,7 +224,7 @@ fn send_to_process(
             }
         }
         let threads = sole.into_iter().chain(threads);
-        prepare_signal(&process, signal);
+        prepare_signal(process, signal);
         let to = process.try_linux().map(LinuxProcess::signal_receiver);
         // Prefer a thread that has the signal *unblocked* — it can act on it
         // right away — and deliver there.
@@ -247,8 +267,8 @@ fn send_to_process(
             if delivered {
                 wake_signal_sleeper(&thread);
                 // Wake waitpid(-1): PID 1 blocks on this zircon bit.
-                super::child_event(&process);
-                wake_for_job_control(&process, signal);
+                super::child_event(process);
+                wake_for_job_control(process, signal);
                 return Ok(());
             }
             if first.is_none() {
@@ -271,10 +291,8 @@ fn send_to_process(
         }
         // Pulse even when every thread had the Linux signal blocked: waitpid
         // still needs to return so the waiter can notice the pending set.
-        super::child_event(&process);
-        wake_for_job_control(&process, signal);
+        super::child_event(process);
+        wake_for_job_control(process, signal);
         Ok(())
-    } else {
-        Err(LxError::ESRCH)
     }
 }
