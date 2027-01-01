@@ -75,6 +75,8 @@ mod fd_table;
 mod fs_share;
 mod mm_share;
 mod thread_creds;
+/// `bprm->unsafe`: no set-id gain for a traced or `CLONE_FS`-shared exec.
+mod unsafe_exec;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
 pub use thread_creds::SavedCreds;

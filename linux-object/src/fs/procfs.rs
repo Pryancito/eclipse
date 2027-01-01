@@ -1433,7 +1433,7 @@ impl INode for ProcPidDirINode {
                 whose: self.whose.clone(),
                 kind: ProcPidFileKind::Environ,
             })),
-            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode::new(self.pid))),
             "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1747,7 +1747,7 @@ impl INode for ProcTidDirINode {
             })),
             ".." => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             // One address space for every thread: the process's.
-            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode::new(self.pid))),
             "comm" => Ok(Arc::new(ProcTidCommINode {
                 pid: self.pid,
                 tid: self.tid,
@@ -2563,7 +2563,7 @@ pub(crate) fn link_metadata(inode: usize, size: usize) -> Metadata {
 }
 
 fn proc_perf_event_paranoid_content() -> String {
-    String::from("-1\n")
+    format!("{}\n", crate::sysctl::perf_event_paranoid())
 }
 
 fn proc_perf_syscalls_content() -> String {
@@ -4956,10 +4956,11 @@ lazy_static! {
     static ref PROC_NET_DIR: Arc<dyn INode> = Arc::new(ProcNetDirINode);
     static ref PROC_SYS_DIR: Arc<dyn INode> = Arc::new(ProcSysDirINode);
     static ref PROC_SYS_KERNEL_DIR: Arc<dyn INode> = Arc::new(ProcSysKernelDirINode);
-    static ref PROC_PERF_PARANOID: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
+    static ref PROC_PERF_PARANOID: Arc<dyn INode> = Arc::new(ProcSysWritableINode {
         inode: 42,
         generate: proc_perf_event_paranoid_content,
-    }));
+        store: |t| crate::sysctl::set_perf_event_paranoid(t).map_err(|_| FsError::InvalidParam),
+    });
     static ref PROC_KPTR_RESTRICT: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 43,
         generate: proc_kptr_restrict_content,

@@ -15,6 +15,10 @@ pub(super) const PID_MEM_SLOT: usize = 46;
 /// `/proc/<pid>/mem`.
 pub(super) struct ProcPidMemINode {
     pub(super) pid: u64,
+    /// The image the process's memory held when the file was looked up
+    /// (`proc_mem_open` takes the `mm`): after an `execve` the file reads
+    /// and writes nothing, as Linux's of an `mm` that is gone.
+    pub(super) image: Option<u64>,
 }
 
 /// Whether `caller` may reach the memory of `target`.
@@ -42,13 +46,25 @@ pub(crate) fn is_pid_mem(inode: &dyn INode) -> bool {
 }
 
 impl ProcPidMemINode {
-    /// The process, or `None` once it is gone: its memory then reads and
-    /// writes as nothing at all, as Linux's does once the `mm` is gone.
+    /// The file of process `pid`, on the image its memory holds now.
+    pub(super) fn new(pid: u64) -> Self {
+        let image = crate::process::find_task(pid as _)
+            .and_then(|p| p.try_linux().and_then(LinuxProcess::mem_image));
+        ProcPidMemINode { pid, image }
+    }
+
+    /// The process, or `None` once it is gone or holds another image: its
+    /// memory then reads and writes as nothing at all, as Linux's does once
+    /// the `mm` is gone.
     fn live_target(&self) -> Result<Option<Arc<Process>>> {
         let Some(target) = crate::process::find_task(self.pid as _) else {
             return Ok(None);
         };
         if matches!(target.status(), zircon_object::task::Status::Exited(_)) {
+            return Ok(None);
+        }
+        let now = target.try_linux().and_then(LinuxProcess::mem_image);
+        if now.is_none() || now != self.image {
             return Ok(None);
         }
         if !may_access(current_process().as_ref(), &target) {
@@ -142,7 +158,7 @@ mod tests {
 
     #[test]
     fn a_pid_nobody_has_reads_and_writes_nothing() {
-        let mem = ProcPidMemINode { pid: 63_749 };
+        let mem = ProcPidMemINode::new(63_749);
         let mut buf = [7u8; 16];
         assert_eq!(mem.read_at(0x1000, &mut buf), Ok(0));
         assert_eq!(buf, [7u8; 16], "and nothing was written into the buffer");
@@ -160,15 +176,35 @@ mod tests {
             crate::process::find_task(proc.id()).is_some(),
             "the premise: the dead process is still found"
         );
-        let mem = ProcPidMemINode { pid: proc.id() };
+        let mem = ProcPidMemINode::new(proc.id() as u64);
         let mut buf = [7u8; 16];
         assert_eq!(mem.read_at(0x1000, &mut buf), Ok(0));
         assert_eq!(mem.write_at(0x1000, &buf), Ok(0));
     }
 
     #[test]
+    fn a_file_opened_before_an_exec_reaches_nothing_of_the_new_image() {
+        // The Mempodipper trick: a process opens its own `mem`, makes it
+        // its stderr and execs a set-user-ID program, whose error messages
+        // would then land in its own memory at the file's offset.
+        let parent = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 63_745).unwrap();
+        let proc = Process::fork_from(&parent).unwrap();
+        zircon_object::task::Thread::create_linux(&proc).unwrap();
+        let before = ProcPidMemINode::new(proc.id() as u64);
+        assert!(before.image.is_some(), "the premise: a live image");
+        assert!(matches!(before.live_target(), Ok(Some(_))));
+        proc.linux().unshare_mm();
+        assert!(matches!(before.live_target(), Ok(None)));
+        let after = ProcPidMemINode::new(proc.id() as u64);
+        assert!(
+            matches!(after.live_target(), Ok(Some(_))),
+            "a new open reaches it"
+        );
+    }
+
+    #[test]
     fn seek_from_the_end_is_einval() {
-        let inode: Arc<dyn INode> = Arc::new(ProcPidMemINode { pid: 63_748 });
+        let inode: Arc<dyn INode> = Arc::new(ProcPidMemINode::new(63_748));
         assert!(is_pid_mem(&*inode));
         let f = File::new(inode, OpenFlags::RDONLY, String::from("/proc/63748/mem"));
         assert_eq!(f.seek(SeekFrom::End(0)), Err(LxError::EINVAL));

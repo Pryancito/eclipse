@@ -651,3 +651,86 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
         })
     });
 }
+
+#[test]
+fn an_ordinary_user_may_not_watch_a_process_it_could_not_trace() {
+    // `perf_check_permission`: an event on another process samples where
+    // it runs, so it asks what `ptrace` asks of a reader. Any user could
+    // open one on any root process before, and read where it was running.
+    let proc = a_process(47_445, "perf-user");
+    let roots = a_process(47_446, "perf-roots");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            lp.set_resgid(1000, 1000, 1000).unwrap();
+            lp.set_resuid(1000, 1000, 1000).unwrap();
+            let mut attr = an_attr(0, PERF_ATTR_SIZE_VER0);
+            put_u64(&mut attr, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
+            assert_eq!(
+                perf_open(sys, &attr, roots.id() as i32, ANY_CPU, NO_GROUP, 0),
+                Err(LxError::EACCES)
+            );
+            assert!(perf_open(sys, &attr, THE_CALLER, ANY_CPU, NO_GROUP, 0).is_ok());
+        })
+    });
+}
+
+#[test]
+fn a_uprobe_event_needs_cap_perfmon() {
+    // `perf_uprobe_event_init`: a probe goes into the text of every process
+    // mapping the file, root's included, so it is `perfmon_capable()` only.
+    let proc = a_process(47_447, "perf-uprobe-user");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            lp.set_resgid(1000, 1000, 1000).unwrap();
+            lp.set_resuid(1000, 1000, 1000).unwrap();
+            let mut attr = an_attr(0, PERF_ATTR_SIZE_VER1);
+            attr[0..4].copy_from_slice(&linux_object::uprobe::PMU_TYPE.to_ne_bytes());
+            let path = b"/\0";
+            put_u64(&mut attr, 56, path.as_ptr() as u64);
+            put_u64(&mut attr, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
+            let got = perf_open(sys, &attr, THE_CALLER, ANY_CPU, NO_GROUP, 0);
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(got.err(), Some(LxError::EACCES));
+            }
+        })
+    });
+}
+
+/// The flag word of `struct perf_event_attr`, and its `exclude_kernel` bit.
+const ATTR_OFF_FLAGS: usize = 40;
+const EXCLUDE_KERNEL: u64 = 1 << 5;
+
+#[test]
+fn at_the_default_paranoia_a_user_counts_only_itself_and_only_in_user_space() {
+    // `perf_event_paranoid` 2, Linux's default: without `CAP_PERFMON` an
+    // event must leave the kernel out (`perf_allow_kernel`) and name one
+    // process (`perf_allow_cpu`). The kernel said -1 and let anyone watch
+    // the whole machine. Root keeps both.
+    assert_eq!(linux_object::sysctl::perf_event_paranoid(), 2);
+    let proc = a_process(47_448, "perf-paranoid-user");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let plain = an_attr(0, PERF_ATTR_SIZE_VER0);
+            let mut user_only = plain.clone();
+            put_u64(&mut user_only, ATTR_OFF_FLAGS, EXCLUDE_KERNEL);
+            assert!(
+                perf_open(sys, &plain, ANY_PID, 0, NO_GROUP, 0).is_ok(),
+                "root"
+            );
+            lp.set_resgid(1000, 1000, 1000).unwrap();
+            lp.set_resuid(1000, 1000, 1000).unwrap();
+            assert_eq!(
+                perf_open(sys, &user_only, ANY_PID, 0, NO_GROUP, 0),
+                Err(LxError::EACCES)
+            );
+            assert_eq!(
+                perf_open(sys, &plain, THE_CALLER, ANY_CPU, NO_GROUP, 0),
+                Err(LxError::EACCES)
+            );
+            assert!(perf_open(sys, &user_only, THE_CALLER, ANY_CPU, NO_GROUP, 0).is_ok());
+        })
+    });
+}
