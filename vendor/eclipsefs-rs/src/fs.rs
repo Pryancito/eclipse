@@ -810,9 +810,12 @@ impl EclipseFS {
 
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
         let r = dispatch!(self, fs => fs.write(ino, offset, data));
-        self.rest_after_reclaim(r, offset, data, |fs, off, d| {
-            dispatch!(fs, fs => fs.write(ino, off, d))
-        })
+        self.rest_after_reclaim(
+            r,
+            offset,
+            data,
+            |fs, off, d| dispatch!(fs, fs => fs.write(ino, off, d)),
+        )
     }
 
     /// Space that files removed while open, or removed since the last

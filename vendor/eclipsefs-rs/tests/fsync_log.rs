@@ -832,10 +832,12 @@ fn preallocation_past_the_end_survives_a_crash_after_fsync() {
     let a = committed_file(&mut fs, "a", &pattern(1, 256 << 10));
     let b = committed_file(&mut fs, "b", &pattern(2, 256 << 10));
     fs.sync().unwrap();
-    fs.fallocate(a, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20).unwrap();
+    fs.fallocate(a, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20)
+        .unwrap();
     fs.fsync(a).unwrap();
     fs.truncate(b, 256 << 10).unwrap();
-    fs.fallocate(b, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20).unwrap();
+    fs.fallocate(b, FALLOC_FL_KEEP_SIZE, 256 << 10, 1 << 20)
+        .unwrap();
     fs.fsync(b).unwrap();
     let mut after = crash(&disk);
     for f in [a, b] {

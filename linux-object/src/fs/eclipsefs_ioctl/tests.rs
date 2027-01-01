@@ -3558,5 +3558,8 @@ fn a_clone_past_the_end_zeroes_what_a_mapping_stored_past_the_old_end() {
     assert_eq!(back, [0; 4], "the store past the old end came back");
     let all = read_all(&dst);
     assert_eq!(all.len(), 3 * BS);
-    assert!(all[100..2 * BS].iter().all(|&b| b == 0), "the gap is not zeros");
+    assert!(
+        all[100..2 * BS].iter().all(|&b| b == 0),
+        "the gap is not zeros"
+    );
 }
