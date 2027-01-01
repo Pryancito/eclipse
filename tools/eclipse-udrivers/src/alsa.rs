@@ -1341,13 +1341,17 @@ impl Pcm {
                 ok(put(data, &((s.queued() as u64 / BYTES_PER_FRAME) as i64))?)
             }
             // HWSYNC
+            // Linux's `do_pcm_hwsync`: the pointers brought up to date
+            // where a stream has them, an underrun said, and a stream with
+            // no parameters yet refused.
             0x22 => {
                 s.follow();
                 self.note_underrun(s);
-                if self.state == STATE_XRUN {
-                    return Err(EPIPE);
+                match self.state {
+                    STATE_XRUN => Err(EPIPE),
+                    STATE_PREPARED | STATE_RUNNING | STATE_PAUSED | STATE_DRAINING => ok(0),
+                    _ => Err(EBADFD),
                 }
-                ok(0)
             }
             // SYNC_PTR
             0x23 => {
@@ -1458,8 +1462,13 @@ impl Pcm {
                 }
                 ok(0)
             }
-            // XRUN: the client's own, from RUNNING only.
+            // XRUN: the client's own, from RUNNING; one already in XRUN is
+            // "already there" (Linux's `snd_pcm_xrun`), anything else is
+            // refused.
             0x48 => {
+                if self.state == STATE_XRUN {
+                    return ok(0);
+                }
                 if self.state != STATE_RUNNING {
                     return Err(EBADFD);
                 }

@@ -1983,13 +1983,15 @@ impl PcmDev {
                 Ok(0)
             }
             0x22 => {
-                // HWSYNC
+                // HWSYNC, as Linux's `do_pcm_hwsync`: an underrun said, and
+                // a stream with no parameters yet refused.
                 let mut st = self.st.lock();
                 self.note_underrun(&mut st);
-                if st.state == STATE_XRUN {
-                    return Err(FsError::Broken);
+                match st.state {
+                    STATE_XRUN => Err(FsError::Broken),
+                    STATE_PREPARED | STATE_RUNNING | STATE_PAUSED | STATE_DRAINING => Ok(0),
+                    _ => Err(FsError::BadState),
                 }
-                Ok(0)
             }
             0x23 => uinout::<SndPcmSyncPtr, _>(data, |sp| {
                 // SYNC_PTR
@@ -2132,12 +2134,16 @@ impl PcmDev {
             0x48 => {
                 // XRUN — the client forcing its own stream into the underrun
                 // state (alsa-lib's `snd_pcm_hw_xrun`, used by its test and
-                // recovery paths). Linux only accepts it from RUNNING; from
-                // anything else it is EBADFD. Answering `Ok` without moving
-                // the state told the client it had happened when it had not,
-                // and the PREPARE that follows arrived against a stream the
-                // kernel still believed was running.
+                // recovery paths). Linux's `snd_pcm_xrun` takes it from
+                // RUNNING, answers 0 to a stream already in XRUN ("already
+                // there"), and EBADFD to anything else. Answering `Ok`
+                // without moving the state told the client it had happened
+                // when it had not, and the PREPARE that follows arrived
+                // against a stream the kernel still believed was running.
                 let mut st = self.st.lock();
+                if st.state == STATE_XRUN {
+                    return Ok(0);
+                }
                 if st.state != STATE_RUNNING {
                     return Err(FsError::BadState);
                 }
