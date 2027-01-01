@@ -1129,7 +1129,6 @@ mod tests {
             let at = DMA_PRP + 8 * i;
             u64::from_le_bytes(mem[at..at + 8].try_into().unwrap())
         };
-        drop(nvme);
         assert_eq!((list(0), list(1)), (pass + P, pass + 2 * P));
         assert_eq!(list(2), sink, "past the data, the list points at the sink");
         let sinks = |i: usize| {
