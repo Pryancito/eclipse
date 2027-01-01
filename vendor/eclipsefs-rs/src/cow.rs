@@ -5053,11 +5053,7 @@ impl CowFs {
     /// blocks (a hole or a preallocated range stays one), and only while
     /// the volume has ample room for the extra copies. No-COW files write
     /// in place and keep their layout, and encrypted ones are left alone.
-    fn bridge_gaps(
-        &mut self,
-        ino: u64,
-        runs: &[(u64, &[u8])],
-    ) -> Result<Option<Vec<(u64, Vec<u8>)>>> {
+    fn bridge_gaps(&mut self, ino: u64, runs: &[(u64, &[u8])]) -> Result<Option<Vec<OwnedRun>>> {
         // Only runs in file order that do not overlap, as kept writes come:
         // a gap is read before any run is written, so a run written earlier
         // in the list into a later gap would be undone by its old bytes.
@@ -5561,7 +5557,7 @@ impl CowFs {
             let r = refs.get(&ino).copied().unwrap_or(0);
             let ok = if i.kind() == FileKind::Dir && orphans.contains(&ino) {
                 // Removed while open: no name, no links, nothing in it.
-                n == 0 && i.nlink == 0 && subdirs.get(&ino).is_none()
+                n == 0 && i.nlink == 0 && !subdirs.contains_key(&ino)
             } else if i.kind() == FileKind::Dir {
                 n == u32::from(ino != root)
                     && i.nlink == 2 + subdirs.get(&ino).copied().unwrap_or(0)
@@ -5995,3 +5991,6 @@ mod tests {
         }
     }
 }
+
+/// A run of bytes at a file offset, owned: what [`CowFs::bridge_gaps`] returns.
+type OwnedRun = (u64, Vec<u8>);
