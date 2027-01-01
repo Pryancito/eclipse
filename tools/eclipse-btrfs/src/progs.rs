@@ -218,19 +218,46 @@ pub fn existing_filesystem(head: &[u8]) -> Option<&'static str> {
 }
 
 /// What [`existing_filesystem`] looks at: the first 68 KiB of `dev`, or
-/// what there is of them.
-pub fn device_head(dev: &dyn BlockDevice) -> Vec<u8> {
+/// what there is of them; the read error of a device that cannot be read.
+pub fn device_head(dev: &dyn BlockDevice) -> Result<Vec<u8>> {
     let len = (68u64 << 10).min(dev.size()) as usize;
     let mut head = vec![0u8; len];
-    if dev.read_at(0, &mut head).is_err() {
-        head.clear();
-    }
-    head
+    // A device that cannot be read is not a blank one: a formatter that
+    // took it for one would write over whatever it holds.
+    dev.read_at(0, &mut head)?;
+    Ok(head)
 }
 
 #[cfg(test)]
 mod existing_tests {
-    use super::existing_filesystem;
+    use super::{device_head, existing_filesystem};
+    use eclipsefs::device::BlockDevice;
+    use eclipsefs::{Error, Result};
+
+    /// A disk whose reads all fail.
+    struct Unreadable;
+
+    impl BlockDevice for Unreadable {
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            Err(Error::Io)
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> u64 {
+            1 << 30
+        }
+    }
+
+    /// A disk that cannot be read is not taken for a blank one, which
+    /// mkfs would write over without `-f`.
+    #[test]
+    fn an_unreadable_disk_is_an_error_not_a_blank_one() {
+        assert_eq!(device_head(&Unreadable).err(), Some(Error::Io));
+    }
 
     fn with(off: usize, magic: &[u8]) -> Vec<u8> {
         let mut head = vec![0u8; 68 << 10];
