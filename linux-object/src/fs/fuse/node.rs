@@ -32,6 +32,10 @@ use crate::process::ProcessExt;
 /// `FUSE_SUPER_MAGIC`.
 pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
+/// The most parent links [`Node::has_ancestor`] follows: deeper than any
+/// path (`PATH_MAX` of one-byte names) could go.
+const MAX_DEPTH: usize = 4096;
+
 pub(super) fn now_ms() -> u64 {
     kernel_hal::timer::timer_now().as_millis() as u64
 }
@@ -219,19 +223,36 @@ impl FuseFs {
 
     /// The node an entry reply names, one lookup more: the one held for
     /// that id if it is the same node, else a new one.
-    fn node_for(self: &Arc<Self>, e: &EntryOut, parent: &Arc<Node>) -> Arc<Node> {
+    ///
+    /// A directory the server names under `parent` when it is `parent`
+    /// itself or one of its ancestors is refused (`ELOOP`, as
+    /// `d_splice_alias` refuses a directory alias above its new place):
+    /// kept, it would make the parent chain a ring, which the walks up it
+    /// (a rename's check, `..`) would never leave, and a `children` entry
+    /// holding its own directory, which would never be freed.
+    fn node_for(
+        self: &Arc<Self>,
+        e: &EntryOut,
+        parent: &Arc<Node>,
+    ) -> core::result::Result<Arc<Node>, LxError> {
         let until = now_ms().saturating_add(abi::valid_ms(e.attr_valid, e.attr_valid_nsec));
-        let mut nodes = self.nodes.lock();
-        if let Some(n) = nodes.get(&e.nodeid).and_then(Weak::upgrade) {
+        // The node held for that id is looked at with the table unlocked:
+        // its parent links are walked, and the last reference to a node
+        // dropped here would take the table's lock again (`Node::drop`).
+        let held = self.nodes.lock().get(&e.nodeid).and_then(Weak::upgrade);
+        if let Some(n) = held {
             let same_type = (n.attr.lock().attr.mode ^ e.attr.mode) & 0o170000 == 0;
             if n.generation == e.generation && same_type {
+                if n.is_dir() && parent.has_ancestor(&n) {
+                    return Err(LxError::ELOOP);
+                }
                 n.nlookup.fetch_add(1, Ordering::Relaxed);
                 *n.attr.lock() = AttrCache {
                     attr: e.attr,
                     until,
                 };
                 *n.parent.lock() = Arc::downgrade(parent);
-                return n;
+                return Ok(n);
             }
             n.bad.store(true, Ordering::Relaxed);
         }
@@ -250,8 +271,8 @@ impl FuseFs {
             bad: AtomicBool::new(false),
             me: me.clone(),
         });
-        nodes.insert(e.nodeid, Arc::downgrade(&n));
-        n
+        self.nodes.lock().insert(e.nodeid, Arc::downgrade(&n));
+        Ok(n)
     }
 
     /// Every name of every directory forgotten: a notification said so.
@@ -318,6 +339,25 @@ impl Node {
         let fs = self.fs()?;
         fs.allowed()?;
         Ok(fs)
+    }
+
+    /// Whether `other` is this node or above it, by the parent links. The
+    /// walk is bounded: a chain longer than any path could be is taken as
+    /// a ring.
+    pub(super) fn has_ancestor(&self, other: &Arc<Node>) -> bool {
+        if core::ptr::eq(self, Arc::as_ptr(other)) {
+            return true;
+        }
+        let mut at = self.parent.lock().upgrade();
+        let mut steps = 0;
+        while let Some(n) = at {
+            if Arc::ptr_eq(&n, other) || steps >= MAX_DEPTH {
+                return true;
+            }
+            steps += 1;
+            at = n.parent.lock().upgrade();
+        }
+        false
     }
 
     pub(super) fn is_dir(&self) -> bool {
@@ -519,7 +559,14 @@ impl Node {
             }
             return Err(FsError::DeviceError);
         }
-        let node = fs.node_for(&e, &self.arc());
+        let node = match fs.node_for(&e, &self.arc()) {
+            Ok(n) => n,
+            Err(err) => {
+                self.conn.forget(e.nodeid, 1);
+                self.children.lock().remove(name);
+                return Err(fs_err(err));
+            }
+        };
         let mut ch = self.children.lock();
         if until > now {
             ch.insert(
@@ -550,7 +597,13 @@ impl Node {
             }
             return Err(FsError::DeviceError);
         }
-        let node = fs.node_for(&e, &self.arc());
+        let node = match fs.node_for(&e, &self.arc()) {
+            Ok(n) => n,
+            Err(err) => {
+                self.conn.forget(e.nodeid, 1);
+                return Err(fs_err(err));
+            }
+        };
         let now = now_ms();
         let until = now.saturating_add(abi::valid_ms(e.entry_valid, e.entry_valid_nsec));
         let mut ch = self.children.lock();
@@ -717,14 +770,8 @@ impl Node {
         let moved = self.lookup(old)?.ok_or(FsError::EntryNotFound)?;
         // A directory into itself or below it: the server is never asked
         // (`lock_rename`'s `EINVAL`, which the VFS answers on Linux).
-        if moved.is_dir() {
-            let mut at = Some(to.clone());
-            while let Some(n) = at {
-                if Arc::ptr_eq(&n, &moved) {
-                    return Err(FsError::InvalidParam);
-                }
-                at = n.parent.lock().upgrade();
-            }
+        if moved.is_dir() && to.has_ancestor(&moved) {
+            return Err(FsError::InvalidParam);
         }
         // The name it goes to is looked up first: an error there is the
         // rename's.
@@ -1195,5 +1242,75 @@ impl Node {
         let r = self.readdir_fh(open.fh);
         super::open::release(self, open.fh, 0, true, open.no_open);
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir_entry(nodeid: u64) -> EntryOut {
+        EntryOut {
+            nodeid,
+            generation: 1,
+            entry_valid: 60,
+            attr_valid: 60,
+            entry_valid_nsec: 0,
+            attr_valid_nsec: 0,
+            attr: Attr {
+                ino: nodeid,
+                mode: 0o040755,
+                nlink: 2,
+                ..Attr::default()
+            },
+        }
+    }
+
+    fn fs() -> Arc<FuseFs> {
+        FuseFs::new(Conn::new(0, 0, false, false, u32::MAX), 0o040755, None)
+    }
+
+    #[test]
+    fn a_directory_named_under_itself_is_refused() {
+        let fs = fs();
+        let root = fs.root();
+        let a = fs.node_for(&dir_entry(5), &root).unwrap();
+        // The server answers a lookup in `a` with `a` again.
+        assert_eq!(fs.node_for(&dir_entry(5), &a).err(), Some(LxError::ELOOP));
+        // `a` still hangs from the root, and a walk up from it ends.
+        assert!(Arc::ptr_eq(&a.parent.lock().upgrade().unwrap(), &root));
+        let other = fs.node_for(&dir_entry(6), &root).unwrap();
+        assert!(!a.has_ancestor(&other));
+    }
+
+    #[test]
+    fn a_directory_named_under_its_own_child_is_refused() {
+        let fs = fs();
+        let root = fs.root();
+        let a = fs.node_for(&dir_entry(5), &root).unwrap();
+        let b = fs.node_for(&dir_entry(6), &a).unwrap();
+        let c = fs.node_for(&dir_entry(7), &b).unwrap();
+        // `a` looked up again two levels below itself: a ring a -> c -> b -> a.
+        assert_eq!(fs.node_for(&dir_entry(5), &c).err(), Some(LxError::ELOOP));
+        assert!(c.has_ancestor(&a));
+        assert!(!a.has_ancestor(&c));
+        // The same directory met elsewhere is fine: it moved there.
+        let d = fs.node_for(&dir_entry(8), &root).unwrap();
+        let moved = fs.node_for(&dir_entry(7), &d).unwrap();
+        assert!(Arc::ptr_eq(&moved, &c));
+        assert!(c.has_ancestor(&d));
+    }
+
+    #[test]
+    fn a_ring_of_parent_links_ends_the_walk() {
+        let fs = fs();
+        let root = fs.root();
+        let a = fs.node_for(&dir_entry(5), &root).unwrap();
+        let b = fs.node_for(&dir_entry(6), &a).unwrap();
+        // However one came to be, a walk up a ring stops.
+        *a.parent.lock() = Arc::downgrade(&b);
+        let stranger = fs.node_for(&dir_entry(9), &root).unwrap();
+        *stranger.parent.lock() = Weak::new();
+        assert!(b.has_ancestor(&stranger));
     }
 }

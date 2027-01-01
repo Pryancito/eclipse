@@ -469,6 +469,8 @@ impl LoopBlock {
             return Err(LxError::EINVAL);
         }
         // A loop device on itself, or on a loop device that is on it.
+        // Held until the file is bound: see `stacking::guard`.
+        let _stacked = super::stacking::guard();
         if self.reaches_self(&file.inode) {
             return Err(LxError::EINVAL);
         }
@@ -533,9 +535,24 @@ impl LoopBlock {
         });
     }
 
+    /// The disk it is bound to, by number, when its file is a disk.
+    pub fn backing_disk(&self) -> Option<usize> {
+        super::stacking::disk_number(&self.snapshot()?.file.inode)
+    }
+
+    /// `/dev/loopN`'s number.
+    fn rdev(&self) -> usize {
+        rcore_fs::vfs::make_rdev(LOOP_MAJOR, self.index)
+    }
+
     /// Whether the backing `inode` is this device, directly or through
-    /// other loop devices.
+    /// other loop devices or mapped ones (a table on this device).
     fn reaches_self(&self, inode: &Arc<dyn INode>) -> bool {
+        if let Some(r) = super::stacking::disk_number(inode) {
+            if super::stacking::reaches(r, self.rdev(), super::stacking::lower_of) {
+                return true;
+            }
+        }
         let mut cur = inode.clone();
         for _ in 0..MAX_DEVICES {
             let Some(next) = cur
@@ -666,6 +683,8 @@ impl LoopBlock {
         if !matches!(md.type_, FileType::File | FileType::BlockDevice) {
             return Err(LxError::EINVAL);
         }
+        // Held until the file is bound: see `stacking::guard`.
+        let _stacked = super::stacking::guard();
         if self.reaches_self(&file.inode) {
             return Err(LxError::EINVAL);
         }

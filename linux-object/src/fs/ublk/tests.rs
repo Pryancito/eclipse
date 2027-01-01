@@ -174,3 +174,22 @@ fn start_waits_for_every_tag() {
     assert!(poll_once(b.as_mut()).is_pending());
     assert!(dev.all_ready());
 }
+
+#[test]
+fn the_server_node_opens_once_and_a_path_open_holds_nothing() {
+    let dev = UblkDev::new(5, &info(1, 2), caller()).unwrap();
+    let node = UblkChar::new(dev.clone());
+    // The server's open, then a second one while it is open: `EBUSY`.
+    node.claim().unwrap();
+    opened(&node, false);
+    assert_eq!(node.claim(), Err(LxError::EBUSY));
+    // An `O_PATH` descriptor taken meanwhile and kept past the server.
+    opened(&node, true);
+    // The server goes: its last open closed stops the device, though the
+    // path descriptor is still there.
+    closed(&node, false);
+    assert!(dev.gone());
+    closed(&node, true);
+    // The node opens again once the server's open is gone.
+    node.claim().unwrap();
+}

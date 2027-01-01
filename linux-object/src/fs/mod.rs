@@ -146,6 +146,7 @@ mod search;
 pub mod served;
 pub mod sigio_edge;
 mod signalfd;
+pub mod stacking;
 pub mod stdio;
 pub mod swap;
 pub mod swap_disk;

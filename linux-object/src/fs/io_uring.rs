@@ -908,7 +908,7 @@ pub struct Regions {
 }
 
 impl Regions {
-    fn new(layout: Layout, rings: RingMem, sqes: RingMem) -> Box<Self> {
+    fn new(layout: Layout, rings: RingMem, sqes: RingMem) -> Self {
         rings
             .word(SQ_MASK)
             .store(layout.sq_entries - 1, Ordering::Relaxed);
@@ -921,11 +921,24 @@ impl Regions {
         rings
             .word(CQ_ENTRIES)
             .store(layout.cq_entries, Ordering::Relaxed);
-        Box::new(Regions {
+        Regions {
             layout,
             rings,
             sqes,
-        })
+        }
+    }
+}
+
+/// A word of the regions in use, which keeps them while it is looked at.
+pub struct Word {
+    regs: Arc<Regions>,
+    off: usize,
+}
+
+impl core::ops::Deref for Word {
+    type Target = AtomicU32;
+    fn deref(&self) -> &AtomicU32 {
+        self.regs.rings.word(self.off)
     }
 }
 
@@ -933,13 +946,11 @@ pub struct Ring {
     /// The setup flags.
     pub flags: u32,
     pub sq_thread_idle_ms: u32,
-    /// The regions in use, one of `all_regs`: `IORING_REGISTER_RESIZE_RINGS`
-    /// moves to new ones, and the old stay (pinned, and mapped by the
-    /// process until it unmaps them) for as long as the ring.
-    regs: core::sync::atomic::AtomicPtr<Regions>,
-    // Boxed: the `AtomicPtr` points into each box, which must not move.
-    #[allow(clippy::vec_box)]
-    all_regs: Mutex<Vec<Box<Regions>>>,
+    /// The regions in use: `IORING_REGISTER_RESIZE_RINGS` moves to new
+    /// ones, and the old go once nobody looks at them (a process that
+    /// still maps them keeps their pages through its mapping). Kept for
+    /// as long as the ring, a resize in a loop pinned pages without end.
+    regs: Mutex<Arc<Regions>>,
     /// The kernel's copy of the SQ head: the next entry to take.
     sq_head: Mutex<u32>,
     cq: Mutex<CqState>,
@@ -1044,13 +1055,11 @@ impl Ring {
                 RingMem::new(layout.sqes_len)?,
             ),
         };
-        let mut first = Regions::new(layout, rings, sqes);
-        let ptr: *mut Regions = &mut *first;
+        let first = Arc::new(Regions::new(layout, rings, sqes));
         Ok(Arc::new(Ring {
             flags,
             sq_thread_idle_ms,
-            regs: core::sync::atomic::AtomicPtr::new(ptr),
-            all_regs: Mutex::new(alloc::vec![first]),
+            regs: Mutex::new(first),
             sq_head: Mutex::new(0),
             cq: Mutex::new(CqState::default()),
             completions: AtomicU64::new(0),
@@ -1094,18 +1103,22 @@ impl Ring {
         }))
     }
 
-    pub fn word(&self, off: usize) -> &AtomicU32 {
-        self.regs().rings.word(off)
+    pub fn word(&self, off: usize) -> Word {
+        Word {
+            regs: self.regs(),
+            off,
+        }
     }
 
     /// The regions in use.
-    pub fn regs(&self) -> &Regions {
-        // SAFETY: `regs` always points at one of the boxes in `all_regs`,
-        // which are never dropped or moved before the ring is.
-        #[allow(unsafe_code)]
-        unsafe {
-            &*self.regs.load(Ordering::Acquire)
-        }
+    pub fn regs(&self) -> Arc<Regions> {
+        self.regs.lock().clone()
+    }
+
+    /// How many regions the ring holds alive, the ones in use included
+    /// (for the tests: old ones go with the last look at them).
+    pub fn regions_alive(&self) -> usize {
+        Arc::strong_count(&self.regs.lock())
     }
 
     /// The layout in use.
@@ -1177,14 +1190,13 @@ impl Ring {
         new.rings.word(SQ_TAIL).store(sq_tail, Ordering::Release);
         new.rings.word(CQ_HEAD).store(cq_head, Ordering::Release);
         new.rings.word(CQ_TAIL).store(cq.tail, Ordering::Release);
-        let mut all = self.all_regs.lock();
-        all.try_reserve(1).map_err(|_| LxError::ENOMEM)?;
-        let mut new = new;
-        let ptr: *mut Regions = &mut *new;
-        all.push(new);
-        self.regs.store(ptr, Ordering::Release);
+        let old_regs = core::mem::replace(&mut *self.regs.lock(), Arc::new(new));
         drop(cq);
         drop(head);
+        // Dropped with no lock held: the last look at the old regions may
+        // be this one, and its pages are unpinned.
+        drop(old);
+        drop(old_regs);
         Ok(())
     }
 
@@ -1987,5 +1999,25 @@ mod tests {
         assert!(!n.register(seen, &w));
         n.notify();
         assert!(n.register(seen, &w));
+    }
+
+    #[test]
+    fn a_resize_lets_the_old_regions_go() {
+        let ring = Ring::new(Layout::new(8, 16, 0), 0, 0).unwrap();
+        for i in 0..64u32 {
+            let cq = if i % 2 == 0 { 32 } else { 16 };
+            ring.resize(Layout::new(8, cq, 0)).unwrap();
+        }
+        // Sixty-four resizes, one set of regions alive: the one in use.
+        assert_eq!(ring.regions_alive(), 1);
+        assert_eq!(ring.layout().cq_entries, 16);
+        // A word looked at across a resize keeps its regions until it is
+        // let go, and then they go too.
+        let word = ring.word(CQ_TAIL);
+        word.store(7, Ordering::Relaxed);
+        ring.resize(Layout::new(8, 32, 0)).unwrap();
+        assert_eq!(word.load(Ordering::Relaxed), 7);
+        drop(word);
+        assert_eq!(ring.regions_alive(), 1);
     }
 }
