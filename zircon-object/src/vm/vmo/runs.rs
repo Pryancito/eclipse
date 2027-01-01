@@ -19,7 +19,12 @@
 //! that does not share the object copies it.
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Pages `[at, at + n)` of a run touches (bytes in, pages out).
+fn pages_in(at: usize, n: usize) -> usize {
+    (at + n).div_ceil(PAGE_SIZE) - at / PAGE_SIZE
+}
 
 /// Where the runs of a [`VMObjectRuns`] come from.
 pub trait RunSource: Send + Sync {
@@ -39,6 +44,14 @@ pub struct VMObjectRuns {
     runs: Vec<Mutex<Option<Arc<VmObject>>>>,
     run_pages: usize,
     touched: Vec<AtomicBool>,
+    /// Pages of each run pinned through this object (`pin` less `unpin`).
+    /// A pinned run is not let go of by
+    /// [`forget_range`](VMObjectTrait::forget_range): whoever pinned it (a
+    /// device, an `io_uring` ring) goes on writing its frames, and the pool
+    /// would hand a run nobody else holds to the next process. It stays
+    /// until a later forget finds it unpinned, as Linux keeps a pinned page
+    /// alive past a hole punch.
+    pinned: Vec<AtomicUsize>,
     source: Option<Arc<dyn RunSource>>,
     /// Who maps this object, for [`VMObjectTrait::forget_from`].
     mappings: Mutex<Vec<Weak<VmMapping>>>,
@@ -60,10 +73,12 @@ impl VMObjectRuns {
         source: Option<Arc<dyn RunSource>>,
     ) -> Arc<Self> {
         let touched = runs.iter().map(|_| AtomicBool::new(false)).collect();
+        let pinned = runs.iter().map(|_| AtomicUsize::new(0)).collect();
         Arc::new(VMObjectRuns {
             runs: runs.into_iter().map(Mutex::new).collect(),
             run_pages,
             touched,
+            pinned,
             source,
             mappings: Mutex::new(Vec::new()),
             forget_begin: AtomicU64::new(0),
@@ -285,8 +300,14 @@ impl VMObjectTrait for VMObjectRuns {
         self.forget_begin.fetch_add(1, Ordering::AcqRel);
         let gone: Vec<_> = (first..end)
             .filter_map(|i| {
+                // Under the run's lock, which `pin` holds while it pins and
+                // counts: a run it found stays counted or is not pinned.
+                let mut slot = self.runs[i].lock();
+                if self.pinned[i].load(Ordering::Acquire) != 0 {
+                    return None;
+                }
                 self.touched[i].store(false, Ordering::Relaxed);
-                self.runs[i].lock().take()
+                slot.take()
             })
             .collect();
         let (start, pages) = (first * self.run_pages, (end - first) * self.run_pages);
@@ -336,11 +357,39 @@ impl VMObjectTrait for VMObjectRuns {
     }
 
     fn pin(&self, offset: usize, len: usize) -> ZxResult {
-        self.each(offset, len, true, |run, at, _, n| run.trait_.pin(at, n))
+        self.check_range(offset, len)?;
+        let run_len = self.run_pages * PAGE_SIZE;
+        let mut done = 0;
+        while done < len {
+            let at = offset + done;
+            let (i, in_run) = (at / run_len, at % run_len);
+            let n = (run_len - in_run).min(len - done);
+            loop {
+                let run = self.used(i)?;
+                let slot = self.runs[i].lock();
+                // A forget between the two takes: the run found is gone.
+                if !slot.as_ref().is_some_and(|r| Arc::ptr_eq(r, &run)) {
+                    continue;
+                }
+                run.trait_.pin(in_run, n)?;
+                self.pinned[i].fetch_add(pages_in(in_run, n), Ordering::AcqRel);
+                break;
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     fn unpin(&self, offset: usize, len: usize) -> ZxResult {
-        self.each(offset, len, false, |run, at, _, n| run.trait_.unpin(at, n))
+        let run_len = self.run_pages * PAGE_SIZE;
+        self.each(offset, len, false, |run, at, from, n| {
+            run.trait_.unpin(at, n)?;
+            let i = (offset + from) / run_len;
+            let _ = self.pinned[i].try_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                Some(p.saturating_sub(pages_in(at, n)))
+            });
+            Ok(())
+        })
     }
 
     fn is_paged(&self) -> bool {
@@ -358,3 +407,7 @@ impl VMObjectTrait for VMObjectRuns {
             .unwrap_or(0)
     }
 }
+
+#[cfg(test)]
+#[path = "runs_tests.rs"]
+mod tests;
