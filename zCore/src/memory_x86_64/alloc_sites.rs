@@ -128,8 +128,12 @@ impl Table {
     /// samples one in that many of the allocations made on its slot.
     #[inline]
     pub fn sampled_on(&self, slot: usize) -> bool {
-        self.seq[slot % SEQ_SLOTS].0.fetch_add(1, Ordering::Relaxed) & ((1 << SAMPLE_SHIFT) - 1)
-            == 0
+        // The LAST of every `1 << SAMPLE_SHIFT`, not the first: with the
+        // first, every slot's very first allocation was a sample, so a burst
+        // spread over many CPUs sampled far more than the rate the report
+        // scales by.
+        const MASK: usize = (1 << SAMPLE_SHIFT) - 1;
+        self.seq[slot % SEQ_SLOTS].0.fetch_add(1, Ordering::Relaxed) & MASK == MASK
     }
 
     /// Whether `ptr` is one of the sampled blocks. One load and a compare:

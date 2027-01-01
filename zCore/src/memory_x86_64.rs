@@ -1600,9 +1600,10 @@ cfg_if! {
         #[inline]
         fn note_heap_pressure(occupied: usize, ptr: usize, sz: usize) {
             let reported = HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed);
-            let armed = alloc_sites_armed();
+            let mut armed = alloc_sites_armed();
             if !armed && (reported > 0 || occupied >= sites_arm_at(heap_max_total())) {
                 ALLOC_SITES_ARMED.store(true, Ordering::Relaxed);
+                armed = true;
             }
             // Not the big blocks: `BIG_TRACK` already names every one of
             // those EXACTLY, and a sampled one here comes out multiplied by

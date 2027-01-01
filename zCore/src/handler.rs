@@ -671,7 +671,8 @@ impl KernelHandler for ZcoreKernelHandler {
         }
         if shown == 0 {
             let _ = writeln!(s, "  holders: none sampled yet (`cat /proc/kheap`)");
-        } else if missed > 0 {
+        }
+        if missed > 0 {
             let _ = writeln!(
                 s,
                 "  ({} samples found no room: the holders above are under)",

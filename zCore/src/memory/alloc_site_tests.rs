@@ -295,8 +295,19 @@ fn cada_cpu_cuenta_su_muestreo_y_el_total_sigue_siendo_uno_de_mil() {
     let cogidos = (0..8 * n).filter(|i| t.sampled_on(i % 2)).count();
     assert_eq!(cogidos, 8);
     // A slot past the counters wraps onto one of them rather than indexing
-    // out of the table.
-    assert!(t.sampled_on(SEQ_SLOTS + 5));
+    // out of the table: slot 5's counter, which has counted nothing yet.
+    assert!(!t.sampled_on(SEQ_SLOTS + 5));
+    assert_eq!((1..n).filter(|_| t.sampled_on(5)).count(), 1);
+}
+
+/// A burst that lands one allocation on each of many CPUs samples none of
+/// them: the first allocation of a slot is not a sample, or such a burst
+/// would sample every one and the report, scaled by the rate, would
+/// multiply each into a thousand.
+#[test]
+fn la_primera_de_cada_cpu_no_es_una_muestra() {
+    let t = Table::new();
+    assert_eq!((0..SEQ_SLOTS).filter(|&s| t.sampled_on(s)).count(), 0);
 }
 
 /// The sample starts while the heap still has far to grow: an eighth of the
