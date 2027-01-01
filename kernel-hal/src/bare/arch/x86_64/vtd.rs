@@ -143,20 +143,24 @@ impl Unit {
         (0..SPINS).any(|_| (self.r32(reg::GSTS) & bit != 0) == want_set)
     }
 
-    fn write_buffer_flush(&self) {
+    /// Whether it completed (or the unit needs none).
+    fn write_buffer_flush(&self) -> bool {
         if self.caps.rwbf() && !self.gcmd(gcmd::WBF, true) {
             crate::klog_err!(
                 "iommu: vt-d unit {}: write buffer flush never completed",
                 self.index
             );
+            return false;
         }
+        true
     }
 
     /// Run `descs` through the invalidation queue, followed by a wait, and
-    /// return once the unit has done them all.
-    fn submit(&self, descs: &[[u64; 2]]) {
+    /// return once the unit has done them all: `false` when it never said
+    /// it had.
+    fn submit(&self, descs: &[[u64; 2]]) -> bool {
         let Some(q) = &self.queue else {
-            return;
+            return true;
         };
         let mut tail = q.tail.lock();
         let stamp = q.stamp.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -182,11 +186,13 @@ impl Unit {
                 self.index,
                 self.r32(reg::FSTS)
             );
+            return false;
         }
+        true
     }
 
     /// Invalidate the context cache with `cmd`, and wait for it.
-    fn flush_context(&self, cmd: u64) {
+    fn flush_context(&self, cmd: u64) -> bool {
         if self.queue.is_some() {
             return self.submit(&[vtd::qi::context_global()]);
         }
@@ -196,12 +202,14 @@ impl Unit {
                 "iommu: vt-d unit {}: context invalidation never completed",
                 self.index
             );
+            return false;
         }
+        true
     }
 
-    /// Invalidate the IOTLB with `cmd`, and wait for it: when this returns
-    /// no translation it dropped can be used any more.
-    fn flush_iotlb(&self, cmd: u64) {
+    /// Invalidate the IOTLB with `cmd`, and wait for it: when this answers
+    /// `true` no translation it dropped can be used any more.
+    fn flush_iotlb(&self, cmd: u64) -> bool {
         if self.queue.is_some() {
             let desc = if cmd == vtd::IOTLB_GLOBAL {
                 vtd::qi::iotlb_global()
@@ -217,7 +225,9 @@ impl Unit {
                 "iommu: vt-d unit {}: IOTLB invalidation never completed",
                 self.index
             );
+            return false;
         }
+        true
     }
 
     fn table_write(&self, table: PhysAddr, index: usize, words: &[u64]) {
@@ -236,7 +246,7 @@ impl Unit {
     /// the unit never sees half of the old one and half of the new.
     fn set_context(&self, rid: u16, entry: [u64; 2], old_did: u16) {
         let _cmd = self.commands.lock();
-        self.write_context(rid, entry, old_did);
+        let _ = self.write_context(rid, entry, old_did);
     }
 
     /// Block `rid` (no context entry: every request faults), but only while
@@ -245,8 +255,11 @@ impl Unit {
     /// the device may by then be its next driver's, in a domain of its
     /// own: blocking that one would cut the new driver's DMA. Either way
     /// the unit forgets every translation of `did` before this returns, so
-    /// its tables can go and the id be given out again. Whether it blocked.
-    fn release_context(&self, rid: u16, did: u16) -> bool {
+    /// its tables can go and the id be given out again. Whether it
+    /// blocked, and whether the unit said it had forgotten them: when it
+    /// did not, a translation or a context it cached may still be walked,
+    /// so neither the tables nor the id may be used again.
+    fn release_context(&self, rid: u16, did: u16) -> (bool, bool) {
         let _cmd = self.commands.lock();
         let table = self.contexts[(rid >> 8) as usize].paddr();
         let at = phys_to_virt(table) + (rid & 0xff) as usize * 16;
@@ -259,24 +272,24 @@ impl Unit {
             ]
         };
         if vtd::context_did(entry) != Some(did) {
-            self.flush_iotlb(vtd::iotlb_domain(did));
-            return false;
+            return (false, self.flush_iotlb(vtd::iotlb_domain(did)));
         }
-        self.write_context(rid, [0, 0], did);
-        true
+        (true, self.write_context(rid, [0, 0], did))
     }
 
-    /// [`set_context`](Self::set_context), with `commands` held.
-    fn write_context(&self, rid: u16, entry: [u64; 2], old_did: u16) {
+    /// [`set_context`](Self::set_context), with `commands` held. Whether
+    /// the unit said it had forgotten `old_did`'s translations.
+    fn write_context(&self, rid: u16, entry: [u64; 2], old_did: u16) -> bool {
         let table = self.contexts[(rid >> 8) as usize].paddr();
         let slot = (rid & 0xff) as usize;
         self.table_write(table, slot, &[0, 0]);
-        self.write_buffer_flush();
-        self.flush_context(vtd::CCMD_GLOBAL);
-        self.flush_iotlb(vtd::iotlb_domain(old_did));
+        let mut done = self.write_buffer_flush();
+        done &= self.flush_context(vtd::CCMD_GLOBAL);
+        done &= self.flush_iotlb(vtd::iotlb_domain(old_did));
         self.table_write(table, slot, &entry);
         self.write_buffer_flush();
         self.flush_context(vtd::CCMD_GLOBAL);
+        done
     }
 
     fn pass_through_entry(&self) -> [u64; 2] {
@@ -433,7 +446,7 @@ impl DmaDomain for Domain {
         self.map_pages(paddr, len, perms)
     }
 
-    fn unmap(&self, paddr: PhysAddr, len: usize) {
+    fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
         let mut frames = self.tables.lock();
         let mut mem = Tables {
             unit: &self.unit,
@@ -444,8 +457,8 @@ impl DmaDomain for Domain {
         }
         drop(frames);
         let _cmd = self.unit.commands.lock();
-        self.unit.write_buffer_flush();
-        self.unit.flush_iotlb(vtd::iotlb_domain(self.did));
+        let written = self.unit.write_buffer_flush();
+        self.unit.flush_iotlb(vtd::iotlb_domain(self.did)) && written
     }
 
     fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
@@ -455,8 +468,13 @@ impl DmaDomain for Domain {
         // hold the wider one.
         self.map(paddr, len, flags)?;
         let _cmd = self.unit.commands.lock();
-        self.unit.write_buffer_flush();
-        self.unit.flush_iotlb(vtd::iotlb_domain(self.did));
+        let written = self.unit.write_buffer_flush();
+        // Not confirmed, the IOTLB may still hold the wider leaf: an error,
+        // and the caller takes the pages out (and keeps them if that is not
+        // confirmed either).
+        if !(self.unit.flush_iotlb(vtd::iotlb_domain(self.did)) && written) {
+            return Err(HalError);
+        }
         Ok(())
     }
 }
@@ -468,7 +486,23 @@ impl Drop for Domain {
         // never walk a freed table, and one that had a driver of its own
         // never reaches every byte again. Its next driver gets a new
         // domain -- and when it already has one, that is left alone.
-        let blocked = self.unit.release_context(self.rid, self.did);
+        let (blocked, forgotten) = self.unit.release_context(self.rid, self.did);
+        if !forgotten {
+            // The unit never said it had forgotten the domain: a context or
+            // a translation it cached may still be walked. Its tables stay
+            // allocated, and its id is never given out again, rather than
+            // be some other device's domain under those cached entries.
+            let tables = core::mem::take(&mut *self.tables.lock());
+            core::mem::forget(tables);
+            crate::klog_err!(
+                "iommu: {:02x}:{:02x}.{}: domain {} never confirmed gone; its tables and id are kept for good",
+                self.rid >> 8,
+                (self.rid >> 3) & 0x1f,
+                self.rid & 7,
+                self.did
+            );
+            return;
+        }
         self.unit.give_did(self.did);
         if blocked {
             crate::klog_info!(

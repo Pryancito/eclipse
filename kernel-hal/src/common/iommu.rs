@@ -61,7 +61,13 @@ pub trait DmaDomain: Send + Sync {
     /// in the range that are not mapped are passed over: this is also how
     /// what a failed [`map`](Self::map) wrote before it failed is taken out.
     /// The caller never asks for a page of [`reserved`](Self::reserved).
-    fn unmap(&self, paddr: PhysAddr, len: usize);
+    ///
+    /// `false` when the unit never said it had done the invalidation: the
+    /// entries are gone from the tables, but a translation it cached may
+    /// still let the device reach the pages, so they must never go back to
+    /// the pool (fail closed: kept, not reused).
+    #[must_use]
+    fn unmap(&self, paddr: PhysAddr, len: usize) -> bool;
 
     /// Make the accesses of `len` bytes at `paddr`, pages a grant already
     /// put in the domain, exactly `flags`: fewer when a grant that asked
@@ -77,7 +83,9 @@ pub trait DmaDomain: Send + Sync {
     /// device without them for an instant; a backend that can rewrite a
     /// leaf in place and invalidate after it does that instead.
     fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
-        self.unmap(paddr, len);
+        if !self.unmap(paddr, len) {
+            return Err(crate::HalError);
+        }
         self.map(paddr, len, flags)
     }
 

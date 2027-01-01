@@ -37,8 +37,22 @@ impl Drop for PinnedMemoryToken {
         // they may be decommitted and handed to someone else, and a device
         // that could still write them would write that someone's memory.
         // This is what makes `zx_pmt_unpin` safe while the device is live.
+        let mut confirmed = true;
         for &(addr, len) in &self.grants {
-            self.iommu.unmap(addr, len, self.perms);
+            confirmed &= self.iommu.unmap(addr, len, self.perms);
+        }
+        if !confirmed {
+            // The IOMMU never said the device lost them: they stay pinned,
+            // and the object alive, for good. Unpinned, they would be
+            // decommitted and handed to somebody the device may still
+            // write to.
+            error!(
+                "iommu: a pin's pages were never confirmed out of the device's reach; \
+                 kept pinned for good (off={:#x}, len={:#x})",
+                self.offset, self.size,
+            );
+            core::mem::forget(self.vmo.clone());
+            return;
         }
         if self.vmo.is_paged() {
             // Closing a handle has nobody to report to. What used to reach this
@@ -87,8 +101,16 @@ impl PinnedMemoryToken {
         // life of the object: no decommit or resize ever succeeded again.
         let iommu = bti.iommu();
         let (mapped_addrs, grants) = Self::map_into_iommu(&iommu, vmo.clone(), offset, size, perms)
-            .inspect_err(|_| {
-                if vmo.is_paged() {
+            .inspect_err(|err| {
+                if *err == ZxError::IO {
+                    // Taken back but never confirmed out of the device's
+                    // reach: kept pinned for good, as a token's are.
+                    error!(
+                        "iommu: a refused pin was never confirmed out of the device's reach; \
+                         kept pinned for good (off={offset:#x}, len={size:#x})"
+                    );
+                    core::mem::forget(vmo.clone());
+                } else if vmo.is_paged() {
                     vmo.unpin(offset, size).ok();
                 }
             })?;
@@ -130,10 +152,13 @@ impl PinnedMemoryToken {
                     match iommu.map(vmo.clone(), cur_offset, remaining, perms) {
                         Ok(granted) => granted,
                         Err(err) => {
+                            let mut confirmed = err != ZxError::IO;
                             for &(addr, len) in &grants {
-                                iommu.unmap(addr, len, perms);
+                                confirmed &= iommu.unmap(addr, len, perms);
                             }
-                            return Err(err);
+                            // `IO`: some of it may still be in the
+                            // device's reach (see `create`).
+                            return Err(if confirmed { err } else { ZxError::IO });
                         }
                     };
                 grants.push((vaddr, mapped_len));
@@ -665,6 +690,8 @@ mod domain_tests {
         /// Pages a map was refused at: the grant takes the whole failed
         /// run back, these included, which the hardware passes over.
         refused: Mutex<Vec<PhysAddr>>,
+        /// The unit never confirms an invalidation.
+        deaf: bool,
     }
 
     impl DmaDomain for Recorder {
@@ -682,7 +709,7 @@ mod domain_tests {
             Ok(())
         }
 
-        fn unmap(&self, paddr: PhysAddr, len: usize) {
+        fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
             let mut pages = self.pages.lock();
             for page in (paddr..paddr + len).step_by(PAGE_SIZE) {
                 assert!(
@@ -691,6 +718,7 @@ mod domain_tests {
                     page
                 );
             }
+            !self.deaf
         }
     }
 
@@ -804,6 +832,49 @@ mod domain_tests {
         assert_eq!(bti.iommu().granted_pages(), 0);
         vmo.decommit(0, 4 * PAGE_SIZE)
             .expect("nothing is left pinned");
+    }
+
+    /// A token whose pages the unit never confirms out of the device's
+    /// reach leaves them pinned: given back, they would be somebody else's
+    /// memory that the device may still write.
+    #[test]
+    fn a_pin_the_unit_never_confirms_gone_stays_pinned_for_good() {
+        let domain = Arc::new(Recorder {
+            deaf: true,
+            ..Default::default()
+        });
+        let bti = translated(&domain);
+        let vmo = VmObject::new_paged(2);
+        let pmt = bti
+            .pin(vmo.clone(), 0, 2 * PAGE_SIZE, IommuPerms::PERM_WRITE)
+            .unwrap();
+        pmt.unpin();
+        drop(pmt);
+        assert_eq!(
+            vmo.decommit(0, 2 * PAGE_SIZE),
+            Err(ZxError::BAD_STATE),
+            "the pages went back while the device may still reach them"
+        );
+        assert_eq!(vmo.committed_pages_in_range(0, 2), 2);
+    }
+
+    /// The same for a pin the domain refuses halfway, whose taking back is
+    /// never confirmed: it fails, and what it had put in stays pinned.
+    #[test]
+    fn a_refused_pin_whose_taking_back_is_not_confirmed_stays_pinned() {
+        let domain = Arc::new(Recorder {
+            refuse_after: Some(1),
+            deaf: true,
+            ..Default::default()
+        });
+        let bti = translated(&domain);
+        let vmo = VmObject::new_paged(2);
+        assert_eq!(
+            bti.pin(vmo.clone(), 0, 2 * PAGE_SIZE, IommuPerms::PERM_WRITE)
+                .err(),
+            Some(ZxError::IO)
+        );
+        assert_eq!(vmo.decommit(0, 2 * PAGE_SIZE), Err(ZxError::BAD_STATE));
     }
 
     /// A token whose handle is gone but which the initiator still holds is

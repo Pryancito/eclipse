@@ -92,8 +92,8 @@ impl Smmu {
     }
 
     /// Queue `cmds` then a sync, and wait for the unit to consume it: when
-    /// this returns it has done them all.
-    fn run(&self, cmds: &[[u64; 2]]) {
+    /// this answers `true` it has done them all.
+    fn run(&self, cmds: &[[u64; 2]]) -> bool {
         let mut prod = self.prod.lock();
         let ring = phys_to_virt(self.cmdq.paddr()) as *mut u64;
         let sync = cmd::sync();
@@ -118,6 +118,7 @@ impl Smmu {
                 self.r32(reg::GERROR)
             );
         }
+        done
     }
 
     /// Where stream `sid`'s entry is, the second-level table made first
@@ -219,7 +220,9 @@ struct Domain {
     sid: u32,
     asid: u16,
     root: PhysAddr,
-    cd: PhysFrame,
+    /// Freed with the domain, by hand: kept for good when the unit never
+    /// confirmed it forgot it.
+    cd: core::mem::ManuallyDrop<PhysFrame>,
     tables: Mutex<Vec<PhysFrame>>,
 }
 
@@ -273,7 +276,7 @@ impl DmaDomain for Domain {
         Ok(())
     }
 
-    fn unmap(&self, paddr: PhysAddr, len: usize) {
+    fn unmap(&self, paddr: PhysAddr, len: usize) -> bool {
         let mut frames = self.tables.lock();
         let mut mem = Tables {
             smmu: &self.smmu,
@@ -283,7 +286,7 @@ impl DmaDomain for Domain {
             smmuv3::unmap_page(&mut mem, self.root, page as u64);
         }
         drop(frames);
-        self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
+        self.smmu.run(&[cmd::tlbi_asid(self.asid)])
     }
 
     fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
@@ -291,7 +294,11 @@ impl DmaDomain for Domain {
         // the invalidation (an invalid entry is never cached), but a valid
         // one is: the TLB may hold the writable leaf this narrows.
         self.map(paddr, len, flags)?;
-        self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
+        // Not confirmed, the TLB may still hold the wider leaf: the caller
+        // takes the pages out.
+        if !self.smmu.run(&[cmd::tlbi_asid(self.asid)]) {
+            return Err(HalError);
+        }
         Ok(())
     }
 }
@@ -303,7 +310,24 @@ impl Drop for Domain {
         // driver of its own never reaches every byte again. When its next
         // driver already has a domain of its own, that is left alone.
         let aborted = self.smmu.release_ste(self.sid, self.cd.paddr());
-        self.smmu.run(&[cmd::tlbi_asid(self.asid)]);
+        // The entry and the ASID's translations forgotten, or the unit may
+        // still walk what it cached: then the tables, the context
+        // descriptor and the ASID are kept for good.
+        let forgotten = self
+            .smmu
+            .run(&[cmd::cfgi_ste(self.sid), cmd::tlbi_asid(self.asid)]);
+        if !forgotten {
+            core::mem::forget(core::mem::take(&mut *self.tables.lock()));
+            // `cd` is left in place: a `ManuallyDrop` nobody drops.
+            crate::klog_err!(
+                "iommu: stream {:#x}: asid {} never confirmed gone; its tables and id are kept for good",
+                self.sid,
+                self.asid
+            );
+            return;
+        }
+        // SAFETY: dropped once, here, and never used again.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.cd) };
         self.smmu.give_asid(self.asid);
         if aborted {
             crate::klog_info!(
@@ -366,7 +390,7 @@ impl IommuUnit for Smmu {
             sid,
             asid,
             root: root_pa,
-            cd,
+            cd: core::mem::ManuallyDrop::new(cd),
             tables: Mutex::new(alloc::vec![root]),
         }))
     }
