@@ -283,6 +283,12 @@ impl Caller for Kernel<'_> {
         }
     }
 
+    fn remove_privs(&self, ino: u64) {
+        if let Some(inode) = self.inode_of(ino) {
+            super::file::setid::remove_privs(&inode);
+        }
+    }
+
     fn dir_changed(&self, ino: u64) {
         self.target.fs.invalidate_dir(ino);
     }
