@@ -185,3 +185,80 @@ mod tests {
         std::fs::remove_file(&dir).unwrap();
     }
 }
+
+/// The filesystem `mkfs.eclipsefs` would overwrite on a device whose first
+/// 68 KiB are `head` (as `mkfs.xfs` and `mkfs.btrfs` look before they
+/// write, and refuse without `-f`: generic/740), by the magic numbers of
+/// the formats a disk here is likely to hold. `None` for a blank or
+/// unknown start.
+pub fn existing_filesystem(head: &[u8]) -> Option<&'static str> {
+    let at = |off: usize, magic: &[u8]| head.get(off..off + magic.len()) == Some(magic);
+    if at(0, eclipsefs::format::MAGIC) {
+        return Some("eclipsefs");
+    }
+    if at(1080, &[0x53, 0xef]) {
+        return Some("ext2/ext3/ext4");
+    }
+    if at(65536 + 64, b"_BHRfS_M") {
+        return Some("btrfs");
+    }
+    if at(0, b"XFSB") {
+        return Some("xfs");
+    }
+    if at(3, b"NTFS    ") {
+        return Some("ntfs");
+    }
+    if at(510, &[0x55, 0xaa]) && (at(54, b"FAT") || at(82, b"FAT32")) {
+        return Some("vfat");
+    }
+    if at(4096 - 10, b"SWAPSPACE2") || at(4096 - 10, b"SWAP-SPACE") {
+        return Some("swap");
+    }
+    None
+}
+
+/// What [`existing_filesystem`] looks at: the first 68 KiB of `dev`, or
+/// what there is of them.
+pub fn device_head(dev: &dyn BlockDevice) -> Vec<u8> {
+    let len = (68u64 << 10).min(dev.size()) as usize;
+    let mut head = vec![0u8; len];
+    if dev.read_at(0, &mut head).is_err() {
+        head.clear();
+    }
+    head
+}
+
+#[cfg(test)]
+mod existing_tests {
+    use super::existing_filesystem;
+
+    fn with(off: usize, magic: &[u8]) -> Vec<u8> {
+        let mut head = vec![0u8; 68 << 10];
+        head[off..off + magic.len()].copy_from_slice(magic);
+        head
+    }
+
+    #[test]
+    fn the_filesystems_a_disk_may_hold_are_told_apart_from_a_blank_one() {
+        assert_eq!(existing_filesystem(&vec![0u8; 68 << 10]), None);
+        assert_eq!(existing_filesystem(&[]), None);
+        assert_eq!(
+            existing_filesystem(&with(1080, &[0x53, 0xef])),
+            Some("ext2/ext3/ext4")
+        );
+        assert_eq!(
+            existing_filesystem(&with(65600, b"_BHRfS_M")),
+            Some("btrfs")
+        );
+        assert_eq!(existing_filesystem(&with(0, b"XFSB")), Some("xfs"));
+        assert_eq!(
+            existing_filesystem(&with(0, b"ECLIPSEFS")),
+            Some("eclipsefs")
+        );
+        let mut fat = with(510, &[0x55, 0xaa]);
+        fat[82..87].copy_from_slice(b"FAT32");
+        assert_eq!(existing_filesystem(&fat), Some("vfat"));
+        // A boot signature alone (an MBR) is not a filesystem.
+        assert_eq!(existing_filesystem(&with(510, &[0x55, 0xaa])), None);
+    }
+}
