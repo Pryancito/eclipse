@@ -1270,6 +1270,12 @@ impl INode for BtrfsMountINode {
         false
     }
 
+    /// Always: and without the list the default asks for, which walks
+    /// every attribute item of the inode.
+    fn keeps_xattrs(&self) -> bool {
+        true
+    }
+
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
         if matches!(call, XattrCall::Set { .. }) {
             self.fs.nosec.lock().remove(&self.ino);

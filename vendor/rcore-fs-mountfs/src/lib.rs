@@ -990,6 +990,10 @@ impl INode for MNode {
         self.inode.xattr(call)
     }
 
+    fn keeps_xattrs(&self) -> bool {
+        self.inode.keeps_xattrs()
+    }
+
     /// A magic link leads where it leads from wherever it is mounted:
     /// `/proc/<pid>/fd/N` is reached through the mount of `/proc` by a link
     /// such as `/dev/stdin`.

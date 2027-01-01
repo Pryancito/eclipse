@@ -285,6 +285,10 @@ impl INode for FuseOpen {
         self.outer.xattr(call)
     }
 
+    fn keeps_xattrs(&self) -> bool {
+        self.outer.keeps_xattrs()
+    }
+
     fn preallocate(&self, _offset: usize, _len: usize) -> Option<Result<()>> {
         None
     }
