@@ -94,6 +94,15 @@ pub trait GenericPageTable: Sync + Send {
         Ok(())
     }
 
+    /// [`map_pages`](Self::map_pages), leaving a page that is already mapped
+    /// as it is and going on to the next. A page with no room for its table
+    /// is left out too: for what maps ahead of need (`fault_around`).
+    fn map_absent(&mut self, pages: &[(VirtAddr, PhysAddr, MMUFlags)]) {
+        for &(vaddr, paddr, flags) in pages {
+            let _ = self.map(Page::new_aligned(vaddr, PageSize::Size4K), paddr, flags);
+        }
+    }
+
     /// Change the `flags` of the page of `vaddr`.
     fn update(
         &mut self,

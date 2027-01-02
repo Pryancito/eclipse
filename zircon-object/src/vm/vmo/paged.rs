@@ -1328,18 +1328,17 @@ fn stash_cpu() -> usize {
 // acquisition prints the caller location and a frame-pointer backtrace BEFORE
 // deadlocking on the mutex, naming the exact re-entrant path. Best-effort and
 // diagnostic: per-cpu, cleared on guard drop.
-const REENTRY_DEPTH: usize = 16;
-struct HeldSlot(UnsafeCell<[usize; REENTRY_DEPTH]>);
+struct HeldSlot(UnsafeCell<Held>);
 // SAFETY: each cpu only ever touches its own slot; the family lock's push_off
 // keeps IRQs off across a held region, so pushes/pops are not preempted.
 unsafe impl Sync for HeldSlot {}
 static HELD_LOCKS: [HeldSlot; STASH_CPUS] =
-    [const { HeldSlot(UnsafeCell::new([0usize; REENTRY_DEPTH])) }; STASH_CPUS];
+    [const { HeldSlot(UnsafeCell::new(Held::new())) }; STASH_CPUS];
 
 #[track_caller]
 fn reentry_check(lock_ptr: usize) {
     let held = unsafe { &*HELD_LOCKS[stash_cpu()].0.get() };
-    if !held.contains(&lock_ptr) {
+    if !held.contains(lock_ptr) {
         return;
     }
     let loc = core::panic::Location::caller();
@@ -1378,11 +1377,17 @@ fn reentry_check(lock_ptr: usize) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread took a family lock.
+    static LOCK_TAKES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 fn reentry_enter(lock_ptr: usize) {
     let held = unsafe { &mut *HELD_LOCKS[stash_cpu()].0.get() };
-    if let Some(slot) = held.iter_mut().find(|p| **p == 0) {
-        *slot = lock_ptr;
-    }
+    held.push(lock_ptr);
+    #[cfg(test)]
+    LOCK_TAKES.with(|n| n.set(n.get() + 1));
 }
 
 /// Whether this CPU is inside a VMO family lock: a page is being filled
@@ -1395,7 +1400,7 @@ pub fn family_lock_held_here() -> bool {
     // SAFETY: this CPU's own slot; a holder has IRQs off, and a reader that
     // holds nothing reads zeros that nothing on this CPU is writing.
     let held = unsafe { &*HELD_LOCKS[stash_cpu()].0.get() };
-    held.iter().any(|p| *p != 0)
+    held.len != 0
 }
 
 /// Pops one matching `lock_ptr` off this cpu's held-set on drop.
@@ -1403,9 +1408,7 @@ struct ReentryPop(usize);
 impl Drop for ReentryPop {
     fn drop(&mut self) {
         let held = unsafe { &mut *HELD_LOCKS[stash_cpu()].0.get() };
-        if let Some(slot) = held.iter_mut().rev().find(|p| **p == self.0) {
-            *slot = 0;
-        }
+        held.pop(self.0);
     }
 }
 
@@ -1722,6 +1725,10 @@ impl VMObjectTrait for VMObjectPaged {
             Some(_) => Ok(None),
             None => ret.map(Some),
         }
+    }
+
+    fn resident_run(&self, first: usize, out: &mut [PhysAddr]) -> usize {
+        self.resident_run_of(first, out)
     }
 
     fn note_source_change(&self) {
@@ -3973,7 +3980,10 @@ use crate::vm::swap::SwapEntry;
 mod page_map;
 use page_map::{Entry, PageMap};
 mod dirty;
+mod held;
+mod resident_run;
 pub use dirty::{dirty_pages_enabled, set_dirty_pages};
+use held::Held;
 
 #[cfg(test)]
 mod tests;

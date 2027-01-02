@@ -323,6 +323,55 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
         Ok(table_of_mut(t))
     }
 
+    /// [`map_pages`](GenericPageTable::map_pages), or
+    /// [`map_absent`](GenericPageTable::map_absent) with `skip_mapped`.
+    fn map_run(
+        &mut self,
+        pages: &[(VirtAddr, PhysAddr, MMUFlags)],
+        skip_mapped: bool,
+    ) -> PagingResult {
+        let mut table: Option<(VirtAddr, &mut [PTE])> = None;
+        let (mut done, mut last) = (0, 0);
+        let mut result = Ok(());
+        for (i, &(vaddr, paddr, flags)) in pages.iter().enumerate() {
+            let base = vaddr & !(PageSize::Size2M as usize - 1);
+            let p1 = match &mut table {
+                Some((at, p1)) if *at == base => p1,
+                _ => match self.p1_table_or_create(vaddr) {
+                    Ok(p1) => &mut table.insert((base, p1)).1,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                },
+            };
+            let entry = &mut p1[p1_index(vaddr)];
+            if !entry.is_unused() {
+                if skip_mapped {
+                    continue;
+                }
+                result = Err(PagingError::AlreadyMapped);
+                break;
+            }
+            entry.set_special(flags.contains(MMUFlags::SPECIAL));
+            entry.set_addr(PageSize::Size4K.align_down(paddr));
+            entry.set_flags(flags, false);
+            if !entry.is_special() {
+                self.resident.add(PageSize::Size4K as usize);
+            }
+            done += 1;
+            last = i + 1;
+        }
+        if done > MAP_PAGES_FLUSH_ONE_BY_ONE {
+            Self::host_flush(None);
+        } else {
+            for &(vaddr, _, _) in &pages[..last] {
+                Self::host_flush(Some(vaddr));
+            }
+        }
+        result
+    }
+
     /// The level [`Self::walk`] labels this tree's ROOT with. It names levels
     /// from the top of a 4-level tree, because that is how it turns an index
     /// into an address (`i << (12 + (3 - level) * 9)`). A 3-level table's root
@@ -647,42 +696,11 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
     /// [`MAP_PAGES_FLUSH_ONE_BY_ONE`] pages) rather than once per page: the
     /// same entries, flags and counts as [`map`](Self::map) of each.
     fn map_pages(&mut self, pages: &[(VirtAddr, PhysAddr, MMUFlags)]) -> PagingResult {
-        let mut table: Option<(VirtAddr, &mut [PTE])> = None;
-        let mut done = 0;
-        let mut result = Ok(());
-        for &(vaddr, paddr, flags) in pages {
-            let base = vaddr & !(PageSize::Size2M as usize - 1);
-            let p1 = match &mut table {
-                Some((at, p1)) if *at == base => p1,
-                _ => match self.p1_table_or_create(vaddr) {
-                    Ok(p1) => &mut table.insert((base, p1)).1,
-                    Err(e) => {
-                        result = Err(e);
-                        break;
-                    }
-                },
-            };
-            let entry = &mut p1[p1_index(vaddr)];
-            if !entry.is_unused() {
-                result = Err(PagingError::AlreadyMapped);
-                break;
-            }
-            entry.set_special(flags.contains(MMUFlags::SPECIAL));
-            entry.set_addr(PageSize::Size4K.align_down(paddr));
-            entry.set_flags(flags, false);
-            if !entry.is_special() {
-                self.resident.add(PageSize::Size4K as usize);
-            }
-            done += 1;
-        }
-        if done > MAP_PAGES_FLUSH_ONE_BY_ONE {
-            Self::host_flush(None);
-        } else {
-            for &(vaddr, _, _) in &pages[..done] {
-                Self::host_flush(Some(vaddr));
-            }
-        }
-        result
+        self.map_run(pages, false)
+    }
+
+    fn map_absent(&mut self, pages: &[(VirtAddr, PhysAddr, MMUFlags)]) {
+        let _ = self.map_run(pages, true);
     }
 
     fn unmap(&mut self, vaddr: VirtAddr) -> PagingResult<(PhysAddr, PageSize)> {
@@ -1039,8 +1057,15 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
                 return false;
             }
             out.insert(table);
-            for e in table_of::<PTE>(table) {
-                collect(e, level + 1, owned, out);
+            // Not into a table of pages: no entry there leads to another, and
+            // reading all 512 of each was 6 % of starting a program.
+            if level < 2 {
+                for e in table_of::<PTE>(table) {
+                    // Most are empty: not worth a call each.
+                    if e.is_present() {
+                        collect(e, level + 1, owned, out);
+                    }
+                }
             }
             true
         }
@@ -1449,6 +1474,11 @@ mod walker_tests {
     #[repr(transparent)]
     struct TestPTE(u64);
 
+    std::thread_local! {
+        /// How many entries this thread asked whether they are leaves.
+        static ASKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
     impl GenericPTE for TestPTE {
         fn addr(&self) -> PhysAddr {
             (self.0 & ADDR_MASK) as usize
@@ -1463,6 +1493,7 @@ mod walker_tests {
             self.0 & PRESENT != 0
         }
         fn is_leaf(&self) -> bool {
+            ASKED.with(|n| n.set(n.get() + 1));
             self.0 & PS != 0
         }
         fn dirty(&self) -> Option<bool> {
@@ -1640,6 +1671,30 @@ mod walker_tests {
         map_pages_is_map_of_each::<PageTableLevel3>();
     }
 
+    /// Mapping ahead of need leaves what is mapped as it is and goes on, and
+    /// counts only what it mapped.
+    #[test]
+    fn mapping_the_absent_ones_goes_past_a_page_already_mapped() {
+        let mut pt = a_table::<PageTableLevel4>();
+        // Across the edge of a table.
+        let base = 0x2000_0000_0000 + 2 * M - 2 * K;
+        for i in [1, 3] {
+            let page = Page::new_aligned(base + i * K, PageSize::Size4K);
+            pt.map(page, 0x7000 + i * K, rw()).unwrap();
+        }
+        let pages: Vec<_> = (0..5)
+            .map(|i| (base + i * K, 0x10_000 + i * K, MMUFlags::READ))
+            .collect();
+        pt.map_absent(&pages);
+        for i in 0..5 {
+            let (paddr, flags, _) = pt.query(base + i * K).unwrap();
+            let was = i == 1 || i == 3;
+            assert_eq!(paddr, if was { 0x7000 } else { 0x10_000 } + i * K);
+            assert_eq!(flags.contains(MMUFlags::WRITE), was, "page {}", i);
+        }
+        assert_eq!(pt.resident_bytes(), 5 * K);
+    }
+
     /// A page already mapped stops the run there, as `map` would answer
     /// for it: the ones before stay mapped, the ones after are not touched.
     #[test]
@@ -1784,6 +1839,28 @@ mod walker_tests {
         assert_eq!(pt.query(0x1000).unwrap().0, 0x5000);
         drop(pt);
         assert_eq!(test_frames::live_frames(), before);
+    }
+
+    /// The entries of a table of pages lead to no other table: handing the
+    /// tables back reads the ones above it, and not the 512 of each.
+    #[test]
+    fn the_pages_are_not_read_to_hand_the_tables_back() {
+        fn asked<L: PageTableLevel>(above: usize) {
+            let mut pt = a_table::<L>();
+            // Twenty tables of pages, all in one gigabyte.
+            for i in 0..20 {
+                let page = Page::new_aligned(0x10_0000_0000 + i * 2 * M, PageSize::Size4K);
+                pt.map(page, 0x1000 * (i + 1), rw()).unwrap();
+            }
+            let tables = pt.table_bytes() / PAGE_SIZE;
+            assert_eq!(tables, 20 + above);
+            let before = ASKED.with(|n| n.get());
+            assert_eq!(pt.take_user_tables().len(), tables);
+            let asked = ASKED.with(|n| n.get()) - before;
+            assert!(asked <= (above + 1) * ENTRY_COUNT, "{} entries", asked);
+        }
+        asked::<PageTableLevel4>(2);
+        asked::<PageTableLevel3>(1);
     }
 
     /// The upper half belongs to the kernel, and a table the root merely points

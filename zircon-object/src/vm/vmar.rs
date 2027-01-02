@@ -2862,6 +2862,14 @@ impl VmMapping {
             let mut page_table = self.page_table.lock();
             let page_num = inner.size / PAGE_SIZE;
             let vmo_offset = inner.vmo_offset / PAGE_SIZE;
+            // Installed a batch at a time (see `map_committed`). Whoever takes
+            // a frame back meanwhile waits for the mapping's lock, held all
+            // along, to unmap it, and finds the batch installed.
+            let mut batch = [(0 as VirtAddr, 0 as PhysAddr, MMUFlags::empty()); FORK_MAP_BATCH];
+            let mut n = 0;
+            let mut install = |pages: &[(VirtAddr, PhysAddr, MMUFlags)]| {
+                page_table.map_pages(pages).map_err(|_| ZxError::NO_MEMORY)
+            };
             for i in 0..page_num {
                 // The window may extend past the object's end (`map_ext_within`
                 // allows it, as Zircon does). There is nothing to commit there:
@@ -2881,7 +2889,13 @@ impl VmMapping {
                 if !inner.flags[i].intersects(MMUFlags::RXW) {
                     continue;
                 }
-                let paddr = commit(vmo_offset + i, inner.flags[i])?;
+                let paddr = match commit(vmo_offset + i, inner.flags[i]) {
+                    Ok(paddr) => paddr,
+                    Err(e) => {
+                        install(&batch[..n])?;
+                        return Err(e);
+                    }
+                };
                 let mut flags = inner.flags[i];
                 if flags.contains(MMUFlags::WRITE) && self.vmo.tracks_dirty() {
                     // A clean cache page goes in read-only, so the first store
@@ -2893,15 +2907,14 @@ impl VmMapping {
                         flags.remove(MMUFlags::WRITE);
                     }
                 }
-                page_table
-                    .map(
-                        Page::new_aligned(inner.addr + i * PAGE_SIZE, BASE_PAGE_SIZE),
-                        paddr,
-                        leaf_flags(paddr, flags),
-                    )
-                    .map_err(|_| ZxError::NO_MEMORY)?;
+                batch[n] = (inner.addr + i * PAGE_SIZE, paddr, leaf_flags(paddr, flags));
+                n += 1;
+                if n == batch.len() {
+                    install(&batch)?;
+                    n = 0;
+                }
             }
-            Ok(())
+            install(&batch[..n])
         })?;
         #[cfg(feature = "libos")]
         self.remap_pages_dropped_by_commit()?;
@@ -3806,8 +3819,16 @@ impl VmMapping {
         // the parent without forcing a copy, exactly like a read fault.
         let mut committed = [(0usize, 0usize, MMUFlags::empty()); FAULT_AROUND_PAGES - 1];
         let mut m = 0;
-        let file = self.vmo.is_file_backed_or_borrower();
-        for &(va, vmo_page, flags) in &targets[..n] {
+        // The pages that are there already, all asked for at once: after the
+        // faulting page's `prefill` that is nearly always all of them.
+        let mut there = [0 as PhysAddr; FAULT_AROUND_PAGES - 1];
+        let run = self.vmo.resident_run(targets[0].1, &mut there[..n]);
+        for (&(va, _, flags), &paddr) in targets[..run].iter().zip(&there) {
+            committed[m] = (va, paddr, flags);
+            m += 1;
+        }
+        let file = run < n && self.vmo.is_file_backed_or_borrower();
+        for &(va, vmo_page, flags) in &targets[run..n] {
             // Not past the end of the file: those pages fault on their own
             // and are `SIGBUS`.
             if file && self.vmo.fault_past_eof(vmo_page) {
@@ -3835,7 +3856,8 @@ impl VmMapping {
         if !self.vmo.decommit_seq_intact(decommit_seq) {
             return;
         }
-        let mut pg_table = self.page_table.lock();
+        let mut fresh = [(0 as VirtAddr, 0 as PhysAddr, MMUFlags::empty()); FAULT_AROUND_PAGES - 1];
+        let mut k = 0;
         for &(va, paddr, flags) in &committed[..m] {
             if va >= inner.end_addr() {
                 break;
@@ -3845,14 +3867,12 @@ impl VmMapping {
             if inner.flags[(va - inner.addr) / PAGE_SIZE] != flags {
                 continue;
             }
-            // Fresh installs only; AlreadyMapped (or any other error) is left
-            // exactly as it was.
-            let _ = pg_table.map(
-                Page::new_aligned(va, PageSize::Size4K),
-                paddr,
-                leaf_flags(paddr, flags - MMUFlags::WRITE),
-            );
+            fresh[k] = (va, paddr, leaf_flags(paddr, flags - MMUFlags::WRITE));
+            k += 1;
         }
+        // Fresh installs only: a page already mapped is left exactly as it
+        // was.
+        self.page_table.lock().map_absent(&fresh[..k]);
     }
 
     /// Clone VMO and map it to a new page table. (For Linux fork)
