@@ -1010,6 +1010,15 @@ impl INode for ProcRootINode {
         Ok(dir_metadata(PROC_ROOT_INO, 4 + pid_dir_processes().len()))
     }
 
+    /// Without the link count, which is a count of every process: a walk
+    /// through `/proc/<pid>/...` only needs to know it may go in, and it
+    /// used to take the whole census (twice, with a list of every process
+    /// and every zombie) at each path -- 11 % of the kernel's time while
+    /// halloy's `sysinfo` read its tasks on real hardware.
+    fn walk_metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(PROC_ROOT_INO, 4))
+    }
+
     fn as_any_ref(&self) -> &dyn Any {
         self
     }
@@ -1634,6 +1643,17 @@ impl INode for ProcPidTaskDirINode {
         Ok(owner::of_pid(
             self.pid,
             dir_metadata(pid_inode(self.pid, PID_TASK_DIR_SLOT), threads),
+        ))
+    }
+
+    /// One lookup of the process, and no list of its threads (the link
+    /// count): what a walk to `task/<tid>/...` needs is that the process is
+    /// there and who owns it. `metadata` finds the process three times.
+    fn walk_metadata(&self) -> Result<Metadata> {
+        let proc = self.process().ok_or(FsError::EntryNotFound)?;
+        Ok(owner::of(
+            &proc,
+            dir_metadata(pid_inode(self.pid, PID_TASK_DIR_SLOT), 1),
         ))
     }
 
@@ -5737,6 +5757,9 @@ mod sysvipc_dir_tests;
 
 #[cfg(test)]
 mod dir_shape_tests;
+
+#[cfg(test)]
+mod walk_metadata_tests;
 
 #[cfg(test)]
 mod sysctl_tests {

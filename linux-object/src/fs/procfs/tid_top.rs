@@ -30,6 +30,10 @@ impl INode for TidTop {
         self.0.metadata()
     }
 
+    fn walk_metadata(&self) -> Result<Metadata> {
+        self.0.walk_metadata()
+    }
+
     fn as_any_ref(&self) -> &dyn Any {
         self
     }

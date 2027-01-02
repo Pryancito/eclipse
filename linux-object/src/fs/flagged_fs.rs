@@ -236,6 +236,15 @@ impl INode for FlaggedINode {
         })
     }
 
+    /// The same ids as [`Self::metadata`]: a walk asks them to let it by.
+    fn walk_metadata(&self) -> Result<Metadata> {
+        let md = self.inner.walk_metadata()?;
+        Ok(match self.state.idmap() {
+            Some(map) => map.show(md),
+            None => md,
+        })
+    }
+
     fn get_entry_with_metadata(&self, id: usize) -> Result<(Metadata, alloc::string::String)> {
         let (md, name) = self.inner.get_entry_with_metadata(id)?;
         Ok(match self.state.idmap() {
