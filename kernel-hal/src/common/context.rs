@@ -816,6 +816,13 @@ impl TrapReason {
 
         /// ISS bit 6 of a data abort: set for a write, clear for a read.
         const WNR: u32 = 1 << 6;
+        /// ISS bit 8 of a data abort: a cache maintenance instruction (`dc`,
+        /// `ic`) faulted. Those report `WnR` set, but they read nothing from
+        /// memory nor write it: Linux's `is_write_abort` calls them reads,
+        /// and a clean of a page mapped `PROT_READ` that is not mapped yet
+        /// (the vDSO's `zx_cache_flush` over a read-only mapping) asking for
+        /// WRITE was a fatal `ACCESS_DENIED`.
+        const CM: u32 = 1 << 8;
 
         let source = Source::from_num(trap_num & 0xffff);
         // An exception from a lower exception level is one user code took;
@@ -874,7 +881,7 @@ impl TrapReason {
                 // `PROT_READ` was a fatal fault rather than a page to map.
                 // The architecture says which it was, in one bit.
                 Syndrome::DataAbort { kind, level: _ } if addressable(kind) => {
-                    let access = if esr & WNR != 0 {
+                    let access = if esr & WNR != 0 && esr & CM == 0 {
                         MMUFlags::WRITE
                     } else {
                         MMUFlags::READ
@@ -2591,6 +2598,25 @@ mod tests {
         assert_eq!(
             reason,
             TrapReason::PageFault(FAR, MMUFlags::WRITE | MMUFlags::USER)
+        );
+    }
+
+    /// `dc cvac` over a read-only page not mapped yet: `WnR` is set, as for
+    /// every cache maintenance abort, but the page only has to be readable
+    /// (VmoTestCase.CacheFlush's read-only view, whose zero-frame pages the
+    /// first write through its read-write view unmaps).
+    #[test]
+    fn a_cache_maintenance_abort_asks_for_read() {
+        const CM: u32 = 1 << 8;
+        let reason = TrapReason::from_aarch64(
+            from_el0(Kind::Synchronous),
+            esr(EC_DATA_ABORT_LOWER, FSC_TRANSLATION_L3 | WNR | CM),
+            FAR,
+            no_irq,
+        );
+        assert_eq!(
+            reason,
+            TrapReason::PageFault(FAR, MMUFlags::READ | MMUFlags::USER)
         );
     }
 
