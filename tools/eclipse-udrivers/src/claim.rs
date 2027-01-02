@@ -470,33 +470,34 @@ impl Dma {
     }
 
     /// The same, all of it where a device that puts out 32-bit addresses
-    /// only reaches it: below `limit` ([`DMA32_LIMIT`]). The kernel's
-    /// contiguous memory comes from wherever it has a run free, so memory
-    /// that ends above is set aside and asked for again, a few times,
-    /// before it is given up; what was set aside goes back.
+    /// only reaches it: below `limit` ([`DMA32_LIMIT`]).
+    ///
+    /// The kernel is told the limit (`zx_vmo_create_contiguous`'s fifth
+    /// argument) and keeps memory below 4 GiB for it. This used to ask
+    /// without one up to eight times and set aside what came back too high,
+    /// which could never work on a machine with RAM above 4 GiB: the
+    /// kernel's search is first fit from the bottom, so once the memory under
+    /// the line was taken every try answered a run above it. On real
+    /// hardware (2027-01-02) a controller's driver died that way until its
+    /// supervisor gave up on it. The address is still checked here: a kernel
+    /// from before the limit ignores it.
     pub fn new_below(
         bti: Handle,
         len: usize,
         window: Option<(usize, usize)>,
         limit: u64,
     ) -> Result<Dma, String> {
-        let mut set_aside = Vec::new();
-        let mut got = Err(format!(
-            "no {} KiB of contiguous memory below {limit:#x} after {DMA_BELOW_TRIES} tries",
+        let dma = Dma::made(&[bti], len, window, Caches::Kept, limit)?;
+        if fits_below(dma.daddr, len, limit) {
+            return Ok(dma);
+        }
+        let daddr = dma.daddr;
+        dma.give_back();
+        Err(format!(
+            "the kernel gave {} KiB of DMA memory at {daddr:#x}, above {limit:#x} \
+             (a kernel from before the DMA limit?)",
             len / 1024
-        ));
-        for _ in 0..DMA_BELOW_TRIES {
-            let dma = Dma::new(bti, len, window)?;
-            if fits_below(dma.daddr, len, limit) {
-                got = Ok(dma);
-                break;
-            }
-            set_aside.push(dma);
-        }
-        for dma in set_aside {
-            dma.give_back();
-        }
-        got
+        ))
     }
 
     /// Back to the kernel, window and all: memory nobody else was handed.
@@ -518,7 +519,7 @@ impl Dma {
         len: usize,
         window: Option<(usize, usize)>,
     ) -> Result<Dma, String> {
-        Dma::made(btis, len, window, Caches::Kept)
+        Dma::made(btis, len, window, Caches::Kept, 0)
     }
 
     /// [`Dma::new`] mapped uncached, here and in the kernel's view of it,
@@ -528,7 +529,7 @@ impl Dma {
     /// no cache to clean or invalidate in between. The kernel cleans the
     /// pages out of the caches as it changes them.
     pub fn new_uncached(bti: Handle, len: usize) -> Result<Dma, String> {
-        Dma::made(&[bti], len, None, Caches::Off)
+        Dma::made(&[bti], len, None, Caches::Off, 0)
     }
 
     /// [`Dma::new`] for a device that does not snoop the caches where
@@ -537,7 +538,7 @@ impl Dma {
     /// device reads what it wrote and before it reads what the device
     /// wrote.
     pub fn new_synced(bti: Handle, len: usize) -> Result<Dma, String> {
-        Dma::made(&[bti], len, None, Caches::Synced)
+        Dma::made(&[bti], len, None, Caches::Synced, 0)
     }
 
     /// The caches of `len` bytes from `offset` written back and dropped:
@@ -552,6 +553,7 @@ impl Dma {
         len: usize,
         window: Option<(usize, usize)>,
         caches: Caches,
+        limit: u64,
     ) -> Result<Dma, String> {
         assert!(len.is_multiple_of(PAGE));
         let (&bti, others) = btis.split_first().expect("at least one device");
@@ -560,7 +562,14 @@ impl Dma {
         unsafe {
             zx::call(
                 nr::VMO_CREATE_CONTIGUOUS,
-                [bti as usize, len, 0, &mut vmo as *mut Handle as usize, 0, 0],
+                [
+                    bti as usize,
+                    len,
+                    0,
+                    &mut vmo as *mut Handle as usize,
+                    contiguous_limit(limit),
+                    0,
+                ],
             )
         }
         .map_err(|e| format!("vmo_create_contiguous: {e}"))?;
@@ -729,8 +738,12 @@ impl Dma {
 
 /// Where a device that puts out 32-bit addresses stops reaching.
 pub const DMA32_LIMIT: u64 = 1 << 32;
-/// How many times [`Dma::new_below`] asks.
-const DMA_BELOW_TRIES: usize = 8;
+
+/// The limit `zx_vmo_create_contiguous` is passed: 0 for none, and a limit
+/// past what the kernel's arithmetic holds is none as well.
+fn contiguous_limit(limit: u64) -> usize {
+    usize::try_from(limit).unwrap_or(0)
+}
 
 /// Whether `len` bytes at device address `daddr` end at or below `limit`.
 pub fn fits_below(daddr: u64, len: usize, limit: u64) -> bool {
@@ -837,6 +850,12 @@ pub fn port_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kernel_is_told_the_4_gib_limit() {
+        assert_eq!(contiguous_limit(0), 0, "none stays none");
+        assert_eq!(contiguous_limit(DMA32_LIMIT), 1 << 32);
+    }
 
     #[test]
     fn memory_for_a_32_bit_device_must_end_by_4_gib() {

@@ -891,6 +891,16 @@ impl VmObject {
 
     /// Create a VM object referring to a specific contiguous range of physical frame.
     pub fn new_contiguous(pages: usize, align_log2: usize) -> ZxResult<Arc<Self>> {
+        Self::new_contiguous_below(pages, align_log2, None)
+    }
+
+    /// [`new_contiguous`](Self::new_contiguous), all of it ending at or below
+    /// `limit` when there is one (`zx_vmo_create_contiguous`'s Eclipse limit).
+    pub fn new_contiguous_below(
+        pages: usize,
+        align_log2: usize,
+        limit: Option<usize>,
+    ) -> ZxResult<Arc<Self>> {
         let vmo = Arc::new(VmObject {
             base: KObjectBase::with_signal(Signal::VMO_ZERO_CHILDREN),
             resizable: false,
@@ -901,7 +911,7 @@ impl VmObject {
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
             anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
-            trait_: VMObjectPaged::new_contiguous(pages, align_log2)?,
+            trait_: VMObjectPaged::new_contiguous_below(pages, align_log2, limit)?,
             inner: Mutex::new(VmObjectInner::default()),
         });
         Ok(vmo)

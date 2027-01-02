@@ -23,6 +23,31 @@ pub trait KernelHandler: Send + Sync + 'static {
         unimplemented!()
     }
 
+    /// Allocate contiguous `frame_count` physical frames that end at or below
+    /// `limit`, for a device that drives fewer address bits than the machine
+    /// has. The default asks [`frame_alloc_contiguous`] and gives back what
+    /// does not fit; the kernel's keeps memory below 4 GiB for it.
+    ///
+    /// [`frame_alloc_contiguous`]: Self::frame_alloc_contiguous
+    fn frame_alloc_contiguous_below(
+        &self,
+        frame_count: usize,
+        align_log2: usize,
+        limit: usize,
+    ) -> Option<PhysAddr> {
+        let base = self.frame_alloc_contiguous(frame_count, align_log2)?;
+        let fits = base
+            .checked_add(frame_count * crate::PAGE_SIZE)
+            .is_some_and(|end| end <= limit);
+        if fits {
+            return Some(base);
+        }
+        for i in 0..frame_count {
+            self.frame_dealloc(base + i * crate::PAGE_SIZE);
+        }
+        None
+    }
+
     /// Deallocate a physical frame.
     fn frame_dealloc(&self, _paddr: PhysAddr) {
         unimplemented!()

@@ -274,3 +274,68 @@ fn the_kernel_reserve_scales_with_ram_within_its_bounds() {
     assert_eq!(reserve_for(64 * MIB), 8 * MIB);
     assert_eq!(reserve_for(0), 0);
 }
+
+// --- memory below 4 GiB for 32-bit DMA -------------------------------
+
+/// A bitmap of the kernel's size with no frame free, on the heap: it is
+/// 2 MiB, past a test thread's stack. `DEFAULT` is all zeros (the crate says
+/// so: `lemma_zeroed`), so zeroed memory is that value.
+fn empty_bitmap() -> alloc::boxed::Box<FrameAlloc> {
+    // SAFETY: an all-zero `FrameAlloc` is its `DEFAULT`, a valid tree.
+    unsafe { alloc::boxed::Box::<FrameAlloc>::new_zeroed().assume_init() }
+}
+
+/// A machine like the one it failed on (2027-01-02): RAM on both sides of
+/// 4 GiB, and every other frame under the line taken -- page cache and user
+/// pages, which the bitmap hands out lowest first. No 512 KiB run is left
+/// below, so the first fit the bitmap finds for an xHCI with AC64 clear is
+/// above the line, and asking again (what the driver did, eight times)
+/// finds the same one. The bounded search gives that run back untouched and
+/// the pool below 4 GiB answers.
+#[test]
+fn a_32_bit_controller_is_served_when_low_memory_is_fragmented() {
+    const LIMIT: usize = low_pool::DMA32_LIMIT;
+    let below = phys_addr_to_frame_idx(LIMIT);
+    // 64 MiB below the line, 64 MiB above: enough to show the shape.
+    let low = below - (64 << 20) / PAGE..below;
+    let high = below..below + (64 << 20) / PAGE;
+    let mut ba = empty_bitmap();
+    ba.insert(low.clone());
+    ba.insert(high.clone());
+    for idx in low.clone().step_by(2) {
+        ba.remove(idx..idx + 1);
+    }
+    let frames = (512 << 10) / PAGE;
+    // What the old driver got, however many times it asked.
+    let first = ba.alloc_contiguous(frames, 0).expect("room above the line");
+    // Here it even starts one frame under the line and runs past it: the
+    // last free frame below, then the free memory above.
+    assert!(
+        !low_pool::fits(frame_idx_to_phys_addr(first), frames, LIMIT),
+        "the first fit does not end below 4 GiB: frame {first:#x}"
+    );
+    ba.insert(first..first + frames);
+    // The bounded search refuses it and leaves the bitmap as it was.
+    assert_eq!(bitmap_alloc_below(&mut *ba, frames, 0, LIMIT), None);
+    assert!((first..first + frames).all(|i| ba.test(i)), "given back");
+    // The pool, taken at boot while the low memory was free, answers.
+    let mut pool = low_pool::LowPool::new();
+    pool.set(LIMIT - low_pool::POOL_BYTES);
+    let got = pool.alloc(frames, 0, LIMIT).expect("the pool serves it");
+    assert!(low_pool::fits(got, frames, LIMIT));
+}
+
+/// When a run below the line is free the bitmap serves it, and the pool is
+/// left for when it is not.
+#[test]
+fn a_free_low_run_is_taken_from_the_bitmap_first() {
+    const LIMIT: usize = low_pool::DMA32_LIMIT;
+    let below = phys_addr_to_frame_idx(LIMIT);
+    let mut ba = empty_bitmap();
+    ba.insert(below - 1024..below + 1024);
+    let got = bitmap_alloc_below(&mut *ba, 128, 0, LIMIT).expect("fits below");
+    assert!(low_pool::fits(frame_idx_to_phys_addr(got), 128, LIMIT));
+    // A run that would straddle the line is not handed out.
+    ba.remove(below - 1024..below - 64);
+    assert_eq!(bitmap_alloc_below(&mut *ba, 128, 0, LIMIT), None);
+}

@@ -273,20 +273,30 @@ impl Syscall<'_> {
     }
 
     /// Create a VM object referring to a specific contiguous range of physical frame.
+    ///
+    /// `limit` is Eclipse's, past Zircon's four arguments: when not 0, every
+    /// byte of the memory ends at or below it (physical, exclusive), for a
+    /// device that drives fewer address bits than the machine has -- an xHCI
+    /// with HCCPARAMS1.AC64 clear passes 4 GiB. The kernel keeps a pool below
+    /// 4 GiB for it; without a limit the memory comes from anywhere, and on a
+    /// machine with RAM above 4 GiB memory under the line is gone minutes
+    /// after boot. 0 is what every caller that predates it passes.
     pub fn sys_vmo_create_contiguous(
         &self,
         bti: HandleValue,
         size: usize,
         align_log2: u32,
         mut out: UserOutPtr<HandleValue>,
+        limit: usize,
     ) -> ZxResult {
         info!(
-            "vmo.create_contiguous: handle={:#x?}, size={:#x?}, align={}, out={:#x?}",
-            bti, size, align_log2, out
+            "vmo.create_contiguous: handle={:#x?}, size={:#x?}, align={}, out={:#x?}, limit={:#x}",
+            bti, size, align_log2, out, limit
         );
         if size == 0 {
             return Err(ZxError::INVALID_ARGS);
         }
+        let limit = contiguous_limit(limit, size)?;
         let align_log2 = if align_log2 == 0 {
             PAGE_SIZE_LOG2
         } else {
@@ -298,7 +308,7 @@ impl Syscall<'_> {
         let proc = self.thread.proc();
         proc.check_policy(PolicyCondition::NewVMO)?;
         let _bti = proc.get_object_with_rights::<BusTransactionInitiator>(bti, Rights::MAP)?;
-        let vmo = VmObject::new_contiguous(pages(size), align_log2)?;
+        let vmo = VmObject::new_contiguous_below(pages(size), align_log2, limit)?;
         install_handle(proc, Handle::new(vmo, Rights::DEFAULT_VMO), &mut out)
     }
 
@@ -474,6 +484,43 @@ fn read_chunks(buf_size: usize, chunk: usize) -> impl Iterator<Item = (usize, us
     (0..buf_size)
         .step_by(chunk)
         .map(move |done| (done, (buf_size - done).min(chunk)))
+}
+
+/// `zx_vmo_create_contiguous`'s limit as the allocator takes it: 0 is none
+/// (every caller from before it); otherwise a page-aligned end that `size`
+/// bytes can fit under at all.
+fn contiguous_limit(limit: usize, size: usize) -> ZxResult<Option<usize>> {
+    if limit == 0 {
+        return Ok(None);
+    }
+    if !page_aligned(limit) || limit < size {
+        return Err(ZxError::INVALID_ARGS);
+    }
+    Ok(Some(limit))
+}
+
+#[cfg(test)]
+mod contiguous_limit_tests {
+    use super::*;
+
+    #[test]
+    fn zero_is_no_limit() {
+        assert_eq!(contiguous_limit(0, 512 << 10), Ok(None));
+    }
+
+    #[test]
+    fn four_gib_is_passed_on() {
+        assert_eq!(contiguous_limit(1 << 32, 512 << 10), Ok(Some(1 << 32)));
+    }
+
+    #[test]
+    fn unaligned_or_too_small_limits_are_refused() {
+        assert_eq!(
+            contiguous_limit((1 << 32) - 1, 4096),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(contiguous_limit(4096, 8192), Err(ZxError::INVALID_ARGS));
+    }
 }
 
 #[cfg(test)]

@@ -933,10 +933,15 @@ fn primary_main(config: kernel_hal::KernelConfig) {
     // the corruption/triple-fault chain this caused).
     #[cfg(target_arch = "x86_64")]
     memory::reserve_active_page_table_frames();
+    // Memory below 4 GiB for controllers that reach no higher, taken while
+    // it is still free: both allocators hand out low memory first, and on a
+    // machine with more than 4 GiB it is gone minutes after boot.
+    #[cfg(not(feature = "libos"))]
+    memory::reserve_low_pool();
     // Small kernel objects on slab pages taken from RAM (see
     // `memory::page_slab`): on by default on x86_64; `SLAB=0` sends them to
     // the buddy heap and its ceiling, as before. Here and not with the other
-    // switches: the slab's bitmap needs frames, and before the two lines
+    // switches: the slab's bitmap needs frames, and before `insert_regions`
     // above the frame allocator had none (the slab was never on).
     #[cfg(all(target_arch = "x86_64", not(feature = "libos")))]
     if kernel_hal::cmdline::is_off(&options.cmdline, "SLAB") {
