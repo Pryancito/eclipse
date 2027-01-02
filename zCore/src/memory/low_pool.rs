@@ -177,6 +177,17 @@ pub fn wanted(top: usize) -> bool {
     top > DMA32_LIMIT
 }
 
+/// Where in free RAM `region` the pool can sit, if anywhere: the highest
+/// 2 MiB-aligned base whose whole run is inside the region and under the
+/// line. For an allocator that cannot search by address (the buddy), the
+/// pool is cut out of its region before the region is handed over.
+pub fn carve(start: usize, end: usize) -> Option<usize> {
+    const ALIGN: usize = 2 << 20;
+    let top = end.min(DMA32_LIMIT).checked_sub(POOL_BYTES)?;
+    let base = top & !(ALIGN - 1);
+    (base >= start && start < end).then_some(base)
+}
+
 /// Whether a run of `count` frames from `paddr` ends at or below `limit`.
 pub fn fits(paddr: usize, count: usize, limit: usize) -> bool {
     match paddr.checked_add(count * PAGE) {
@@ -298,6 +309,20 @@ mod tests {
         assert!(r.contains(BASE + POOL_BYTES - 1));
         assert!(!r.contains(BASE + POOL_BYTES));
         assert!(!r.contains(BASE - 1));
+    }
+
+    #[test]
+    fn carve_takes_the_highest_aligned_run_under_the_line() {
+        // RAM from 1 GiB to 8 GiB: right under 4 GiB.
+        assert_eq!(carve(1 << 30, 8 << 30), Some(DMA32_LIMIT - POOL_BYTES));
+        // A region under the line ending unaligned: rounded down, inside.
+        let end = 0x8000_0000 + 0x12_3000;
+        let base = carve(0x4000_0000, end).unwrap();
+        assert!(base % (2 << 20) == 0 && base + POOL_BYTES <= end);
+        // Too small, or all above the line: nothing.
+        assert_eq!(carve(0x4000_0000, 0x4000_0000 + POOL_BYTES - 4096), None);
+        assert_eq!(carve(DMA32_LIMIT, 8 << 30), None);
+        assert_eq!(carve(0x1000, 0x1000), None);
     }
 
     #[test]
