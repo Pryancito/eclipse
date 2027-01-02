@@ -18,6 +18,14 @@ pub const MAX_REQUEST: usize = 1 << 16;
 /// however few it is given.
 const BATCH: usize = 4;
 
+/// `AES(0, 1)`, `AES(0, 2)` and `AES(0, 3)`: what every instantiation starts
+/// by working out, whatever its seed.
+const FIRST: [u8; SEED] = [
+    0x53, 0x0f, 0x8a, 0xfb, 0xc7, 0x45, 0x36, 0xb9, 0xa9, 0x63, 0xb4, 0xf1, 0xc4, 0xcb, 0x73, 0x8b,
+    0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+    0x72, 0x60, 0x03, 0xca, 0x37, 0xa6, 0x2a, 0x74, 0xd1, 0xa2, 0xf5, 0x8e, 0x75, 0x06, 0x35, 0x8e,
+];
+
 /// The working state: `Key`, expanded, and `V`.
 pub struct CtrDrbg {
     key: Aes256,
@@ -28,12 +36,22 @@ impl CtrDrbg {
     /// `CTR_DRBG_Instantiate_algorithm`, with the personalization string
     /// already in `seed`.
     pub fn new(seed: &[u8; SEED]) -> Self {
-        let mut g = CtrDrbg {
-            key: Aes256::new(&[0; 32].into()),
-            v: 0,
-        };
-        g.update(seed);
-        g
+        Self::keyed(FIRST, seed)
+    }
+
+    /// The state that `temp`, three blocks of the one before, and `data`
+    /// give.
+    fn keyed(mut temp: [u8; SEED], data: &[u8; SEED]) -> Self {
+        for (t, d) in temp.iter_mut().zip(data) {
+            *t ^= *d;
+        }
+        let (mut key, mut v) = ([0u8; 32], [0u8; BLOCK]);
+        key.copy_from_slice(&temp[..32]);
+        v.copy_from_slice(&temp[32..]);
+        CtrDrbg {
+            key: Aes256::new(&key.into()),
+            v: u128::from_be_bytes(v),
+        }
     }
 
     /// The next blocks of `AES(Key, ++V)`.
@@ -49,25 +67,32 @@ impl CtrDrbg {
 
     /// `CTR_DRBG_Update`: a key and a `V` that say nothing of the ones
     /// before.
+    #[cfg(test)]
     fn update(&mut self, data: &[u8; SEED]) {
         let mut temp = [0u8; SEED];
         for (t, b) in temp.chunks_mut(BLOCK).zip(self.blocks().iter()) {
             t.copy_from_slice(b);
         }
-        for (t, d) in temp.iter_mut().zip(data) {
-            *t ^= *d;
-        }
-        let (mut key, mut v) = ([0u8; 32], [0u8; BLOCK]);
-        key.copy_from_slice(&temp[..32]);
-        v.copy_from_slice(&temp[32..]);
-        self.key = Aes256::new(&key.into());
-        self.v = u128::from_be_bytes(v);
+        *self = Self::keyed(temp, data);
     }
 
-    /// `CTR_DRBG_Generate_algorithm`, with no additional input. At most
-    /// [`MAX_REQUEST`] bytes: what is past them is left as it was, which no
-    /// caller may ask for.
-    pub fn generate(&mut self, out: &mut [u8]) {
+    /// `CTR_DRBG_Generate_algorithm`, with no additional input, for a
+    /// generator that goes on.
+    #[cfg(test)]
+    fn generate(&mut self, out: &mut [u8]) {
+        self.output(out);
+        self.update(&[0; SEED]);
+    }
+
+    /// The same for the last request of a generator. What the algorithm does
+    /// after the output is to replace a state that is gone here.
+    pub fn generate_last(mut self, out: &mut [u8]) {
+        self.output(out);
+    }
+
+    /// The bytes of a request. At most [`MAX_REQUEST`]: what is past them is
+    /// left as it was, which no caller may ask for.
+    fn output(&mut self, out: &mut [u8]) {
         debug_assert!(out.len() <= MAX_REQUEST);
         let mut used = BATCH;
         let mut batch = [Block::default(); BATCH];
@@ -83,7 +108,6 @@ impl CtrDrbg {
         }
         // The batch may have gone past the last block used.
         self.v = v;
-        self.update(&[0; SEED]);
     }
 }
 
@@ -118,6 +142,30 @@ mod tests {
                  80b1dc2f2581f39164f7ac0c510494b3a43c41b7db17514c87b107ae793e01c5"
             )
         );
+    }
+
+    /// The blocks written down are the ones AES gives.
+    #[test]
+    fn an_instantiation_starts_from_the_zero_key() {
+        let mut zero = CtrDrbg {
+            key: Aes256::new(&[0; 32].into()),
+            v: 0,
+        };
+        let seed = core::array::from_fn(|i| i as u8);
+        zero.update(&seed);
+        let mut g = CtrDrbg::new(&seed);
+        assert_eq!(g.v, zero.v);
+        assert_eq!(g.blocks(), zero.blocks());
+    }
+
+    #[test]
+    fn the_last_request_gives_what_any_other_gives() {
+        for n in [1, 16, 64, 65, 512] {
+            let (mut a, mut b) = (std::vec![0u8; n], std::vec![0u8; n]);
+            CtrDrbg::new(&[9; SEED]).generate(&mut a);
+            CtrDrbg::new(&[9; SEED]).generate_last(&mut b);
+            assert_eq!(a, b);
+        }
     }
 
     /// `V` after a request counts the blocks handed out and not those of the
