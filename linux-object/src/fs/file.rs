@@ -312,6 +312,13 @@ pub struct File {
     /// second user of this open file waits for giving the CPU away
     /// (`super::yielding`).
     inner: YieldingRwLock<FileInner>,
+    /// `inner.inode`, which no open file ever changes, kept outside the lock
+    /// too: asking what an open file IS waits for nobody. The exit of every
+    /// process looks at every open file of every other process for a shared
+    /// DRM file (`devfs::drm::file_inherit`); taken through `inner`, one
+    /// file busy in a long write held each exit, parked mid-poll, until it
+    /// was let go, and a burst of exits piled up hundreds of them.
+    node: Arc<dyn INode>,
     /// The turn of a `write(2)` to a file served from userspace, which is
     /// made with `inner` let go (see [`File::write`]): what keeps two
     /// writers of this open file from taking the same offset, as Linux's
@@ -1835,6 +1842,7 @@ impl File {
         Arc::new(File {
             base: KObjectBase::new(),
             path,
+            node: inode.clone(),
             inner: YieldingRwLock::new(FileInner {
                 offset: 0,
                 flags,
@@ -2196,7 +2204,7 @@ impl File {
 
     /// get INode of this file
     pub fn inode(&self) -> Arc<dyn INode> {
-        self.inner.read().inode.clone()
+        self.node.clone()
     }
 
     /// `pwritev2(RWF_ATOMIC)`: all of `buf` at `offset` or nothing, on a
@@ -3243,6 +3251,8 @@ mod pipe_seek_tests {
     }
 }
 
+#[cfg(test)]
+mod inode_unlocked_tests;
 #[cfg(test)]
 mod readdir_unlink_tests;
 #[cfg(test)]
