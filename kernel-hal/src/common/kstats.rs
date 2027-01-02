@@ -1195,8 +1195,8 @@ static HEAP_ROWS: [HeapRow; crate::cpu_topology::PERCPU_SLOTS] =
     [const { HeapRow([const { AtomicU64::new(0) }; 4]) }; crate::cpu_topology::PERCPU_SLOTS];
 
 #[inline(always)]
-fn heap_row() -> &'static HeapRow {
-    &HEAP_ROWS[crate::cpu_topology::percpu_slot(crate::cpu::cpu_id() as usize)]
+fn heap_row() -> usize {
+    crate::cpu_topology::percpu_slot(crate::cpu::cpu_id() as usize)
 }
 
 fn heap_sum(i: usize) -> u64 {
@@ -1217,18 +1217,19 @@ pub fn heap_prof_enabled() -> bool {
     HEAP_PROF.load(Relaxed)
 }
 
-/// Account one allocation taking `cycles` (0 when profiling is off).
+/// Account one allocation taking `cycles` (0 when profiling is off), on this
+/// CPU's row `slot`: the allocator has already asked which.
 ///
-/// The *count* is kept unconditionally — one relaxed add on this CPU's own
+/// The *count* is kept unconditionally — one add on this CPU's own
 /// line — because it is what attributes allocations to a caller: sampling it
 /// around a region of code gives that region's allocation count without any
 /// per-caller plumbing. The cycle total is only meaningful with `HEAPPROF=1`.
 #[inline(always)]
-pub fn note_heap_alloc(cycles: u64) {
-    let row = heap_row();
-    row.0[ALLOCS].fetch_add(1, Relaxed);
+pub fn note_heap_alloc(slot: usize, cycles: u64) {
+    let row = &HEAP_ROWS[slot];
+    crate::local_count::bump(&row.0[ALLOCS], 1);
     if cycles != 0 {
-        row.0[ALLOC_CYCLES].fetch_add(cycles, Relaxed);
+        crate::local_count::bump(&row.0[ALLOC_CYCLES], cycles);
     }
 }
 
@@ -1237,13 +1238,19 @@ pub fn heap_alloc_calls() -> u64 {
     heap_sum(ALLOCS)
 }
 
-/// Account one deallocation taking `cycles`.
+/// The ones made on this CPU: what a region of code that does not sleep
+/// samples around itself. One load, and nobody else's allocations in it.
+pub fn heap_alloc_calls_here() -> u64 {
+    HEAP_ROWS[heap_row()].0[ALLOCS].load(Relaxed)
+}
+
+/// Account one deallocation taking `cycles`, on row `slot`.
 #[inline(always)]
-pub fn note_heap_dealloc(cycles: u64) {
-    let row = heap_row();
-    row.0[FREES].fetch_add(1, Relaxed);
+pub fn note_heap_dealloc(slot: usize, cycles: u64) {
+    let row = &HEAP_ROWS[slot];
+    crate::local_count::bump(&row.0[FREES], 1);
     if cycles != 0 {
-        row.0[FREE_CYCLES].fetch_add(cycles, Relaxed);
+        crate::local_count::bump(&row.0[FREE_CYCLES], cycles);
     }
 }
 
@@ -2714,16 +2721,16 @@ mod tests {
         // no per-caller plumbing. Kept only while `HEAPPROF=1`, every
         // ordinary boot reports zero allocations.
         let (a0, ac0, d0, dc0) = heap_prof_stats();
-        note_heap_alloc(0);
-        note_heap_alloc(0);
-        note_heap_dealloc(0);
+        note_heap_alloc(0, 0);
+        note_heap_alloc(1, 0);
+        note_heap_dealloc(0, 0);
         let (a1, ac1, d1, dc1) = heap_prof_stats();
         assert_eq!(a1 - a0, 2, "las reservas sin cronometrar no se contaron");
         assert_eq!(d1 - d0, 1, "ni las liberaciones");
         assert_eq!((ac1, dc1), (ac0, dc0), "y una medida de cero sumo ciclos");
         // With the profile on, the cycles land where they are named.
-        note_heap_alloc(700);
-        note_heap_dealloc(11);
+        note_heap_alloc(2, 700);
+        note_heap_dealloc(0, 11);
         let (_, ac2, _, dc2) = heap_prof_stats();
         assert_eq!(ac2 - ac1, 700, "los ciclos de reservar");
         assert_eq!(dc2 - dc1, 11, "los ciclos de liberar");

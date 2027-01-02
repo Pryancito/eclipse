@@ -297,7 +297,7 @@ pub fn alloc(i: usize) -> *mut u8 {
 /// Whether `addr`, inside a slab page, is the start of an object of
 /// `size` bytes, a power of two: the buddy's rounding of a block, and
 /// the front cache's class. Without [`page_slab::class_of`]'s
-/// rounding: asked on every free and every front-cache pop.
+/// rounding.
 pub fn is_object_pow2(addr: usize, size: usize) -> bool {
     let i = (size.trailing_zeros() as usize).wrapping_sub(page_slab::MIN_SHIFT);
     // SAFETY: `owns(addr)`, checked by the caller. A class out of
@@ -313,22 +313,21 @@ pub enum Unfreeable {
     NotObject,
     /// Free in its page already.
     Free,
-    /// In a front cache already: freed once, not handed out since.
+    /// In a front cache already: freed once, not handed out since. The
+    /// heap's free answers this one itself.
     Cached,
 }
 
 /// Whether `addr`, inside a slab page, may be freed as a block of
-/// `size` bytes (a power of two, as in [`is_object_pow2`]): an object
-/// of its page, out of it, and not held by a front cache. Asked by the
+/// `1 << order` bytes: an object of its page, out of it. Asked by the
 /// heap's free before the front cache or a counter sees the block, so
 /// that a second free changes no list and no figure.
 ///
-/// A front cache marks the blocks it holds; a free that finds that
-/// cache's lock busy goes to the page without passing its check, and
-/// the page counts a cached block as out. The mark is read here so
-/// that such a free cannot put the block in its page as well.
-pub fn check_free(addr: usize, size: usize) -> Result<(), Unfreeable> {
-    let i = (size.trailing_zeros() as usize).wrapping_sub(page_slab::MIN_SHIFT);
+/// A block a front cache holds counts as out: the cache itself refuses
+/// it, or the heap's free by its mark when that cache was busy.
+#[inline(always)]
+pub fn check_free(addr: usize, order: usize) -> Result<(), Unfreeable> {
+    let i = order.wrapping_sub(page_slab::MIN_SHIFT);
     if i >= page_slab::CLASSES {
         return Err(Unfreeable::NotObject);
     }
@@ -336,18 +335,7 @@ pub fn check_free(addr: usize, size: usize) -> Result<(), Unfreeable> {
     match unsafe { page_slab::object(addr, i) } {
         page_slab::Object::Not => Err(Unfreeable::NotObject),
         page_slab::Object::Free => Err(Unfreeable::Free),
-        page_slab::Object::Out => {
-            // SAFETY: an object out of its page, of at least 16 bytes,
-            // that the caller is freeing: its second word is readable.
-            let mark = unsafe {
-                core::ptr::read_volatile((addr + core::mem::size_of::<usize>()) as *const usize)
-            };
-            if mark == super::free_lists::tag_of(addr) {
-                Err(Unfreeable::Cached)
-            } else {
-                Ok(())
-            }
-        }
+        page_slab::Object::Out => Ok(()),
     }
 }
 

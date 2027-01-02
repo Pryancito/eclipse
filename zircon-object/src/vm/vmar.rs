@@ -179,7 +179,7 @@ impl ForkPhase {
         FORK_MAPPINGS.fetch_add(1, Ordering::Relaxed);
         ForkPhase {
             ns: kernel_hal::timer::timer_now().as_nanos() as u64,
-            allocs: kernel_hal::kstats::heap_alloc_calls(),
+            allocs: kernel_hal::kstats::heap_alloc_calls_here(),
         }
     }
 }
@@ -189,7 +189,7 @@ impl Drop for ForkPhase {
         let now = kernel_hal::timer::timer_now().as_nanos() as u64;
         FORK_NS_TOTAL.fetch_add(now.saturating_sub(self.ns), Ordering::Relaxed);
         FORK_ALLOCS.fetch_add(
-            kernel_hal::kstats::heap_alloc_calls().saturating_sub(self.allocs),
+            kernel_hal::kstats::heap_alloc_calls_here().saturating_sub(self.allocs),
             Ordering::Relaxed,
         );
     }

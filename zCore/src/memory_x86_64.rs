@@ -12,19 +12,29 @@ use core::ops::Range;
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use frame_bitmap::BitAlloc;
+use heap_ledger::Ledger;
 use kernel_hal::sync::Mutex;
 use kernel_hal::PhysAddr;
-use percpu_counter::{BatchedCounter, PerCpuCounter};
+use percpu_counter::PerCpuCounter;
 
 #[path = "memory/percpu_counter.rs"]
 mod percpu_counter;
 
+// Written by the allocator, which a libos build does not have.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+#[path = "memory/heap_ledger.rs"]
+mod heap_ledger;
+
+// The front cache's, which a `mem-debug` build does not have either.
+#[cfg_attr(any(feature = "libos", feature = "mem-debug"), allow(dead_code))]
+#[path = "memory/try_cell.rs"]
+mod try_cell;
+
 static TOTAL_MEMORY: AtomicUsize = AtomicUsize::new(0);
-/// Bytes the heap's callers hold. Written on every `alloc` and `dealloc` and
-/// read on every `alloc` (the growth watermark), so it is per CPU with a
-/// batched shared figure; see [`percpu_counter`]. 64 KiB per CPU slot of
-/// staleness in the watermark is 4 MiB at most against a 512 MiB heap.
-static HEAP_USED: BatchedCounter<{ 64 * 1024 }> = BatchedCounter::new();
+/// What the heap's callers hold, counted on every `alloc` and `dealloc`. Per
+/// CPU, with a batched shared figure for the growth watermark: 64 KiB per CPU
+/// slot of staleness there is 4 MiB at most against a 512 MiB heap.
+static HEAP: Ledger<{ 64 * 1024 }> = Ledger::new();
 /// Bytes of frames callers hold. Per CPU: it moves on every page fault.
 static FRAMES_USED: PerCpuCounter = PerCpuCounter::new();
 /// Bytes parked in the per-CPU frame lists: taken from the bitmap, held by
@@ -749,7 +759,7 @@ fn heap_pressure_pct(held: usize, total: usize) -> usize {
 /// Kernel heap bytes currently allocated (diagnostics / OOM handler).
 #[allow(dead_code)]
 pub fn heap_used() -> usize {
-    HEAP_USED.get()
+    HEAP.used()
 }
 
 /// [`heap_used`] as one load: behind by less than the counter's batch per
@@ -760,7 +770,7 @@ pub fn heap_used_approx() -> usize {
     // to a power of two, and a heap of 336-byte `VmMapping`s at 763 MiB
     // requested had 1140 MiB of blocks taken and nothing left. The kernel
     // reserve (`linux_object::kmem`) read the smaller number and never held.
-    HEAP_USED.approx().max(heap_rounded_approx())
+    heap_rounded_approx()
 }
 
 cfg_if! {
@@ -1079,18 +1089,21 @@ cfg_if! {
 
         /// The return addresses above `dealloc`, for the ring of frees.
         ///
-        /// Frame pointers only, and only while each frame lies in the window
-        /// above this stack pointer and above the frame before it: a free must
-        /// never fault on a chain it is only recording. A coroutine starts with
-        /// `rbp = 0` and an entry from userspace leaves a user-half `rbp`
-        /// below every kernel frame, so either ends the walk.
+        /// Frame pointers only, and only inside the window above this stack
+        /// pointer (see [`free_ring::walk`]): a free must never fault on a
+        /// chain it is only recording.
         // No longer `cfg(not(mem-debug))`: the free ring is the memory-debug
         // build's only caller, but `record_alloc_site` is every build's.
         #[inline(always)]
         fn caller_chain() -> [usize; free_ring::DEPTH] {
-            const WINDOW: usize = 64 * 1024;
             let mut rets = [0; free_ring::DEPTH];
-            let (mut rbp, rsp): (usize, usize);
+            walk_callers(|n, ret| rets[n] = ret);
+            rets
+        }
+
+        #[inline(always)]
+        fn walk_callers(put: impl FnMut(usize, usize)) {
+            let (rbp, rsp): (usize, usize);
             unsafe {
                 core::arch::asm!(
                     "mov {}, rbp",
@@ -1098,20 +1111,9 @@ cfg_if! {
                     out(reg) rbp,
                     out(reg) rsp,
                     options(nomem, nostack, preserves_flags),
-                )
-            };
-            for r in rets.iter_mut() {
-                if rbp < rsp || rbp - rsp > WINDOW - 16 || !rbp.is_multiple_of(8) {
-                    break;
-                }
-                *r = unsafe { core::ptr::read((rbp + 8) as *const usize) };
-                let next = unsafe { core::ptr::read(rbp as *const usize) };
-                if next <= rbp {
-                    break;
-                }
-                rbp = next;
+                );
+                free_ring::walk(rbp, rsp, put);
             }
-            rets
         }
 
         /// What a word found in a free block looks like, for the report.
@@ -1170,6 +1172,7 @@ cfg_if! {
                         }
                         LinkFault::Zeroed => "zero, with free blocks still counted behind it",
                         LinkFault::PastEnd => "although it is the last free block of its size",
+                        LinkFault::Swapped => "a free block, but not the one it was linked to",
                     };
                     emit(format_args!(
                         "\n[heap-uaf] free {}-byte block {:#x} was WRITTEN AFTER ITS FREE: its \
@@ -1475,6 +1478,8 @@ cfg_if! {
 
         /// Charge a vmalloc block to its caller. Same chain as
         /// [`record_alloc_site`], one frame deeper (this function).
+        // `mem-debug` sends nothing to vmalloc.
+        #[cfg(not(feature = "mem-debug"))]
         #[cold]
         #[inline(never)]
         fn record_vmalloc_site(ptr: usize, sz: usize) {
@@ -1587,32 +1592,27 @@ cfg_if! {
             ALLOC_SITES.record(ptr, sz, frames);
         }
 
-        /// One compare on the alloc path; the report itself is `#[cold]`.
+        /// Judge how full the heap is: grow it ahead of demand, arm the site
+        /// table, report a pressure level crossed. Asked when the figure it
+        /// reads may have moved (a batch folded into it, or a block that came
+        /// from under the front caches) and not on every allocation.
         ///
-        /// `occupied` is what the buddy HOLDS, not what was asked for: the
-        /// same number growth and `reclaimd` are judged on. Counting the
+        /// On what the buddy HOLDS, not what was asked for: one number for
+        /// all three, and the one `reclaimd` is judged on. Counting the
         /// bytes requested undercounts by the rounding -- 32 % of the heap on
         /// the hardware capture this was read off -- and it undercounts
         /// against a total that growth has already raised to fit the blocks,
         /// so the ratio came out at 45 % with the buddy 70 % full and no
-        /// level was ever crossed. Same mistake `heap_used_approx` names for
-        /// the `kmem` reserve, in the one place that hunts the leak.
-        #[inline]
-        fn note_heap_pressure(occupied: usize, ptr: usize, sz: usize) {
+        /// level was ever crossed.
+        #[inline(never)]
+        fn judge_heap_fill() {
+            let occupied = heap_rounded_approx();
+            try_grow_heap(occupied);
             let reported = HEAP_PRESSURE_REPORTED.load(Ordering::Relaxed);
-            let mut armed = alloc_sites_armed();
-            if !armed && (reported > 0 || occupied >= sites_arm_at(heap_max_total())) {
+            if !alloc_sites_armed()
+                && (reported > 0 || occupied >= sites_arm_at(heap_max_total()))
+            {
                 ALLOC_SITES_ARMED.store(true, Ordering::Relaxed);
-                armed = true;
-            }
-            // Not the big blocks: `BIG_TRACK` already names every one of
-            // those EXACTLY, and a sampled one here comes out multiplied by
-            // the sampling rate -- one executor stack sampled read as
-            // `~2686976 KiB`, which is three times the heap and the first
-            // row of the report. The table is for what the big-block table
-            // cannot reach.
-            if armed && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled_on(percpu_counter::this_slot()) {
-                record_alloc_site(ptr, sz);
             }
             if reported >= HEAP_PRESSURE_LEVELS.len() {
                 return;
@@ -1699,37 +1699,32 @@ cfg_if! {
         /// chunk [`try_grow_heap`] has taken from physical RAM.
         static HEAP_TOTAL: AtomicUsize = AtomicUsize::new(KERNEL_HEAP_SIZE);
 
-        /// Bytes of buddy blocks the heap's callers hold: [`HEAP_USED`] with
-        /// every request rounded the way the buddy rounds it (see
-        /// [`buddy_block_size`]). What the growth watermark compares with
-        /// [`HEAP_TOTAL`], because that is what the buddy has given out.
+        /// What the buddy holds, of `taken` bytes of blocks out
+        /// ([`Ledger::taken`]): the slab's objects counted as the pages they
+        /// are on (`page_slab`). Low by what the front caches hold of slab
+        /// objects (counted out of their pages, and not in `taken`): at most
+        /// their cap.
         ///
-        /// [`HEAP_USED`] counts requested bytes, and against a heap made of
-        /// power-of-two blocks that undercounts by up to half: a 4 MiB + 2 KiB
-        /// request takes an 8 MiB block, a 64 KiB + 16 one takes 128 KiB. A
-        /// desktop session ran the pool out with [`HEAP_USED`] at ~54 %, so
-        /// growth ahead of demand at 70 % fired late or never, and the growth
-        /// happened instead on the failure path, inside the caller whose
-        /// allocation had just been refused.
-        static HEAP_ROUNDED: BatchedCounter<{ 64 * 1024 }> = BatchedCounter::new();
-
-        /// What the buddy holds: [`HEAP_ROUNDED`] with the slab's objects
-        /// counted as the pages they are on (`page_slab`). Low by what
-        /// the front caches hold of slab objects (counted out of their
-        /// pages, and free in [`HEAP_ROUNDED`]): at most their cap.
-        fn buddy_fill(rounded: usize) -> usize {
-            rounded.saturating_sub(heap_slab_live()) + heap_slab_bytes()
+        /// Blocks, which is what the growth watermark compares with
+        /// [`HEAP_TOTAL`]. [`heap_used`] counts requested bytes, and against
+        /// a heap made of power-of-two blocks that undercounts by up to half:
+        /// a 4 MiB + 2 KiB request takes an 8 MiB block. A desktop session ran
+        /// the pool out with it at ~54 %, so growth ahead of demand at 70 %
+        /// fired late or never, and happened instead on the failure path,
+        /// inside the caller whose allocation had just been refused.
+        fn buddy_fill(taken: usize) -> usize {
+            taken.saturating_sub(heap_slab_live()) + heap_slab_bytes()
         }
 
         /// [`buddy_fill`], for the diagnostics.
         #[allow(dead_code)]
         pub fn heap_used_rounded() -> usize {
-            buddy_fill(HEAP_ROUNDED.get())
+            buddy_fill(HEAP.taken())
         }
 
         /// [`buddy_fill`] as loads of one word each (see [`heap_used_approx`]).
         fn heap_rounded_approx() -> usize {
-            buddy_fill(HEAP_ROUNDED.approx())
+            buddy_fill(HEAP.taken_approx())
         }
 
         /// What the heap's blocks take, rounded up to the buddy's power-of-two
@@ -2020,9 +2015,9 @@ cfg_if! {
         /// `alloc` — a failing allocation fell straight through to
         /// `alloc_error`, which panics, so the elastic heap could never save
         /// the one allocation that needed it. And the watermark it consults is
-        /// `HEAP_USED`, which counts the *requested* size while the buddy
+        /// `heap_used`, which counts the *requested* size while the buddy
         /// rounds every block up to a power of two; the desktop session was
-        /// observed exhausting the pool with `HEAP_USED` reading ~54%, i.e.
+        /// observed exhausting the pool with `heap_used` reading ~54%, i.e.
         /// well under the 70% trigger, so growth was never even considered.
         /// Growing here needs no accounting to be accurate: the buddy saying
         /// "no" is the ground truth.
@@ -2042,7 +2037,7 @@ cfg_if! {
         #[inline(never)]
         fn grow_heap_on_failure(need: Layout) -> bool {
             let total = HEAP_TOTAL.load(Ordering::Relaxed);
-            let used = HEAP_USED.get();
+            let used = HEAP.used();
             if claim_growth() {
                 let grew = grow_heap_once(used, total, buddy_block_size(need));
                 end_growth();
@@ -2083,6 +2078,7 @@ cfg_if! {
         // The front cache rounds with its own copy of the formula (it is
         // compiled for the host tests, where this crate is not linked).
         const _: () = assert!(1 << free_lists::MIN_CLASS == buddy_system_allocator::MIN_BLOCK);
+        // `free_lists::order_of` is that copy.
         // And the slab's classes are the buddy's blocks: a slab object's free
         // is checked by its buddy rounding (`dealloc`).
         const _: () = assert!(1 << page_slab::MIN_SHIFT == buddy_system_allocator::MIN_BLOCK);
@@ -2654,58 +2650,17 @@ cfg_if! {
         // redondea cada asignación a la potencia de dos superior, así que una
         // asignación de 4096 bytes (la clase dominante: caché de bloques del
         // SFS, buffers de pipe) pasaba a consumir 8192 reales. La sesión de
-        // escritorio agotaba el pool con `HEAP_USED` marcando solo ~54%, porque
+        // escritorio agotaba el pool con `heap_used` marcando solo ~54%, porque
         // la contabilidad cuenta `sz` y no el bloque redondeado.
 
-        // Histograma de asignaciones VIVAS por clase de tamaño (log2). El OOM
-        // del escritorio (499/512 MiB usados) necesita atribución: qué clase
-        // de tamaño retiene el heap. Coste: un fetch_add relajado por
-        // alloc/dealloc, en la fila de ESTA CPU (ver `percpu_counter`): una
-        // fila global compartida rebotaba entre CPUs en cada asignación.
-        // `heap_live_histogram` lo vuelca el alloc_error handler sin asignar
-        // memoria.
-        const HEAP_BUCKETS: usize = 32;
-        static HEAP_LIVE: percpu_counter::PerCpuCounters<HEAP_BUCKETS> =
-            percpu_counter::PerCpuCounters::new();
-
-        #[inline]
-        fn bucket_of(size: usize) -> usize {
-            (usize::BITS - size.max(1).leading_zeros()) as usize % HEAP_BUCKETS
-        }
-
-        /// Live-allocation counts per power-of-two size class, for the OOM
-        /// report. Index i counts allocations with size in (2^(i-1), 2^i].
+        /// Live-allocation counts per power-of-two block size, for the OOM
+        /// report. Index i counts the blocks of 2^i bytes: sizes in
+        /// (2^(i-1), 2^i], and 16 for the smallest.
         pub fn heap_live_histogram() -> [usize; HEAP_BUCKETS] {
-            let mut out = [0usize; HEAP_BUCKETS];
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = HEAP_LIVE.sum(i);
-            }
-            out
+            HEAP.by_order()
         }
 
-        // Exact-size tracking for OOM attribution. Track live counts for up to 32
-        // distinct allocation sizes across the heap, first-come-first-served.
-        const HOT_SLOTS: usize = 32;
-        static HOT_SIZE: [AtomicUsize; HOT_SLOTS] = [const { AtomicUsize::new(0) }; HOT_SLOTS];
-        /// Per CPU, like `HEAP_LIVE`: this runs on every alloc and every free.
-        static HOT_LIVE: percpu_counter::PerCpuCounters<HOT_SLOTS> =
-            percpu_counter::PerCpuCounters::new();
-        /// Per slot, the next of its size's leak-hunt thresholds to fire.
-        static HOT_HUNT_NEXT: [AtomicUsize; HOT_SLOTS] = [const { AtomicUsize::new(0) }; HOT_SLOTS];
-        /// Slots a size probes, from the one its hash names. A size whose run
-        /// is full goes untracked, which only a table already holding many
-        /// more distinct sizes than the OOM report prints can cause. Bounded
-        /// so that a size that is NOT tracked -- most of them, once the table
-        /// fills up in the first seconds of boot -- costs this many loads on
-        /// every alloc and free instead of all 32.
-        const HOT_PROBES: usize = 8;
-
-        #[inline]
-        fn hot_home(size: usize) -> usize {
-            // Fibonacci hashing: sizes are mostly multiples of 8 and 16, and
-            // `size % 32` would pile them onto a handful of slots.
-            (size.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (usize::BITS - 5)) % HOT_SLOTS
-        }
+        const HEAP_BUCKETS: usize = heap_ledger::ORDERS;
 
         /// Leak hunt: the desktop OOMs (512 MiB heap) with ~2M live 8 B and
         /// 96 B blocks -- a per-event allocation that is never freed. Dump the
@@ -2732,38 +2687,11 @@ cfg_if! {
             }
         }
 
-        fn hot_track(slot: usize, size: usize, delta: isize) {
-            let home = hot_home(size);
-            for probe in 0..HOT_PROBES {
-                let i = (home + probe) % HOT_SLOTS;
-                let cur = HOT_SIZE[i].load(Ordering::Relaxed);
-                let claimed = cur == size
-                    || (cur == 0
-                        && HOT_SIZE[i]
-                            .compare_exchange(0, size, Ordering::Relaxed, Ordering::Relaxed)
-                            .map_or_else(|racer| racer == size, |_| true));
-                if claimed {
-                    let row = HOT_LIVE.add_on(slot, i, delta);
-                    // The live count is a sum over every CPU, so it is only
-                    // added up every 64 moves of this CPU's row, and only for
-                    // the sizes being hunted. A threshold fires when the sum
-                    // has crossed it rather than when it equals it -- the
-                    // count is no longer seen one step at a time.
-                    let thresholds = hunt_thresholds(size);
-                    if delta > 0 && !thresholds.is_empty() && row & 63 == 0 {
-                        let live = HOT_LIVE.sum(i);
-                        let next = HOT_HUNT_NEXT[i].load(Ordering::Relaxed);
-                        if next < thresholds.len()
-                            && live >= thresholds[next]
-                            && HOT_HUNT_NEXT[i]
-                                .compare_exchange(next, next + 1, Ordering::Relaxed, Ordering::Relaxed)
-                                .is_ok()
-                        {
-                            leak_trace_dump(size, live);
-                        }
-                    }
-                    return;
-                }
+        #[cold]
+        #[inline(never)]
+        fn hunt_leak(size: usize) {
+            if let Some(live) = HEAP.crossed(size, hunt_thresholds(size)) {
+                leak_trace_dump(size, live);
             }
         }
 
@@ -2815,15 +2743,8 @@ cfg_if! {
         }
 
         /// (size, live-count) pairs for the exact-size tracker (0 = unused slot).
-        pub fn heap_hot_sizes() -> [(usize, usize); HOT_SLOTS] {
-            let mut out = [(0usize, 0usize); HOT_SLOTS];
-            for i in 0..HOT_SLOTS {
-                out[i] = (
-                    HOT_SIZE[i].load(Ordering::Relaxed),
-                    HOT_LIVE.sum(i),
-                );
-            }
-            out
+        pub fn heap_hot_sizes() -> [(usize, usize); heap_ledger::HOT_SLOTS] {
+            HEAP.hot_sizes()
         }
 
         // Heap-corruption forensics (feature `mem-debug`), reinstated after the
@@ -3108,79 +3029,26 @@ cfg_if! {
                 .map_or(core::ptr::null_mut::<u8>(), |a| a.as_ptr())
         }
 
-        unsafe impl<const ORDER: usize> GlobalAlloc for LockedHeap<ORDER> {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                // This CPU's row of every per-CPU table below, asked once:
-                // the front cache, the used and live counters and the
-                // exact-size tracker each asked it again, six times an
-                // allocation. A move to another CPU in between only means
-                // the counts land on that CPU's row and the block comes from
-                // that CPU's cache, under its lock, which is as right.
-                let slot = percpu_counter::this_slot();
-                let sz = layout.size();
-                let ext = Layout::from_size_align_unchecked(sz + REDZONE, layout.align());
-                // See `kernel_hal::kstats::heap_prof_enabled`: off by default,
-                // and when off this is one relaxed load on the kernel's hottest
-                // path.
-                let prof = kernel_hal::kstats::heap_prof_enabled();
-                let t0 = if prof { core::arch::x86_64::_rdtsc() } else { 0 };
-                // A block the buddy would make 1 MiB or more: mapped from
-                // scattered frames instead, page by page, no power of two and
-                // no contiguous run. See `kernel_hal::vmalloc`. `None` (no
-                // window, no frames, the window busy on this CPU) falls
-                // through to the buddy, as before.
+        impl<const ORDER: usize> LockedHeap<ORDER> {
+            /// A block for `ext` from under the front caches: the page slab,
+            /// the buddy, and, when that says no, everything that may still
+            /// make room. Null when nothing did.
+            #[inline(never)]
+            unsafe fn alloc_slow(&self, ext: Layout) -> *mut u8 {
+                // A small block from a slab page, off the buddy and its
+                // ceiling (`page_slab`). Null (off, no frame) falls through
+                // to the buddy.
                 #[cfg(not(feature = "mem-debug"))]
-                if buddy_block_size(ext) >= KVMALLOC_MIN && layout.align() <= 4096 {
-                    if let Some(p) = kernel_hal::vmalloc::alloc(sz) {
-                        if sz >= BIG_ALLOC_MIN {
-                            track_big_alloc(p, sz);
-                        } else {
-                            record_vmalloc_site(p, sz);
-                        }
-                        kernel_hal::kstats::note_heap_alloc(if prof {
-                            core::arch::x86_64::_rdtsc().wrapping_sub(t0)
-                        } else {
-                            0
-                        });
-                        return p as *mut u8;
+                if let Some(i) = page_slab::class_of(ext.size(), ext.align()) {
+                    let p = page_slab_glue::alloc(i);
+                    if !p.is_null() {
+                        return p;
                     }
                 }
-                // Front cache first (default build); a miss falls through to the
-                // buddy. The cache serves the common small alloc/free pair in
-                // O(1), keeping the buddy's class free lists short so its O(n)
-                // coalescing scan never fires on the fork hot path.
-                #[cfg(not(feature = "mem-debug"))]
-                let p = {
-                    let cached = slab::try_alloc(slot, ext);
-                    // A miss: a small block from a slab page, off the buddy
-                    // and its ceiling (`page_slab`). Null (off, no frame)
-                    // falls through to the buddy.
-                    let cached = if cached.is_null() {
-                        page_slab::class_of(ext.size(), ext.align())
-                            .map_or(core::ptr::null_mut(), page_slab_glue::alloc)
-                    } else {
-                        cached
-                    };
-                    if cached.is_null() {
-                        // See `report_heap_reentrancy`: asked BEFORE a ticket is
-                        // drawn, because a drawn ticket can never be given back.
-                        if self.0.held_by_current_cpu() {
-                            report_heap_reentrancy("alloc", sz);
-                            core::ptr::null_mut::<u8>()
-                        } else {
-                            self.0
-                                .lock()
-                                .alloc(ext)
-                                .ok()
-                                .map_or(core::ptr::null_mut::<u8>(), |a| a.as_ptr())
-                        }
-                    } else {
-                        cached
-                    }
-                };
-                #[cfg(feature = "mem-debug")]
+                // See `report_heap_reentrancy`: asked BEFORE a ticket is
+                // drawn, because a drawn ticket can never be given back.
                 let p = if self.0.held_by_current_cpu() {
-                    report_heap_reentrancy("alloc", sz);
+                    report_heap_reentrancy("alloc", ext.size());
                     core::ptr::null_mut::<u8>()
                 } else {
                     self.0
@@ -3258,45 +3126,107 @@ cfg_if! {
                 // Everything else has failed: the emergency reserve, then the
                 // OOM killer (see `crate::oom`). Before this the next stop
                 // was `alloc_error`, a panic.
-                let p = if p.is_null() {
+                if p.is_null() {
                     alloc_from_oom_reserve(ext)
                 } else {
                     p
+                }
+            }
+        }
+
+        /// [diag] Double-alloc tripwire. Every crash zeroes a live
+        /// coroutine stack; if the buddy hands out a block that
+        /// overlaps one, this is the writer's own allocation and its
+        /// call chain is on the stack right now. Report once with a
+        /// frame-pointer backtrace and latch the smash flag so the
+        /// timer path stops running on the doomed stack.
+        ///
+        /// Only while some stack is a heap block: the heap can hand
+        /// out no other (see `executor::heap_stacks_live`). With
+        /// the stacks in the vmap window this is one load, where
+        /// the scan was up to one load per executor the machine
+        /// ever had alive at once -- hundreds, after a burst of
+        /// parked waiters, on every allocation for the rest of
+        /// the boot.
+        #[cold]
+        #[inline(never)]
+        fn check_stack_overlap(p: usize, sz: usize) {
+            if let Some(base) = executor::alloc_overlaps_live_stack(p, sz + REDZONE) {
+                report_stack_double_alloc(p, sz, base);
+            }
+        }
+
+        unsafe impl<const ORDER: usize> GlobalAlloc for LockedHeap<ORDER> {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                // This CPU's row of every per-CPU table below, asked once.
+                let slot = percpu_counter::this_slot();
+                let sz = layout.size();
+                let ext = Layout::from_size_align_unchecked(sz + REDZONE, layout.align());
+                let order = free_lists::order_of(ext);
+                // See `kernel_hal::kstats::heap_prof_enabled`: off by default,
+                // and when off this is one relaxed load on the kernel's hottest
+                // path.
+                let prof = kernel_hal::kstats::heap_prof_enabled();
+                let t0 = if prof { core::arch::x86_64::_rdtsc() } else { 0 };
+                let took = || {
+                    if prof {
+                        core::arch::x86_64::_rdtsc().wrapping_sub(t0)
+                    } else {
+                        0
+                    }
                 };
-                if !p.is_null() {
-                    // [diag] Double-alloc tripwire. Every crash zeroes a live
-                    // coroutine stack; if the buddy hands out a block that
-                    // overlaps one, this is the writer's own allocation and its
-                    // call chain is on the stack right now. Report once with a
-                    // frame-pointer backtrace and latch the smash flag so the
-                    // timer path stops running on the doomed stack.
-                    //
-                    // Only while some stack is a heap block: the heap can hand
-                    // out no other (see `executor::heap_stacks_live`). With
-                    // the stacks in the vmap window this is one load, where
-                    // the scan was up to one load per executor the machine
-                    // ever had alive at once -- hundreds, after a burst of
-                    // parked waiters, on every allocation for the rest of
-                    // the boot.
-                    if executor::heap_stacks_live() {
-                        if let Some(base) =
-                            executor::alloc_overlaps_live_stack(p as usize, sz + REDZONE)
-                        {
-                            report_stack_double_alloc(p as usize, sz, base);
+                // Front cache first (default build); a miss goes under it.
+                // The cache serves the common small alloc/free pair in
+                // O(1), keeping the buddy's class free lists short so its O(n)
+                // coalescing scan never fires on the fork hot path.
+                #[cfg(not(feature = "mem-debug"))]
+                let mut p = match free_lists::cache_slot(order) {
+                    Some(i) => slab::try_alloc(slot, i),
+                    None => core::ptr::null_mut(),
+                };
+                #[cfg(feature = "mem-debug")]
+                let mut p = core::ptr::null_mut::<u8>();
+                let missed = p.is_null();
+                if missed {
+                    // A block the buddy would make 1 MiB or more: mapped from
+                    // scattered frames instead, page by page, no power of two and
+                    // no contiguous run. See `kernel_hal::vmalloc`. `None` (no
+                    // window, no frames, the window busy on this CPU) falls
+                    // through to the buddy, as before.
+                    #[cfg(not(feature = "mem-debug"))]
+                    if 1 << order >= KVMALLOC_MIN && layout.align() <= 4096 {
+                        if let Some(p) = kernel_hal::vmalloc::alloc(sz) {
+                            if sz >= BIG_ALLOC_MIN {
+                                track_big_alloc(p, sz);
+                            } else {
+                                record_vmalloc_site(p, sz);
+                            }
+                            kernel_hal::kstats::note_heap_alloc(slot, took());
+                            return p as *mut u8;
                         }
                     }
-                    HEAP_USED.add_on(slot, sz as isize);
-                    let used = HEAP_USED.approx();
-                    HEAP_ROUNDED.add_on(slot, buddy_block_size(ext) as isize);
-                    HEAP_LIVE.add_on(slot, bucket_of(sz), 1);
-                    hot_track(slot, sz, 1);
-                    // What the buddy holds, the slab's pages for its objects.
-                    // One read, for both: growth and the pressure report must
-                    // judge the heap on the same number or the second never
-                    // fires (see `note_heap_pressure`).
-                    let occupied = heap_rounded_approx().max(used);
-                    try_grow_heap(occupied);
-                    note_heap_pressure(occupied, p as usize, sz);
+                    p = self.alloc_slow(ext);
+                }
+                if !p.is_null() {
+                    if executor::heap_stacks_live() {
+                        check_stack_overlap(p as usize, sz);
+                    }
+                    let noted = HEAP.alloc(slot, order, sz);
+                    if noted.moved || missed {
+                        judge_heap_fill();
+                    }
+                    if noted.tick && !hunt_thresholds(sz).is_empty() {
+                        hunt_leak(sz);
+                    }
+                    // Not the big blocks: `BIG_TRACK` already names every one of
+                    // those EXACTLY, and a sampled one here comes out multiplied by
+                    // the sampling rate -- one executor stack sampled read as
+                    // `~2686976 KiB`, which is three times the heap and the first
+                    // row of the report. The table is for what the big-block table
+                    // cannot reach.
+                    if alloc_sites_armed() && sz < BIG_ALLOC_MIN && ALLOC_SITES.sampled_on(slot) {
+                        record_alloc_site(p as usize, sz);
+                    }
                     if sz >= BIG_ALLOC_MIN {
                         track_big_alloc(p as usize, sz);
                     }
@@ -3308,11 +3238,7 @@ cfg_if! {
                         }
                     }
                 }
-                kernel_hal::kstats::note_heap_alloc(if prof {
-                    core::arch::x86_64::_rdtsc().wrapping_sub(t0)
-                } else {
-                    0
-                });
+                kernel_hal::kstats::note_heap_alloc(slot, took());
                 p
             }
 
@@ -3354,6 +3280,8 @@ cfg_if! {
                 // A block of a slab page is checked against its page instead
                 // of the regions (`page_slab`): the regions hold the page, not
                 // its objects.
+                let ext = Layout::from_size_align_unchecked(sz + REDZONE, layout.align());
+                let order = free_lists::order_of(ext);
                 #[cfg(not(feature = "mem-debug"))]
                 let from_pages = page_slab_glue::owns(ptr as usize);
                 // The bitmap says the page is a slab page, not that this is
@@ -3361,17 +3289,11 @@ cfg_if! {
                 // slab reads or writes a byte of it. By the buddy's rounding
                 // of the block, which is the slab's class (both: a power of
                 // two, at least the size, the alignment and 16 bytes).
-                // Out of its page and in no front cache too: a second free
-                // is refused before any list or counter below sees it.
+                // Out of its page too: a second free is refused before any
+                // list or counter below sees it.
                 #[cfg(not(feature = "mem-debug"))]
                 if from_pages {
-                    match page_slab_glue::check_free(
-                        ptr as usize,
-                        buddy_block_size(Layout::from_size_align_unchecked(
-                            sz + REDZONE,
-                            layout.align(),
-                        )),
-                    ) {
+                    match page_slab_glue::check_free(ptr as usize, order) {
                         Ok(()) => {}
                         Err(page_slab_glue::Unfreeable::NotObject) => {
                             report_wild_block(
@@ -3395,7 +3317,6 @@ cfg_if! {
                     report_wild_block("dealloc", fault, ptr as usize, sz, layout.align());
                     return;
                 }
-                let ext = Layout::from_size_align_unchecked(sz + REDZONE, layout.align());
                 // The front cache absorbs the free in O(1); only an
                 // out-of-range size or a cap-overflow reaches the buddy
                 // (default build only). Asked before anything counts this
@@ -3403,14 +3324,26 @@ cfg_if! {
                 // its first free, and counting it again would lie about the
                 // heap in every report that reads these counters.
                 #[cfg(not(feature = "mem-debug"))]
-                let to_buddy = match slab::try_free(slot, ptr, ext, caller_chain()) {
-                    slab::Freed::Cached => false,
-                    slab::Freed::ToBuddy => true,
-                    slab::Freed::Refused => return,
+                let to_buddy = match free_lists::cache_slot(order) {
+                    Some(i) => {
+                        match slab::try_free(slot, ptr, i, |rets| {
+                            walk_callers(|n, ret| rets[n].store(ret, Ordering::Relaxed))
+                        }) {
+                            slab::Freed::Cached => false,
+                            // The cache was busy and looked at nothing.
+                            slab::Freed::ToBuddy if free_lists::is_marked(ptr as usize) => {
+                                let why = page_slab_glue::Unfreeable::Cached;
+                                return page_slab_glue::refuse_free(ptr as usize, why);
+                            }
+                            slab::Freed::ToBuddy => true,
+                            slab::Freed::Refused => return,
+                        }
+                    }
+                    None => true,
                 };
                 #[cfg(feature = "mem-debug")]
                 let to_buddy = true;
-                hot_track(slot, sz, -1);
+                HEAP.free(slot, order, sz);
                 // Before the counters below, and whether or not the block
                 // reaches the buddy: a block the front cache keeps is still
                 // not live, and a site that is charged for it would be
@@ -3437,9 +3370,6 @@ cfg_if! {
                     // stale reader sees 0xa5a5... instead of plausible data.
                     core::ptr::write_bytes(ptr, POISON, sz);
                 }
-                HEAP_USED.add_on(slot, (sz as isize).wrapping_neg());
-                HEAP_ROUNDED.add_on(slot, (buddy_block_size(ext) as isize).wrapping_neg());
-                HEAP_LIVE.add_on(slot, bucket_of(sz), -1);
                 if sz >= BIG_ALLOC_MIN {
                     untrack_big_alloc(ptr as usize);
                 }
@@ -3459,7 +3389,7 @@ cfg_if! {
                         self.0.lock().dealloc(NonNull::new_unchecked(ptr), ext);
                     }
                 }
-                kernel_hal::kstats::note_heap_dealloc(if prof {
+                kernel_hal::kstats::note_heap_dealloc(slot, if prof {
                     core::arch::x86_64::_rdtsc().wrapping_sub(t0)
                 } else {
                     0
@@ -3732,9 +3662,37 @@ pub mod free_ring {
     /// Return addresses kept per free.
     pub const DEPTH: usize = 6;
 
+    /// The return addresses of one free, innermost first; 0: no more.
+    pub type Rets = [AtomicUsize; DEPTH];
+
+    /// Bytes above the stack pointer a frame may be in.
+    const WINDOW: usize = 64 * 1024;
+
+    /// Hand `put` the [`DEPTH`] return addresses above the frame at `rbp`,
+    /// innermost first, and 0 for those past the end. A frame outside the
+    /// window above `rsp` ends the walk: a coroutine starts with `rbp = 0`,
+    /// and an entry from userspace leaves a user-half `rbp`. Nothing else is
+    /// checked. A chain that bends back inside the window repeats itself in
+    /// the record, which is bounded, and costs less than asking every time.
+    ///
+    /// # Safety
+    /// What a frame pointer above `rsp` and within the window names is
+    /// readable: `rsp` is this CPU's stack pointer.
+    #[inline(always)]
+    pub unsafe fn walk(mut rbp: usize, rsp: usize, mut put: impl FnMut(usize, usize)) {
+        for n in 0..DEPTH {
+            let mut ret = 0;
+            if rbp.wrapping_sub(rsp) <= WINDOW - 16 {
+                ret = core::ptr::read_unaligned((rbp + 8) as *const usize);
+                rbp = core::ptr::read_unaligned(rbp as *const usize);
+            }
+            put(n, ret);
+        }
+    }
+
     struct Slot {
         block: AtomicUsize,
-        rets: [AtomicUsize; DEPTH],
+        rets: Rets,
     }
 
     impl Slot {
@@ -3766,16 +3724,17 @@ pub mod free_ring {
             N
         }
 
-        /// Record that `block` was freed from `rets`.
-        pub fn note(&self, block: usize, rets: [usize; DEPTH]) {
-            let n = self.next.fetch_add(1, Ordering::Relaxed);
+        /// Record that `block` was freed by the callers `fill` writes down.
+        /// One writer at a time: the kernel's holds its CPU's front cache.
+        #[inline(always)]
+        pub fn note(&self, block: usize, fill: impl FnOnce(&Rets)) {
+            let n = self.next.load(Ordering::Relaxed);
+            self.next.store(n.wrapping_add(1), Ordering::Relaxed);
             let slot = &self.slots[n % N];
             // Unpublish, fill, publish: a reader that sees `block` before and
             // after reading the addresses read this free's addresses.
             slot.block.store(0, Ordering::Release);
-            for (r, v) in slot.rets.iter().zip(rets) {
-                r.store(v, Ordering::Relaxed);
-            }
+            fill(&slot.rets);
             slot.block.store(block, Ordering::Release);
         }
 
