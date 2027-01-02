@@ -76,6 +76,13 @@ static const struct refresh_entry ECLIPSE_OWNED[] = {
     { "etc/eclipse/drivers", REFRESH_SUFFIX, ".driver" },
     /* El resto de /etc/eclipse es del usuario: solo lo que falte. */
     { "etc/eclipse", REFRESH_IF_MISSING, NULL },
+    /* PAM: `common-auth` y compañía los escribe el postinst de
+     * libpam-runtime, que en la imagen no corre (el xtask los pone). Una
+     * instalación anterior no los tenía y cada `@include common-auth`
+     * (polkit-1, sudo, su) hacía abortar pam_start(): `pkexec` moría con
+     * "Critical error - immediate abort". Solo los que falten: el resto es
+     * configuración del usuario o de apt. */
+    { "etc/pam.d", REFRESH_IF_MISSING, NULL },
     /* La versión del sistema, para que la próxima actualización sepa cuál es. */
     { "etc/os-release", REFRESH_FILE, NULL },
     /* El enrutado de ALSA a PulseAudio. Lo escribe el xtask con la marca
