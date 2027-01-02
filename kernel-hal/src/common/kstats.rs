@@ -976,6 +976,11 @@ pub struct StackBlocks {
     pub retired_waiting: usize,
     /// Idle in the pool now.
     pub pooled: usize,
+    /// Waited past the full table instead of being leaked, ever; the most at
+    /// once; the CPUs waited on when it was full (mask).
+    pub spilled: usize,
+    pub spill_peak: usize,
+    pub full_waited_on: u64,
 }
 
 /// See [`StackBlocks`]. Allocates nothing.
@@ -990,6 +995,9 @@ pub fn stack_blocks() -> StackBlocks {
         claimed_at_drop: l.claimed_at_drop,
         retired_waiting: l.retired_waiting,
         pooled: l.pooled,
+        spilled: l.spilled,
+        spill_peak: l.spill_peak,
+        full_waited_on: l.full_waited_on,
     }
 }
 

@@ -1174,7 +1174,8 @@ pub fn kernel_report() -> String {
         let _ = writeln!(
             out,
             "stack blocks: {} in the kernel heap ({} MiB of it), {} pooled, {} waiting a grace \
-             period; leaked: {} table full, {} soft, {} claimed at drop; {} soft freed to vmap",
+             period; leaked: {} table full, {} soft, {} claimed at drop; {} soft freed to vmap; \
+             {} waited past a full table (at most {} at once, for CPUs {:#x})",
             l.heap_blocks,
             l.heap_blocks * 4,
             l.pooled,
@@ -1182,7 +1183,10 @@ pub fn kernel_report() -> String {
             l.table_full,
             l.soft,
             l.claimed_at_drop,
-            l.soft_freed
+            l.soft_freed,
+            l.spilled,
+            l.spill_peak,
+            l.full_waited_on
         );
         // What the bounded stack poison is actually doing. `whole` climbing
         // with `bounded` at zero is the hook answering `None` (a huge leaf
