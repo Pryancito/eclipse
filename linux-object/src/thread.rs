@@ -832,6 +832,12 @@ impl ThreadExt for Thread {
     }
 
     fn lock_linux(&self) -> LinuxThreadGuard<'_> {
+        if let Some(m) = self.ext_as::<LinuxThreadExt>() {
+            return LinuxThreadGuard {
+                guard: m.inner.lock(),
+                ext: m,
+            };
+        }
         // See Process::linux(): a failed downcast means a non-Linux thread
         // leaked into a Linux-only path or the ext Box was corrupted. Identify
         // the thread/process so the panic names the culprit.
@@ -909,13 +915,12 @@ impl ThreadExt for Thread {
     }
 
     fn linux_ext(&self) -> Option<&LinuxThreadExt> {
-        self.ext().downcast_ref::<LinuxThreadExt>()
+        self.ext_as::<LinuxThreadExt>()
+            .or_else(|| self.ext().downcast_ref::<LinuxThreadExt>())
     }
 
     fn has_deliverable_signal(&self) -> bool {
-        self.ext()
-            .downcast_ref::<LinuxThreadExt>()
-            .is_some_and(|m| m.deliverable() != 0)
+        self.linux_ext().is_some_and(|m| m.deliverable() != 0)
     }
 
     fn try_lock_linux(&self) -> Option<LinuxThreadGuard<'_>> {

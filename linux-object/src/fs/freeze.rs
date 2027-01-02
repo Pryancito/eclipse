@@ -24,6 +24,9 @@ static FROZEN: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// The threads whose change was refused, and the filesystem that refused it.
 static HELD: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+/// How many of those there are, written under [`HELD`]: every system call
+/// asks on its way out, and the answer is none.
+static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// The filesystem `fs` is, under the wrappers a mount puts on it.
 pub(crate) fn key(fs: &Arc<dyn FileSystem>) -> usize {
@@ -52,18 +55,23 @@ pub(crate) fn may_change(key: usize) -> Result<(), FsError> {
     let Some(tid) = user_thread() else {
         return Ok(());
     };
-    HELD.lock().insert(tid, key);
+    let mut held = HELD.lock();
+    held.insert(tid, key);
+    HELD_COUNT.store(held.len(), Ordering::Release);
     Err(FsError::Busy)
 }
 
 /// The frozen filesystem the calling thread's system call met, if it met
 /// one: it is to wait for it ([`wait_thawed`]) and then run again.
 pub fn take_held() -> Option<usize> {
-    if HELD.lock().is_empty() {
+    if HELD_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
     let tid = user_thread()?;
-    HELD.lock().remove(&tid)
+    let mut held = HELD.lock();
+    let key = held.remove(&tid);
+    HELD_COUNT.store(held.len(), Ordering::Release);
+    key
 }
 
 /// Until the filesystem `key` is thawed.

@@ -559,7 +559,12 @@ impl Syscall<'_> {
         if let Err(_err) = hunter::check_syscall(pid, num, &args) {
             return -(linux_object::error::LxError::EPERM as isize);
         }
-        linux_object::syscall_stats::record(pid, num);
+        // The CPU and the process, asked once for everything below that
+        // counts this call.
+        let cpu = kernel_hal::cpu::cpu_id();
+        let thread = self.thread;
+        let linux = thread.proc().linux();
+        linux_object::syscall_stats::record_on(cpu, pid, num);
         let sys_type = Sys::try_from(num);
         debug!(
             "pid: {} syscall: num={} ({:?}), args={:x?}",
@@ -594,7 +599,7 @@ impl Syscall<'_> {
         // extrapolated, with the call counts still exact. `PERFSAMPLE=1`
         // times every one. The boot tracer needs a real duration for every
         // syscall it records, so it overrides the sampler while it is armed.
-        let perf_timed = linux_object::perf::should_time_syscall(self.linux_process().perf());
+        let perf_timed = linux_object::perf::should_time_syscall_on(linux.perf(), cpu);
         let perf_start = perf_timed.then(kernel_hal::timer::timer_now);
         // fanotify's `FAN_ACCESS_PERM` (`rw_verify_area`): a listener's
         // refusal is the call's answer before it reads a byte.
@@ -1262,7 +1267,7 @@ impl Syscall<'_> {
             // duration to report. The call is still counted.
             None => 0,
         };
-        linux_object::perf::record(self.linux_process(), num, elapsed_ns, perf_timed);
+        linux_object::perf::record_on(linux, cpu, num, elapsed_ns, perf_timed);
         // Boot-trace: record this syscall in the /proc/bootprofile timeline if it
         // was slow enough to be one of the desktop-startup stalls the open trace
         // cannot see into. Gated on the same relaxed atomic as record_open. For

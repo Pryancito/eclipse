@@ -670,6 +670,8 @@ pub struct Thread {
     /// The two words of the `ext` fat pointer as they were at construction.
     /// See [`Thread::record_ext_birth`].
     ext_born: [AtomicUsize; 2],
+    /// The type `ext` was made with. See `ext_type.rs`.
+    pub(super) ext_type: core::any::TypeId,
     inner: Mutex<ThreadInner>,
     /// The answer of [`ThreadInner::state`], published outside the lock so
     /// that the return path of every syscall does not have to take it three
@@ -888,6 +890,7 @@ impl Thread {
             _counter: CountHelper::new(),
             proc: proc.clone(),
             canary_lo: EXT_CANARY,
+            ext_type: core::any::Any::type_id(&ext),
             ext: Box::new(ext),
             canary_hi: EXT_CANARY,
             ext_born: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -936,6 +939,7 @@ impl Thread {
     }
 
     /// Get the extension info.
+    #[inline]
     pub fn ext(&self) -> &Box<dyn Any + Send + Sync> {
         &self.ext
     }
@@ -946,6 +950,7 @@ impl Thread {
     }
 
     /// The `ext` fat pointer as it currently reads, as `(data, vtable)`.
+    #[inline]
     pub fn ext_fat(&self) -> (usize, usize) {
         let fat: [usize; 2] =
             unsafe { core::mem::transmute::<&dyn Any, [usize; 2]>(&*self.ext as &dyn Any) };
@@ -964,6 +969,7 @@ impl Thread {
     }
 
     /// The snapshot taken by [`Thread::record_ext_birth`], as `(data, vtable)`.
+    #[inline]
     pub fn ext_born(&self) -> (usize, usize) {
         (
             self.ext_born[0].load(Ordering::Relaxed),

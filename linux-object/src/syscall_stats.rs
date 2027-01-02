@@ -142,6 +142,12 @@ pub fn record(pid: u64, num: u32) {
     record_in_bank(count_bank(), pid, num)
 }
 
+/// [`record`] in the bank of `cpu`, for a caller that knows its CPU.
+#[inline]
+pub fn record_on(cpu: u8, pid: u64, num: u32) {
+    record_in_bank(bank_of_cpu(cpu), pid, num)
+}
+
 /// The body of [`record`], with the bank handed in.
 ///
 /// Split out so the benches can measure what two CPUs counting the same

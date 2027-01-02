@@ -136,6 +136,8 @@ pub struct Process {
     /// The two words of the `ext` fat pointer as they were at construction.
     /// See [`Process::record_ext_birth`].
     ext_born: [AtomicUsize; 2],
+    /// The type `ext` was made with. See `ext_type.rs`.
+    pub(super) ext_type: core::any::TypeId,
     exceptionate: Arc<Exceptionate>,
     debug_exceptionate: Arc<Exceptionate>,
     /// Work to run once the process is terminated, with no lock held: see
@@ -491,6 +493,7 @@ impl Process {
     /// `dyn Any + Send + Sync` and `dyn Any` share a vtable (auto traits carry
     /// no vtable entries), so this is directly comparable with what a
     /// `downcast_ref` failure reports.
+    #[inline]
     pub fn ext_fat(&self) -> (usize, usize) {
         let fat: [usize; 2] =
             unsafe { core::mem::transmute::<&dyn Any, [usize; 2]>(&*self.ext as &dyn Any) };
@@ -516,6 +519,7 @@ impl Process {
     }
 
     /// The snapshot taken by [`Process::record_ext_birth`], as `(data, vtable)`.
+    #[inline]
     pub fn ext_born(&self) -> (usize, usize) {
         (
             self.ext_born[0].load(Ordering::Relaxed),
@@ -682,6 +686,7 @@ impl Process {
             left_job: AtomicBool::new(false),
             space: Mutex::new(space),
             canary_lo: EXT_CANARY,
+            ext_type: core::any::Any::type_id(&ext),
             ext: Box::new(ext),
             canary_hi: EXT_CANARY,
             ext_born: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -726,6 +731,7 @@ impl Process {
             left_job: AtomicBool::new(false),
             space: Mutex::new(Space::own(VmAddressRegion::try_new_root()?)),
             canary_lo: EXT_CANARY,
+            ext_type: core::any::Any::type_id(&ext),
             ext: Box::new(ext),
             canary_hi: EXT_CANARY,
             ext_born: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -827,6 +833,7 @@ impl Process {
             left_job: AtomicBool::new(false),
             space: Mutex::new(space),
             canary_lo: EXT_CANARY,
+            ext_type: core::any::Any::type_id(&ext),
             ext: Box::new(ext),
             canary_hi: EXT_CANARY,
             ext_born: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -1387,6 +1394,7 @@ impl Process {
     }
 
     /// Get the extension.
+    #[inline]
     pub fn ext(&self) -> &Box<dyn Any + Send + Sync> {
         &self.ext
     }

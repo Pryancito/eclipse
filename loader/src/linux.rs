@@ -1645,6 +1645,10 @@ async fn run_user(thread: CurrentThread) {
     // (`Thread::with_context_then_take`): what `wait_for_run` would have
     // answered at once.
     let mut resume: Option<Box<UserContext>> = None;
+    // The Linux side of the process, which a process keeps for life: asked
+    // once here and not four times on every trip.
+    let proc = thread.proc().clone();
+    let linux = proc.try_linux();
     loop {
         // wait
         let mut ctx = match resume.take() {
@@ -1659,7 +1663,7 @@ async fn run_user(thread: CurrentThread) {
             ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
         }
         // A frozen cgroup (`cgroup.freeze`): parked before any signal is taken.
-        if linux_object::cgroup::freezer::must_park(thread.proc()) {
+        if linux.is_some_and(linux_object::cgroup::freezer::linux_must_park) {
             thread.put_context(ctx);
             linux_object::cgroup::freezer::park(&thread).await;
             continue;
@@ -1677,7 +1681,7 @@ async fn run_user(thread: CurrentThread) {
         // spin forever: the silent multi-core busy/heat (and a hang risk).
         // Process-shared pending bits become per-thread pending once this
         // thread no longer blocks them (or is in sigwait).
-        if let Some(lp) = thread.proc().try_linux() {
+        if let Some(lp) = linux {
             lp.pull_shared_pending_into(&thread.inner());
         }
         // `has_deliverable_signal` reads a word published outside the
@@ -1733,11 +1737,7 @@ async fn run_user(thread: CurrentThread) {
             break;
         }
         // Job-control stop: do not re-enter uspace until SIGCONT (or death).
-        if thread
-            .proc()
-            .try_linux()
-            .map(|lp| lp.is_job_stopped())
-            .unwrap_or(false)
+        if linux.is_some_and(|lp| lp.is_job_stopped())
             && !(linux_object::process::ptrace::any_traced()
                 && ptrace_stops::runs_through_job_stop(&thread))
         {
@@ -1846,11 +1846,10 @@ async fn run_user(thread: CurrentThread) {
             Ok(cut_short) => interrupted = cut_short,
             Err(err) => thread.exit_linux(err as i32),
         }
-        if thread_should_stop(&thread) {
-            // Where the long way would have left it.
-            if let Some(ctx) = resume.take() {
-                thread.put_context(ctx);
-            }
+        // With the context in `resume` the top of the loop asks this at once,
+        // and puts it back; without it, it has to be asked before waiting
+        // for a context that a dying thread may never be given.
+        if resume.is_none() && thread_should_stop(&thread) {
             break;
         }
     }
@@ -2974,8 +2973,13 @@ async fn handle_user_trap(
         // change the call or skip it. It comes before seccomp, which then
         // judges the call the tracer left. Linux's own calls only: not a
         // FreeBSD or a 32-bit process's.
+        //
+        // Looked up once, for this, the personality checks and the redirect
+        // below: this path asked three times on every syscall.
+        #[cfg(any(target_arch = "x86_64", feature = "zircon-gateway"))]
+        let linux_proc = thread.proc().linux();
         #[cfg(target_arch = "x86_64")]
-        let linux_abi = thread.proc().linux().abi() == Abi::Linux;
+        let linux_abi = linux_proc.abi() == Abi::Linux;
         #[cfg(not(target_arch = "x86_64"))]
         let linux_abi = true;
         let (num, args) = if linux_object::process::ptrace::any_traced() && linux_abi {
@@ -3024,11 +3028,6 @@ async fn handle_user_trap(
             thread_fn,
             syscall_entry: kernel_hal::context::syscall_entry as *const () as usize,
         };
-        // Looked up once for the personality checks and the redirect below:
-        // each `linux()` is a downcast and an integrity check, and this path
-        // asked three times on every syscall.
-        #[cfg(any(target_arch = "x86_64", feature = "zircon-gateway"))]
-        let linux_proc = thread.proc().linux();
         // FreeBSD-personality processes speak the FreeBSD/amd64 ABI: different
         // syscall numbers and a carry-flag return convention (result in %rax,
         // secondary in %rdx, error signalled by CF with the errno in %rax). The
