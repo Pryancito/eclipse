@@ -3,6 +3,7 @@ mod boot_sound;
 mod btrfs_image;
 mod cuda_probe;
 mod desktop;
+mod dmesglog;
 mod eclipsefs_image;
 mod fp_probe;
 mod helios;
@@ -4836,6 +4837,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         network::write_network_wrapper(localbin);
         udriver::write_services(localbin, svc_dir);
         Self::write_oopslog(localbin, svc_dir);
+        Self::write_dmesglog(localbin, svc_dir);
         Self::write_hunterd(localbin, svc_dir);
 
         Self::write_dbus_wrapper(localbin);
