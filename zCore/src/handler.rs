@@ -235,6 +235,16 @@ impl KernelHandler for ZcoreKernelHandler {
         memory::frame_alloc(frame_count, align_log2)
     }
 
+    #[cfg(not(feature = "libos"))]
+    fn frame_alloc_contiguous_below(
+        &self,
+        frame_count: usize,
+        align_log2: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        memory::frame_alloc_below(frame_count, align_log2, limit)
+    }
+
     fn frame_dealloc(&self, paddr: usize) {
         memory::frame_dealloc(paddr)
     }

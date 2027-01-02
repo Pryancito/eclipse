@@ -947,14 +947,29 @@ pub(crate) fn frame_alloc_contiguous_flushing(
     pages: usize,
     align_log2: usize,
 ) -> Option<crate::PhysAddr> {
-    if let Some(p) = crate::KHANDLER.frame_alloc_contiguous(pages, align_log2) {
+    frame_alloc_contiguous_flushing_below(who, pages, align_log2, None)
+}
+
+/// [`frame_alloc_contiguous_flushing`], all of it ending at or below
+/// `limit` when there is one (a device with fewer address bits).
+pub(crate) fn frame_alloc_contiguous_flushing_below(
+    who: &str,
+    pages: usize,
+    align_log2: usize,
+    limit: Option<usize>,
+) -> Option<crate::PhysAddr> {
+    let alloc = || match limit {
+        Some(limit) => crate::KHANDLER.frame_alloc_contiguous_below(pages, align_log2, limit),
+        None => crate::KHANDLER.frame_alloc_contiguous(pages, align_log2),
+    };
+    if let Some(p) = alloc() {
         return Some(p);
     }
     let flushed = dma_quarantine_flush();
     if flushed == 0 {
         return None;
     }
-    let got = crate::KHANDLER.frame_alloc_contiguous(pages, align_log2);
+    let got = alloc();
     DMA_FLUSHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let n = DMA_FLUSHES.load(core::sync::atomic::Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(64) {

@@ -70,7 +70,32 @@ impl PhysFrame {
 
     /// Allocate contiguous physical frames.
     pub fn new_contiguous(frame_count: usize, align_log2: usize) -> Vec<Self> {
-        Self::alloc_contiguous_base(frame_count, align_log2).map_or(Vec::new(), |base| {
+        Self::contiguous_from(
+            frame_count,
+            Self::alloc_contiguous_base(frame_count, align_log2),
+        )
+    }
+
+    /// [`new_contiguous`](Self::new_contiguous), every frame ending at or
+    /// below `limit`: for a device that drives fewer address bits than the
+    /// machine has (an xHCI with AC64 clear reaches 4 GiB and no more).
+    /// `None` is no limit.
+    pub fn new_contiguous_within(
+        frame_count: usize,
+        align_log2: usize,
+        limit: Option<usize>,
+    ) -> Vec<Self> {
+        let base = crate::drivers::frame_alloc_contiguous_flushing_below(
+            "contiguous VMO",
+            frame_count,
+            align_log2,
+            limit,
+        );
+        Self::contiguous_from(frame_count, base)
+    }
+
+    fn contiguous_from(frame_count: usize, base: Option<PhysAddr>) -> Vec<Self> {
+        base.map_or(Vec::new(), |base| {
             (0..frame_count)
                 .map(|i| Self {
                     paddr: base + i * PAGE_SIZE,

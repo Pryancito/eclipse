@@ -30,7 +30,17 @@ mod heap_ledger;
 #[path = "memory/try_cell.rs"]
 mod try_cell;
 
+// The pool below 4 GiB for devices that reach no higher; see the module.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+#[path = "memory/low_pool.rs"]
+mod low_pool;
+
 static TOTAL_MEMORY: AtomicUsize = AtomicUsize::new(0);
+/// Where the free RAM `insert_regions` was given ends: whether any of it is
+/// above 4 GiB decides whether [`reserve_low_pool`] keeps memory below.
+static FREE_TOP: AtomicUsize = AtomicUsize::new(0);
+static LOW_POOL: Mutex<low_pool::LowPool> = Mutex::new(low_pool::LowPool::new());
+static LOW_POOL_RANGE: low_pool::PoolRange = low_pool::PoolRange::new();
 /// What the heap's callers hold, counted on every `alloc` and `dealloc`. Per
 /// CPU, with a batched shared figure for the growth watermark: 64 KiB per CPU
 /// slot of staleness there is 4 MiB at most against a 512 MiB heap.
@@ -207,6 +217,7 @@ pub fn insert_regions(regions: &[Range<PhysAddr>]) {
         }
         ba.insert(frames.clone());
         TOTAL_MEMORY.fetch_add(range_end - range_start, Ordering::Relaxed);
+        FREE_TOP.fetch_max(range_end, Ordering::Relaxed);
         crate::klog_info!(
             "memory: free RAM range {:#x}..{:#x} ({} MiB)",
             range_start,
@@ -487,6 +498,13 @@ pub fn frame_alloc(frame_count: usize, align_log2: usize) -> Option<PhysAddr> {
 
 pub fn frame_dealloc(target: PhysAddr) {
     trace!("frame_dealloc(): {target:x}");
+    // A frame of the pool below 4 GiB goes back to the pool, never to the
+    // bitmap or a per-CPU list: it stays counted as used, as the whole pool
+    // has been since boot. One acquire load for every other frame.
+    if LOW_POOL_RANGE.contains(target) {
+        LOW_POOL.lock().free(target);
+        return;
+    }
     let idx = phys_addr_to_frame_idx(target);
     // Marcar libre ANTES de devolverlo al allocator: si es un doble-free, lo
     // detectamos antes de reinsertarlo.
@@ -668,6 +686,109 @@ pub fn reserve_active_page_table_frames() {
         reserved,
         root
     );
+}
+
+/// Take the pool below 4 GiB ([`low_pool`]) out of the bitmap, on a machine
+/// with RAM above 4 GiB. Right after `reserve_active_page_table_frames` and
+/// before anything else allocates: the bitmap hands out its lowest frames
+/// first, so this is the one moment a run under the line is sure to be free,
+/// and the live boot page tables are already out of it.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+pub fn reserve_low_pool() {
+    let top = FREE_TOP.load(Ordering::Relaxed);
+    if !low_pool::wanted(top) {
+        return;
+    }
+    let frames = low_pool::POOL_BYTES >> PAGE_BITS;
+    // 2 MiB aligned: nothing needs it, and it keeps the pool out of the way
+    // of every smaller run around it.
+    let got = FRAME_ALLOCATOR.lock().alloc_contiguous(frames, 9);
+    match got.map(frame_idx_to_phys_addr) {
+        Some(base) if low_pool::fits(base, frames, low_pool::DMA32_LIMIT) => {
+            FRAMES_USED.add(low_pool::POOL_BYTES);
+            LOW_POOL.lock().set(base);
+            LOW_POOL_RANGE.set(base, base + low_pool::POOL_BYTES);
+            crate::klog_info!(
+                "memory: {} MiB kept below 4 GiB for 32-bit DMA at {:#x}",
+                low_pool::POOL_BYTES >> 20,
+                base
+            );
+        }
+        Some(base) => {
+            FRAME_ALLOCATOR
+                .lock()
+                .insert(phys_addr_to_frame_idx(base)..phys_addr_to_frame_idx(base) + frames);
+            crate::klog_warn!(
+                "memory: no {} MiB free below 4 GiB at boot (first run at {:#x}): \
+                 devices with 32-bit DMA may not start",
+                low_pool::POOL_BYTES >> 20,
+                base
+            );
+        }
+        None => crate::klog_warn!(
+            "memory: no {} MiB run free at boot for the 32-bit DMA pool",
+            low_pool::POOL_BYTES >> 20
+        ),
+    }
+}
+
+/// `frame_count` contiguous frames, aligned to `2^align_log2` frames, that
+/// end at or below `limit`: for a device that drives fewer address bits than
+/// the machine has (`zx_vmo_create_contiguous` with a limit).
+///
+/// The bitmap first: its contiguous search is first fit from frame 0, so if
+/// the run it finds does not fit, no lower one exists, and it goes straight
+/// back. Then the pool below 4 GiB.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+pub fn frame_alloc_below(frame_count: usize, align_log2: usize, limit: usize) -> Option<PhysAddr> {
+    if frame_count == 0 {
+        return None;
+    }
+    if kernel_hal::mem::failpage::kernel() {
+        return None;
+    }
+    let from_bitmap =
+        bitmap_alloc_below(&mut *FRAME_ALLOCATOR.lock(), frame_count, align_log2, limit);
+    if let Some(idx) = from_bitmap {
+        FRAMES_USED.add(frame_count << PAGE_BITS);
+        #[cfg(feature = "mem-debug")]
+        for i in 0..frame_count {
+            track_mark_alloc(idx + i);
+        }
+        return Some(frame_idx_to_phys_addr(idx));
+    }
+    let got = LOW_POOL.lock().alloc(frame_count, align_log2, limit);
+    if got.is_none() {
+        let pool = LOW_POOL.lock();
+        log::error!(
+            "frame_alloc_below FAILED: count={} align_log2={} limit={:#x} | low pool {} \
+             ({} of {} KiB taken)",
+            frame_count,
+            align_log2,
+            limit,
+            if pool.is_set() { "set" } else { "not set" },
+            pool.taken() * 4,
+            low_pool::POOL_BYTES >> 10,
+        );
+    }
+    got
+}
+
+/// The first run of `frame_count` free frames in `ba`, if it ends at or below
+/// `limit`; `ba` as it was otherwise. First fit from frame 0, so when the run
+/// found does not fit there is no lower one to look for.
+fn bitmap_alloc_below<B: BitAlloc>(
+    ba: &mut B,
+    frame_count: usize,
+    align_log2: usize,
+    limit: usize,
+) -> Option<usize> {
+    let idx = ba.alloc_contiguous(frame_count, align_log2)?;
+    if low_pool::fits(frame_idx_to_phys_addr(idx), frame_count, limit) {
+        return Some(idx);
+    }
+    ba.insert(idx..idx + frame_count);
+    None
 }
 
 /// Usage for `/proc/meminfo`, `sysinfo(2)` and reclaimd's watermark: the

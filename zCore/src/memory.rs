@@ -13,7 +13,15 @@ use customizable_buddy::{BuddyAllocator, LinkedListBuddy, UsizeBuddy};
 use kernel_hal::PhysAddr;
 use lock::UnfairMutex;
 
+// The pool below 4 GiB for devices that reach no higher; see the module.
+#[path = "memory/low_pool.rs"]
+mod low_pool;
+
 static TOTAL_MEMORY: AtomicUsize = AtomicUsize::new(0);
+/// Where the free RAM `insert_regions` was given ends (physical, exclusive).
+static FREE_TOP: AtomicUsize = AtomicUsize::new(0);
+static LOW_POOL: UnfairMutex<low_pool::LowPool> = UnfairMutex::new(low_pool::LowPool::new());
+static LOW_POOL_RANGE: low_pool::PoolRange = low_pool::PoolRange::new();
 static USED_MEMORY: AtomicUsize = AtomicUsize::new(0);
 
 /// 堆分配器。
@@ -511,6 +519,7 @@ pub fn insert_regions(regions: &[Range<PhysAddr>]) {
                 region.len(),
             );
             TOTAL_MEMORY.fetch_add(region.len(), Ordering::Relaxed);
+            FREE_TOP.fetch_max(region.end, Ordering::Relaxed);
         });
     #[cfg(feature = "mem-debug")]
     quarantine::enable();
@@ -697,6 +706,12 @@ fn heap_alias_check(vaddr: usize, size: usize) {
 fn heap_alias_check(_vaddr: usize, _size: usize) {}
 
 pub fn frame_dealloc(target: PhysAddr) {
+    // A frame of the pool below 4 GiB goes back to the pool: it stays
+    // counted as used, as the whole pool has been since boot.
+    if LOW_POOL_RANGE.contains(target) {
+        LOW_POOL.lock().free(target);
+        return;
+    }
     USED_MEMORY.fetch_sub(1 << PAGE_BITS, Ordering::Relaxed);
     let vaddr = target + phys_to_virt_offset();
     // With `mem-debug` the frame is poisoned and parked first, and what the
@@ -720,6 +735,67 @@ pub fn frame_dealloc(target: PhysAddr) {
         unsafe { NonNull::new_unchecked(vaddr as *mut u8) },
         1 << PAGE_BITS,
     );
+}
+
+/// Keep the pool below 4 GiB ([`low_pool`]) on a machine with RAM above
+/// 4 GiB. Right after `insert_regions`, before anything else allocates.
+///
+/// The buddy does not hand out its lowest blocks first the way the x86_64
+/// bitmap does, but it gives no promise either way, and a 32-bit device on
+/// a board with more than 4 GiB past its RAM base is in the same place.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+pub fn reserve_low_pool() {
+    if !low_pool::wanted(FREE_TOP.load(Ordering::Relaxed)) {
+        return;
+    }
+    let frames = low_pool::POOL_BYTES >> PAGE_BITS;
+    let Some(base) = frame_alloc(frames, 9) else {
+        log::warn!("memory: no run free at boot for the 32-bit DMA pool");
+        return;
+    };
+    if low_pool::fits(base, frames, low_pool::DMA32_LIMIT) {
+        LOW_POOL.lock().set(base);
+        LOW_POOL_RANGE.set(base, base + low_pool::POOL_BYTES);
+        log::info!(
+            "memory: {} MiB kept below 4 GiB for 32-bit DMA at {:#x}",
+            low_pool::POOL_BYTES >> 20,
+            base
+        );
+    } else {
+        (0..frames).for_each(|i| frame_dealloc(base + (i << PAGE_BITS)));
+        log::warn!(
+            "memory: the 32-bit DMA pool came out at {:#x}, above 4 GiB: not kept",
+            base
+        );
+    }
+}
+
+/// `frame_count` contiguous frames, aligned to `2^align_log2` frames, that
+/// end at or below `limit`: the buddy if what it gives fits, else the pool
+/// below 4 GiB.
+#[cfg_attr(feature = "libos", allow(dead_code))]
+pub fn frame_alloc_below(frame_count: usize, align_log2: usize, limit: usize) -> Option<PhysAddr> {
+    if let Some(base) = frame_alloc(frame_count, align_log2) {
+        if low_pool::fits(base, frame_count, limit) {
+            return Some(base);
+        }
+        (0..frame_count).for_each(|i| frame_dealloc(base + (i << PAGE_BITS)));
+    }
+    let mut pool = LOW_POOL.lock();
+    let got = pool.alloc(frame_count, align_log2, limit);
+    if got.is_none() {
+        log::error!(
+            "frame_alloc_below FAILED: count={} align_log2={} limit={:#x} | low pool {} \
+             ({} of {} KiB taken)",
+            frame_count,
+            align_log2,
+            limit,
+            if pool.is_set() { "set" } else { "not set" },
+            pool.taken() * 4,
+            low_pool::POOL_BYTES >> 10,
+        );
+    }
+    got
 }
 
 /// Hand a block the quarantine let go of back to the buddy.
