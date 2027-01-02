@@ -340,7 +340,10 @@ impl SyncWait {
             if !self.away {
                 self.away = true;
                 self.thread = crate::thread::get_current_thread();
-                if self.thread.is_some() {
+                if let Some(thread) = self.thread.as_ref() {
+                    // What the poll ran up to here is counted now, not when
+                    // the poll ends, which may be seconds of waits later.
+                    crate::KHANDLER.put_down_thread(thread);
                     crate::thread::set_current_thread(None);
                     // Nothing here touches user memory until the thread is
                     // taken up again, so a flush of its table need not

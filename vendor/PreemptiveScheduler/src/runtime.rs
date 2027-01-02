@@ -4174,6 +4174,23 @@ pub fn sched_yield() {
 /// The caller looks for what it waits for after it has made sure the kick
 /// will come and before it calls this: a kick that comes in between is
 /// kept, and the turn given at once.
+/// Nanoseconds the polls of the executor this CPU runs have spent parked
+/// mid-poll ([`sched_yield`], [`sched_yield_until_kicked`]), since it was
+/// made; 0 with no executor. Read before and after one poll, the difference
+/// is how long that poll was away from the CPU.
+///
+/// What charges a poll's span as CPU time takes that out. The CPU ran other
+/// polls meanwhile, or halted, and counted that already: a kernel task that
+/// waited seconds for a served disk put seconds more than the wall clock
+/// into its CPU's system time, and `/proc/stat`, whose idle column never
+/// goes back, then read that CPU 100 % busy for as long again.
+pub fn current_poll_parked_ns() -> u64 {
+    get_current_runtime()
+        .current_executor
+        .as_ref()
+        .map_or(0, |executor| executor.parked_ns())
+}
+
 pub fn sched_yield_until_kicked() {
     park_current(true);
 }
@@ -4243,14 +4260,20 @@ fn park_current(waits_kick: bool) {
         // interrupt state the first of them found, which every lock this CPU
         // takes and lets go of meanwhile must neither count nor restore.
         let kernel_held = lock::take_lock_depth();
+        let parked_at = now_ns();
         keeping_interrupt_state(|| switch(executor_cx, runtime_cx));
+        let taken_up_at = now_ns();
         lock::give_lock_depth(kernel_held);
         lock::give_spin_lock_depth(held);
         // Taken up again, by the runtime that parked it and so on the same
         // CPU, with this executor as its current one.
-        if waits_kick {
-            if let Some(executor) = get_current_runtime().current_executor.as_ref() {
+        if let Some(executor) = get_current_runtime().current_executor.as_ref() {
+            if waits_kick {
                 executor.set_waits_kick(false);
+            }
+            // The time away is not this poll's: see `current_poll_parked_ns`.
+            if let (Some(from), Some(to)) = (parked_at, taken_up_at) {
+                executor.note_parked(to.saturating_sub(from));
             }
         }
     }

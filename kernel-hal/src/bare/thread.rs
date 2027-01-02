@@ -95,13 +95,22 @@ impl<F: Future<Output = ()>> Future for KernelTask<F> {
     type Output = ();
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let start = crate::hal_fn::timer::timer_now();
+        let parked_before = executor::current_poll_parked_ns();
         // SAFETY: structural pinning; the inner future is never moved out.
         let ret = unsafe { self.map_unchecked_mut(|t| &mut t.0) }.poll(cx);
-        let ns = crate::hal_fn::timer::timer_now()
+        let span = crate::hal_fn::timer::timer_now()
             .checked_sub(start)
             .unwrap_or_default()
             .as_nanos() as u64;
-        crate::kstats::note_sys_time(crate::cpu::cpu_id() as usize, ns);
+        // A task that waits in the middle of its poll (a `SyncWait` for a
+        // served disk: the EclipseFS committer's writeback) is parked for
+        // the wait, and its CPU runs others or halts meanwhile and counts
+        // that. Only the rest of the span is this task's.
+        let parked = executor::current_poll_parked_ns().wrapping_sub(parked_before);
+        crate::kstats::note_sys_time(
+            crate::cpu::cpu_id() as usize,
+            crate::kstats::poll_cpu_ns(span, parked),
+        );
         ret
     }
 }
