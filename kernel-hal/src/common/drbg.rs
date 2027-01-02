@@ -7,6 +7,7 @@
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::{Aes256, Block};
+use zeroize::Zeroize;
 
 /// The length of a block.
 const BLOCK: usize = 16;
@@ -32,6 +33,14 @@ pub struct CtrDrbg {
     v: u128,
 }
 
+/// `V` is wiped here and the expanded key by `aes`, so that what was handed
+/// out cannot be worked out again from a stack read later.
+impl Drop for CtrDrbg {
+    fn drop(&mut self) {
+        self.v.zeroize();
+    }
+}
+
 impl CtrDrbg {
     /// `CTR_DRBG_Instantiate_algorithm`, with the personalization string
     /// already in `seed`.
@@ -48,10 +57,14 @@ impl CtrDrbg {
         let (mut key, mut v) = ([0u8; 32], [0u8; BLOCK]);
         key.copy_from_slice(&temp[..32]);
         v.copy_from_slice(&temp[32..]);
-        CtrDrbg {
-            key: Aes256::new(&key.into()),
+        let g = CtrDrbg {
+            key: Aes256::new((&key).into()),
             v: u128::from_be_bytes(v),
-        }
+        };
+        temp.zeroize();
+        key.zeroize();
+        v.zeroize();
+        g
     }
 
     /// The next blocks of `AES(Key, ++V)`.
@@ -85,7 +98,8 @@ impl CtrDrbg {
     }
 
     /// The same for the last request of a generator. What the algorithm does
-    /// after the output is to replace a state that is gone here.
+    /// after the output is to replace the state; here it is wiped on the way
+    /// out ([`Drop`]).
     pub fn generate_last(mut self, out: &mut [u8]) {
         self.output(out);
     }
@@ -105,6 +119,9 @@ impl CtrDrbg {
             piece.copy_from_slice(&batch[used][..piece.len()]);
             used += 1;
             v = v.wrapping_add(1);
+        }
+        for b in batch.iter_mut() {
+            b.as_mut_slice().zeroize();
         }
         // The batch may have gone past the last block used.
         self.v = v;

@@ -59,6 +59,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use super::drbg::{CtrDrbg, MAX_REQUEST, SEED};
 use ready::{Ready, SMALL};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 mod ready;
 
@@ -70,13 +71,22 @@ const TAG_FOLD: &[u8; 8] = b"fold\0\0\0\0";
 
 /// SHA-512 of `tag` and `parts`. Every part but the last has a fixed length,
 /// so two different inputs never read the same.
-fn hash(tag: &[u8; 8], parts: &[&[u8]]) -> [u8; 64] {
+///
+/// `parts` may be the key, so what the hasher buffered of them is written
+/// over before it goes. What `sha2` itself leaves on the stack while it
+/// compresses is out of reach.
+fn hash(tag: &[u8; 8], parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
     let mut h = Sha512::new();
     h.update(tag);
     for p in parts {
         h.update(p);
     }
-    h.finalize().into()
+    let mut out = Zeroizing::new([0u8; 64]);
+    h.finalize_into_reset((&mut *out).into());
+    // One byte short of a block, so it stays in the buffer.
+    h.update([0u8; 127]);
+    core::hint::black_box(&h);
+    out
 }
 
 /// The generator: its key in four atomic words, a request counter,
@@ -111,8 +121,8 @@ impl Crng {
         }
     }
 
-    fn snapshot(&self) -> [u8; 32] {
-        let mut k = [0u8; 32];
+    fn snapshot(&self) -> Zeroizing<[u8; 32]> {
+        let mut k = Zeroizing::new([0u8; 32]);
         for (i, w) in self.key.iter().enumerate() {
             k[8 * i..8 * i + 8].copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
         }
@@ -132,7 +142,7 @@ impl Crng {
     /// Replaces the key `old` (as read) with `new`, by XORing in the
     /// difference.
     fn replace(&self, old: &[u8; 32], new: &[u8]) {
-        let mut d = [0u8; 32];
+        let mut d = Zeroizing::new([0u8; 32]);
         for i in 0..32 {
             d[i] = old[i] ^ new[i];
         }
@@ -144,11 +154,11 @@ impl Crng {
     /// attacker does not know makes the key unknown to them; anything they
     /// do know changes nothing.
     pub fn absorb(&self, data: &[u8]) {
-        let mut d = [0u8; 32];
+        let mut d = Zeroizing::new([0u8; 32]);
         d.copy_from_slice(&hash(TAG_FOLD, &[data])[..32]);
         self.xor_in(&d);
         let old = self.snapshot();
-        self.replace(&old, &hash(TAG_ABSORB, &[&old])[..32]);
+        self.replace(&old, &hash(TAG_ABSORB, &[&*old])[..32]);
     }
 
     /// [`Self::absorb`] for bytes user space hands over: what was made before
@@ -171,9 +181,9 @@ impl Crng {
         for piece in buf.chunks_mut(MAX_REQUEST) {
             let r = self.requests.fetch_add(1, Ordering::Relaxed).to_le_bytes();
             let key = self.snapshot();
-            self.replace(&key, &hash(TAG_NEXT, &[&key, &r])[..32]);
-            let mut seed = [0u8; SEED];
-            seed.copy_from_slice(&hash(TAG_SEED, &[&key, &r])[..SEED]);
+            self.replace(&key, &hash(TAG_NEXT, &[&*key, &r])[..32]);
+            let mut seed = Zeroizing::new([0u8; SEED]);
+            seed.copy_from_slice(&hash(TAG_SEED, &[&*key, &r])[..SEED]);
             CtrDrbg::new(&seed).generate_last(piece);
         }
     }
@@ -250,10 +260,10 @@ fn seed_from_machine(g: &Crng) {
     // and the other CPUs; the low bits of the counter around them are what
     // a machine without a hardware source has at boot.
     let mut jitter = [0u8; 256];
-    let mut k = [0u8; 64];
+    let mut k = Zeroizing::new([0u8; 64]);
     for b in jitter.iter_mut() {
         let t0 = cycles();
-        k = hash(TAG_FOLD, &[&k, &t0.to_le_bytes()]);
+        k = hash(TAG_FOLD, &[&*k, &t0.to_le_bytes()]);
         let t1 = cycles();
         *b = (t1.wrapping_sub(t0) ^ t1) as u8;
     }
@@ -412,6 +422,19 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// Wiping the hasher changes nothing of what it gives.
+    #[test]
+    fn the_hash_is_sha_512_of_the_tag_and_the_parts() {
+        for n in [0usize, 24, 111, 112, 127, 128, 300] {
+            let part = vec![7u8; n];
+            let mut whole = TAG_FOLD.to_vec();
+            whole.extend_from_slice(&part);
+            whole.extend_from_slice(b"end");
+            let plain: [u8; 64] = Sha512::digest(&whole).into();
+            assert_eq!(*hash(TAG_FOLD, &[&part, b"end"]), plain);
+        }
+    }
+
     /// A request past what NIST lets one generator hand out goes on in
     /// another, and both are written in full.
     #[test]
@@ -437,7 +460,7 @@ mod tests {
         let k1 = g.snapshot();
         assert_ne!(k0, k1, "the key was not erased");
         assert!(
-            a.windows(32).all(|w| w != k1),
+            a.windows(32).all(|w| w != *k1),
             "the new key is in the output"
         );
         let mut b = [0u8; 64];

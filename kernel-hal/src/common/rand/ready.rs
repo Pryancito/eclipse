@@ -7,7 +7,7 @@
 //!
 //! What a request of its own gave is kept:
 //!
-//! * A byte is wiped as it is handed out, so nothing read from here later
+//! * A byte is wiped as it is handed out, here and on the stack, so nothing read from here later
 //!   says what it was.
 //! * No byte is handed out twice: taking and wiping are one step under a
 //!   lock.
@@ -20,6 +20,7 @@
 //! for every [`READY`] bytes, not once for every request.
 
 use lock::Mutex;
+use zeroize::Zeroize;
 
 use super::Crng;
 use crate::config::MAX_CORE_NUM;
@@ -70,7 +71,7 @@ impl Ready {
                 s.used += n;
                 let taken = &mut s.bytes[from..from + n];
                 out[..n].copy_from_slice(taken);
-                taken.fill(0);
+                taken.zeroize();
             }
             had
         });
@@ -81,16 +82,18 @@ impl Ready {
             let mut fresh = [0u8; READY];
             g.fill(&mut fresh);
             out[..n].copy_from_slice(&fresh[..n]);
-            fresh[..n].fill(0);
+            fresh[..n].zeroize();
             if let Some(mut s) = slot.try_lock() {
-                s.bytes = fresh;
+                s.bytes.copy_from_slice(&fresh);
                 s.used = n;
                 // As read before they were made: a write in between leaves
                 // them out of date.
                 s.epoch = epoch;
             }
+            fresh.zeroize();
         }
         buf.copy_from_slice(&out[..n]);
+        out[..n].zeroize();
     }
 }
 
