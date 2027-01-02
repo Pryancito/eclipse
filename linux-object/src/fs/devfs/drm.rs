@@ -2244,6 +2244,8 @@ use delivery_claim::Claimed;
 mod card_display;
 mod card_pipe;
 pub use card_pipe::{card_crtc_mode, crtc_enabled_on, note_card_crtc_mode};
+mod card_atomic;
+pub use card_atomic::{atomic_commit_on, atomic_snapshot_on, own_atomic_pipe};
 pub use card_pipe::{connector_commit_dpms_on, crtc_blanked_on};
 mod fb_refs;
 mod file_inherit;
@@ -2254,7 +2256,7 @@ mod panel_mode;
 mod scanout_pin;
 pub use card_display::{
     driver_modes_on, poll_hotplug, present_on_checked, present_on_region, set_mode_on,
-    spawn_hotplug_poll,
+    spawn_hotplug_poll, test_mode_on,
 };
 pub use fb_refs::{closefb_for, note_dumb_file, note_fb_file};
 pub use panel_mode::{driver_modes, needs_modeset, panel_mode, set_mode, ModeRefused};
@@ -5907,7 +5909,7 @@ fn flip_presenting(
     // DRM master and the desktop falls back to the text console ("se dibuja y
     // desaparece"). Deliver the outstanding completion NOW and accept the flip;
     // one event per flip is still preserved, only this frame is un-paced.
-    if !settle_outstanding_flip() {
+    if !settle_outstanding_flip_on(crtc_id) {
         // Only a delivery that never finished gets here (see
         // `settle_outstanding_flip`). EBUSY is the last resort; proceeding
         // with FLIP_EVENT_PENDING still set risks a double-delivery.
@@ -6281,6 +6283,41 @@ fn take_queued_flips() -> Vec<Claimed> {
     delivery_claim::claim_all(&q, flips)
 }
 
+/// [`take_queued_flips`] for the flips of one CRTC: the completions of the
+/// other CRTCs keep their place and their vblank.
+fn take_queued_flips_on(crtc: u32) -> Vec<Claimed> {
+    let mut q = PENDING_DRM_TIMERS.lock();
+    let mut kept = VecDeque::with_capacity(q.len());
+    let mut flips = Vec::new();
+    while let Some(job) = q.pop_front() {
+        match job {
+            PendingDrmTimer::Flip { crtc_id, .. } if crtc_id == crtc => flips.push(job),
+            other => kept.push_back(other),
+        }
+    }
+    *q = kept;
+    delivery_claim::claim_all(&q, flips)
+}
+
+/// Whether CRTC `crtc` has a flip completion outstanding: queued for its
+/// vblank, or off the queue and being posted.
+fn flip_outstanding_on(crtc: u32) -> bool {
+    let q = PENDING_DRM_TIMERS.lock();
+    let is_flip = |j: &&PendingDrmTimer| matches!(j, PendingDrmTimer::Flip { .. });
+    if q.iter()
+        .any(|j| matches!(j, PendingDrmTimer::Flip { crtc_id, .. } if *crtc_id == crtc))
+        || delivery_claim::flip_in_delivery_on(&q, crtc)
+    {
+        return true;
+    }
+    // A flip counted in flight that is in neither place -- taken off the
+    // queue by a path that registers no claim, or a count that lost its
+    // deliverer -- cannot be told apart by CRTC, so it holds every CRTC, as
+    // the one latch did.
+    let accounted = q.iter().filter(is_flip).count() + delivery_claim::flips_in_delivery(&q);
+    FLIPS_IN_FLIGHT.load(Ordering::Acquire) > accounted
+}
+
 /// Self-heal a stale "flip pending" latch.
 ///
 /// A true pending flag with no queued flip is inconsistent and can make
@@ -6322,6 +6359,37 @@ const FLIP_DELIVERY_SPIN_LIMIT: u32 = 1 << 22;
 /// output teardown (DROP_MASTER, and the desktop drops to the text console).
 /// The deliverer is on another CPU (another thread, under libos) and holds
 /// nothing this path needs, so wait for it.
+///
+/// Per CRTC, as in Linux, where the one outstanding completion is
+/// `crtc->state->event` of that CRTC. This was one latch for every CRTC:
+/// with a monitor on each of two cards, a flip on one delivered the other's
+/// completion at once, so each output was told its frame was up as soon as
+/// the OTHER one flipped, and both frame loops ran unpaced, feeding each
+/// other. Only this CRTC's completions are flushed now; the others keep
+/// their vblank.
+fn settle_outstanding_flip_on(crtc: u32) -> bool {
+    let mut spins = 0u32;
+    loop {
+        if !flip_outstanding_on(crtc) {
+            return true;
+        }
+        deliver_claimed(take_queued_flips_on(crtc), None);
+        if !flip_outstanding_on(crtc) {
+            return true;
+        }
+        if spins >= FLIP_DELIVERY_SPIN_LIMIT {
+            return false;
+        }
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+        spins += 64;
+    }
+}
+
+/// [`settle_outstanding_flip_on`] for every CRTC at once: the latch as it
+/// was before completions were per CRTC.
+#[allow(dead_code)]
 fn settle_outstanding_flip() -> bool {
     let mut spins = 0u32;
     loop {
@@ -7489,7 +7557,7 @@ pub fn atomic_commit(
     // and [`settle_outstanding_flip`], which also waits out a completion the
     // timer is delivering on another CPU at this very moment; EBUSY is left
     // for a delivery that never finishes.
-    if completion && !settle_outstanding_flip() {
+    if completion && !settle_outstanding_flip_on(SYNTH_CRTC_ID) {
         return Err(AtomicError::Busy);
     }
     // Saved before anything changes, the panel's mode included, and put back
@@ -8639,6 +8707,8 @@ mod vblank_lattice_tests;
 
 #[cfg(test)]
 mod flip_latch_tests;
+#[cfg(test)]
+mod flip_per_crtc_tests;
 
 #[cfg(test)]
 mod delivery_claim_tests;

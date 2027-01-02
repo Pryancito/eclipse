@@ -3481,7 +3481,8 @@ impl DrmDev {
                     Some(_) if !test_only => reserve_out_fence()?,
                     _ => None,
                 };
-                let commit = drm::atomic_commit(
+                let commit = drm::atomic_commit_on(
+                    self.minor,
                     &upd,
                     test_only,
                     allow_modeset,
@@ -5943,9 +5944,9 @@ fn find_mode_object(
     atomic: bool,
 ) -> Option<(u32, alloc::vec::Vec<(u32, u64)>)> {
     let (kind, props) = if let Some(plane) = drm::get_plane_on(minor, obj_id) {
-        (DRM_MODE_OBJECT_PLANE, plane_props(&plane, atomic))
+        (DRM_MODE_OBJECT_PLANE, plane_props(minor, &plane, atomic))
     } else if drm::get_crtc_on(minor, obj_id).is_some() {
-        (DRM_MODE_OBJECT_CRTC, crtc_props(atomic))
+        (DRM_MODE_OBJECT_CRTC, crtc_props(minor, atomic))
     } else if drm::get_connector_on(minor, obj_id).is_some() {
         (
             DRM_MODE_OBJECT_CONNECTOR,
@@ -6246,22 +6247,20 @@ fn connector_props(minor: u32, connector_id: u32, atomic: bool) -> alloc::vec::V
         // DPMS off keep the routing; only unsetting the mode, with the
         // connector's CRTC_ID = 0 in the same commit, clears it). This read
         // ACTIVE.
-        let (st, _) = drm::atomic_snapshot();
-        let crtc = if st.mode_blob_id != 0 {
-            drm::SYNTH_CRTC_ID
-        } else {
-            0
-        };
+        // The node's own CRTC: on a card other than the panel's, that
+        // card's, not the synthetic one.
+        let (st, _, crtc_id) = drm::atomic_snapshot_on(minor);
+        let crtc = if st.mode_blob_id != 0 { crtc_id } else { 0 };
         props.push((PROP_CRTC_ID, crtc as u64));
     }
     props
 }
 
 /// `(prop_id, value)` pairs attached to the synthetic CRTC (atomic-only).
-fn crtc_props(atomic: bool) -> alloc::vec::Vec<(u32, u64)> {
+fn crtc_props(minor: u32, atomic: bool) -> alloc::vec::Vec<(u32, u64)> {
     let mut props = alloc::vec::Vec::new();
     if atomic {
-        let (st, _) = drm::atomic_snapshot();
+        let (st, _, _) = drm::atomic_snapshot_on(minor);
         props.push((PROP_ACTIVE, st.active as u64));
         props.push((PROP_MODE_ID, st.mode_blob_id as u64));
         // Write-only for commits; readback is always 0 like Linux.
@@ -6272,7 +6271,7 @@ fn crtc_props(atomic: bool) -> alloc::vec::Vec<(u32, u64)> {
 
 /// `(prop_id, value)` pairs attached to a plane: `type` for everyone, plus
 /// the atomic plane state for atomic clients.
-fn plane_props(plane: &drm::DrmPlane, atomic: bool) -> alloc::vec::Vec<(u32, u64)> {
+fn plane_props(minor: u32, plane: &drm::DrmPlane, atomic: bool) -> alloc::vec::Vec<(u32, u64)> {
     let mut props = alloc::vec::Vec::new();
     props.push((PROP_TYPE, plane.plane_type as u64));
     if plane.plane_type == 1 && drm::scanout_modifiers_enabled() {
@@ -6282,7 +6281,7 @@ fn plane_props(plane: &drm::DrmPlane, atomic: bool) -> alloc::vec::Vec<(u32, u64
         ));
     }
     if atomic {
-        let (st, crtc_fb) = drm::atomic_snapshot();
+        let (st, crtc_fb, _) = drm::atomic_snapshot_on(minor);
         let crtc = if crtc_fb != 0 { plane.crtc_id } else { 0 };
         props.push((PROP_FB_ID, crtc_fb as u64));
         props.push((PROP_CRTC_ID, crtc as u64));
@@ -7112,6 +7111,8 @@ mod legacy_state_readback_tests;
 #[cfg(test)]
 mod dpms_commit_tests;
 
+#[cfg(test)]
+mod card_atomic_tests;
 #[cfg(test)]
 mod crtc_disable_commit_tests;
 

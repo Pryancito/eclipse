@@ -37,6 +37,8 @@ pub(super) struct Claim {
     /// `Some(out_fence)` for a flip: the canceller owes the fence and the
     /// in-flight count. `None` for a vblank or sequence event.
     flip: Option<Option<u32>>,
+    /// The CRTC a flip completes ([`flip_in_delivery_on`]); 0 otherwise.
+    crtc: u32,
     state: AtomicU8,
 }
 
@@ -46,14 +48,17 @@ unsafe impl Sync for Claim {}
 
 impl Claim {
     fn of(job: &PendingDrmTimer) -> Self {
-        let flip = match job {
-            PendingDrmTimer::Flip { out_fence, .. } => Some(*out_fence),
-            _ => None,
+        let (flip, crtc) = match job {
+            PendingDrmTimer::Flip {
+                out_fence, crtc_id, ..
+            } => (Some(*out_fence), *crtc_id),
+            _ => (None, 0),
         };
         Self {
             pid: job.pid(),
             file: job.file_ptr(),
             flip,
+            crtc,
             state: AtomicU8::new(TAKEN),
         }
     }
@@ -140,6 +145,28 @@ pub(super) fn cancel_in_delivery(
         }
     }
     (cancelled, flips)
+}
+
+/// Whether a flip completion of `crtc` is off the queue and not finished:
+/// being posted, or about to be. A cancelled one is not: its ending is the
+/// canceller's and owes the CRTC nothing. Call it with the
+/// [`PENDING_DRM_TIMERS`] guard held (`_held`).
+pub(super) fn flip_in_delivery_on(_held: &VecDeque<PendingDrmTimer>, crtc: u32) -> bool {
+    IN_DELIVERY
+        .lock()
+        .iter()
+        .any(|c| c.flip.is_some() && c.crtc == crtc && c.state.load(Ordering::Acquire) != CANCELLED)
+}
+
+/// How many flip completions are off the queue and not cancelled (see
+/// [`flip_in_delivery_on`]). Call it with the [`PENDING_DRM_TIMERS`] guard
+/// held (`_held`).
+pub(super) fn flips_in_delivery(_held: &VecDeque<PendingDrmTimer>) -> usize {
+    IN_DELIVERY
+        .lock()
+        .iter()
+        .filter(|c| c.flip.is_some() && c.state.load(Ordering::Acquire) != CANCELLED)
+        .count()
 }
 
 /// Jobs taken off the queue and not yet finished; tests only.

@@ -260,10 +260,10 @@ fn a_plane() -> drm::DrmPlane {
 
 fn advertised() -> alloc::vec::Vec<(AtomicObject, u32, u64)> {
     let mut out = alloc::vec::Vec::new();
-    for (p, v) in plane_props(&a_plane(), true) {
+    for (p, v) in plane_props(0, &a_plane(), true) {
         out.push((AtomicObject::Plane, p, v));
     }
-    for (p, v) in crtc_props(true) {
+    for (p, v) in crtc_props(0, true) {
         out.push((AtomicObject::Crtc, p, v));
     }
     for (p, v) in connector_props(0, 2, true) {
@@ -280,7 +280,7 @@ fn advertised() -> alloc::vec::Vec<(AtomicObject, u32, u64)> {
 fn each_object_advertises_the_whole_set_of_properties_it_can_stage() {
     let _serialised = drm::test_globals::lock();
 
-    let mut plane: alloc::vec::Vec<u32> = plane_props(&a_plane(), true)
+    let mut plane: alloc::vec::Vec<u32> = plane_props(0, &a_plane(), true)
         .into_iter()
         .map(|(p, _)| p)
         .collect();
@@ -303,7 +303,7 @@ fn each_object_advertises_the_whole_set_of_properties_it_can_stage() {
     want.sort_unstable();
     assert_eq!(plane, want, "the plane's property menu changed");
 
-    let mut crtc: alloc::vec::Vec<u32> = crtc_props(true).into_iter().map(|(p, _)| p).collect();
+    let mut crtc: alloc::vec::Vec<u32> = crtc_props(0, true).into_iter().map(|(p, _)| p).collect();
     crtc.sort_unstable();
     let mut want = alloc::vec![PROP_ACTIVE, PROP_MODE_ID, PROP_OUT_FENCE_PTR];
     want.sort_unstable();
@@ -330,9 +330,9 @@ fn each_object_advertises_the_whole_set_of_properties_it_can_stage() {
 #[test]
 fn a_non_atomic_client_is_shown_no_atomic_properties() {
     let _serialised = drm::test_globals::lock();
-    let legacy = plane_props(&a_plane(), false)
+    let legacy = plane_props(0, &a_plane(), false)
         .into_iter()
-        .chain(crtc_props(false))
+        .chain(crtc_props(0, false))
         .chain(connector_props(0, 2, false));
     for (prop_id, _) in legacy {
         let s = spec(prop_id);
