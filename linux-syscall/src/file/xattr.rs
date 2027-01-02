@@ -591,7 +591,8 @@ impl Syscall<'_> {
             sec: now.sec as i64,
             nsec: now.nsec as i32,
         };
-        inode.set_metadata(&meta)?;
+        // As `chmod`: the path cache has to hear of a directory's mode.
+        linux_object::fs::set_mode(inode, &meta)?;
         Ok(0)
     }
 }

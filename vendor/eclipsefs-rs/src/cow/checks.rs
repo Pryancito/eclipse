@@ -410,7 +410,7 @@ fn a_child_with_keys_outside_its_slot() {
     ptrs[1].key = second;
     let img = node.encode(root.bytenr, &fs.sb.uuid);
     fs.raw.write_at(root.bytenr * BS, &img).unwrap();
-    fs.st.drop_clean();
+    fs.drop_caches();
     assert_eq!(
         fs.check().err(),
         Some(Error::Corrupt("fsck: tree key range"))

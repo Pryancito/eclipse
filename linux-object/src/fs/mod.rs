@@ -3629,21 +3629,11 @@ impl LinuxProcess {
             // The epoch from before the walk. A name created or removed
             // while it ran must not be published as the answer.
             let seen = dcache::epoch();
-            // What the walk looks up, so that a change to one of those
-            // names drops its answer (see `dcache`).
-            walked.deps = keep.then(rcore_fs::vfs::Deps::default);
-            let inode = match root.lookup_walked(path, follow_max_depth, Some(walked)) {
-                Ok(inode) => inode,
-                Err(rcore_fs::vfs::FsError::EntryNotFound) if keep => {
-                    dcache::note_absent(seen, &root, key, walked);
-                    return Err(LxError::ENOENT);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if keep {
-                dcache::remember(seen, &root, key, &inode, walked);
-            }
-            return Ok(inode);
+            return Ok(if keep {
+                dcache::walk(seen, &root, path, key, follow_max_depth, walked)?
+            } else {
+                root.lookup_walked(path, follow_max_depth, Some(walked))?
+            });
         }
         if dirfd == FileDesc::CWD && follow {
             if let Some(found) = self.lookup_from_cwd_cached(&root, path, follow_max_depth, walked)

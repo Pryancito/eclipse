@@ -355,6 +355,7 @@ impl CowFs {
     }
 
     fn update(&mut self, key: Key, v: Vec<u8>) -> Result<()> {
+        self.changing(&key);
         self.st.update(&mut self.sp, &mut self.fs_root, key, v)
     }
 

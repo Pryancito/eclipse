@@ -27,6 +27,9 @@
 //! than names (mount, umount, chroot) still empties it all
 //! (`dcache_invalidate`), as does a full map.
 //!
+//! A path that is not here is walked from its directory when that one is
+//! ([`walk`]), and depends on all the directory's own walk looked up.
+//!
 //! [`epoch`] moves on with every change of either kind: a walk publishes
 //! its answer only if nothing changed while it ran.
 
@@ -37,7 +40,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::hash_map::Entry as MapEntry;
 use hashbrown::HashMap;
 use lock::Mutex;
-use rcore_fs::vfs::{Deps, INode, Walked};
+use rcore_fs::vfs::{Deps, FsError, INode, Walked};
 
 /// Moves on with every change of a name or of the whole namespace; see the
 /// module doc.
@@ -88,6 +91,11 @@ type Dep = (usize, usize, u64);
 /// tells them apart that only drops an entry more than needed.
 fn dep(dev: usize, inode: usize, name: &str) -> Dep {
     (dev, inode, fold_hash(name))
+}
+
+/// The [`Dep`] of each name a walk looked up.
+fn hashed(deps: &Deps) -> impl Iterator<Item = Dep> + '_ {
+    deps.iter().map(|(dev, inode, name)| dep(dev, inode, name))
 }
 
 /// FNV-1a over `name` in lower case, with nothing allocated for it.
@@ -158,6 +166,8 @@ struct Entry {
     /// again for whoever looks the path up: the walk that put it in asked
     /// them for someone else.
     gates: Vec<Arc<dyn INode>>,
+    /// What the walk looked up, for the walks that go on from this inode.
+    deps: Arc<[Dep]>,
 }
 
 /// A path that was walked, and what the walk found.
@@ -345,6 +355,84 @@ pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc
     Some(inode)
 }
 
+/// A directory to go on from, and what its own walk looked up.
+type Parent = (Arc<dyn INode>, Arc<[Dep]>);
+
+/// The directory `path` is in, if the cache has it, with `walked` at it, and
+/// what its own walk looked up.
+///
+/// `None` sends the caller down the whole path: also for a directory reached
+/// through a link or a `..`, whose walk spent some of the links a walk may
+/// follow, and where a gate refuses, which is the whole walk's to report.
+fn parent(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Parent> {
+    let (dir, name) = path.rsplit_once('/')?;
+    if dir.is_empty() || matches!(name, "" | "." | "..") {
+        return None;
+    }
+    let (inode, gates, deps) = {
+        let mut c = CACHE.lock();
+        if let Some(stale) = c.current() {
+            drop(c);
+            drop(stale);
+            return None;
+        }
+        match c.map.get(dir)? {
+            Slot::Found(e) if e.name.is_none() && Arc::ptr_eq(&e.root, root) => {
+                (e.inode.clone(), e.gates.clone(), e.deps.clone())
+            }
+            _ => return None,
+        }
+    };
+    let asked = walked.gates.len();
+    for gate in &gates {
+        let may = gate.metadata().and_then(|m| walked.may_look_in(gate, &m));
+        if may.is_err() {
+            walked.gates.truncate(asked);
+            return None;
+        }
+    }
+    walked.set(dir);
+    Some((inode, deps))
+}
+
+/// Walks the absolute `path` from `root`, which the cache did not answer,
+/// and keeps what it finds, or that it finds nothing, under `key`. `seen` is
+/// the [`epoch`] from before the call.
+///
+/// From the directory the path is in, when the cache has that one. Whoever
+/// goes over a tree (`find`, `tar`, `ls -lR`, a compiler) asks for each file
+/// once, just after its directory, and every one of them was looked up name
+/// by name from the root: five lookups in the disk's tree for each file
+/// `find` printed.
+pub fn walk(
+    seen: u64,
+    root: &Arc<dyn INode>,
+    path: &str,
+    key: &str,
+    follow_times: usize,
+    walked: &mut Walked,
+) -> rcore_fs::vfs::Result<Arc<dyn INode>> {
+    walked.deps = Some(Deps::default());
+    let none: Arc<[Dep]>;
+    let (found, above) = match parent(root, path, walked) {
+        Some((dir, above)) => {
+            let name = &path[path.rfind('/').map_or(0, |i| i + 1)..];
+            let found = dir.lookup_walked(name, follow_times, Some(walked));
+            (found, above)
+        }
+        None => {
+            none = Arc::new([]);
+            (root.lookup_walked(path, follow_times, Some(walked)), none)
+        }
+    };
+    match &found {
+        Ok(inode) => store_found(Some(seen), root, key, inode, walked, &above),
+        Err(FsError::EntryNotFound) => store_absent(seen, root, key, walked, &above),
+        Err(_) => {}
+    }
+    found
+}
+
 /// Whether `path` from `root` is a remembered miss.
 ///
 /// A miss recorded for another root is not this root's, and a name that
@@ -369,7 +457,7 @@ pub fn is_absent(root: &Arc<dyn INode>, path: &str) -> bool {
 /// publishes only into the epoch the walk started in; a test calls this.
 #[cfg(test)]
 pub fn put(root: &Arc<dyn INode>, path: &str, inode: &Arc<dyn INode>, walked: &Walked) {
-    store_found(None, root, path, inode, walked);
+    store_found(None, root, path, inode, walked, &[]);
 }
 
 /// Keeps what `path` leads to from `root`, and `walked`, where the walk to
@@ -378,6 +466,7 @@ pub fn put(root: &Arc<dyn INode>, path: &str, inode: &Arc<dyn INode>, walked: &W
 /// `seen` is the epoch from before the walk. A name created or removed while
 /// the walk ran has bumped it, and publishing the walk's answer would record
 /// a file that is no longer there — or, for a miss, a file that now is.
+#[cfg(test)]
 pub fn remember(
     seen: u64,
     root: &Arc<dyn INode>,
@@ -385,13 +474,20 @@ pub fn remember(
     inode: &Arc<dyn INode>,
     walked: &Walked,
 ) {
-    store_found(Some(seen), root, path, inode, walked);
+    store_found(Some(seen), root, path, inode, walked, &[]);
 }
 
 /// Remember that `path` from `root` names nothing, on the same terms as
 /// [`remember`]: not across a namespace change, and not for a walk whose
 /// answer belongs to one process.
+#[cfg(test)]
 pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked) {
+    store_absent(seen, root, path, walked, &[]);
+}
+
+/// [`note_absent`], for a walk that went on from a directory whose own walk
+/// looked `above` up.
+fn store_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked, above: &[Dep]) {
     if path.is_empty() || walked.jumped || walked.top() == Some("proc") {
         return;
     }
@@ -410,6 +506,7 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
         return;
     };
     let (c, stale) = admit(Some(seen));
+    let deps = above.iter().copied().chain(hashed(deps));
     let replaced = c.map(|mut c| c.insert(path, Slot::Absent { root: root.clone() }, deps));
     // The guard is gone (dropped inside the `map`): now what it guarded.
     drop(stale);
@@ -450,10 +547,10 @@ impl Inner {
     /// the path and of each name for each of them made such a `stat` ~12 %
     /// slower than before the index (#3138).
     #[must_use]
-    fn insert(&mut self, path: &str, slot: Slot, deps: &Deps) -> Option<Slot> {
+    fn insert(&mut self, path: &str, slot: Slot, deps: impl Iterator<Item = Dep>) -> Option<Slot> {
         let path: Arc<str> = Arc::from(path);
-        for (dev, inode, name) in deps.iter() {
-            match self.by_dep.entry(dep(dev, inode, name)) {
+        for dep in deps {
+            match self.by_dep.entry(dep) {
                 MapEntry::Occupied(mut e) => e.get_mut().push(path.clone()),
                 MapEntry::Vacant(e) => {
                     e.insert(Paths::One(path.clone()));
@@ -515,6 +612,7 @@ fn store_found(
     path: &str,
     inode: &Arc<dyn INode>,
     walked: &Walked,
+    above: &[Dep],
 ) {
     if walked.jumped || walked.top() == Some("proc") {
         return;
@@ -531,17 +629,18 @@ fn store_found(
         (None, None) => &none,
         (None, Some(_)) => return,
     };
+    let deps: Arc<[Dep]> = above.iter().copied().chain(hashed(deps)).collect();
     let (c, stale) = admit(seen);
     let replaced = c.map(|mut c| {
-        let name = walked.path();
-        let name = (name != path).then_some(name);
+        let name = (!walked.is_at(path)).then(|| walked.path());
         let slot = Slot::Found(Entry {
             inode: inode.clone(),
             root: root.clone(),
             name,
             gates: walked.gates.clone(),
+            deps: deps.clone(),
         });
-        c.insert(path, slot, deps)
+        c.insert(path, slot, deps.iter().copied())
     });
     // The guard is gone (dropped inside the `map`): now what it guarded.
     drop(stale);
@@ -571,6 +670,8 @@ pub(crate) mod test_globals {
 mod absent_gate_tests;
 #[cfg(test)]
 mod epoch_tests;
+#[cfg(test)]
+mod parent_tests;
 
 #[cfg(test)]
 mod key_tests {

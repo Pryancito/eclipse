@@ -742,6 +742,7 @@ impl CowFs {
             }
         };
         self.root_delete(Key::new(id, ROOT_ITEM, 0))?;
+        self.inodes.clear();
         self.st.release(&mut self.sp, root)
     }
 

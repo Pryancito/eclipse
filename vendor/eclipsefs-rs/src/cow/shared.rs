@@ -45,15 +45,21 @@ impl CowFs {
         }
     }
 
-    fn inode_shared(&self, root: &Root, item: &RootItem, ino: u64) -> Result<InodeItem> {
+    fn inode_shared(&self, sv: u64, root: &Root, item: &RootItem, ino: u64) -> Result<InodeItem> {
         if ino < FIRST_INO || ino >= item.next_ino {
             return Err(Error::NotFound);
         }
-        let d = self
+        let kept = self.inodes.get(sv, ino);
+        if let (Some(i), false) = (&kept, cfg!(debug_assertions)) {
+            return Ok(i.clone());
+        }
+        let i = self
             .st
-            .get_shared(root, &Key::new(ino, INODE_ITEM, 0))?
+            .get_shared_with(root, &Key::new(ino, INODE_ITEM, 0), InodeItem::decode)?
             .ok_or(Error::NotFound)?;
-        InodeItem::decode(&d)
+        assert!(kept.is_none_or(|k| k == i), "inode {ino} kept stale");
+        self.inodes.keep(sv, ino, &i);
+        Ok(i)
     }
 
     /// [`stat`](Self::stat) through `&self`; `None` when the inode's
@@ -63,7 +69,7 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        let i = self.inode_shared(root, item, ino)?;
+        let i = self.inode_shared(sv, root, item, ino)?;
         let mut s = stat_of(ino, &i);
         s.ino = h;
         Ok(Some(s))
@@ -76,7 +82,7 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        let i = self.inode_shared(root, item, ino)?;
+        let i = self.inode_shared(sv, root, item, ino)?;
         Ok(Some(i.flags as u32 & (FL_SETTABLE | FL_ENCRYPT)))
     }
 
@@ -89,12 +95,23 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        self.inode_shared(root, item, ino)?;
+        self.inode_shared(sv, root, item, ino)?;
         let key = Key::new(ino, XATTR_ITEM, name_hash(n));
-        let list = match self.st.get_shared(root, &key)? {
-            Some(d) => decode_xattrs(&d)?,
-            None => Vec::new(),
+        let bare = self.inodes.is_bare(sv, ino);
+        if bare && !cfg!(debug_assertions) {
+            return Ok(Some(None));
+        }
+        let Some(list) = self.st.get_shared_with(root, &key, decode_xattrs)? else {
+            let (lo, hi) = (
+                Key::new(ino, XATTR_ITEM, 0),
+                Key::new(ino, XATTR_ITEM, u64::MAX),
+            );
+            if !bare && self.st.range_shared(root, &lo, &hi, 1)?.is_empty() {
+                self.inodes.keep_bare(sv, ino);
+            }
+            return Ok(Some(None));
         };
+        assert!(!bare, "inode {ino} has an attribute after all");
         Ok(Some(list.into_iter().find(|(k, _)| k == n).map(|(_, v)| v)))
     }
 
@@ -105,7 +122,7 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        let i = self.inode_shared(root, item, ino)?;
+        let i = self.inode_shared(sv, root, item, ino)?;
         Ok(Some(
             i.kind() == FileKind::Regular && i.flags & FL_NOCOW as u64 == 0,
         ))
@@ -138,7 +155,7 @@ impl CowFs {
         if item.flags & ROOT_FLAG_RDONLY != 0 || crate::file_end(offset, len).is_err() {
             return Ok(None);
         }
-        let i = self.inode_shared(root, item, ino)?;
+        let i = self.inode_shared(sv, root, item, ino)?;
         if i.kind() != FileKind::Regular || super::frozen(&i) {
             return Ok(None);
         }
@@ -184,21 +201,19 @@ impl CowFs {
             if check_name(name).is_err() {
                 return Err(Error::NotFound);
             }
-            if self.names_encrypted(&self.inode_shared(root, item, dir)?) {
+            if self.names_encrypted(&self.inode_shared(sv, root, item, dir)?) {
                 return Ok(None);
             }
         }
-        let d = self.inode_shared(root, item, dir)?;
+        let d = self.inode_shared(sv, root, item, dir)?;
         if d.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
-        let found = match self
+        let key = Key::new(dir, DIR_ITEM, name_hash(name));
+        let found = self
             .st
-            .get_shared(root, &Key::new(dir, DIR_ITEM, name_hash(name)))?
-        {
-            Some(v) => decode_dir_item(&v)?.into_iter().find(|e| e.name == name),
-            None => None,
-        };
+            .get_shared_with(root, &key, decode_dir_item)?
+            .and_then(|names| names.into_iter().find(|e| e.name == name));
         let ino = found.ok_or(Error::NotFound)?.ino;
         Ok(Some(out_of(sv, ino)))
     }
@@ -210,7 +225,7 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        let d = self.inode_shared(root, item, dir)?;
+        let d = self.inode_shared(sv, root, item, dir)?;
         if d.kind() != FileKind::Dir {
             return Err(Error::NotDir);
         }
@@ -251,7 +266,7 @@ impl CowFs {
         if ino == item.root_dir {
             return Ok(Some(h));
         }
-        match self.inode_shared(root, item, ino)?.parent {
+        match self.inode_shared(sv, root, item, ino)?.parent {
             0 => Err(Error::NotFound),
             p => Ok(Some(out_of(sv, p))),
         }
@@ -264,7 +279,7 @@ impl CowFs {
         let Some((root, item)) = self.root_shared(sv) else {
             return Ok(None);
         };
-        let i = self.inode_shared(root, item, ino)?;
+        let i = self.inode_shared(sv, root, item, ino)?;
         if i.kind() == FileKind::Dir {
             return Err(Error::IsDir);
         }

@@ -6,6 +6,7 @@
 
 use super::pipe_tests::{a_process, pipe};
 use super::*;
+use crate::file::xattr::{XattrOp, XattrTarget};
 use crate::on_a_thread::on_a_thread;
 use alloc::boxed::Box;
 use alloc::format;
@@ -102,8 +103,8 @@ fn a_process_that_is_not_dumpable_walks_through_its_own_fd_by_its_pid() {
 fn chmod_of_a_directory_is_asked_about_by_the_next_walk() {
     // The owner walks `/d/f` and the path cache keeps it, with no gate: `d`
     // is 0755. A chmod to 0600 takes `x` from the owner, by each of the three
-    // calls that make it.
-    for call in 0..3 {
+    // calls that make it, and by an ACL that says the same.
+    for call in 0..4 {
         let proc = a_process(45_912 + call);
         let got = on_a_thread(&proc, move |sys| {
             Box::pin(async move {
@@ -119,7 +120,28 @@ fn chmod_of_a_directory_is_asked_about_by_the_next_walk() {
                         Ok(fd) => sys.sys_fchmod((fd as i32).into(), 0o600),
                         Err(e) => Err(e),
                     },
-                    _ => sys.sys_fchmodat(FileDesc::CWD, at, 0o600, 0),
+                    2 => sys.sys_fchmodat(FileDesc::CWD, at, 0o600, 0),
+                    _ => {
+                        // Version 2; the owner's entry, the group's and the
+                        // others', as `(tag, permissions, no id)`.
+                        let mut acl = 2u32.to_le_bytes().to_vec();
+                        for (tag, perm) in [(1u16, 6u16), (4, 0), (0x20, 0)] {
+                            acl.extend(tag.to_le_bytes());
+                            acl.extend(perm.to_le_bytes());
+                            acl.extend(u32::MAX.to_le_bytes());
+                        }
+                        let name = c("system.posix_acl_access");
+                        sys.sys_xattr(
+                            XattrOp::Set {
+                                size: acl.len(),
+                                flags: 0,
+                            },
+                            XattrTarget::Path(at, true),
+                            p(&name),
+                            acl.as_ptr() as usize,
+                            acl.len(),
+                        )
+                    }
                 };
                 (before, chmod, access(sys, "/d/f", 0))
             })

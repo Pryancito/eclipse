@@ -195,17 +195,14 @@ impl LinuxProcess {
         if crate::fs::dcache::is_absent(root, &abs) {
             return Some(Err(LxError::ENOENT));
         }
-        tried.deps = Some(rcore_fs::vfs::Deps::default());
-        match root.lookup_walked(&abs, follow_max_depth, Some(&mut tried)) {
+        match crate::fs::dcache::walk(now, root, &abs, &abs, follow_max_depth, &mut tried) {
             Ok(inode) => {
-                crate::fs::dcache::remember(now, root, &abs, &inode, &tried);
                 *walked = tried;
                 Some(Ok(inode))
             }
             // No directory on the way was a question: the miss is the walk
             // from the working directory's too.
             Err(rcore_fs::vfs::FsError::EntryNotFound) if tried.gates.is_empty() => {
-                crate::fs::dcache::note_absent(now, root, &abs, &tried);
                 Some(Err(LxError::ENOENT))
             }
             Err(_) => None,
