@@ -1801,3 +1801,56 @@ fn the_syncobj_table_reads_only_a_gpu_holder_s_own_memory(
     assert_eq!(syncobj::query(h), Some(0));
     h
 }
+
+/// `lsusb` listed nothing on a machine with five xHCI controllers and a
+/// keyboard on one: `udrv-xhci` names its bus in `/sys/bus/usb` after the
+/// controller's PCI place, asks for it with `OP_PLACE`, and got
+/// `NOT_SUPPORTED`, because an xHCI's claim carries only its window and not
+/// the whole function. Where it sits is the bus's own record of the function
+/// whose BAR holds that window, and its holder is told; nothing else of the
+/// function comes with it.
+#[test]
+fn an_xhci_s_holder_is_told_where_its_controller_sits() {
+    use super::device_pci::{ECLIPSE_DEVICE_PCI_FN, OP_BAR, OP_CONFIG_READ, OP_PLACE};
+    udev::leave_xhci(None, true);
+    let bar = a_paddr();
+    let mut bars = [(0, 0); 6];
+    bars[0] = (bar, 0x1_0000);
+    udev::record_pci_function(udev::PciPlace {
+        bus: 0x17,
+        device: 0,
+        function: 2,
+        bars,
+        id: 0x10de_1ad8,
+        class: 0x0c_0330,
+    });
+    assert!(udev::reserve_pci_if(
+        udev::XHCI,
+        true,
+        0x10de_1ad8,
+        bar,
+        0x1_0000,
+        || Wiring {
+            irq: None,
+            vaddr: Some(a_window()),
+        }
+    ));
+    let index = (0..4096)
+        .find(|&i| udev::find(udev::XHCI, i).is_some_and(|d| d.paddr == bar))
+        .expect("the controller just reserved");
+    let kind = device_claim::ECLIPSE_DEVICE_XHCI;
+    let driver = a_process();
+    let other = a_process();
+    let pci = |proc: &Arc<Process>, op: usize| {
+        call(proc, ECLIPSE_DEVICE_PCI_FN, [kind, index, op, 0, 1, 0])
+    };
+    assert_eq!(pci(&driver, OP_PLACE), zx(ZxError::ACCESS_DENIED));
+    let mut words = [0u64; CLAIM_WORDS];
+    assert_eq!(claim(&driver, kind, index, ptr(&mut words)), 0);
+    assert_eq!(pci(&driver, OP_PLACE), 0x17 << 8 | 2);
+    assert_eq!(pci(&other, OP_PLACE), zx(ZxError::ACCESS_DENIED));
+    // The place is all: the function's BARs and configuration space stay
+    // with the claims that hand over the whole of it.
+    assert_eq!(pci(&driver, OP_BAR), zx(ZxError::NOT_SUPPORTED));
+    assert_eq!(pci(&driver, OP_CONFIG_READ), zx(ZxError::NOT_SUPPORTED));
+}

@@ -3127,6 +3127,13 @@ impl Xhci {
         self.listed_rev += 1;
     }
 
+    /// The `was` of [`Xhci::usb_announcement`] before anything has been
+    /// told: a revision the list never has, so the first look always says
+    /// something. A controller with nothing plugged into it is still a bus
+    /// with a root hub in `lsusb`, as on Linux; starting from 0 instead,
+    /// the revision of an empty list, it was never announced at all.
+    pub const NEVER_ANNOUNCED: u64 = u64::MAX;
+
     /// What to tell the kernel about this controller's devices, and the
     /// revision it is: `None` while nothing has changed since `was`.
     ///

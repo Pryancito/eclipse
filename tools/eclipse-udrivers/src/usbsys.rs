@@ -43,13 +43,24 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Its line of the announcement. The devices' address on the bus is
-    /// their slot: the controller hands out one per device and never two
-    /// alike, which is all `DEVNUM` has to be.
-    pub fn line(&self) -> String {
-        format!(
+    /// Its address on the bus, `DEVNUM`: its slot, one up. The controller
+    /// hands out one slot per device and never two alike, and slots start
+    /// at 1 -- which is the root hub's number, as on Linux, where the root
+    /// hub is device 1 and what is plugged in counts from 2. With the slot
+    /// as it was, the first device and the root hub were both
+    /// `Bus 001 Device 001`. `None` past 127, the most a USB address can
+    /// be, which the kernel turns down.
+    pub fn devnum(&self) -> Option<u32> {
+        let n = self.slot as u32 + 1;
+        (n <= MAX_DEVNUM).then_some(n)
+    }
+
+    /// Its line of the announcement, or `None` for a device with no
+    /// address to give it ([`Seen::devnum`]).
+    pub fn line(&self) -> Option<String> {
+        Some(format!(
             "{}\t{}\t{:04x}\t{:04x}\t{:04x}\t{:04x}\t{:02x}\t{:02x}\t{:02x}\t{}\t{}\t{}\t{}\t{}",
-            self.slot,
+            self.devnum()?,
             self.path,
             self.vendor,
             self.product,
@@ -63,9 +74,13 @@ impl Seen {
             clean(&self.maker),
             clean(&self.name),
             clean(&self.serial),
-        )
+        ))
     }
 }
+
+/// The highest `DEVNUM`: a USB address is 7 bits, and the kernel refuses a
+/// whole announcement with a number past it.
+pub const MAX_DEVNUM: u32 = 127;
 
 /// A string descriptor with nothing in it that the format -- or a file in
 /// `/sys` -- cannot carry. A device says what it likes in its strings, and a
@@ -105,8 +120,10 @@ pub fn speed_text(speed: u32) -> &'static str {
 pub fn announcement(bdf: &str, seen: &[Seen]) -> String {
     let mut text = String::from(bdf);
     text.push('\n');
-    for s in seen {
-        text.push_str(&s.line());
+    // A device with no number to give it is left out rather than losing
+    // every other device with it.
+    for line in seen.iter().filter_map(Seen::line) {
+        text.push_str(&line);
         text.push('\n');
     }
     text
@@ -138,10 +155,10 @@ mod tests {
     #[test]
     fn a_device_is_the_fourteen_fields_the_kernel_parses() {
         assert_eq!(
-            keyboard().line(),
-            "3\t2\t1a2c\t2d23\t0110\t0110\t00\t00\t00\t2\t12\tDaKai\tUSB Keyboard\t"
+            keyboard().line().unwrap(),
+            "4\t2\t1a2c\t2d23\t0110\t0110\t00\t00\t00\t2\t12\tDaKai\tUSB Keyboard\t"
         );
-        assert_eq!(keyboard().line().split('\t').count(), 14);
+        assert_eq!(keyboard().line().unwrap().split('\t').count(), 14);
     }
 
     #[test]
@@ -164,7 +181,7 @@ mod tests {
             name: String::from("  USB\u{7}Keyboard  "),
             ..keyboard()
         };
-        let line = nasty.line();
+        let line = nasty.line().unwrap();
         assert_eq!(line.split('\t').count(), 14);
         assert!(!line.contains('\n'));
         let f: Vec<&str> = line.split('\t').collect();
@@ -178,8 +195,51 @@ mod tests {
             name: "x".repeat(400),
             ..keyboard()
         };
-        let f: Vec<String> = long.line().split('\t').map(String::from).collect();
+        let f: Vec<String> = long.line().unwrap().split('\t').map(String::from).collect();
         assert_eq!(f[12].len(), 120);
+    }
+
+    /// The root hub is device 1 of its bus (the kernel lists it), and the
+    /// first slot a controller hands out is 1 too: the first device plugged
+    /// in and the root hub were both `Bus 001 Device 001` in `lsusb`.
+    #[test]
+    fn no_device_takes_the_root_hub_s_number() {
+        let first = Seen {
+            slot: 1,
+            ..keyboard()
+        };
+        assert_eq!(first.devnum(), Some(2));
+        let f: Vec<String> = first
+            .line()
+            .unwrap()
+            .split('\t')
+            .map(String::from)
+            .collect();
+        assert_eq!(f[0], "2");
+    }
+
+    /// A slot whose number would pass the 127 a USB address can be is left
+    /// out, and the devices beside it are still announced: the kernel turns
+    /// down a whole announcement with one bad line in it.
+    #[test]
+    fn a_device_with_no_address_left_does_not_lose_the_others() {
+        let last = Seen {
+            slot: 126,
+            ..keyboard()
+        };
+        let past = Seen {
+            slot: 127,
+            ..keyboard()
+        };
+        assert_eq!(last.devnum(), Some(127));
+        assert_eq!(past.devnum(), None);
+        let text = announcement("00:14.0", &[keyboard(), past, last]);
+        let numbers: Vec<&str> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').next().unwrap())
+            .collect();
+        assert_eq!(numbers, ["4", "127"]);
     }
 
     #[test]

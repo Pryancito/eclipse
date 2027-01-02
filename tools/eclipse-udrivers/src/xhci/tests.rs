@@ -1440,6 +1440,19 @@ fn what_the_kernel_is_told_changes_only_when_the_devices_do() {
     assert_ne!(rev2, rev);
 }
 
+/// A controller with nothing on it is announced too, once: its bus and
+/// root hub are how `lsusb` shows the controller was found at all. The
+/// driver's first look passes [`Xhci::NEVER_ANNOUNCED`].
+#[test]
+fn an_empty_controller_is_announced_once() {
+    let f = fake(64 * 1024);
+    let (text, rev) =
+        f.x.usb_announcement("00:14.0", Xhci::NEVER_ANNOUNCED)
+            .expect("the first look says something");
+    assert_eq!(text, "00:14.0\n");
+    assert!(f.x.usb_announcement("00:14.0", rev).is_none());
+}
+
 #[test]
 fn a_slot_handed_out_again_is_one_device_and_not_two() {
     let mut f = fake(64 * 1024);
@@ -1453,7 +1466,7 @@ fn a_slot_handed_out_again_is_one_device_and_not_two() {
     });
     let (text, _) = f.x.usb_announcement("00:14.0", 0).unwrap();
     assert_eq!(text.lines().count(), 2);
-    assert!(text.lines().nth(1).unwrap().starts_with("3\t5\t"));
+    assert!(text.lines().nth(1).unwrap().starts_with("4\t5\t"));
 }
 
 #[test]
