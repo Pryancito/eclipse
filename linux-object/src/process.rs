@@ -429,6 +429,9 @@ impl ProcessExt for Process {
 
     #[inline]
     fn linux(&self) -> &LinuxProcess {
+        if let Some(lp) = self.ext_as::<LinuxProcess>() {
+            return lp;
+        }
         // A failed downcast here is "impossible" (every process the Linux layer
         // creates carries the LinuxProcess ext, and ext is immutable) — so if
         // it ever fires it means either a kernel-internal Zircon process leaked
@@ -449,6 +452,9 @@ impl ProcessExt for Process {
 
     #[inline]
     fn try_linux(&self) -> Option<&LinuxProcess> {
+        if let Some(lp) = self.ext_as::<LinuxProcess>() {
+            return Some(lp);
+        }
         let lp = self.ext().downcast_ref::<LinuxProcess>()?;
         // A `try_` that answers "not a Linux process" would be wrong here: the
         // ext IS a LinuxProcess, its address is what moved. Returning `None`

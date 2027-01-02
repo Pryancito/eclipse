@@ -32,6 +32,11 @@ pub fn must_park(proc: &Process) -> bool {
     link_of(proc).is_some_and(|l| l.is_frozen())
 }
 
+/// [`must_park`] for a caller that has the Linux side of the process.
+pub fn linux_must_park(lp: &crate::process::LinuxProcess) -> bool {
+    lp.cgroup_link().is_frozen()
+}
+
 /// Tell the threads of `proc` its frozen state changed.
 pub fn wake(proc: &Arc<Process>) {
     settle_wake(

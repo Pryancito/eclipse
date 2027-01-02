@@ -4,6 +4,7 @@ use super::*;
 use alloc::sync::Arc;
 
 mod exception;
+mod ext_type;
 mod job;
 mod job_policy;
 mod process;

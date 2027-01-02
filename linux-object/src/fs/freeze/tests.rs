@@ -4,6 +4,8 @@
 //! filesystem freezes again. Both were `ENOTTY`, and the tests that need
 //! them did not run.
 
+extern crate std;
+
 use super::*;
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
@@ -61,4 +63,18 @@ fn a_freeze_is_of_one_filesystem() {
     assert!(!is_frozen(&b));
     assert_eq!(thaw(&b), Err(LxError::EINVAL));
     thaw(&a).unwrap();
+}
+
+/// Every system call asks on its way out whether it met a frozen
+/// filesystem, and it took the machine-wide lock to hear that nobody had.
+#[test]
+fn a_call_that_met_no_frozen_filesystem_waits_for_no_lock() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let held = HELD.lock();
+    assert!(held.is_empty(), "another test left a thread held");
+    let asker = std::thread::spawn(move || tx.send(take_held()).unwrap());
+    let answer = rx.recv_timeout(Duration::from_secs(5));
+    drop(held);
+    asker.join().unwrap();
+    assert_eq!(answer, Ok(None), "it waited for the lock");
 }

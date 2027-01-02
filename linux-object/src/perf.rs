@@ -104,7 +104,14 @@ pub fn sample_interval() -> u32 {
 /// the window where somebody is arming a boot tracer by hand.
 #[inline]
 pub fn should_time_syscall(perf: &ProcPerf) -> bool {
-    crate::boot_trace::enabled() || perf.should_time()
+    should_time_syscall_on(perf, kernel_hal::cpu::cpu_id())
+}
+
+/// [`should_time_syscall`] for a dispatcher that knows its CPU: it asks once
+/// per call, for this, the count and the record.
+#[inline]
+pub fn should_time_syscall_on(perf: &ProcPerf, cpu: u8) -> bool {
+    crate::boot_trace::enabled() || perf.should_time_on(cpu)
 }
 
 /// Record one completed syscall: bump the global tables and the calling
@@ -116,6 +123,14 @@ pub fn should_time_syscall(perf: &ProcPerf) -> bool {
 /// scaled here rather than at render time so the stored totals keep their
 /// units and no second counter is needed to divide by.
 pub fn record(proc: &LinuxProcess, num: u32, ns: u64, timed: bool) {
+    record_on(proc, kernel_hal::cpu::cpu_id(), num, ns, timed)
+}
+
+/// [`record`] into the counters of `cpu`, the one the call began on. It may
+/// have slept and come back on another: the counters are atomic, and which
+/// CPU's they are only matters for who shares the cache line.
+#[inline]
+pub fn record_on(proc: &LinuxProcess, cpu: u8, num: u32, ns: u64, timed: bool) {
     let scaled = if timed {
         ns.saturating_mul(sample_interval() as u64)
     } else {
@@ -131,7 +146,7 @@ pub fn record(proc: &LinuxProcess, num: u32, ns: u64, timed: bool) {
             SYS_NS[num as usize].fetch_add(scaled, Relaxed);
         }
     }
-    proc.perf().record(num, scaled, timed);
+    proc.perf().record_on(cpu, num, scaled, timed);
 }
 
 /// Per-process syscall accounting, stored inline on [`LinuxProcess`] so it is
@@ -198,14 +213,18 @@ impl ProcPerf {
         }
     }
 
-    /// The shard of the CPU this runs on, made on its first call there.
-    fn shard(&self) -> &CallShard {
-        let cpu = kernel_hal::cpu::cpu_id() as usize % CALL_SHARDS;
-        self.shards[cpu].call_once(CallShard::new)
+    /// The shard of `cpu`, made on its first call there.
+    fn shard(&self, cpu: u8) -> &CallShard {
+        self.shards[cpu as usize % CALL_SHARDS].call_once(CallShard::new)
     }
 
+    #[cfg(test)]
     fn record(&self, num: u32, ns: u64, timed: bool) {
-        let shard = self.shard();
+        self.record_on(kernel_hal::cpu::cpu_id(), num, ns, timed)
+    }
+
+    fn record_on(&self, cpu: u8, num: u32, ns: u64, timed: bool) {
+        let shard = self.shard(cpu);
         shard.count.fetch_add(1, Relaxed);
         // `ns` is already zero when untimed, so dropping this guard changes
         // no reading: it is an *equivalent* mutant, and no unit test can
@@ -253,11 +272,17 @@ impl ProcPerf {
     /// interval.
     #[inline]
     pub fn should_time(&self) -> bool {
+        self.should_time_on(kernel_hal::cpu::cpu_id())
+    }
+
+    /// [`Self::should_time`] by the shard of `cpu`.
+    #[inline]
+    fn should_time_on(&self, cpu: u8) -> bool {
         let n = sample_interval();
         // `n == 1` first only to skip the divide in exact mode; the
         // remainder would answer the same.
         n == 1
-            || self.shards[kernel_hal::cpu::cpu_id() as usize % CALL_SHARDS]
+            || self.shards[cpu as usize % CALL_SHARDS]
                 .get()
                 .map_or(0, |shard| shard.count.load(Relaxed))
                 .is_multiple_of(n as u64)
