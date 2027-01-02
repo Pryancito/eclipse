@@ -1,11 +1,11 @@
 use super::apk_closure_fits_image;
 
-/// El arco que rompio: su imagen va de `-initrd` en un invitado de 1 GiB.
+/// El arco que rompio: su imagen va de `-initrd`, dentro de la RAM del invitado.
 #[test]
 fn riscv64_no_carga_el_cierre_de_apk() {
     assert!(
         !apk_closure_fits_image("riscv64"),
-        "la imagen de riscv64 la carga QEMU en la RAM del invitado (-initrd, -m 1G); \
+        "la imagen de riscv64 la carga QEMU en la RAM del invitado (-initrd); \
          con el cierre del escritorio dentro sale de 1,3 GiB y no arranca"
     );
 }

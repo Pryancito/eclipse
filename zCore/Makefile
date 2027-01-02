@@ -424,11 +424,18 @@ else ifeq ($(ARCH), riscv64)
   # the device tree says the hart has it, so a QEMU without this is still a
   # working machine, just one whose Zircon user space cannot start. `vlen`
   # is well inside the width the user context is sized for (VLEN 256).
+  #
+  # `-m 2G`: the root filesystem travels inside the guest's memory (`-initrd`).
+  # From 1 GiB up, QEMU 10 puts it 512 MiB into RAM (8.2: 128 MiB) and
+  # the device tree after it, so 1 GiB left 508 MiB for the image and the
+  # machine did not start: "No enough memory to place DTB after kernel/initrd".
+  # `RISCV64_GUEST_MIB` (xtask/src/linux/image.rs) is this number, and a test
+  # there reads it from here.
   qemu_opts += \
 		-machine virt \
 		-cpu rv64,v=true,vlen=128,vext_spec=v1.0 \
 		-bios default \
-		-m 1G \
+		-m 2G \
 		-no-reboot \
 		-serial mon:stdio \
 		-serial file:/tmp/serial.out \
