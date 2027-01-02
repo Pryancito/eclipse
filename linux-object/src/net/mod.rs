@@ -2178,6 +2178,12 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// for a socket whose connection is somewhere else to hear what the
     /// option makes of it (`TCP_NOTSENT_LOWAT`: what a write may take).
     async fn tcp_settle(&self, _level: usize, _opt: usize) {}
+    /// Whether a send may open a connection
+    /// ([`fastopen_send`](Self::fastopen_send)): TCP alone. Asked first, as
+    /// that question is a boxed future even for a socket that says no.
+    fn opens_with_send(&self) -> bool {
+        false
+    }
     /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
     /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
     /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how
@@ -2185,6 +2191,7 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// is made (the caller sends the rest as any send), or with the error;
     /// `None` for a send that is no such thing, which the caller makes as
     /// any. `nonblock` is `MSG_DONTWAIT` or `O_NONBLOCK`.
+    /// Only for a socket that [may open one](Self::opens_with_send).
     async fn fastopen_send(
         &self,
         _data: &[u8],

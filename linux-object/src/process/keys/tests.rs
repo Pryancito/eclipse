@@ -11,7 +11,7 @@ fn creds(uid: u32, gid: u32) -> Credentials {
     c.egid = gid;
     c.sgid = gid;
     c.fsgid = gid;
-    c.groups.clear();
+    c.groups = Vec::new().into();
     if uid != 0 {
         c.caps.effective = 0;
         c.caps.permitted = 0;

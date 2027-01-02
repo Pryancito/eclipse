@@ -426,8 +426,11 @@ impl dyn INode {
 /// link leads.
 #[derive(Default, Clone)]
 pub struct Walked {
-    /// The names, from the root.
-    pub names: Vec<String>,
+    /// The names, from the root, back to back with a `/` before each:
+    /// `/usr/lib`, and nothing at the root. A name holds no `/`, so they
+    /// are told apart; a string for each was an allocation per directory
+    /// of every walk, and three more to join them into [`Self::path`].
+    pub names: String,
     /// The root of whoever walks: where an absolute target starts over, and
     /// what a `..` out of a file system reached without the mounts climbs
     /// back through. Without it an absolute target starts over at the root
@@ -553,9 +556,7 @@ impl Walked {
             self.base = Some(String::from(path));
             return;
         }
-        for name in path.split('/') {
-            self.enter(String::from(name));
-        }
+        put_names(&mut self.names, path);
     }
 
     /// [`Self::set`], with a path the caller has no other use for.
@@ -574,12 +575,8 @@ impl Walked {
             return;
         };
         let after = core::mem::take(&mut self.names);
-        for name in base.split('/') {
-            self.enter(String::from(name));
-        }
-        for name in after {
-            self.enter(name);
-        }
+        put_names(&mut self.names, &base);
+        self.names.push_str(&after);
     }
 
     /// The first name from the root, [`Self::base`]'s if there is one.
@@ -588,19 +585,15 @@ impl Walked {
             Some(base) => base.split('/').find(|n| !n.is_empty() && *n != "."),
             None => None,
         }
-        .or_else(|| self.names.first().map(String::as_str))
+        .or_else(|| self.names.split('/').nth(1))
     }
 
     /// One step down to `name`, or up for `..`.
-    pub fn enter(&mut self, name: String) {
-        match name.as_str() {
-            "" | "." => {}
-            ".." => {
-                self.split_base();
-                self.names.pop();
-            }
-            _ => self.names.push(name),
+    pub fn enter(&mut self, name: &str) {
+        if name == ".." {
+            self.split_base();
         }
+        put_name(&mut self.names, name);
     }
 
     /// Through a magic link to what is named `name`, keeping the root.
@@ -611,12 +604,14 @@ impl Walked {
 
     /// The path, from the root.
     pub fn path(&self) -> String {
-        if self.base.is_some() {
-            let mut whole = self.clone();
-            whole.split_base();
-            return whole.path();
+        let base = self.base.as_deref().unwrap_or("");
+        let mut path = String::with_capacity(1 + base.len() + self.names.len());
+        put_names(&mut path, base);
+        path.push_str(&self.names);
+        if path.is_empty() {
+            path.push('/');
         }
-        String::from("/") + &self.names.join("/")
+        path
     }
 
     /// Whether [`Self::path`] is `path`, without building it.
@@ -631,7 +626,7 @@ impl Walked {
         let here = base
             .split('/')
             .filter(|n| !matches!(*n, "" | "."))
-            .chain(self.names.iter().map(String::as_str));
+            .chain(self.names.split('/').skip(1));
         // `"".split('/')` gives one empty name; the root has none.
         here.eq(rest.split('/').filter(|_| !rest.is_empty()))
     }
@@ -671,7 +666,7 @@ impl Walked {
         if let Err(FsError::DirRemoved) = found {
             return found;
         }
-        let (Some(root), Some((_, parent))) = (&self.root, self.names.split_last()) else {
+        let (Some(root), Some((parent, _))) = (&self.root, self.names.rsplit_once('/')) else {
             return found;
         };
         if let Ok(up) = found {
@@ -680,7 +675,31 @@ impl Walked {
                 return Ok(up);
             }
         }
-        root.lookup(&parent.join("/"))
+        root.lookup(parent.strip_prefix('/').unwrap_or(parent))
+    }
+}
+
+/// One step down from the directory `names` leads to (see
+/// [`Walked::names`]), or up for `..`.
+fn put_name(names: &mut String, name: &str) {
+    match name {
+        "" | "." => {}
+        ".." => names.truncate(names.rfind('/').unwrap_or(0)),
+        _ => {
+            if names.capacity() == 0 {
+                // Room for a typical path at once.
+                names.reserve(64);
+            }
+            names.push('/');
+            names.push_str(name);
+        }
+    }
+}
+
+/// [`put_name`] for each name of `path`.
+fn put_names(names: &mut String, path: &str) {
+    for name in path.split('/') {
+        put_name(names, name);
     }
 }
 
@@ -728,12 +747,9 @@ fn lookup_with_budget(
             walked.base = None;
             walked.root.clone()
         });
-        (
-            root.unwrap_or_else(|| start.fs().root_inode()),
-            String::from(rest),
-        )
+        (root.unwrap_or_else(|| start.fs().root_inode()), rest)
     } else {
-        (start.find(".")?, String::from(path))
+        (start.find(".")?, path)
     };
 
     // What the symlink check below already read of `result`, so the next
@@ -753,10 +769,8 @@ fn lookup_with_budget(
         let (name, on_the_way) = match rest_path.find('/') {
             None => (core::mem::take(&mut rest_path), false),
             Some(pos) => {
-                let name = String::from(&rest_path[0..pos]);
-                // In place: a new string for the rest at every component
-                // was one more allocation per name walked.
-                rest_path.drain(..=pos);
+                let name = &rest_path[..pos];
+                rest_path = &rest_path[pos + 1..];
                 (name, true)
             }
         };
@@ -768,7 +782,7 @@ fn lookup_with_budget(
             // Before the lookup: a name that is not there is a dependency
             // too, of the miss.
             if let Some(deps) = walked.deps.as_mut() {
-                deps.push(here.dev, here.inode, &name);
+                deps.push(here.dev, here.inode, name);
             }
         }
         let inode = match walked.as_deref_mut() {
@@ -777,7 +791,7 @@ fn lookup_with_budget(
                 walked.split_base();
                 walked.up(&*result)?
             }
-            _ => result.find(&name)?,
+            _ => result.find(name)?,
         };
         // Handle symlink. A link on the way is followed by every walk; the
         // last component only by one asked to follow it, and otherwise it is
@@ -811,7 +825,7 @@ fn lookup_with_budget(
             let link_path = read_symlink(&*inode)?;
             // result remains unchanged: a relative target is resolved from the
             // directory that holds the link.
-            let new_path = link_path + "/" + &rest_path;
+            let new_path = link_path + "/" + rest_path;
             return lookup_with_budget(&*result, &new_path, budget - 1, follow_last, walked);
         } else {
             result = inode;
@@ -1747,11 +1761,40 @@ mod lookup_tests {
         // A walk from a directory goes on from that directory's name.
         let sub = real.children.lock()["sub"].clone();
         let mut walked = Walked::at("/real//./sub");
-        assert_eq!(walked.names, ["real", "sub"]);
+        assert_eq!(walked.names, "/real/sub");
         (&*sub as &dyn INode)
             .lookup_walked("../up", 4, Some(&mut walked))
             .unwrap();
         assert_eq!(walked.path(), "/real/f");
+    }
+
+    /// A walk asks the heap the same however many names it goes through, and
+    /// the path it ends at is one string.
+    #[test]
+    fn a_walk_asks_the_heap_nothing_for_each_name() {
+        use crate::heap_requests::requests;
+        let tree = tree();
+        let root = &tree.root;
+        root.dir("a").dir("b").dir("c").dir("d");
+        let walk = |path: &str| {
+            let mut walked = Walked::default();
+            walked.root = Some(root.clone());
+            let (asked, found) =
+                requests(|| (&**root as &dyn INode).lookup_walked(path, 8, Some(&mut walked)));
+            found.unwrap();
+            (asked, walked)
+        };
+        let (one, _) = walk("/a");
+        let (four, walked) = walk("/a/b/c/d");
+        assert_eq!(one, four);
+        assert_eq!(requests(|| walked.path()), (1, "/a/b/c/d".into()));
+        let mut nameless = Walked {
+            nameless: true,
+            ..Walked::default()
+        };
+        nameless.set("//a/./b/../c");
+        nameless.enter("d");
+        assert_eq!(requests(|| nameless.path()), (1, "/a/c/d".into()));
     }
 
     /// A walk that only wants the inode keeps the start's path whole until
@@ -1809,7 +1852,7 @@ mod lookup_tests {
             .lookup_walked("deeper", 8, Some(&mut nameless))
             .unwrap();
         assert_eq!(nameless.base.as_deref(), Some("/real/sub"));
-        assert_eq!(nameless.names, ["deeper"]);
+        assert_eq!(nameless.names, "/deeper");
         assert_eq!(nameless.path(), "/real/sub/deeper");
     }
 

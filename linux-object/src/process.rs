@@ -245,7 +245,9 @@ pub struct Credentials {
     pub fsuid: u32,
     /// The group half of the same story, and what `in_group_p()` asks.
     pub fsgid: u32,
-    pub groups: Vec<u32>,
+    /// Shared, not copied: every open, stat and access takes a snapshot of
+    /// these credentials, and a copy of the list was a heap request in each.
+    pub groups: Arc<[u32]>,
     pub umask: u16,
     /// The capability sets, which every privilege check asks
     /// ([`Credentials::capable`]) and the `set*uid` calls and `execve` move.
@@ -285,7 +287,7 @@ impl Default for Credentials {
             sgid: ROOT_UID,
             fsuid: ROOT_UID,
             fsgid: ROOT_UID,
-            groups: vec![ROOT_UID],
+            groups: Arc::new([ROOT_UID]),
             umask: 0o022,
             caps: Capabilities::ROOT,
             user_ns: UserNamespace::initial(),
@@ -3310,7 +3312,7 @@ impl LinuxProcess {
 
     /// Get supplementary groups.
     pub fn groups(&self) -> Vec<u32> {
-        self.lock_creds().credentials.groups.clone()
+        self.lock_creds().credentials.groups.to_vec()
     }
 
     /// Get umask.
@@ -4019,7 +4021,7 @@ impl LinuxProcess {
     /// Set supplementary groups.
     pub fn set_groups(&self, groups: Vec<u32>) {
         let mut inner = self.lock_creds_mut();
-        inner.credentials.groups = groups;
+        inner.credentials.groups = groups.into();
         // `kern_setgroups()` calls `setsugid(p)` unconditionally -- it does
         // not compare the lists first, and neither does this.
         inner.sugid = true;

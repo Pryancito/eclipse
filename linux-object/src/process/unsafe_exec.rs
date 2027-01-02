@@ -105,7 +105,7 @@ mod tests {
         c.rgid = USER;
         c.set_egid(USER);
         c.sgid = USER;
-        c.groups = vec![USER];
+        c.groups = vec![USER].into();
         c.caps.permitted = 0;
         c.caps.effective = 0;
         inner

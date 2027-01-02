@@ -852,7 +852,7 @@ impl Syscall<'_> {
                                     Err(e) => return Err(e),
                                 }
                             } else {
-                                walked.enter(String::from(file_name));
+                                walked.enter(file_name);
                                 file_inode
                             };
                             let metadata = file_inode.metadata()?;
@@ -932,7 +932,7 @@ impl Syscall<'_> {
                                     ),
                                 )?;
                             }
-                            walked.enter(String::from(file_name));
+                            walked.enter(file_name);
                             (inode, true, walked)
                         }
                         Err(e) => return Err(LxError::from(e)),
@@ -978,7 +978,7 @@ impl Syscall<'_> {
                     let (dir_path, file_name) = split_path(path);
                     let (dir_inode, mut walked) = proc.lookup_parent_walked(dir_fd, dir_path)?;
                     let inode = dir_inode.find(file_name)?;
-                    walked.enter(String::from(file_name));
+                    walked.enter(file_name);
                     (inode, walked)
                 } else {
                     proc.lookup_inode_walked(dir_fd, path, true)?

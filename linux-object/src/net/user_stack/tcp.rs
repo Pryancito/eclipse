@@ -2480,6 +2480,10 @@ impl Socket for ServedTcpSocket {
         }))
     }
 
+    fn opens_with_send(&self) -> bool {
+        true
+    }
+
     async fn fastopen_send(
         &self,
         data: &[u8],

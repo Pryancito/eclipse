@@ -29,7 +29,7 @@ fn creds(ruid: u32, euid: u32, suid: u32) -> Credentials {
         sgid: suid,
         fsuid: euid,
         fsgid: euid,
-        groups: Vec::new(),
+        groups: Vec::new().into(),
         umask: 0o022,
         caps: Capabilities::for_uids(ruid, euid, suid),
         user_ns: crate::process::UserNamespace::initial(),

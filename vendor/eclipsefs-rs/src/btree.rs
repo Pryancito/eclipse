@@ -1059,6 +1059,69 @@ impl Store {
         })
     }
 
+    /// [`around`](Self::around) through `&self`.
+    pub fn around_shared(
+        &self,
+        root: &Root,
+        key: &Key,
+        hi: &Key,
+        limit: usize,
+        mut f: impl FnMut(&Key, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        enum Then {
+            Done,
+            Down(u64, u64),
+            From(Key, usize),
+        }
+        let (mut b, mut level, mut gen) = (root.bytenr, root.level, None);
+        let mut next: Option<Key> = None;
+        let (lo, left) = loop {
+            let then = self.with_node_shared(b, level, gen, Some(root.gen), |n| match &n.body {
+                Body::Leaf(items) => {
+                    let i = items.partition_point(|(k, _)| k <= key);
+                    if let Some((k, d)) = i.checked_sub(1).map(|i| &items[i]) {
+                        f(k, d)?;
+                    }
+                    let mut left = limit;
+                    for (k, d) in &items[i..] {
+                        if left == 0 || k > hi {
+                            return Ok(Then::Done);
+                        }
+                        f(k, d)?;
+                        left -= 1;
+                    }
+                    Ok(match next {
+                        Some(n) if left > 0 && n <= *hi => Then::From(n, left),
+                        _ => Then::Done,
+                    })
+                }
+                Body::Internal(ptrs) => {
+                    let i = ptrs.partition_point(|p| p.key <= *key);
+                    if let Some(p) = ptrs.get(i.max(1)) {
+                        next = Some(p.key);
+                    }
+                    let p = ptrs
+                        .get(i.saturating_sub(1))
+                        .ok_or(Error::Corrupt("empty tree node"))?;
+                    Ok(Then::Down(p.bytenr, p.gen))
+                }
+            })?;
+            match then {
+                Then::Done => return Ok(()),
+                Then::From(n, left) => break (n, left),
+                Then::Down(nb, ng) => {
+                    b = nb;
+                    gen = Some(ng);
+                    level = level.checked_sub(1).ok_or(Error::Corrupt("tree level"))?;
+                }
+            }
+        };
+        for (k, d) in self.range_shared(root, &lo, hi, left)? {
+            f(&k, &d)?;
+        }
+        Ok(())
+    }
+
     /// Walk down to the leaf `key` belongs in and run `f` on its items and
     /// how many of them are `<= key`; `None` when every item is greater.
     fn descend_shared<R>(
@@ -2277,6 +2340,13 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(got, want, "{id} {at} {span} {limit}");
+                got.clear();
+                st.around_shared(&root, &key, &hi, limit, |k, d| {
+                    got.push((*k, d.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, want, "shared: {id} {at} {span} {limit}");
             }
         }
     }

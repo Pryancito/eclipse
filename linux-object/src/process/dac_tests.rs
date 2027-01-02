@@ -20,7 +20,7 @@ fn user(uid: u32, gid: u32) -> Credentials {
         sgid: gid,
         fsuid: uid,
         fsgid: gid,
-        groups: Vec::new(),
+        groups: Vec::new().into(),
         umask: 0o022,
         caps: Capabilities::for_uids(uid, uid, uid),
         user_ns: crate::process::UserNamespace::initial(),
@@ -80,7 +80,7 @@ fn a_dropped_effective_gid_loses_group_access() {
 #[test]
 fn a_supplementary_group_counts_on_both_paths() {
     let mut member = user(4242, OTHER_GROUP);
-    member.groups = vec![7, GROUP, 9];
+    member.groups = vec![7, GROUP, 9].into();
     assert!(may(&member, 0o060, 0o6, true));
     assert!(may(&member, 0o060, 0o6, false));
     let outsider = user(4242, OTHER_GROUP);
@@ -161,7 +161,7 @@ fn setgid_is_stripped_only_from_a_caller_outside_the_file_group() {
         "setgid stripped, setuid kept"
     );
     // A supplementary membership is membership.
-    owner_outside.groups = vec![GROUP];
+    owner_outside.groups = vec![GROUP].into();
     assert_eq!(chmod(&owner_outside, 0o644, 0o2755), Ok(0o2755));
     // And, per `in_group_p`, the REAL gid is not.
     let mut owner_real_only = user(OWNER, GROUP);

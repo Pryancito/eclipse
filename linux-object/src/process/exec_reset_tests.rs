@@ -30,7 +30,7 @@ fn a_process_about_to_exec() -> LinuxProcessInner {
     // Its own group, not root's: `secureexec` asks whether the effective
     // group is one this process already held, and a fixture left in group
     // 0 answers that question for a user who is not in group 0.
-    inner.credentials.groups = vec![1000];
+    inner.credentials.groups = vec![1000].into();
     inner
 }
 
@@ -350,7 +350,7 @@ fn falling_back_to_a_group_the_caller_already_held_grants_nothing() {
     let mut inner = a_process_about_to_exec();
     inner.credentials.set_egid(ROOT_UID);
     inner.credentials.sgid = ROOT_UID;
-    inner.credentials.groups = vec![1000];
+    inner.credentials.groups = vec![1000].into();
     assert!(!inner.apply_exec_ids_from_a_normal_mount(0o2754, ROOT_UID, 1000));
     assert_eq!(inner.credentials.egid, 1000);
 }
@@ -365,7 +365,7 @@ fn a_group_the_caller_did_not_hold_is_a_raise_even_back_to_its_own() {
     let mut inner = a_process_about_to_exec();
     inner.credentials.set_egid(ROOT_UID);
     inner.credentials.sgid = ROOT_UID;
-    inner.credentials.groups = vec![ROOT_UID];
+    inner.credentials.groups = vec![ROOT_UID].into();
     assert!(inner.apply_exec_ids_from_a_normal_mount(0o2754, ROOT_UID, 1000));
     assert_eq!(inner.credentials.egid, 1000);
 }
@@ -390,7 +390,7 @@ fn an_ordinary_user_in_no_supplementary_group_is_not_secure_either() {
     // an ordinary `execve` and secure mode. Every other fixture in this
     // file carries its own gid in the list and so never asks it.
     let mut inner = a_process_about_to_exec();
-    inner.credentials.groups = Vec::new();
+    inner.credentials.groups = Vec::new().into();
     assert!(
         !inner.apply_exec_ids_from_a_normal_mount(0o0755, 1000, 1000),
         "an exec that moves nothing is not a raise, list or no list"

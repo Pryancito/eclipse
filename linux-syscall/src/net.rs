@@ -1789,10 +1789,14 @@ impl Syscall<'_> {
     ) -> SysResult {
         let socket = file_like.as_socket()?;
         let fastopen = flags & MSG_FASTOPEN != 0;
-        if let Some(first) = socket
-            .fastopen_send(data, endpoint.clone(), fastopen, !mode.wait)
-            .await
-        {
+        let first = if socket.opens_with_send() {
+            socket
+                .fastopen_send(data, endpoint.clone(), fastopen, !mode.wait)
+                .await
+        } else {
+            None
+        };
+        if let Some(first) = first {
             let n = first?;
             if !mode.wait || n >= data.len() {
                 return Ok(n);
@@ -2188,20 +2192,13 @@ impl Syscall<'_> {
         // infallible allocation of the full gather size (up to SYSCALL_IO_MAX
         // for the stream short path, and that path used `vec![0; IO_MAX]` too).
         let io_cap = message_io_cap(&file_like);
-        let data = {
-            let want = if total > io_cap {
-                if !matches!(sock_type, Some(SocketType::SOCK_STREAM)) {
-                    return Err(LxError::EMSGSIZE);
-                }
-                io_cap
-            } else {
-                total
-            };
-            let mut buf = crate::try_zeroed_buf(want)?;
-            let n = iovs.read_bytes_at(skip, &mut buf)?;
-            buf.truncate(n);
-            buf
-        };
+        if total > io_cap && !matches!(sock_type, Some(SocketType::SOCK_STREAM)) {
+            return Err(LxError::EMSGSIZE);
+        }
+        // A small message, as most are, stays off the heap.
+        let mut gathered = crate::RecvBuf::new(total.min(io_cap))?;
+        let n = iovs.read_bytes_at(skip, gathered.buf())?;
+        let data = gathered.wrote(n);
 
         // SCM_RIGHTS: resolve any attached fds before queueing the bytes.
         let (mut passed_fds, creds) = if scm_control_action(
@@ -2265,7 +2262,7 @@ impl Syscall<'_> {
         let mut sent = self
             .send_cut(
                 &file_like,
-                (&data, &iovs, skip),
+                (data, &iovs, skip),
                 endpoint.clone(),
                 mode,
                 flags,
@@ -2285,14 +2282,13 @@ impl Syscall<'_> {
         // with what went in before it, and without `SIGPIPE`, which Linux
         // sends only when nothing was sent.
         let mut taken = data.len();
-        let mut chunk = data;
         while sent == taken && sent < total {
             let want = (total - sent).min(io_cap);
-            chunk.resize(want, 0);
-            match iovs.read_bytes_at(skip + sent, &mut chunk) {
-                Ok(n) if n > 0 => chunk.truncate(n),
+            // As much as the first copy had room for, so it fits again.
+            let chunk = match iovs.read_bytes_at(skip + sent, &mut gathered.buf()[..want]) {
+                Ok(n) if n > 0 => gathered.wrote(n),
                 _ => break,
-            }
+            };
             let later = SendMode {
                 sigpipe: false,
                 ..mode
@@ -2300,7 +2296,7 @@ impl Syscall<'_> {
             match self
                 .send_all(
                     &file_like,
-                    &chunk,
+                    chunk,
                     endpoint.clone(),
                     later,
                     &mut Vec::new(),

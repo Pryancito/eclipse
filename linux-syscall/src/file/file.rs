@@ -781,11 +781,12 @@ impl Syscall<'_> {
             .downcast_ref::<linux_object::fs::File>()
             .filter(|file| file.is_block_dev());
         let _turn = served_write_turn(&file_like).await;
-        let mut buf =
-            crate::try_zeroed_buf(total.min(crate::net::message_io_cap_for(&file_like, true)))?;
+        let mut gathered =
+            crate::RecvBuf::new(total.min(crate::net::message_io_cap_for(&file_like, true)))?;
         let mut written = 0usize;
         while written < total {
-            let n = iovs.read_bytes_at(written, &mut buf)?;
+            let n = iovs.read_bytes_at(written, gathered.buf())?;
+            let buf = gathered.wrote(n);
             if n == 0 {
                 break;
             }

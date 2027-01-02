@@ -40,7 +40,7 @@ fn creds(ruid: u32, euid: u32, suid: u32) -> Credentials {
         sgid: suid,
         fsuid: euid,
         fsgid: euid,
-        groups: Vec::new(),
+        groups: Vec::new().into(),
         umask: 0o022,
         caps: Capabilities::for_uids(ruid, euid, suid),
         user_ns: crate::process::UserNamespace::initial(),
@@ -518,7 +518,7 @@ fn a_member_of_the_group_keeps_the_set_group_id_bit() {
 
     // And a supplementary group counts, which is what `in_group_p()` reads.
     let proc = creator_acting_as(REAL);
-    proc.inner.lock().credentials.groups.push(SPOOL);
+    proc.set_groups(vec![SPOOL]);
     let inode: Arc<dyn INode> = Owned::new();
     proc.initialize_created_metadata(&inode, Some(&a_shared_directory(SPOOL)), 0o2755, false)
         .unwrap();

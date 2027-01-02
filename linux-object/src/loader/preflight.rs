@@ -1203,7 +1203,7 @@ mod tests {
             egid: 1000,
             sgid: 1000,
             fsgid: 1000,
-            groups: vec![1000],
+            groups: vec![1000].into(),
             caps: crate::process::Capabilities::for_uids(1000, 1000, 1000),
             ..Credentials::default()
         };
@@ -1244,7 +1244,7 @@ mod tests {
             egid: 1000,
             sgid: 1000,
             fsgid: 1000,
-            groups: vec![1000],
+            groups: vec![1000].into(),
             caps: crate::process::Capabilities::for_uids(1000, 1000, 1000),
             ..Credentials::default()
         };

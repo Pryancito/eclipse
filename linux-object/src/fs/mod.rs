@@ -873,10 +873,10 @@ fn origin_in(mounts: &[MountEntry], path: &str) -> Option<(String, String, Strin
     let path = normalize_mount_target(path);
     let on = mounts
         .iter()
-        .filter(|m| path_is_under(&path, &m.target))
+        .filter(|m| path_is_under(path, &m.target))
         .max_by_key(|m| m.target.len())?;
     let inside = match on.target.as_str() {
-        "/" => path.as_str(),
+        "/" => path,
         target => &path[target.len()..],
     };
     let root = match inside {
@@ -947,7 +947,7 @@ fn unmount_in(mounts: &[MountEntry], target: &str, detach: bool) -> LxResult<Unm
 fn unmount_in_stacked(mounts: &[MountEntry], target: &str, detach: bool) -> LxResult<Unmount> {
     let target = normalize_mount_target(target);
     if target != "/" {
-        return unmount_in(mounts, &target, detach);
+        return unmount_in(mounts, target, detach);
     }
     let at_root: Vec<&MountEntry> = mounts.iter().filter(|m| m.target == "/").collect();
     if at_root.len() < 2 {
@@ -1010,7 +1010,7 @@ fn pivoted_path(path: &str, new_root: &str, rel: &str) -> String {
     if let Some(rest) = path.strip_prefix(new_root).filter(|r| r.starts_with('/')) {
         return String::from(rest);
     }
-    old_root_path(&path, rel)
+    old_root_path(path, rel)
 }
 
 /// Where `path`, named from the old root, is after a `pivot_root` that put
@@ -1104,7 +1104,7 @@ pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<
     // `sync_filesystem` before a volume goes read-only: what was changed is
     // on the disk for whoever reads it there next (quotacheck, an fsck).
     if flags & mount_state::MS_BIND == 0 && mount_state::flags_read_only(flags, data) {
-        if let Ok(node) = mount_ops::resolve_in(&ns, &normalize_mount_target(target)) {
+        if let Ok(node) = mount_ops::resolve_in(&ns, normalize_mount_target(target)) {
             if let Some(fs) = node.mounted_inner_fs() {
                 let _ = fs.sync();
             }
@@ -1138,7 +1138,7 @@ fn btrfs_remount_words(
     };
     let mut o = btrfs_opts::from_line(&line);
     let rest = o.apply(data, mount_state::flags_read_only(flags, data))?;
-    let node = mount_ops::resolve_in(ns, &norm)?;
+    let node = mount_ops::resolve_in(ns, norm)?;
     let fs = node.mounted_inner_fs().unwrap_or_else(|| node.backing_fs());
     Ok(Some(btrfs_opts::line_words(&fs, &o, &rest)))
 }
@@ -1219,7 +1219,7 @@ fn move_entry(mounts: &mut [MountEntry], old_target: &str, new_target: &str) -> 
     // It hangs from whatever is at its new place now (`attach_mnt`), and it
     // cannot be its own parent.
     let parent = mountinfo::parent_of(
-        &new_target,
+        new_target,
         mounts
             .iter()
             .enumerate()
@@ -1230,22 +1230,22 @@ fn move_entry(mounts: &mut [MountEntry], old_target: &str, new_target: &str) -> 
     // the place it had under it.
     let below = descendants(mounts, mounts[at].id);
     for m in mounts.iter_mut().filter(|m| below.contains(&m.id)) {
-        if let Some(rest) = m.target.strip_prefix(old_target.as_str()) {
+        if let Some(rest) = m.target.strip_prefix(old_target) {
             m.target = alloc::format!("{}{}", new_target.trim_end_matches('/'), rest);
         }
     }
     let entry = &mut mounts[at];
-    entry.target = new_target;
+    entry.target = String::from(new_target);
     entry.parent = parent;
     Ok(())
 }
 
-fn normalize_mount_target(path: &str) -> String {
+fn normalize_mount_target(path: &str) -> &str {
     let path = path.trim();
     if path.is_empty() || path == "/" {
-        String::from("/")
+        "/"
     } else {
-        String::from(path.trim_end_matches('/'))
+        path.trim_end_matches('/')
     }
 }
 
@@ -1356,7 +1356,7 @@ fn mount_flag_from<'a>(path: &str, mounts: impl Iterator<Item = (&'a str, bool)>
 fn mount_at<'a, T>(path: &str, mounts: impl Iterator<Item = (&'a str, T)>) -> Option<T> {
     let path = normalize_mount_target(path);
     mounts
-        .filter(|(target, _)| path_is_under(&path, target))
+        .filter(|(target, _)| path_is_under(path, target))
         .max_by_key(|(target, _)| target.len())
         .map(|(_, it)| it)
 }

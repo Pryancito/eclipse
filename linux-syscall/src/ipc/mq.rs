@@ -77,7 +77,7 @@ impl Syscall<'_> {
             sys_resource: cred.capable(CAP_SYS_RESOURCE),
             umask: cred.umask as u32,
             rlimit_msgqueue: rlimit,
-            groups: cred.groups,
+            groups: cred.groups.to_vec(),
         }
     }
 

@@ -231,3 +231,39 @@ fn an_entry_a_full_look_found_ready_is_not_passed_by_the_next_quick_look() {
         "and the quick look after it does not pass an entry known to be ready"
     );
 }
+
+/// A wait works with the lists of the one before it: once they have grown,
+/// one that finds nothing asks the heap for nothing, and one that finds
+/// something only for its answer.
+#[test]
+fn a_wait_asks_the_heap_only_for_its_answer() {
+    use crate::heap_requests::requests;
+    let file = probe();
+    let ep = watching(&file);
+    assert_eq!(wait_once(&ep, 0), Some(alloc::vec![]));
+    let look = || {
+        next_look_quick(&ep);
+        let mut wait = alloc::boxed::Box::pin(ep.wait(8, 0));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        requests(|| core::future::Future::poll(wait.as_mut(), &mut cx).map(|r| r.unwrap().len()))
+    };
+    assert_eq!(look(), (0, core::task::Poll::Ready(0)));
+    file.ready.store(true, Ordering::Relaxed);
+    file.bus.lock().set(Event::READABLE);
+    let _ = look();
+    assert_eq!(look(), (1, core::task::Poll::Ready(1)));
+}
+
+/// The lists kept between waits hold no file, so a descriptor closed after
+/// the wait is the last of its file.
+#[test]
+fn the_kept_lists_hold_no_file() {
+    let file = probe();
+    let ep = watching(&file);
+    file.ready.store(true, Ordering::Relaxed);
+    assert_eq!(wait_once(&ep, 0), Some(alloc::vec![(IN, 7)]));
+    let kept = ep.spare.lock();
+    let lists = kept.as_ref().expect("the wait gave its lists back");
+    assert!(lists.watched.capacity() > 0);
+    assert!(lists.watched.is_empty() && lists.delivered.is_empty() && lists.subs.is_empty());
+}
