@@ -59,6 +59,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use super::drbg::{CtrDrbg, MAX_REQUEST, SEED};
 use ready::{Ready, SMALL};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroize;
 
 mod ready;
 
@@ -175,6 +176,7 @@ impl Crng {
             let mut seed = [0u8; SEED];
             seed.copy_from_slice(&hash(TAG_SEED, &[&key, &r])[..SEED]);
             CtrDrbg::new(&seed).generate_last(piece);
+            seed.zeroize();
         }
     }
 

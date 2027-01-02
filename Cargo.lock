@@ -36,6 +36,7 @@ dependencies = [
  "cfg-if 1.0.0",
  "cipher",
  "cpufeatures 0.2.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -1620,6 +1621,7 @@ dependencies = [
  "x86-smpboot",
  "x86_64 0.15.5",
  "zcore-drivers",
+ "zeroize",
 ]
 
 [[package]]
