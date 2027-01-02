@@ -389,6 +389,7 @@ const _: () = assert!(
 /// scribbles there instead. It is still wrong for two unknown CPUs to share
 /// it, but nothing correct is lost when they do — whereas sharing the boot
 /// CPU's slot corrupts a CPU that was doing nothing wrong.
+#[inline]
 pub fn percpu_slot(cpu_id: usize) -> usize {
     if cpu_id < MAX_CORE_NUM {
         cpu_id

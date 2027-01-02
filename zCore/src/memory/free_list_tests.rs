@@ -5,10 +5,11 @@
 //! anything it was not given.
 
 use super::free_lists::{
-    budget_per_cpu, cap_of, class_size, tag_of, Broken, LinkFault, SlabCache, CAP, CLASS_BUDGET,
-    MIN_CAP, NUM_CLASSES,
+    budget_per_cpu, cache_slot, cap_of, class_size, is_marked, order_of, tag_of, Broken, LinkFault,
+    SlabCache, CAP, CLASS_BUDGET, MAX_CLASS, MIN_CAP, MIN_CLASS, NUM_CLASSES,
 };
-use super::free_ring::{FreeRing, DEPTH};
+use super::free_ring::{walk, FreeRing, Rets, DEPTH};
+use core::sync::atomic::Ordering;
 use std::alloc::Layout;
 
 /// 64-byte blocks: a tagged class.
@@ -250,8 +251,79 @@ fn another_blocks_mark_in_a_live_block_is_not_a_double_free() {
     let mut c = SlabCache::new();
     let (a, live) = (arena.block(C64, 0), arena.block(C64, 1));
     unsafe { c.push(C64, a) }.unwrap();
-    arena.write(live + 8, tag_of(a));
+    arena.write(live, arena.read(a));
+    arena.write(live + 8, arena.read(a + 8));
+    assert_eq!(arena.read(live + 8), tag_of(a, 0));
     assert_eq!(unsafe { c.push(C64, live) }, Ok(true));
+}
+
+/// A free block's link may be overwritten with another free block: every
+/// test of the address passes, and following it would lose the blocks in
+/// between and hand one of them out twice later.
+#[test]
+fn a_link_moved_to_another_free_block_is_caught() {
+    let arena = Arena::new(4096);
+    let mut c = SlabCache::new();
+    for n in 0..3 {
+        unsafe { c.push(C64, arena.block(C64, n)) }.unwrap();
+    }
+    let (a, d) = (arena.block(C64, 0), arena.block(C64, 2));
+    arena.write(d, a);
+    assert_eq!(
+        unsafe { c.pop(C64, arena.owns()) },
+        Err(Broken::Link {
+            block: d,
+            link: a,
+            lost: 2,
+            why: LinkFault::Swapped,
+        })
+    );
+}
+
+/// The heap's free asks by the mark alone when the cache is busy, so it has
+/// to be there while the block is cached and gone once it is handed out.
+#[test]
+fn a_block_is_marked_only_while_the_cache_holds_it() {
+    let arena = Arena::new(4096);
+    let mut c = SlabCache::new();
+    for n in 0..2 {
+        let b = arena.block(C64, n);
+        assert!(!unsafe { is_marked(b) });
+        unsafe { c.push(C64, b) }.unwrap();
+        assert!(unsafe { is_marked(b) });
+    }
+    while let Some(b) = unsafe { c.pop(C64, arena.owns()) }.unwrap() {
+        assert!(!unsafe { is_marked(b) });
+    }
+}
+
+/// The everyday pop trusts nothing but the block in hand: it never asks who
+/// owns the next one. That question was a third of every cached allocation.
+#[test]
+fn an_intact_block_is_handed_out_without_asking_about_the_next() {
+    let arena = Arena::new(4096);
+    let mut c = SlabCache::new();
+    for n in 0..3 {
+        unsafe { c.push(C64, arena.block(C64, n)) }.unwrap();
+    }
+    for _ in 0..3 {
+        let got = unsafe { c.pop(C64, |_, _| panic!("asked about an intact link")) };
+        assert!(got.unwrap().is_some());
+    }
+}
+
+/// The class a block is cached in is the block the buddy makes of it.
+#[test]
+fn the_order_is_the_power_of_two_that_holds_size_alignment_and_sixteen() {
+    for align in [1, 8, 16, 64, 4096, 8192] {
+        for size in (0..=4200).chain([8191, 8192, 8193, 1 << 20, (1 << 20) + 1]) {
+            let l = Layout::from_size_align(size, align).unwrap();
+            let block = size.next_power_of_two().max(align).max(16);
+            assert_eq!(1 << order_of(l), block, "{l:?}");
+            let slot = (block <= 1 << MAX_CLASS).then(|| order_of(l) - MIN_CLASS);
+            assert_eq!(cache_slot(order_of(l)), slot, "{l:?}");
+        }
+    }
 }
 
 /// A full class hands the block back without writing into it: the buddy
@@ -434,13 +506,59 @@ fn whatever_is_written_into_free_blocks_pop_hands_out_only_free_blocks() {
     assert!(caught > 0 && handed > 0, "caught={caught} handed={handed}");
 }
 
+/// A freer whose every return address is `x`.
+fn by(x: usize) -> impl FnOnce(&Rets) {
+    move |rets| rets.iter().for_each(|r| r.store(x, Ordering::Relaxed))
+}
+
+/// The return addresses [`walk`] finds from frame `first` of a stack made of
+/// `(saved rbp, return address)` pairs, each saved rbp given as the index of
+/// the frame it names.
+fn walked(frames: &[(usize, usize)], first: usize) -> [usize; DEPTH] {
+    let mut stack = vec![[0usize; 2]; frames.len()];
+    let base = stack.as_ptr() as usize;
+    let at = |i: usize| if i < 1 << 20 { base + i * 16 } else { i };
+    for (slot, &(up, ret)) in stack.iter_mut().zip(frames) {
+        *slot = [at(up), ret];
+    }
+    let mut rets = [usize::MAX; DEPTH];
+    unsafe { walk(at(first), base, |n, r| rets[n] = r) };
+    rets
+}
+
+#[test]
+fn the_walk_reads_the_callers_innermost_first() {
+    let frames: Vec<_> = (0..8).map(|i| (i + 1, 0x100 + i)).collect();
+    assert_eq!(
+        walked(&frames, 0),
+        [0x100, 0x101, 0x102, 0x103, 0x104, 0x105]
+    );
+}
+
+/// A user-half or null frame pointer, and one below the stack pointer, end
+/// the walk; reading through any of them would fault inside the free.
+#[test]
+fn the_walk_stops_at_a_frame_outside_the_stack_and_says_no_more() {
+    const USER: usize = 0x7fff_0000_1000;
+    assert_eq!(walked(&[(1, 7), (USER, 8)], 0), [7, 8, 0, 0, 0, 0]);
+    assert_eq!(walked(&[(1, 7)], USER), [0; DEPTH]);
+    let mut stack = [[0usize, 9]; 2];
+    let base = stack.as_ptr() as usize;
+    for bad in [0, base - 16, base + 64 * 1024] {
+        stack[0][0] = bad;
+        let mut rets = [1; DEPTH];
+        unsafe { walk(base, base, |n, r| rets[n] = r) };
+        assert_eq!(rets, [9, 0, 0, 0, 0, 0], "{bad:#x}");
+    }
+}
+
 #[test]
 fn the_ring_names_the_latest_free_of_a_block_and_how_long_ago() {
     let ring: FreeRing<8> = FreeRing::new();
     let rets = |x| [x; DEPTH];
-    ring.note(0xa0, rets(1));
-    ring.note(0xb0, rets(2));
-    ring.note(0xa0, rets(3));
+    ring.note(0xa0, by(1));
+    ring.note(0xb0, by(2));
+    ring.note(0xa0, by(3));
     assert_eq!(ring.find(0xa0), Some((rets(3), 0)));
     assert_eq!(ring.find(0xb0), Some((rets(2), 1)));
     assert_eq!(ring.find(0xc0), None);
@@ -452,9 +570,9 @@ fn the_ring_names_the_latest_free_of_a_block_and_how_long_ago() {
 #[test]
 fn a_free_older_than_the_ring_is_not_attributed_to_anyone() {
     let ring: FreeRing<4> = FreeRing::new();
-    ring.note(0xa0, [1; DEPTH]);
+    ring.note(0xa0, by(1));
     for n in 1..=4 {
-        ring.note(0xa0 + n * 0x10, [2; DEPTH]);
+        ring.note(0xa0 + n * 0x10, by(2));
     }
     assert_eq!(ring.find(0xa0), None);
     assert_eq!(ring.find(0xe0), Some(([2; DEPTH], 0)));

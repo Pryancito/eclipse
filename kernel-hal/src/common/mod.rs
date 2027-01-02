@@ -38,6 +38,7 @@ pub mod kaddr;
 pub mod kstats;
 pub mod ksyms;
 pub mod ktop;
+pub mod local_count;
 pub mod nohz;
 pub mod oops_log;
 pub mod panic_lock;

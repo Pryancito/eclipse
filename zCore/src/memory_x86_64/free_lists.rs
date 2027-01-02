@@ -72,13 +72,40 @@ pub const fn budget_per_cpu() -> usize {
     total
 }
 
-/// What a free block of the cache holds in its second word. Mixed with
-/// the block's own address, so a value copied out of one free block into
-/// another live object can never pass for the tag of the second.
-const FREE_TAG: usize = 0x5a1b_f4ee_b10c_c0de;
+/// [`cap_of`] by class, worked out once: `push` asks on every free.
+const CAPS: [u32; NUM_CLASSES] = {
+    let mut caps = [0; NUM_CLASSES];
+    let mut i = 0;
+    while i < NUM_CLASSES {
+        caps[i] = cap_of(i);
+        i += 1;
+    }
+    caps
+};
 
-pub fn tag_of(block: usize) -> usize {
-    FREE_TAG ^ block
+const FREE_TAG: usize = 0x5a1b_f4ee_b10c_c0de;
+const WORD: usize = core::mem::size_of::<usize>();
+// Room for the link and the mark in every cached block.
+const _: () = assert!(1 << MIN_CLASS >= 2 * WORD);
+
+/// What a free block of the cache holds in its second word, when its first
+/// (the link) is `link`. Mixed with the block's own address, so a value
+/// copied out of one free block into another live object can never pass for
+/// the mark of the second; and with the link, so a link nobody but `push`
+/// wrote is known by the block alone, without asking who owns the address
+/// it names nor reading the block there.
+pub fn tag_of(block: usize, link: usize) -> usize {
+    FREE_TAG ^ block ^ link.rotate_left(17)
+}
+
+/// Whether `block` carries the mark of a cached block.
+///
+/// # Safety
+/// `block` is a block of 16 bytes or more that the caller may read.
+#[inline(always)]
+pub unsafe fn is_marked(block: usize) -> bool {
+    let link = core::ptr::read_volatile(block as *const usize);
+    core::ptr::read_volatile((block + WORD) as *const usize) == tag_of(block, link)
 }
 
 /// Bytes in a block of class `i`.
@@ -86,27 +113,21 @@ pub const fn class_size(i: usize) -> usize {
     1 << (i + MIN_CLASS)
 }
 
-/// Cache-array index for `layout`, or `None` when it is larger than
-/// the top cached class. The class formula matches
-/// buddy_system_allocator exactly, so a cached block is byte-for-byte
-/// what the buddy would have handed out.
-#[inline]
-pub fn cache_slot(layout: Layout) -> Option<usize> {
-    // Guard before `next_power_of_two` so an oversize request can
-    // never overflow it (and matches the buddy's own bypass of the
-    // cache for large blocks).
-    if layout.size() > (1 << MAX_CLASS) || layout.align() > (1 << MAX_CLASS) {
-        return None;
-    }
-    // The buddy's own rounding (`buddy_system_allocator::block_size`,
-    // asserted equal beside `buddy_block_size`), so a cached block is
-    // byte-for-byte what the buddy would have handed out.
-    let size = core::cmp::max(
-        layout.size().next_power_of_two(),
-        core::cmp::max(layout.align(), 1 << MIN_CLASS),
-    );
-    // size ∈ [16, 4096] given the guard, so class ∈ [4, 12].
-    Some(size.trailing_zeros() as usize - MIN_CLASS)
+/// The exponent of the block the buddy makes of `layout`: its own rounding
+/// (`buddy_system_allocator::block_size`), to the power of two that holds
+/// the size, the alignment and 16 bytes. The largest of the three has the
+/// most bits, and the bits of their OR are as many.
+#[inline(always)]
+pub fn order_of(layout: Layout) -> usize {
+    let below = layout.size().saturating_sub(1) | (layout.align() - 1) | ((1 << MIN_CLASS) - 1);
+    (usize::BITS - below.leading_zeros()) as usize
+}
+
+/// Cache-array index for a block of `1 << order` bytes ([`order_of`]), or
+/// `None` when it is larger than the top cached class.
+#[inline(always)]
+pub fn cache_slot(order: usize) -> Option<usize> {
+    order.checked_sub(MIN_CLASS).filter(|&i| i < NUM_CLASSES)
 }
 
 /// What was wrong with a free block's link.
@@ -120,6 +141,8 @@ pub enum LinkFault {
     Zeroed,
     /// Non-zero, from the last free block of its class.
     PastEnd,
+    /// A free block of this class, but not the one it was linked to.
+    Swapped,
 }
 
 /// A block the cache refused, and what was found in it.
@@ -179,11 +202,13 @@ impl SlabCache {
     /// Take a block of class `i`; `Ok(None)` when the class is empty.
     ///
     /// `owns(addr, size)` answers whether `[addr, addr + size)` is a block
-    /// of the heap's, aligned to `size`.
+    /// of the heap's, aligned to `size`. Asked only to say what is wrong
+    /// with a block whose mark does not match its link.
     ///
     /// # Safety
     /// Every block in the lists must have been given to [`push`] and be
     /// memory this cache may read and write.
+    #[inline(always)]
     pub unsafe fn pop(
         &mut self,
         i: usize,
@@ -193,54 +218,67 @@ impl SlabCache {
         if block == 0 {
             return Ok(None);
         }
-        let size = class_size(i);
-        let word = core::mem::size_of::<usize>();
-        let tagged = size >= 2 * word;
-        // Whatever is refused below, the rest of the list goes with it:
-        // nothing behind this block can be reached without trusting a
-        // word that was just shown to have been written by someone else.
-        let lost = self.count[i].saturating_sub(1);
-        if tagged {
-            let found = unsafe { core::ptr::read((block + word) as *const usize) };
-            if found != tag_of(block) {
-                self.drop_class(i);
-                return Err(Broken::Tag { block, found, lost });
-            }
+        let link = core::ptr::read(block as *const usize);
+        let mark = (block + WORD) as *mut usize;
+        if core::ptr::read(mark) != tag_of(block, link) {
+            return Err(self.broken(i, block, owns));
         }
-        let link = unsafe { core::ptr::read(block as *const usize) };
-        let why = if link == 0 {
-            (lost > 0).then_some(LinkFault::Zeroed)
-        } else if !owns(link, size) {
-            Some(LinkFault::Outside)
-        } else if tagged
-            // A link that lands on a block of the heap's can still be
-            // wrong -- a heap pointer is exactly what a stale owner
-            // stores -- so the block it names must be free as well.
-            && unsafe { core::ptr::read((link + word) as *const usize) } != tag_of(link)
-        {
-            Some(LinkFault::NotFree)
-        } else if lost == 0 {
-            Some(LinkFault::PastEnd)
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            self.drop_class(i);
-            return Err(Broken::Link {
-                block,
-                link,
-                lost,
-                why,
-            });
-        }
-        if tagged {
-            // A live block must not carry the mark: `push` reads it as
-            // "already free".
-            unsafe { core::ptr::write((block + word) as *mut usize, 0) };
-        }
+        // A live block must not carry the mark: `push` reads it as
+        // "already free".
+        core::ptr::write(mark, 0);
         self.head[i] = link;
         self.count[i] -= 1;
         Ok(Some(block))
+    }
+
+    /// Say which of `block`'s two words was written over, and drop its list:
+    /// nothing behind it can be reached without trusting a word that was
+    /// just shown to have been written by someone else.
+    #[cold]
+    #[inline(never)]
+    unsafe fn broken(
+        &mut self,
+        i: usize,
+        block: usize,
+        owns: impl Fn(usize, usize) -> bool,
+    ) -> Broken {
+        let size = class_size(i);
+        let lost = self.count[i].saturating_sub(1);
+        let link = core::ptr::read(block as *const usize);
+        let found = core::ptr::read((block + WORD) as *const usize);
+        self.drop_class(i);
+        // A free block of this cache, or the end of the list: what `push`
+        // can have left in a link.
+        let possible = |l: usize| {
+            if lost == 0 {
+                l == 0
+            } else {
+                l != 0 && owns(l, size) && is_marked(l)
+            }
+        };
+        // The link the mark was made for. If it is a good one, the mark is
+        // whole and it is the link that changed.
+        let was = (found ^ FREE_TAG ^ block).rotate_right(17);
+        if possible(link) && !possible(was) {
+            return Broken::Tag { block, found, lost };
+        }
+        let why = if link == 0 {
+            LinkFault::Zeroed
+        } else if !owns(link, size) {
+            LinkFault::Outside
+        } else if !is_marked(link) {
+            LinkFault::NotFree
+        } else if lost == 0 {
+            LinkFault::PastEnd
+        } else {
+            LinkFault::Swapped
+        };
+        Broken::Link {
+            block,
+            link,
+            lost,
+            why,
+        }
     }
 
     /// Forget class `i`'s list, leaking every block in it.
@@ -254,21 +292,17 @@ impl SlabCache {
     ///
     /// # Safety
     /// `block` must be a block of class `i` that the caller is freeing.
+    #[inline(always)]
     pub unsafe fn push(&mut self, i: usize, block: usize) -> Result<bool, Broken> {
-        let size = class_size(i);
-        let tagged = size >= 2 * core::mem::size_of::<usize>();
-        let tag = (block + core::mem::size_of::<usize>()) as *mut usize;
-        if block == self.head[i] || (tagged && unsafe { core::ptr::read(tag) } == tag_of(block)) {
+        if block == self.head[i] || is_marked(block) {
             return Err(Broken::DoubleFree { block });
         }
-        if self.count[i] >= cap_of(i) {
+        if self.count[i] >= CAPS[i] {
             return Ok(false);
         }
-        // Push: stash the old head in the block's first word.
-        unsafe { core::ptr::write(block as *mut usize, self.head[i]) };
-        if tagged {
-            unsafe { core::ptr::write(tag, tag_of(block)) };
-        }
+        let link = self.head[i];
+        core::ptr::write(block as *mut usize, link);
+        core::ptr::write((block + WORD) as *mut usize, tag_of(block, link));
         self.head[i] = block;
         self.count[i] += 1;
         Ok(true)
