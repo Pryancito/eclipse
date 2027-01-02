@@ -919,6 +919,67 @@ impl Store {
         }
     }
 
+    /// Hand `f`, in key order, the item at or before `key` and up to `limit`
+    /// items after it that are `<= hi`: what [`seek_le`](Self::seek_le) and
+    /// a [`range`](Self::range) from there give, with one walk down the tree
+    /// and the items lent instead of copied whenever one leaf holds them.
+    pub fn around(
+        &mut self,
+        root: &Root,
+        key: &Key,
+        hi: &Key,
+        limit: usize,
+        mut f: impl FnMut(&Key, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut b = root.bytenr;
+        let mut level = root.level;
+        let mut gen = None;
+        // The first key of the leaf after the one the walk ends on.
+        let mut next: Option<Key> = None;
+        let lo = loop {
+            self.load(b, level, gen)?;
+            match &self.cache[&b].body {
+                Body::Leaf(items) => {
+                    let i = items.partition_point(|(k, _)| k <= key);
+                    if let Some((k, d)) = i.checked_sub(1).map(|i| &items[i]) {
+                        f(k, d)?;
+                    }
+                    let after = &items[i..];
+                    let mut left = limit;
+                    for (k, d) in after {
+                        if left == 0 || k > hi {
+                            return Ok(());
+                        }
+                        f(k, d)?;
+                        left -= 1;
+                    }
+                    match next {
+                        Some(n) if left > 0 && n <= *hi => break (n, left),
+                        _ => return Ok(()),
+                    }
+                }
+                Body::Internal(ptrs) => {
+                    let i = ptrs.partition_point(|p| p.key <= *key);
+                    if let Some(p) = ptrs.get(i.max(1)) {
+                        next = Some(p.key);
+                    }
+                    // Before every key: no item at or before `key`, but the
+                    // first leaf may hold some after it.
+                    let p = ptrs
+                        .get(i.saturating_sub(1))
+                        .ok_or(Error::Corrupt("empty tree node"))?;
+                    b = p.bytenr;
+                    gen = Some(p.gen);
+                    level = level.checked_sub(1).ok_or(Error::Corrupt("tree level"))?;
+                }
+            }
+        };
+        for (k, d) in self.range(root, &lo.0, hi, lo.1)? {
+            f(&k, &d)?;
+        }
+        Ok(())
+    }
+
     // -------------------------------------------------------------------
     // Shared lookups: `&self`, for readers that run side by side
     // -------------------------------------------------------------------
@@ -1692,14 +1753,19 @@ impl Store {
                 (Op::Delete, Ok(i)) => Some(items.remove(i).1),
             };
         }
-        let split = if self.cache[&b].fits() {
-            None
-        } else {
-            Some(self.split(sp, b)?)
+        // One count of the leaf's bytes for both questions; a split counts
+        // what it left again.
+        let node = &self.cache[&b];
+        let (split, underfull) = match &node.body {
+            Body::Leaf(items) => match leaf_bytes(items) {
+                n if n <= LEAF_SPACE => (None, n < LEAF_SPACE / 4),
+                _ => (Some(self.split(sp, b)?), self.cache[&b].underfull()),
+            },
+            Body::Internal(_) => return Err(Error::Corrupt("tree level")),
         };
         Ok(Outcome {
             split,
-            underfull: self.cache[&b].underfull(),
+            underfull,
             old,
         })
     }
@@ -2170,6 +2236,49 @@ mod tests {
             st.insert(&mut sp, &mut root, key(3), vec![]).unwrap_err(),
             Error::Exists
         );
+    }
+
+    /// `around` is `seek_le` and then `range`, whichever leaf each item is in:
+    /// before the first key, across leaves, past the last one, and with a
+    /// limit that runs out in the leaf or after it.
+    #[test]
+    fn around_is_a_seek_and_a_range() {
+        let (mut st, mut sp, mut root) = setup();
+        for i in 0..3000u64 {
+            let k = Key::new(1 + i % 3, 1, i * 2);
+            st.insert(&mut sp, &mut root, k, val(i, (i % 60) as usize))
+                .unwrap();
+        }
+        // Leaves that lost their first keys.
+        for i in (0..3000u64).filter(|i| i % 200 < 40) {
+            let k = Key::new(1 + i % 3, 1, i * 2);
+            st.delete(&mut sp, &mut root, k).unwrap();
+        }
+        assert!(root.level >= 1);
+        for at in (0..6100u64).step_by(13) {
+            for (id, span, limit) in [
+                (0, 9000, 4),
+                (1, 0, 9),
+                (1, 30, usize::MAX),
+                (2, 900, usize::MAX),
+                (2, 900, 7),
+                (3, 5000, 150),
+                (3, 5000, 0),
+                (9, 5, 5),
+            ] {
+                let (key, hi) = (Key::new(id, 1, at), Key::new(id, 1, at + span));
+                let lo = Key::new(id, 1, at + 1);
+                let mut want: Vec<_> = st.seek_le(&root, &key).unwrap().into_iter().collect();
+                want.extend(st.range(&root, &lo, &hi, limit).unwrap());
+                let mut got = Vec::new();
+                st.around(&root, &key, &hi, limit, |k, d| {
+                    got.push((*k, d.to_vec()));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(got, want, "{id} {at} {span} {limit}");
+            }
+        }
     }
 
     #[test]

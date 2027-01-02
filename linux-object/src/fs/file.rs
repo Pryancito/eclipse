@@ -295,6 +295,9 @@ struct FileInner {
     not_seq: bool,
     /// The listing a read of this directory started from (see `dirlist`).
     listing: Option<Arc<dirlist::Listing>>,
+    /// Which append lock the file takes, once an appending write has asked
+    /// (see `append`): it is the file's for good.
+    append_place: Option<append::Place>,
 }
 
 /// file implement struct
@@ -855,7 +858,9 @@ pub(crate) fn backing_write(
     offset: usize,
     buf: &[u8],
 ) -> Result<usize, FsError> {
-    writeback::write_mirrored(inode, offset, buf, |buf| inode.write_at_dense(offset, buf))
+    writeback::write_mirrored(inode, offset, buf, None, |buf| {
+        inode.write_at_dense(offset, buf)
+    })
 }
 
 pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8]) {
@@ -1531,18 +1536,31 @@ impl FileInner {
         if self.flags.is_append() {
             // The size and the write under the file's append lock: another
             // open file of it appending meanwhile would write at the same end.
-            let inode = self.inode.clone();
-            return append::locked(&*inode, |size| {
-                let offset = size.ok_or(LxError::EIO)?;
-                let len = self.write_at(offset, buf)?;
-                self.offset = offset + len as u64;
-                Ok(len)
-            });
+            let (written, end) = self.append(buf);
+            if let Some(end) = end {
+                self.offset = end;
+            }
+            return written;
         }
         let offset = self.offset;
         let len = self.write_at(offset, buf)?;
         self.offset = offset + len as u64;
         Ok(len)
+    }
+
+    /// Write at the end of the file, under its append lock. With what was
+    /// written comes the offset it ended at, if it was.
+    fn append(&mut self, buf: &[u8]) -> (LxResult<usize>, Option<u64>) {
+        let (inode, flags) = (self.inode.clone(), self.flags);
+        append::locked(&*inode, &mut self.append_place, |md| {
+            let Some(md) = md else {
+                return (Err(LxError::EIO), None);
+            };
+            let offset = md.size as u64;
+            let written = write_to_inode_known(&inode, flags, offset, buf, true, Some(md));
+            let end = written.as_ref().ok().map(|n| offset + *n as u64);
+            (written, end)
+        })
     }
 
     /// write to file at given offset, as far as the caller's `RLIMIT_FSIZE`
@@ -1568,6 +1586,20 @@ fn write_to_inode(
     buf: &[u8],
     limited: bool,
 ) -> LxResult<usize> {
+    write_to_inode_known(inode, flags, offset, buf, limited, None)
+}
+
+/// [`write_to_inode`], with the attributes of `inode` when the caller has
+/// just asked for them: an append reads the size anyway, and every further
+/// question is a lookup of the filesystem's.
+fn write_to_inode_known(
+    inode: &Arc<dyn INode>,
+    flags: OpenFlags,
+    offset: u64,
+    buf: &[u8],
+    limited: bool,
+    md: Option<Metadata>,
+) -> LxResult<usize> {
     if !flags.writable() {
         return Err(LxError::EBADF);
     }
@@ -1575,7 +1607,7 @@ fn write_to_inode(
     // nothing (`IS_SWAPFILE`, before the count is looked at).
     super::swap::deny_change(&**inode)?;
     let buf = if limited {
-        &buf[..fsize::fsize_room(inode, offset, buf.len())?]
+        &buf[..fsize::fsize_room(inode, offset, buf.len(), md.as_ref())?]
     } else {
         buf
     };
@@ -1605,7 +1637,7 @@ fn write_to_inode(
     }
     // The write and its copy into the page cache, apart from a writeback.
     let direct = flags.contains(OpenFlags::DIRECT);
-    let written = writeback::write_mirrored(inode, offset as usize, buf, |buf| {
+    let written = writeback::write_mirrored(inode, offset as usize, buf, md, |buf| {
         if direct {
             inode.write_direct(offset as usize, buf)
         } else {
@@ -1810,6 +1842,7 @@ impl File {
                 seq: None,
                 not_seq: false,
                 listing: None,
+                append_place: None,
             }),
             served_write: TurnGate::new(),
             watch: lock::Mutex::new(None),
@@ -2174,7 +2207,7 @@ impl File {
         if !inner.flags.writable() {
             return Err(LxError::EBADF);
         }
-        if fsize::fsize_room(&inner.inode, offset, buf.len())? < buf.len() {
+        if fsize::fsize_room(&inner.inode, offset, buf.len(), None)? < buf.len() {
             return Err(LxError::EFBIG);
         }
         // No program run from this file is appraised once while it changes.
@@ -2485,20 +2518,15 @@ impl FileLike for File {
             }
             return r;
         }
-        // The offset `FileInner::write` will actually try (O_APPEND writes at
-        // the current end, not at `inner.offset`).
-        let offset = if inner.flags.is_append() {
-            inner
-                .inode
-                .metadata()
-                .map(|m| m.size as u64)
-                .unwrap_or(inner.offset)
-        } else {
-            inner.offset
-        };
         let r = inner.write(buf);
         if matches!(r, Err(LxError::ENOSPC)) {
             let size = inner.inode.metadata().ok().map(|m| m.size as u64);
+            // Where it was tried: an `O_APPEND` write at the end, not at the
+            // file's offset.
+            let offset = match size {
+                Some(end) if inner.flags.is_append() => end,
+                _ => inner.offset,
+            };
             report_enospc(&self.path, offset, buf.len(), size);
         }
         r
@@ -2598,8 +2626,7 @@ impl FileLike for File {
         } else if inner.flags.is_append() {
             // `pwrite(2)` BUGS: on an `O_APPEND` file the data goes at the
             // end whatever `offset` says, and the file offset stays put.
-            let inode = inner.inode.clone();
-            append::locked(&*inode, |end| inner.write_at(end.ok_or(LxError::EIO)?, buf))
+            inner.append(buf).0
         } else {
             inner.write_at(offset, buf)
         };

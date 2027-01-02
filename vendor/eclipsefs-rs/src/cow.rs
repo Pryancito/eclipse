@@ -1501,13 +1501,15 @@ impl CowFs {
         if from >= to {
             return Ok(out);
         }
-        let first = self.st.seek_le(&self.fs_root, &Self::ext_key(ino, from))?;
-        let first = first.filter(|(k, _)| k.objectid == ino && k.ty == EXTENT_DATA);
-        let lo = Key::new(ino, EXTENT_DATA, from * BS + 1);
         let hi = Key::new(ino, EXTENT_DATA, to * BS - 1);
-        let rest = self.st.range(&self.fs_root, &lo, &hi, limit)?;
-        for (k, d) in first.into_iter().chain(rest) {
-            let (disk, blocks, prealloc, z) = match FileExtent::decode(&d)? {
+        let end = self.sp.alloc.end();
+        let at = Self::ext_key(ino, from);
+        self.st.around(&self.fs_root, &at, &hi, limit, |k, d| {
+            // What comes before may be anything else.
+            if k.objectid != ino || k.ty != EXTENT_DATA {
+                return Ok(());
+            }
+            let (disk, blocks, prealloc, z) = match FileExtent::decode(d)? {
                 FileExtent::Reg { disk, blocks } => (disk, blocks, false, None),
                 FileExtent::Prealloc { disk, blocks } => (disk, blocks, true, None),
                 FileExtent::Comp(c) => (
@@ -1521,33 +1523,29 @@ impl CowFs {
                         offset: c.offset,
                     }),
                 ),
-                FileExtent::Inline(_) => continue,
+                FileExtent::Inline(_) => return Ok(()),
             };
-            {
-                if k.offset % BS != 0 {
-                    return Err(Error::Corrupt("unaligned file extent"));
-                }
-                // Disk blocks past the end: a byte address of them may not
-                // even fit in 64 bits (`fiemap`, reads).
-                let on_disk = z.as_ref().map_or(blocks, |z| z.disk_blocks);
-                if disk
-                    .checked_add(on_disk)
-                    .is_none_or(|end| end > self.sp.alloc.end())
-                {
-                    return Err(Error::Corrupt("file extent past the end"));
-                }
-                let e = Ext {
-                    lblk: k.offset / BS,
-                    pblk: disk,
-                    blocks,
-                    prealloc,
-                    z,
-                };
-                if e.lblk + e.blocks > from && e.lblk < to {
-                    out.push(e);
-                }
+            if k.offset % BS != 0 {
+                return Err(Error::Corrupt("unaligned file extent"));
             }
-        }
+            // Disk blocks past the end: a byte address of them may not
+            // even fit in 64 bits (`fiemap`, reads).
+            let on_disk = z.as_ref().map_or(blocks, |z| z.disk_blocks);
+            if disk.checked_add(on_disk).is_none_or(|e| e > end) {
+                return Err(Error::Corrupt("file extent past the end"));
+            }
+            let e = Ext {
+                lblk: k.offset / BS,
+                pblk: disk,
+                blocks,
+                prealloc,
+                z,
+            };
+            if e.lblk + e.blocks > from && e.lblk < to {
+                out.push(e);
+            }
+            Ok(())
+        })?;
         Ok(out)
     }
 

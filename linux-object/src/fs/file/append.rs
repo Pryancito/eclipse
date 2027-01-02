@@ -46,19 +46,37 @@ fn slot(md: &Metadata) -> Option<usize> {
     Some((key >> 32) as usize % SLOTS)
 }
 
-/// Run `write` with the size of `inode` as it is when no other appending
-/// write to it is under way, and none starts until `write` returns.
-pub(super) fn locked<T>(inode: &dyn INode, write: impl FnOnce(Option<u64>) -> T) -> T {
-    let Ok(md) = inode.metadata() else {
-        return write(None);
+/// The lock the appending writes to a file take, if any: made of what does
+/// not change while the file lives (its type, device and number), so an open
+/// file asks for it once.
+#[derive(Clone, Copy)]
+pub(super) struct Place(Option<usize>);
+
+/// Run `write` with the attributes of `inode` as they are when no other
+/// appending write to it is under way, and none starts until `write`
+/// returns. `place` keeps the file's [`Place`] from one write to the next.
+pub(super) fn locked<T>(
+    inode: &dyn INode,
+    place: &mut Option<Place>,
+    write: impl FnOnce(Option<Metadata>) -> T,
+) -> T {
+    let known = match *place {
+        Some(known) => known,
+        None => {
+            let Ok(md) = inode.metadata() else {
+                return write(None);
+            };
+            let asked = Place(slot(&md));
+            *place = Some(asked);
+            if asked.0.is_none() {
+                return write(Some(md));
+            }
+            asked
+        }
     };
-    let Some(slot) = slot(&md) else {
-        return write(Some(md.size as u64));
-    };
-    let _held = LOCKS[slot].lock();
-    // Again, under the lock: an appender before this one may have grown it.
-    let size = inode.metadata().map(|m| m.size as u64).ok();
-    write(size)
+    let _held = known.0.map(|slot| LOCKS[slot].lock());
+    // Under the lock: an appender before this one may have grown it.
+    write(inode.metadata().ok())
 }
 
 /// The turn an appending write to `inode`, served from userspace, waits for:
@@ -99,6 +117,57 @@ mod tests {
         fn as_any_ref(&self) -> &dyn core::any::Any {
             self
         }
+    }
+
+    /// A ramfs file that counts how often its attributes are asked for.
+    struct Asked(Arc<dyn INode>, std::sync::atomic::AtomicUsize);
+
+    impl INode for Asked {
+        fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize, FsError> {
+            self.0.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
+            self.0.write_at(offset, buf)
+        }
+        fn poll(&self) -> Result<PollStatus, FsError> {
+            self.0.poll()
+        }
+        fn metadata(&self) -> Result<Metadata, FsError> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.metadata()
+        }
+        fn as_any_ref(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+
+    /// A log is appended to a line at a time, and each line asked the
+    /// filesystem for the file's attributes six times over: what an append
+    /// needs of them is one answer, taken under the append lock.
+    #[test]
+    fn an_append_asks_for_the_attributes_once() {
+        let ramfs = RamFS::new();
+        let log = Arc::new(Asked(
+            ramfs
+                .root_inode()
+                .create("log", FileType::File, 0o644)
+                .unwrap(),
+            Default::default(),
+        ));
+        let file = File::new(
+            log.clone(),
+            OpenFlags::WRONLY | OpenFlags::APPEND,
+            String::from("/log"),
+        );
+        assert_eq!(file.write(b"first "), Ok(6));
+        let asked = || log.1.load(std::sync::atomic::Ordering::Relaxed);
+        let before = asked();
+        assert_eq!(file.write(b"second"), Ok(6));
+        assert_eq!(asked() - before, 1, "questions in one append");
+        assert_eq!(file.write_at(0, b" third"), Ok(6), "pwrite appends too");
+        let mut all = [0u8; 32];
+        let n = log.0.read_at(0, &mut all).unwrap();
+        assert_eq!(&all[..n], b"first second third");
     }
 
     /// Two processes, each with the log open `O_APPEND` on its own: every
