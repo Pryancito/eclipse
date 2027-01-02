@@ -140,6 +140,15 @@ pub trait VMObjectTrait: Sync + Send {
         self.commit_page(page_idx, flags).map(Some)
     }
 
+    /// The frames a read fault on each page from `first` on would get,
+    /// written to `out`, and how many: up to the first page that is not
+    /// simply there, which the caller asks for on its own
+    /// ([`fault_past_eof`](Self::fault_past_eof), then
+    /// [`commit_page`](Self::commit_page)). `0` is always a right answer.
+    fn resident_run(&self, _first: usize, _out: &mut [PhysAddr]) -> usize {
+        0
+    }
+
     /// The backing source may have changed where this object has no page
     /// yet (a `write(2)` to the file, after the inode has the bytes): a page
     /// being read from the source right now with no lock held is read again.

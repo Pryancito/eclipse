@@ -297,3 +297,55 @@ fn a_grow_whose_reservation_would_be_absurd_hands_back_the_old_break() {
     );
     assert_eq!(stored, base + PAGE, "the refused break was stored");
 }
+
+#[test]
+fn the_heap_costs_no_page_until_the_program_touches_it() {
+    // `do_brk_flags()` makes a mapping and nothing else. The chunk reserved
+    // ahead of the break was mapped eagerly here, so the first `malloc` of
+    // every program zeroed 256 pages, each `fork` shared them and each exit
+    // freed them, for the two or three a small program writes: 43 % of what
+    // a shell spends on starting `/bin/true`.
+    let proc = a_process(48_705);
+    let base = a_heap(&proc);
+    // Asked while the process lives: its exit empties the address space.
+    let (grown, held, untouched, touched) = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let grown = sys.sys_brk(base + 3 * PAGE);
+            let vmar = sys.zircon_process().vmar();
+            let held = mapped(&sys.zircon_process());
+            let untouched = vmar.resident_bytes();
+            let write = MMUFlags::WRITE | MMUFlags::USER;
+            vmar.handle_page_fault(base + PAGE, write).unwrap();
+            (grown, held, untouched, vmar.resident_bytes())
+        })
+    });
+
+    assert_eq!(grown, Ok(base + 3 * PAGE), "a plain grow of three pages");
+    assert_eq!(held, BRK_CHUNK, "the chunk ahead is still reserved");
+    assert_eq!(untouched, 0, "a page nobody touched is mapped");
+    assert_eq!(touched, PAGE, "one write brings one page");
+}
+
+#[test]
+fn a_heap_locked_from_now_on_is_brought_in_as_it_grows() {
+    // `mlockall(MCL_FUTURE)` is a program saying that it cannot take a page
+    // fault later, and the heap is the first thing it allocates from. Both
+    // ways of growing: the one that maps a chunk and the one inside it.
+    // `MCL_ONFAULT` asks for the opposite.
+    let grown_by = |pid: KoID, flags: usize| {
+        let proc = a_process(pid);
+        let base = a_heap(&proc);
+        on_a_thread(&proc, move |sys| {
+            Box::pin(async move {
+                assert_eq!(sys.sys_mlockall(flags), Ok(0));
+                let vmar = sys.zircon_process().vmar();
+                assert_eq!(sys.sys_brk(base + 3 * PAGE), Ok(base + 3 * PAGE));
+                let first = vmar.resident_bytes();
+                assert_eq!(sys.sys_brk(base + 5 * PAGE), Ok(base + 5 * PAGE));
+                (first, vmar.resident_bytes())
+            })
+        })
+    };
+    assert_eq!(grown_by(48_706, MCL_FUTURE), (3 * PAGE, 5 * PAGE));
+    assert_eq!(grown_by(48_707, MCL_FUTURE | MCL_ONFAULT), (0, 0));
+}
