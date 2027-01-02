@@ -843,6 +843,11 @@ impl INode for MNode {
         self.inode.metadata()
     }
 
+    fn walk_metadata(&self) -> Result<Metadata> {
+        self.check_poison("metadata")?;
+        self.inode.walk_metadata()
+    }
+
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
         self.inode.set_metadata(metadata)
     }

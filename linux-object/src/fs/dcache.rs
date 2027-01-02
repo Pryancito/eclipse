@@ -259,7 +259,7 @@ pub fn invalidate() {
 /// change. A directory whose attributes cannot be read empties the whole
 /// cache instead.
 pub fn invalidate_name(dir: &Arc<dyn INode>, name: &str) {
-    let Ok(meta) = dir.metadata() else {
+    let Ok(meta) = dir.walk_metadata() else {
         invalidate();
         return;
     };
@@ -347,7 +347,7 @@ pub fn get(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Arc
     let (name, gates) = (entry.name.clone(), entry.gates.clone());
     drop(c);
     for gate in &gates {
-        walked.may_look_in(gate, &gate.metadata().ok()?).ok()?;
+        walked.may_look_in(gate, &gate.walk_metadata().ok()?).ok()?;
     }
     if !walked.nameless {
         walked.set(name.as_deref().unwrap_or(path));
@@ -385,7 +385,9 @@ fn parent(root: &Arc<dyn INode>, path: &str, walked: &mut Walked) -> Option<Pare
     };
     let asked = walked.gates.len();
     for gate in &gates {
-        let may = gate.metadata().and_then(|m| walked.may_look_in(gate, &m));
+        let may = gate
+            .walk_metadata()
+            .and_then(|m| walked.may_look_in(gate, &m));
         if may.is_err() {
             walked.gates.truncate(asked);
             return None;
@@ -580,7 +582,7 @@ fn on_cgroupfs(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
         .as_ref()
         .is_some_and(|d| d.iter().any(|(dev, _, _)| made_per_lookup(dev)))
         || inode
-            .and_then(|i| i.metadata().ok())
+            .and_then(|i| i.walk_metadata().ok())
             .is_some_and(|m| made_per_lookup(m.dev))
 }
 

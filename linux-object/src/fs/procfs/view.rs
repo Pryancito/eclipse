@@ -200,6 +200,11 @@ impl INode for View {
         m.dev = self.opts.dev;
         Ok(m)
     }
+    fn walk_metadata(&self) -> Result<Metadata> {
+        let mut m = self.inner.walk_metadata()?;
+        m.dev = self.opts.dev;
+        Ok(m)
+    }
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
         self.inner.set_metadata(metadata)
     }

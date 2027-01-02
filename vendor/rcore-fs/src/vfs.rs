@@ -77,6 +77,21 @@ pub trait INode: Any + Sync + Send {
         Err(FsError::NotSupported)
     }
 
+    /// What a path walk reads of this inode on its way through: `type_`,
+    /// `mode`, `uid`, `gid`, `dev` and `inode`. The other fields (`nlinks`,
+    /// `size`, the times) may be left inexact, because no walk looks at them.
+    ///
+    /// `metadata` unless an inode has something cheaper to say. `/proc` does:
+    /// its root's link count is one per process, so answering `metadata` at
+    /// every walk through `/proc/<pid>/...` counted every process on the
+    /// machine once per path, and a monitor that reads each task's files
+    /// (the `sysinfo` crate, halloy at start) paid that census thousands of
+    /// times. An inode that wraps another must pass this through, or the
+    /// walk falls back to the wrapped `metadata`.
+    fn walk_metadata(&self) -> Result<Metadata> {
+        self.metadata()
+    }
+
     /// Set metadata of the INode
     fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
         Err(FsError::NotSupported)
@@ -702,7 +717,7 @@ fn lookup_with_budget(
     follow_last: bool,
     mut walked: Option<&mut Walked>,
 ) -> Result<Arc<dyn INode>> {
-    if start.metadata()?.type_ != FileType::Dir {
+    if start.walk_metadata()?.type_ != FileType::Dir {
         return Err(FsError::NotDir);
     }
 
@@ -729,7 +744,7 @@ fn lookup_with_budget(
     while !rest_path.is_empty() {
         let here = match known.take() {
             Some(m) => m,
-            None => result.metadata()?,
+            None => result.walk_metadata()?,
         };
         if here.type_ != FileType::Dir {
             return Err(FsError::NotDir);
@@ -768,7 +783,7 @@ fn lookup_with_budget(
         // last component only by one asked to follow it, and otherwise it is
         // what `lstat` and `readlink` want. A spent budget is `SymLoop`
         // rather than the link where the walk stopped.
-        let found = inode.metadata()?;
+        let found = inode.walk_metadata()?;
         if found.type_ == FileType::SymLink && (on_the_way || follow_last) {
             if budget == 0 || inode.follow_denied() {
                 return Err(FsError::SymLoop);
@@ -1960,6 +1975,117 @@ mod lookup_tests {
         assert_eq!(
             inode.lookup_follow("l40/f", 40).err(),
             Some(FsError::SymLoop)
+        );
+    }
+
+    /// A directory whose full `metadata` is dear (`/proc`'s root counts every
+    /// process for its link count) and whose `walk_metadata` is not: it
+    /// counts how often each is asked.
+    struct Dear {
+        dir: bool,
+        child: Option<Arc<Dear>>,
+        this: Mutex<Weak<Dear>>,
+        full: core::sync::atomic::AtomicUsize,
+        cheap: core::sync::atomic::AtomicUsize,
+    }
+
+    impl Dear {
+        fn meta(&self, nlinks: usize) -> Metadata {
+            Metadata {
+                dev: 7,
+                inode: if self.dir { 1 } else { 2 },
+                size: 0,
+                blk_size: 0,
+                blocks: 0,
+                atime: Timespec { sec: 0, nsec: 0 },
+                mtime: Timespec { sec: 0, nsec: 0 },
+                ctime: Timespec { sec: 0, nsec: 0 },
+                type_: if self.dir {
+                    FileType::Dir
+                } else {
+                    FileType::File
+                },
+                mode: 0o555,
+                nlinks,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            }
+        }
+    }
+
+    impl INode for Dear {
+        fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+        fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+            Err(FsError::NotSupported)
+        }
+        fn poll(&self) -> Result<PollStatus> {
+            Ok(PollStatus::default())
+        }
+        fn metadata(&self) -> Result<Metadata> {
+            self.full
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Ok(self.meta(1000))
+        }
+        fn walk_metadata(&self) -> Result<Metadata> {
+            self.cheap
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Ok(self.meta(2))
+        }
+        fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+            match (name, &self.child) {
+                (".", _) => Ok(self.this.lock().upgrade().unwrap()),
+                ("f", Some(child)) => Ok(child.clone()),
+                _ => Err(FsError::EntryNotFound),
+            }
+        }
+        fn as_any_ref(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn dear(dir: bool, child: Option<Arc<Dear>>) -> Arc<Dear> {
+        let made = Arc::new(Dear {
+            dir,
+            child,
+            this: Mutex::new(Weak::new()),
+            full: Default::default(),
+            cheap: Default::default(),
+        });
+        *made.this.lock() = Arc::downgrade(&made);
+        made
+    }
+
+    /// A path walk asks each inode on its way what a walk needs, never its
+    /// full `metadata`: through `/proc/<pid>/task/<tid>/stat` that was a
+    /// census of the machine per component, and halloy paid it ~9000 times
+    /// at start.
+    #[test]
+    fn a_walk_asks_only_what_a_walk_needs() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let file = dear(false, None);
+        let dir = dear(true, Some(file.clone()));
+        let walk: Arc<dyn INode> = dir.clone();
+        let found = walk.lookup("f").unwrap();
+        assert_eq!(found.walk_metadata().unwrap().inode, 2);
+        assert_eq!(dir.full.load(Relaxed), 0, "the directory's full metadata");
+        assert_eq!(file.full.load(Relaxed), 0, "the file's full metadata");
+        assert!(dir.cheap.load(Relaxed) >= 1);
+        // And a file on the way is still not a directory.
+        assert_eq!(walk.lookup("f/x").err(), Some(FsError::NotDir));
+        assert_eq!(file.full.load(Relaxed), 0);
+    }
+
+    /// An inode that says nothing cheaper is walked with its `metadata`.
+    #[test]
+    fn walk_metadata_is_metadata_unless_said_otherwise() {
+        let tree = tree();
+        let root = tree.root.clone();
+        assert_eq!(
+            root.walk_metadata().unwrap().nlinks,
+            root.metadata().unwrap().nlinks
         );
     }
 }
