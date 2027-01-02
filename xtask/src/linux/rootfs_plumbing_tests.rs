@@ -660,6 +660,7 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/sbin/eclipse-init --watch-devices",
             "",
         ),
+        ("dmesglog", "respawn", "/usr/local/bin/eclipse-dmesglog", ""),
         (
             "fs-mounts",
             "oneshot",
@@ -1703,6 +1704,8 @@ fn the_two_sessions_never_start_each_others_clients() {
         "hunterd",
         "ntpd",
         "oopslog",
+        // The kernel log in /var/log/dmesg: no session needed.
+        "dmesglog",
         // Bus services, not session ones: Xorg has GTK apps too, and a
         // program that notifies there still deserves an answer.
         "notify",
