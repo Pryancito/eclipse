@@ -39,6 +39,7 @@
 //!   timing jitter (the low bits of the TSC or the clock around work whose
 //!   length varies), stack and static addresses.
 //! * On every request, the clock and, where there is one, a hardware word.
+//!   Small requests are handed out of a larger one made ahead ([`ready`]).
 //! * Whatever user space writes to `/dev/random` or `/dev/urandom`
 //!   ([`add_entropy`]), as Linux does: a seed saved at shutdown and written
 //!   back at boot, or `rngd`.
@@ -56,7 +57,10 @@
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use super::drbg::{CtrDrbg, MAX_REQUEST, SEED};
+use ready::{Ready, SMALL};
 use sha2::{Digest, Sha512};
+
+mod ready;
 
 /// What a hash is for, as its first bytes: no two uses share an input.
 const TAG_NEXT: &[u8; 8] = b"nextkey\0";
@@ -80,6 +84,8 @@ fn hash(tag: &[u8; 8], parts: &[&[u8]]) -> [u8; 64] {
 pub struct Crng {
     key: [AtomicU64; 4],
     requests: AtomicU64,
+    /// How many times user space has contributed.
+    epoch: AtomicU64,
     /// 0 = never seeded, 1 = seeded.
     seeded: AtomicU8,
 }
@@ -100,6 +106,7 @@ impl Crng {
                 AtomicU64::new(0),
             ],
             requests: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             seeded: AtomicU8::new(0),
         }
     }
@@ -144,6 +151,18 @@ impl Crng {
         self.replace(&old, &hash(TAG_ABSORB, &[&old])[..32]);
     }
 
+    /// [`Self::absorb`] for bytes user space hands over: what was made before
+    /// them is out of date.
+    pub fn contribute(&self, data: &[u8]) {
+        self.absorb(data);
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Changes with every [`Self::contribute`].
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
     /// Fills `buf`, a request for each [`MAX_REQUEST`] bytes: the key and
     /// the request's number hash into the next key and, apart, into the seed
     /// of the request's own [`CtrDrbg`]. No two requests have the same
@@ -155,7 +174,7 @@ impl Crng {
             self.replace(&key, &hash(TAG_NEXT, &[&key, &r])[..32]);
             let mut seed = [0u8; SEED];
             seed.copy_from_slice(&hash(TAG_SEED, &[&key, &r])[..SEED]);
-            CtrDrbg::new(&seed).generate(piece);
+            CtrDrbg::new(&seed).generate_last(piece);
         }
     }
 
@@ -175,6 +194,7 @@ impl Crng {
 }
 
 static CRNG: Crng = Crng::new();
+static READY: Ready = Ready::new();
 
 /// How often anybody has asked: part of what each request mixes in.
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -240,14 +260,9 @@ fn seed_from_machine(g: &Crng) {
     g.absorb(&jitter);
 }
 
-/// Fill `buf` with random bytes.
-pub fn fill_random(buf: &mut [u8]) {
-    if buf.is_empty() {
-        return;
-    }
-    CRNG.seed_once(seed_from_machine);
-    // A little more on every request: the clock, the call count and, where
-    // the CPU has one, a hardware word.
+/// Mixes a little more into the key: the clock, the call count and, where
+/// the CPU has one, a hardware word.
+fn stir(g: &Crng) {
     let mut more = [0u8; 24];
     more[..8]
         .copy_from_slice(&(crate::timer::timer_now().as_nanos() as u64 ^ cycles()).to_le_bytes());
@@ -260,8 +275,21 @@ pub fn fill_random(buf: &mut [u8]) {
             }
         }
     }
-    CRNG.absorb(&more);
-    CRNG.fill(buf);
+    g.absorb(&more);
+}
+
+/// Fill `buf` with random bytes.
+pub fn fill_random(buf: &mut [u8]) {
+    if buf.is_empty() {
+        return;
+    }
+    CRNG.seed_once(seed_from_machine);
+    if buf.len() <= SMALL {
+        READY.fill(crate::cpu::cpu_id() as usize, &CRNG, buf, stir);
+    } else {
+        stir(&CRNG);
+        CRNG.fill(buf);
+    }
 }
 
 /// Mix bytes user space hands over (a write to `/dev/random` or
@@ -270,7 +298,7 @@ pub fn fill_random(buf: &mut [u8]) {
 pub fn add_entropy(buf: &[u8]) {
     CRNG.seed_once(seed_from_machine);
     for piece in buf.chunks(4096) {
-        CRNG.absorb(piece);
+        CRNG.contribute(piece);
     }
 }
 
