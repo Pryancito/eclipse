@@ -2685,3 +2685,75 @@ fn a_second_line_delimiter_ends_a_line_on_its_own_character() {
     q.master_write(b"cd#");
     assert_eq!(slave_reads(&q), vec![String::from("cd#")]);
 }
+
+/// A waker that counts how often it was woken.
+fn counting_waker() -> (core::task::Waker, Arc<core::sync::atomic::AtomicUsize>) {
+    struct Count(Arc<core::sync::atomic::AtomicUsize>);
+    impl alloc::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let n = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    (core::task::Waker::from(Arc::new(Count(n.clone()))), n)
+}
+
+/// Park a `poll(POLLIN)` on the slave, as `poll(2)` does, and say whether it
+/// was woken the moment it parked.
+fn poll_in_woken_at_once(p: &Pty) -> bool {
+    let (waker, woken) = counting_waker();
+    let _sub = crate::sync::subscribe_readiness_on(&p.slave_bus, Event::READABLE, &waker);
+    woken.load(Ordering::SeqCst) > 0
+}
+
+/// A shell's line editor sets the terminal raw and then polls it for the
+/// first key. Nothing is typed, so the poll must sleep: on the hardware the
+/// `tcsetattr` left `READABLE` latched on an empty queue, every poll was
+/// woken the moment it parked, found nothing, parked again -- an idle
+/// busybox `sh` in foot burned most of a CPU at its prompt until a key was
+/// typed.
+#[test]
+fn tcsetattr_on_an_empty_terminal_does_not_wake_a_poll_for_input() {
+    let p = pty();
+    let raw = lflag(ECHOE);
+    for cmd in [TCSETS, TCSETSW] {
+        assert_eq!(
+            p.ioctl(cmd as u32, &raw as *const Termios as usize, false),
+            Ok(0)
+        );
+        assert!(!p.slave_readable());
+        assert!(
+            !poll_in_woken_at_once(&p),
+            "a poll for input on an empty terminal was woken by tcsetattr (cmd {:#x})",
+            cmd
+        );
+    }
+    // A key does wake it, and its read puts the poll back to sleep.
+    p.master_write(b"x");
+    assert!(poll_in_woken_at_once(&p));
+    assert_eq!(slave_reads(&p), vec![String::from("x")]);
+    assert!(!poll_in_woken_at_once(&p));
+}
+
+/// What a switch of mode does make readable is still announced: a line half
+/// typed in canonical mode goes to the reader when the program leaves it.
+#[test]
+fn tcsetattr_that_hands_a_half_typed_line_over_wakes_the_poll() {
+    let p = pty();
+    p.master_write(b"half");
+    assert!(
+        !p.slave_readable(),
+        "canonical mode holds an unfinished line"
+    );
+    assert!(!poll_in_woken_at_once(&p));
+    let raw = lflag(ECHOE);
+    assert_eq!(
+        p.ioctl(TCSETS as u32, &raw as *const Termios as usize, false),
+        Ok(0)
+    );
+    assert!(p.slave_readable());
+    assert!(poll_in_woken_at_once(&p));
+}

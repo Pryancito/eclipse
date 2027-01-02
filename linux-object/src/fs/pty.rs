@@ -258,6 +258,28 @@ impl Pty {
         self.slave_bus.lock().set(Event::READABLE);
     }
 
+    /// Latch `READABLE` on the slave's bus exactly when the slave is
+    /// readable, after something that may or may not have made it so (a
+    /// `tcsetattr`, which moves a half-typed line to the reader when it
+    /// leaves canonical mode, and otherwise changes nothing a reader sees).
+    ///
+    /// The latch is a level: a `poll(POLLIN)` that subscribes while it is set
+    /// is woken at once. Setting it on an empty queue -- what every
+    /// `tcsetattr` did -- woke the poll, the poll found nothing to read and
+    /// subscribed again, was woken again at once, and so on until a byte came
+    /// in and its read cleared the latch. Every line editor sets the terminal
+    /// raw before it waits for the first key (busybox ash, readline), so an
+    /// idle shell in a terminal spun a CPU at its prompt, and typing stopped
+    /// it. Linux wakes `read_wait` on `TCSETS` too, but its `n_tty_poll`
+    /// looks at the queue instead of a latch.
+    fn announce_slave_readable(&self) {
+        if self.slave_readable() {
+            self.wake_slave();
+        } else {
+            self.slave_bus.lock().clear(Event::READABLE);
+        }
+    }
+
     /// Every slave that was opened has been closed again: the master's
     /// `TTY_OTHER_CLOSED`. A master whose slave was never opened is not hung
     /// up here (Linux already answers `EIO` then; this kernel keeps waiting).
@@ -1087,7 +1109,7 @@ impl Pty {
                 // A switch of mode moves the line to the reader, and makes
                 // room for what waits.
                 self.feed_pending();
-                self.wake_slave();
+                self.announce_slave_readable();
                 Ok(0)
             }
             TCSETS2 | TCSETSW2 => {
@@ -1098,7 +1120,7 @@ impl Pty {
                 // A switch of mode moves the line to the reader, and makes
                 // room for what waits.
                 self.feed_pending();
-                self.wake_slave();
+                self.announce_slave_readable();
                 Ok(0)
             }
             TCSETSF => {
