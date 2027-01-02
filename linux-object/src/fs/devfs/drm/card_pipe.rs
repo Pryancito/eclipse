@@ -61,6 +61,14 @@ pub fn note_card_crtc_mode(minor: u32, mode: Option<[u8; 68]>) {
     if card == PANEL_CARD {
         return;
     }
+    // One state for both uAPIs: what an atomic client reads back too.
+    card_atomic::note_legacy_config(card, mode);
+    note_card_crtc_mode_only(card, mode);
+}
+
+/// [`note_card_crtc_mode`] for `card` without touching its atomic state:
+/// an atomic commit on the card has written that itself.
+pub(super) fn note_card_crtc_mode_only(card: u32, mode: Option<[u8; 68]>) {
     let mut modes = CARD_MODES.lock();
     modes.retain(|&(c, _)| c != card);
     modes.push((card, mode));
@@ -88,4 +96,5 @@ pub fn crtc_enabled_on(minor: u32) -> bool {
 pub fn clear_card_pipes() {
     CARDS_OFF.lock().clear();
     CARD_MODES.lock().clear();
+    card_atomic::clear_card_atomic();
 }

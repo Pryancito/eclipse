@@ -180,6 +180,29 @@ pub fn set_mode_on(
     }
 }
 
+/// [`set_mode_on`] as a test (`test_only`): whether the card's own driver
+/// can set `width`x`height` at about `refresh_hz` scanning out `fb_id`, with
+/// nothing changed. [`ModeRefused::Fixed`] for a card that does no modesets
+/// of its own.
+pub fn test_mode_on(
+    minor: u32,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    fb_id: u32,
+) -> Result<(), ModeRefused> {
+    let card = card_of_minor(minor);
+    let driver = driver_for_minor(minor)
+        .filter(|d| d.drives_own_display())
+        .ok_or(ModeRefused::Fixed)?;
+    let own = driver_fb_on(card, fb_id).unwrap_or(0);
+    match driver.set_display_mode(width, height, refresh_hz, own, true) {
+        None => Err(ModeRefused::Fixed),
+        Some(Err(why)) => Err(ModeRefused::Driver(why)),
+        Some(Ok(())) => Ok(()),
+    }
+}
+
 /// How often the connectors are detected again. Linux's poll helper waits
 /// `DRM_OUTPUT_POLL_PERIOD` (10 s) between passes for connectors that have
 /// no hotplug interrupt; none has one here, so the wait is shorter, for a

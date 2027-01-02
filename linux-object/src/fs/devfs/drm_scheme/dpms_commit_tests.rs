@@ -18,7 +18,7 @@ const DPMS_STANDBY: u64 = 1;
 const RED: u32 = 0x00ff_0000;
 
 fn active() -> u64 {
-    crtc_props(true)
+    crtc_props(0, true)
         .into_iter()
         .find(|&(id, _)| id == PROP_ACTIVE)
         .expect("ACTIVE")

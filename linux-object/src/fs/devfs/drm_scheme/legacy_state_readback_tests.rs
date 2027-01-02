@@ -23,12 +23,12 @@ fn prop(props: &[(u32, u64)], id: u32) -> u64 {
 }
 
 fn crtc_prop(id: u32) -> u64 {
-    prop(&crtc_props(true), id)
+    prop(&crtc_props(0, true), id)
 }
 
 fn plane_prop(id: u32) -> u64 {
     prop(
-        &plane_props(&drm::get_plane(PLANE).expect("the plane"), true),
+        &plane_props(0, &drm::get_plane(PLANE).expect("the plane"), true),
         id,
     )
 }
