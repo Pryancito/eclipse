@@ -5118,7 +5118,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
 /// copiar el escritorio y el cierre se va a `rootfs.btrfs.gz`.
 ///
 /// Y de los dos que quedan, solo uno tiene un techo: `zCore/Makefile` le pasa
-/// la imagen de riscv64 **como `-initrd` con `-m 1G`**, asi que la imagen vive
+/// la imagen de riscv64 **como `-initrd`**, asi que la imagen vive
 /// dentro de la RAM del invitado. Con el cierre dentro sale de 1,32 GiB y QEMU
 /// ni arranca -- dice «Some ROM regions are overlapping» y se va con estado 2,
 /// que es lo que le paso a `Linux Libc Test Baremetal (riscv64)` en cuanto el

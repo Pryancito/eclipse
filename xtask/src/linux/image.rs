@@ -279,35 +279,66 @@ fn padded_image_size(payload_bytes: u64, num: u64, den: u64, floor_mib: u64) -> 
     mib * 1024 * 1024
 }
 
-/// La RAM del invitado de los arcos cuya imagen va DENTRO de ella.
+/// La RAM del invitado de riscv64, en MiB: el `-m` de `zCore/Makefile`.
+const RISCV64_GUEST_MIB: u64 = 2048;
+
+/// Lo que `image()` le añade a la imagen despues de hacerla.
+const IMAGE_EXTRA_MIB: u64 = 5;
+
+/// Lo mas grande que puede ser la imagen de los arcos que la llevan DENTRO de
+/// la RAM del invitado.
 ///
-/// `zCore/Makefile` arranca riscv64 con `-initrd $(USER_IMG) -m 1G`: la imagen
-/// se carga como region de ROM en la memoria del invitado, asi que su tamaño
-/// tiene un techo duro. aarch64 la monta por virtio-blk y no lo tiene.
-fn ram_resident_guest_bytes(arch: &str) -> Option<u64> {
+/// `zCore/Makefile` arranca riscv64 con `-initrd $(USER_IMG)`: la imagen se
+/// carga en la memoria del invitado, asi que su tamaño tiene un techo duro.
+/// aarch64 la monta por virtio-blk y no lo tiene.
+fn ram_resident_image_limit(arch: &str) -> Option<u64> {
     match arch {
-        "riscv64" => Some(1024 * 1024 * 1024),
+        "riscv64" => Some(initrd_room_mib(RISCV64_GUEST_MIB) * 1024 * 1024),
         _ => None,
     }
+}
+
+/// Los MiB que QEMU deja para el `-initrd` en una maquina riscv64 `virt` de
+/// `guest_mib` MiB, que NO son todos los de la maquina (`hw/riscv/boot.c`).
+///
+/// La imagen empieza a media RAM o a una distancia fija del nucleo, lo que sea
+/// menos, y el arbol de dispositivos va detras, en los 2 MiB del final. Hay dos
+/// repartos y el sitio tiene que bastar en ambos:
+///   - QEMU 8.2 (Ubuntu 24.04) la pone a 128 MiB, pero no deja el arbol mas
+///     alla del tercer GiB de direcciones, que es el primero de RAM;
+///   - QEMU 10 (el del CI desde que `ubuntu-latest` es 26.04) la pone a
+///     512 MiB y deja el arbol al final de la RAM.
+///
+/// Con 1 GiB, el cambio de una a otra dejo el sitio de 892 en 508 MiB, y la
+/// misma imagen que arrancaba paso a no arrancar.
+fn initrd_room_mib(guest_mib: u64) -> u64 {
+    const KERNEL_AT: u64 = 2;
+    const DTB: u64 = 2;
+    let room = |initrd_at: u64, dtb_top: u64| {
+        (dtb_top - DTB).saturating_sub(KERNEL_AT + initrd_at.min(guest_mib / 2))
+    };
+    room(128, guest_mib.min(1024)).min(room(512, guest_mib))
 }
 
 /// El aviso cuando la imagen no va a caber en la RAM del invitado, si procede.
 ///
 /// Sin esto, pasarse del techo no se ve en la compilacion: sale mucho despues y
-/// en boca de QEMU, como «Some ROM regions are overlapping» entre la imagen y
-/// el `fdt`, y un «QEMU exited during startup with status 2» que no nombra ni
-/// el fichero ni su tamaño. Media hora de rastreo por una linea que el build
-/// podia haber dicho.
+/// en boca de QEMU, como «Some ROM regions are overlapping» o «No enough memory
+/// to place DTB after kernel/initrd», y un «QEMU exited during startup with
+/// status 2» que no nombra ni el fichero ni su tamaño. Media hora de rastreo
+/// por una linea que el build podia haber dicho.
 fn ram_resident_warning(arch: &str, sfs_bytes: u64) -> Option<String> {
-    let ram = ram_resident_guest_bytes(arch)?;
-    (sfs_bytes > ram).then(|| {
+    let limit = ram_resident_image_limit(arch)?;
+    let image = sfs_bytes + IMAGE_EXTRA_MIB * 1024 * 1024;
+    (image > limit).then(|| {
         format!(
-            "la imagen de {arch} son {} MiB y QEMU la carga como `-initrd` dentro de los \
-             {} MiB del invitado: no va a arrancar (dira «Some ROM regions are overlapping» \
-             y se ira con estado 2). Lo que la engorda es casi siempre el cierre de apk del \
-             escritorio; ver apk_closure_fits_image en linux/mod.rs",
-            sfs_bytes / (1024 * 1024),
-            ram / (1024 * 1024),
+            "la imagen de {arch} son {} MiB y QEMU la carga como `-initrd` dentro de la RAM \
+             del invitado, donde caben {} MiB: no va a arrancar (dira «No enough memory to \
+             place DTB» o «Some ROM regions are overlapping» y se ira con estado 2). Lo que \
+             la engorda es casi siempre el cierre de apk del escritorio; ver \
+             apk_closure_fits_image en linux/mod.rs",
+            image.div_ceil(1024 * 1024),
+            limit / (1024 * 1024),
         )
     })
 }
@@ -1164,7 +1195,7 @@ impl super::LinuxRootfs {
             .arg("resize")
             .args(["-f", "raw"])
             .arg(image)
-            .arg("+5M")
+            .arg(format!("+{IMAGE_EXTRA_MIB}M"))
             .invoke();
     }
 }
@@ -2255,24 +2286,62 @@ mod image_size_tests {
 
 #[cfg(test)]
 mod ram_resident_tests {
-    use super::{ram_resident_guest_bytes, ram_resident_warning};
+    use super::{
+        initrd_room_mib, ram_resident_image_limit, ram_resident_warning, IMAGE_EXTRA_MIB,
+        RISCV64_GUEST_MIB,
+    };
 
     const MIB: u64 = 1024 * 1024;
 
     #[test]
     fn solo_riscv64_tiene_techo_de_ram() {
-        assert_eq!(ram_resident_guest_bytes("riscv64"), Some(1024 * MIB));
-        assert_eq!(ram_resident_guest_bytes("aarch64"), None);
-        assert_eq!(ram_resident_guest_bytes("x86_64"), None);
+        assert!(ram_resident_image_limit("riscv64").is_some());
+        assert_eq!(ram_resident_image_limit("aarch64"), None);
+        assert_eq!(ram_resident_image_limit("x86_64"), None);
     }
 
-    /// El tamaño exacto que trajo el fallo: 1,32 GiB en un invitado de 1 GiB.
+    /// El sitio es el que deja QEMU, no la RAM entera: con 1 GiB, el build daba
+    /// por buena una imagen de 509 a 1024 MiB que luego no arrancaba.
+    #[test]
+    fn el_sitio_es_el_que_deja_qemu() {
+        // QEMU 10: 1024 menos 512 hasta la imagen, 2 del nucleo y 2 del arbol.
+        assert_eq!(initrd_room_mib(1024), 508);
+        // Con 2 GiB manda QEMU 8.2, que no pasa el arbol del primer GiB.
+        assert_eq!(initrd_room_mib(2048), 892);
+        // Mas RAM no da mas sitio en ese QEMU.
+        assert_eq!(initrd_room_mib(4096), 892);
+        // Una maquina pequeña: la imagen va a media RAM.
+        assert_eq!(initrd_room_mib(128), 60);
+    }
+
+    /// La RAM con la que se calcula es la que `make` le da a la maquina.
+    #[test]
+    fn la_ram_es_la_del_makefile() {
+        let makefile = include_str!("../../../zCore/Makefile");
+        let riscv = makefile
+            .split("-cpu rv64")
+            .nth(1)
+            .expect("el bloque de riscv64 de zCore/Makefile");
+        let m = riscv
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("-m "))
+            .expect("el -m de riscv64");
+        let gib: u64 = m
+            .trim_end_matches('\\')
+            .trim()
+            .strip_suffix('G')
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("-m en GiB: {m}"));
+        assert_eq!(gib * 1024, RISCV64_GUEST_MIB);
+    }
+
+    /// El tamaño exacto que trajo el primer fallo: 1,32 GiB.
     #[test]
     fn la_imagen_que_no_arrancaba_avisa() {
-        let aviso = ram_resident_warning("riscv64", 1352 * MIB)
-            .expect("1352 MiB no caben en 1024 y el build tiene que decirlo");
+        let aviso = ram_resident_warning("riscv64", (1352 - IMAGE_EXTRA_MIB) * MIB)
+            .expect("1352 MiB no caben y el build tiene que decirlo");
         assert!(aviso.contains("1352"), "el aviso dice el tamaño: {aviso}");
-        assert!(aviso.contains("1024"), "y el techo: {aviso}");
+        assert!(aviso.contains("892"), "y el techo: {aviso}");
         assert!(
             aviso.contains("apk_closure_fits_image"),
             "y a donde mirar: {aviso}"
@@ -2284,11 +2353,13 @@ mod ram_resident_tests {
         assert!(ram_resident_warning("riscv64", 300 * MIB).is_none());
     }
 
-    /// Justo en el techo cabe; un byte mas, no.
+    /// Justo en el techo cabe; un byte mas, no. Cuenta lo que se le añade a la
+    /// imagen despues de hacerla.
     #[test]
-    fn el_borde_esta_en_la_ram_del_invitado() {
-        assert!(ram_resident_warning("riscv64", 1024 * MIB).is_none());
-        assert!(ram_resident_warning("riscv64", 1024 * MIB + 1).is_some());
+    fn el_borde_esta_en_el_techo() {
+        let borde = ram_resident_image_limit("riscv64").unwrap() - IMAGE_EXTRA_MIB * MIB;
+        assert!(ram_resident_warning("riscv64", borde).is_none());
+        assert!(ram_resident_warning("riscv64", borde + 1).is_some());
     }
 
     /// Un arco sin techo no avisa aunque la imagen sea enorme: la de aarch64
