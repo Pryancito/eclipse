@@ -1273,7 +1273,7 @@ fn main() {
                 String::new()
             }
         },
-        usb_rev: AtomicU64::new(0),
+        usb_rev: AtomicU64::new(Xhci::NEVER_ANNOUNCED),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
