@@ -21,7 +21,8 @@ fn own(inode: &Arc<dyn INode>, mode: u16, uid: u32, gid: u32) {
     meta.mode = mode;
     meta.uid = uid as usize;
     meta.gid = gid as usize;
-    inode.set_metadata(&meta).unwrap();
+    // As `chmod` does it: the path cache has to hear of a directory's mode.
+    set_mode(inode, &meta).unwrap();
 }
 
 /// A root process and its own root directory, with `shut` (0700, uid 2000)

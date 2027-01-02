@@ -134,7 +134,34 @@ fn leaf_bytes(items: &[(Key, Vec<u8>)]) -> usize {
     items.iter().map(|(_, d)| LEAF_ITEM + d.len()).sum()
 }
 
+/// Where a lookup goes from a node.
+enum Step<'a> {
+    /// The items of the leaf, and how many are `<= key`.
+    Leaf(&'a [(Key, Vec<u8>)], usize),
+    Down(&'a Ptr),
+    /// Every key below is greater.
+    Before,
+}
+
+/// The value at `key` in a leaf where `i` items are `<= key`.
+fn exact<'a>(items: &'a [(Key, Vec<u8>)], i: usize, key: &Key) -> Option<&'a [u8]> {
+    let (k, d) = items[..i].last()?;
+    (k == key).then_some(&d[..])
+}
+
 impl Body {
+    /// One step of a lookup of `key`.
+    #[inline]
+    fn step(&self, key: &Key) -> Step<'_> {
+        match self {
+            Body::Leaf(items) => Step::Leaf(items, items.partition_point(|(k, _)| k <= key)),
+            Body::Internal(ptrs) => match ptrs.partition_point(|p| p.key <= *key) {
+                0 => Step::Before,
+                i => Step::Down(&ptrs[i - 1]),
+            },
+        }
+    }
+
     fn ptrs(&self) -> Option<&Vec<Ptr>> {
         match self {
             Body::Internal(p) => Some(p),
@@ -837,10 +864,30 @@ impl Store {
     // -------------------------------------------------------------------
 
     pub fn get(&mut self, root: &Root, key: &Key) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .seek_le(root, key)?
-            .filter(|(k, _)| k == key)
-            .map(|(_, d)| d))
+        self.get_with(root, key, |d| Ok(d.to_vec()))
+    }
+
+    /// What `f` makes of the item at `key`, read in place: no copy of it is
+    /// made, and none of the item beside it when `key` is not there.
+    pub fn get_with<R>(
+        &mut self,
+        root: &Root,
+        key: &Key,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let (mut b, mut level, mut gen) = (root.bytenr, root.level, None);
+        loop {
+            self.load(b, level, gen)?;
+            match self.cache[&b].body.step(key) {
+                Step::Leaf(items, i) => return exact(items, i, key).map(f).transpose(),
+                Step::Before => return Ok(None),
+                Step::Down(p) => {
+                    b = p.bytenr;
+                    gen = Some(p.gen);
+                    level -= 1;
+                }
+            }
+        }
     }
 
     /// The item with the greatest key `<= key`.
@@ -929,49 +976,58 @@ impl Store {
 
     /// [`get`](Self::get) through `&self`.
     pub fn get_shared(&self, root: &Root, key: &Key) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .seek_le_shared(root, key)?
-            .filter(|(k, _)| k == key)
-            .map(|(_, d)| d))
+        self.get_shared_with(root, key, |d| Ok(d.to_vec()))
+    }
+
+    /// [`get_with`](Self::get_with) through `&self`.
+    pub fn get_shared_with<R>(
+        &self,
+        root: &Root,
+        key: &Key,
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.descend_shared(root, key, |items, i| {
+            exact(items, i, key).map(f).transpose()
+        })
     }
 
     /// [`seek_le`](Self::seek_le) through `&self`.
     pub fn seek_le_shared(&self, root: &Root, key: &Key) -> Result<Option<(Key, Vec<u8>)>> {
-        enum Step {
-            Found(Option<(Key, Vec<u8>)>),
-            Down(u64, u64),
-        }
-        let mut b = root.bytenr;
-        let mut level = root.level;
-        let mut gen = None;
+        self.descend_shared(root, key, |items, i| {
+            Ok((i > 0).then(|| items[i - 1].clone()))
+        })
+    }
+
+    /// Walk down to the leaf `key` belongs in and run `f` on its items and
+    /// how many of them are `<= key`; `None` when every item is greater.
+    fn descend_shared<R>(
+        &self,
+        root: &Root,
+        key: &Key,
+        f: impl FnOnce(&[(Key, Vec<u8>)], usize) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
+        let (mut b, mut level, mut gen) = (root.bytenr, root.level, None);
+        let mut f = Some(f);
         loop {
-            let step = self.with_node_shared(b, level, gen, Some(root.gen), |n| {
-                Ok(match &n.body {
-                    Body::Leaf(items) => {
-                        let i = items.partition_point(|(k, _)| k <= key);
-                        Step::Found((i > 0).then(|| items[i - 1].clone()))
-                    }
-                    Body::Internal(ptrs) => {
-                        let i = ptrs.partition_point(|p| p.key <= *key);
-                        if i == 0 {
-                            Step::Found(None)
-                        } else {
-                            Step::Down(ptrs[i - 1].bytenr, ptrs[i - 1].gen)
-                        }
-                    }
+            let (found, down) = self.with_node_shared(b, level, gen, Some(root.gen), |n| {
+                Ok(match n.body.step(key) {
+                    Step::Leaf(items, i) => match f.take() {
+                        Some(f) => (f(items, i)?, None),
+                        None => (None, None),
+                    },
+                    Step::Before => (None, None),
+                    Step::Down(p) => (None, Some((p.bytenr, p.gen))),
                 })
             })?;
-            match step {
-                Step::Found(r) => return Ok(r),
-                Step::Down(nb, ng) => {
-                    if level == 0 {
-                        return Err(Error::Corrupt("tree node level or generation"));
-                    }
-                    b = nb;
-                    gen = Some(ng);
-                    level -= 1;
-                }
+            let Some((nb, ng)) = down else {
+                return Ok(found);
+            };
+            if level == 0 {
+                return Err(Error::Corrupt("tree node level or generation"));
             }
+            b = nb;
+            gen = Some(ng);
+            level -= 1;
         }
     }
 

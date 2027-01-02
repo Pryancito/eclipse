@@ -97,6 +97,7 @@ mod checks;
 mod edges;
 mod encrypt;
 mod fsync_log;
+mod inode_cache;
 
 pub use encrypt::{EncryptionPolicy, KeyStatus};
 mod repair;
@@ -176,6 +177,8 @@ pub struct CowFs {
     sb: SuperV4,
     sp: BlockSpace,
     st: Store,
+    /// Inode items already decoded; see [`inode_cache`].
+    inodes: inode_cache::InodeCache,
     root_tree: Root,
     refs_root: Root,
     /// Checksums of file data.
@@ -645,6 +648,7 @@ impl CowFs {
             bitmap_sums: Vec::new(),
             sums_dirty: BTreeSet::new(),
             sums_pending: false,
+            inodes: inode_cache::InodeCache::new(),
             keyring: Default::default(),
             random: None,
             log: Default::default(),
@@ -687,6 +691,7 @@ impl CowFs {
     /// reads come from the device.
     pub fn drop_caches(&mut self) {
         self.st.drop_clean();
+        self.inodes.clear();
         self.zcache = None;
     }
 
@@ -1363,17 +1368,29 @@ impl CowFs {
 
     fn insert(&mut self, key: Key, v: Vec<u8>) -> Result<()> {
         self.log_item(&key);
+        self.changing(&key);
         self.st.insert(&mut self.sp, &mut self.fs_root, key, v)
     }
 
     fn upsert(&mut self, key: Key, v: Vec<u8>) -> Result<()> {
         self.log_item(&key);
+        self.changing(&key);
         self.st.upsert(&mut self.sp, &mut self.fs_root, key, v)
     }
 
     fn delete(&mut self, key: Key) -> Result<Vec<u8>> {
         self.log_item(&key);
+        self.changing(&key);
         self.st.delete(&mut self.sp, &mut self.fs_root, key)
+    }
+
+    /// The item at `key` of the current subvolume is about to change: what
+    /// [`inodes`](Self::inodes) keeps of it goes first, whether or not the
+    /// change is then made.
+    fn changing(&mut self, key: &Key) {
+        if key.ty == INODE_ITEM || key.ty == XATTR_ITEM {
+            self.inodes.forget(self.subvol, key.objectid);
+        }
     }
 
     /// Up to `limit` items `(ino, ty, *)` of the current subvolume.
@@ -1401,10 +1418,18 @@ impl CowFs {
         if ino < FIRST_INO || ino >= self.fs_item.next_ino {
             return Err(Error::NotFound);
         }
-        let d = self
-            .get(Key::new(ino, INODE_ITEM, 0))?
+        let kept = self.inodes.get(self.subvol, ino);
+        if let (Some(i), false) = (&kept, cfg!(debug_assertions)) {
+            return Ok(i.clone());
+        }
+        let key = Key::new(ino, INODE_ITEM, 0);
+        let i = self
+            .st
+            .get_with(&self.fs_root, &key, InodeItem::decode)?
             .ok_or(Error::NotFound)?;
-        InodeItem::decode(&d)
+        assert!(kept.is_none_or(|k| k == i), "inode {ino} kept stale");
+        self.inodes.keep(self.subvol, ino, &i);
+        Ok(i)
     }
 
     fn put_inode(&mut self, ino: u64, mut i: InodeItem) -> Result<()> {
@@ -1416,7 +1441,15 @@ impl CowFs {
             &mut self.fs_root,
             Key::new(ino, INODE_ITEM, 0),
             Op::Update(i.encode()),
-        )?;
+        );
+        let old = match old {
+            Ok(old) => old,
+            Err(e) => {
+                self.inodes.forget(self.subvol, ino);
+                return Err(e);
+            }
+        };
+        self.inodes.keep(self.subvol, ino, &i);
         if self.quota_on() {
             let was = InodeItem::decode(&old.ok_or(Error::NotFound)?)?.nbytes;
             let r = &mut self.fs_item.referenced;
@@ -3688,6 +3721,7 @@ impl CowFs {
         self.root_delete(Key::new(id, ROOT_ITEM, 0))?;
         self.root_delete(Key::new(id, ROOT_BACKREF, self.subvol))?;
         self.st.release(&mut self.sp, root)?;
+        self.inodes.clear();
         self.commit()
     }
 

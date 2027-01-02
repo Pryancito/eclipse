@@ -604,6 +604,23 @@ impl Walked {
         String::from("/") + &self.names.join("/")
     }
 
+    /// Whether [`Self::path`] is `path`, without building it.
+    pub fn is_at(&self, path: &str) -> bool {
+        let base = self.base.as_deref().unwrap_or("");
+        if base.split('/').any(|n| n == "..") {
+            return self.path() == path;
+        }
+        let Some(rest) = path.strip_prefix('/') else {
+            return false;
+        };
+        let here = base
+            .split('/')
+            .filter(|n| !matches!(*n, "" | "."))
+            .chain(self.names.iter().map(String::as_str));
+        // `"".split('/')` gives one empty name; the root has none.
+        here.eq(rest.split('/').filter(|_| !rest.is_empty()))
+    }
+
     /// Where `..` leads from `dir`, which is where the walk is.
     ///
     /// At the top of a file system reached without the mounts (`/proc`,
