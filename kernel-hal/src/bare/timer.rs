@@ -180,7 +180,7 @@ lazy_static::lazy_static! {
     /// timer in the machine woke **every** core: with a few programs open,
     /// each with threads parked in `poll`/`epoll` re-arming a 4 ms backstop,
     /// the aggregate deadline rate is thousands per second and each core was
-    /// taking all of them — up to the `MIN_ARM_NS` floor of ~5 kHz per core,
+    /// taking all of them — up to the `MIN_ARM_NS` floor of (then) ~5 kHz per core,
     /// twenty times the 250 Hz tick, on every core at once. Interrupts a core
     /// takes are the one thing that stops it from being halted, and the heat
     /// followed the number of programs exactly as reported.
@@ -452,12 +452,8 @@ pub fn deadline_timer_enabled() -> bool {
     }
 }
 
-/// Floor on how short the LAPIC period may be set, bounding the worst-case
-/// timer interrupt rate to ~5 kHz per CPU. A deadline nearer than this is
-/// served on the next fire instead of chasing it, which is also what Linux's
-/// `min_delta_ns` does for the same reason.
 #[cfg(target_arch = "x86_64")]
-const MIN_ARM_NS: u64 = 200_000;
+use crate::deadline::MIN_ARM_NS;
 
 /// Absolute monotonic time (ns) each CPU's LAPIC timer is currently expected to
 /// fire at. `0` means "not yet armed by this mechanism" and is treated as

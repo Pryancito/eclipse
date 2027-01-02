@@ -613,7 +613,7 @@ pub fn poison_bound_stats() -> (usize, usize, usize) {
 /// software half of a pipe round trip at 475 ns. A round trip that costs
 /// 186 us on real hardware is therefore nearly all WAIT, and this says how
 /// much of it and in what shape: a distribution clustered under a microsecond
-/// means the wait is elsewhere, one clustered in the 64-256 us bands means the
+/// means the wait is elsewhere, one clustered in the 32-256 us bands means the
 /// wake is being serviced by a timer (the LAPIC arm floor is 200 us), and one
 /// in the millisecond bands means it is waiting out a timeslice.
 ///

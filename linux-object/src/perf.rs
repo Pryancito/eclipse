@@ -1529,8 +1529,8 @@ pub fn kernel_report() -> String {
     // been measured in isolation at tens of nanoseconds. So if a pipe round
     // trip costs 186 us, this is where it is, and the SHAPE says what it is
     // waiting for -- under a microsecond means the wait is elsewhere, the
-    // 64-256 us bands mean a timer is servicing the wake (the LAPIC arm floor
-    // is 200 us), the millisecond bands mean it is waiting out a timeslice.
+    // 32-256 us bands mean a timer is servicing the wake (the LAPIC is armed
+    // for 50 us at the least), the millisecond bands mean it is waiting out a timeslice.
     {
         let (samples, total_ns, worst_ns, same_cpu, cross_cpu, hist) =
             kernel_hal::kstats::wake_latency_stats();
@@ -1556,8 +1556,8 @@ pub fn kernel_report() -> String {
             );
             // The three bands that answer the question directly, so the shape
             // is readable without counting buckets by eye: a wake serviced at
-            // once, a wake serviced by the LAPIC timer (its arm floor is
-            // 200 us, so the wait lands in 64-256 us), and a wake that waited
+            // once, a wake serviced by the LAPIC timer (armed for 50 us at the
+            // least, so the wait lands in 32-256 us), and a wake that waited
             // out a timeslice. Bands, not buckets, because these three are the
             // three candidate explanations and nothing in between tells them
             // apart. Fixed indices: bucket i is [2^(i-1), 2^i) us.
@@ -1567,10 +1567,10 @@ pub fn kernel_report() -> String {
             };
             let _ = writeln!(
                 out,
-                "  wake latency bands: {:.1}% under 1 us, {:.1}% in 64-256 us \
+                "  wake latency bands: {:.1}% under 1 us, {:.1}% in 32-256 us \
                  (timer-serviced), {:.1}% over 1 ms (waiting out a slice)",
                 band(0..1),
-                band(7..9),
+                band(6..9),
                 band(11..kernel_hal::kstats::WAKE_LATENCY_BUCKETS)
             );
             // Then the buckets that have anything in them, labelled by their
