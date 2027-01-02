@@ -502,7 +502,33 @@ pub fn insert_regions(regions: &[Range<PhysAddr>]) {
     // Before the lock: nothing that could allocate runs under the heap's own
     // lock, and a platform's offset is allowed to be lazily initialised.
     let offset = phys_to_virt_offset();
+    // The pool below 4 GiB is cut out of its region before the buddy sees it:
+    // the buddy cannot be asked for memory by address, and its first answer
+    // for a plain request can be above the line with free runs below.
+    let top = regions
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| r.end)
+        .max();
+    let mut pool = None;
+    if top.is_some_and(low_pool::wanted) && !LOW_POOL.lock().is_set() {
+        pool = regions
+            .iter()
+            .filter(|r| !r.is_empty())
+            .find_map(|r| low_pool::carve(r.start, r.end));
+    }
     let mut heap = HEAP.0.lock();
+    let give = |heap: &mut BuddyAllocator<27, UsizeBuddy, LinkedListBuddy>, r: Range<usize>| {
+        if !r.is_empty() {
+            // SAFETY: free RAM the firmware reported, handed over once.
+            unsafe {
+                heap.transfer(
+                    NonNull::new_unchecked((r.start + offset) as *mut u8),
+                    r.len(),
+                )
+            };
+        }
+    };
     regions
         .iter()
         // Not just tidiness: an empty range's `len()` is 0, so the `transfer`
@@ -513,14 +539,24 @@ pub fn insert_regions(regions: &[Range<PhysAddr>]) {
         // range (start > end) reads as empty here too, and is the shape a
         // mis-parsed table produces.
         .filter(|region| !region.is_empty())
-        .for_each(|region| unsafe {
-            heap.transfer(
-                NonNull::new_unchecked((region.start + offset) as *mut u8),
-                region.len(),
-            );
+        .for_each(|region| {
+            match pool.filter(|&b| b >= region.start && b < region.end) {
+                Some(base) => {
+                    give(&mut heap, region.start..base);
+                    give(&mut heap, base + low_pool::POOL_BYTES..region.end);
+                }
+                None => give(&mut heap, region.clone()),
+            }
             TOTAL_MEMORY.fetch_add(region.len(), Ordering::Relaxed);
             FREE_TOP.fetch_max(region.end, Ordering::Relaxed);
         });
+    drop(heap);
+    if let Some(base) = pool {
+        // Counted as used from here on, as on x86_64.
+        USED_MEMORY.fetch_add(low_pool::POOL_BYTES, Ordering::Relaxed);
+        LOW_POOL.lock().set(base);
+        LOW_POOL_RANGE.set(base, base + low_pool::POOL_BYTES);
+    }
     #[cfg(feature = "mem-debug")]
     quarantine::enable();
     #[cfg(feature = "mem-debug")]
@@ -737,42 +773,29 @@ pub fn frame_dealloc(target: PhysAddr) {
     );
 }
 
-/// Keep the pool below 4 GiB ([`low_pool`]) on a machine with RAM above
-/// 4 GiB. Right after `insert_regions`, before anything else allocates.
-///
-/// The buddy does not hand out its lowest blocks first the way the x86_64
-/// bitmap does, but it gives no promise either way, and a 32-bit device on
-/// a board with more than 4 GiB past its RAM base is in the same place.
+/// Report the pool below 4 GiB ([`low_pool`]): here it is cut out in
+/// [`insert_regions`], before the buddy is handed the memory.
 #[cfg_attr(feature = "libos", allow(dead_code))]
 pub fn reserve_low_pool() {
-    if !low_pool::wanted(FREE_TOP.load(Ordering::Relaxed)) {
+    let top = FREE_TOP.load(Ordering::Relaxed);
+    if !low_pool::wanted(top) {
         return;
     }
-    let frames = low_pool::POOL_BYTES >> PAGE_BITS;
-    let Some(base) = frame_alloc(frames, 9) else {
-        log::warn!("memory: no run free at boot for the 32-bit DMA pool");
-        return;
-    };
-    if low_pool::fits(base, frames, low_pool::DMA32_LIMIT) {
-        LOW_POOL.lock().set(base);
-        LOW_POOL_RANGE.set(base, base + low_pool::POOL_BYTES);
+    if LOW_POOL.lock().is_set() {
         log::info!(
-            "memory: {} MiB kept below 4 GiB for 32-bit DMA at {:#x}",
-            low_pool::POOL_BYTES >> 20,
-            base
+            "memory: {} MiB kept below 4 GiB for 32-bit DMA",
+            low_pool::POOL_BYTES >> 20
         );
     } else {
-        (0..frames).for_each(|i| frame_dealloc(base + (i << PAGE_BITS)));
-        log::warn!(
-            "memory: the 32-bit DMA pool came out at {:#x}, above 4 GiB: not kept",
-            base
-        );
+        log::warn!("memory: no free region below 4 GiB held the 32-bit DMA pool");
     }
 }
 
 /// `frame_count` contiguous frames, aligned to `2^align_log2` frames, that
 /// end at or below `limit`: the buddy if what it gives fits, else the pool
-/// below 4 GiB.
+/// below 4 GiB. Not a search of the buddy by address (it has none): a first
+/// answer above the line goes straight to the pool, which is what the pool
+/// is kept for, even if the buddy had a free run below.
 #[cfg_attr(feature = "libos", allow(dead_code))]
 pub fn frame_alloc_below(frame_count: usize, align_log2: usize, limit: usize) -> Option<PhysAddr> {
     if let Some(base) = frame_alloc(frame_count, align_log2) {
