@@ -983,16 +983,14 @@ pub const WAIT_SPIN_CAP: u32 = 4_096;
 /// compositor's, the pre-present one). That is a frame rate set by the poll
 /// tick rather than by the GPU.
 ///
-/// So: a few yields first, then a sleep that starts at the timer's own floor
-/// and backs off to the old tick.
+/// So: a few yields first, then a short sleep that backs off to the old tick.
 ///
 /// * The yields cost no timer at all and re-probe as soon as the runtime
 ///   comes back round, which is the right answer for the fence that lands in
 ///   tens of microseconds -- the common case, and the one the fixed tick was
 ///   worst at.
-/// * [`FENCE_POLL_FLOOR_US`] is `MIN_ARM_NS` in `kernel-hal`'s timer
-///   (200 us): asking to sleep less than that does not wake any sooner, it
-///   just reprograms the CPU timer for nothing.
+/// * [`FENCE_POLL_FLOOR_US`] is the shortest sleep: a fence still not there
+///   after the yields is not worth more than 5,000 probes a second.
 /// * The backoff caps at [`FENCE_POLL_CAP_US`], the tick this replaces, so a
 ///   fence that is genuinely late (a hung ring waiting out its 100 ms or 10 s
 ///   bound) costs no more wakeups than it did before -- roughly a hundred for
@@ -1009,8 +1007,8 @@ pub enum PollStep {
 /// Probes made by yielding before the first sleep.
 pub const FENCE_POLL_YIELDS: u32 = 4;
 
-/// The shortest sleep worth asking for: `kernel-hal`'s `MIN_ARM_NS`, below
-/// which a CPU timer cannot be armed anyway.
+/// The shortest sleep between probes. It was also the shortest the CPU's timer
+/// could be armed for, which is less now (`kernel-hal`'s `MIN_ARM_NS`).
 pub const FENCE_POLL_FLOOR_US: u64 = 200;
 
 /// The longest gap between probes: the fixed tick this backoff replaces.
@@ -1036,8 +1034,7 @@ pub fn fence_poll_step(probes: u32) -> PollStep {
 /// before it arms its first timer.
 ///
 /// [`FENCE_POLL_YIELDS`] yields go by in a few microseconds when nothing else
-/// is runnable, and the first sleep can not be shorter than the timer's
-/// 200 us floor. A fence that lands 30 us after the wait began -- the GPU
+/// is runnable, and the first sleep is [`FENCE_POLL_FLOOR_US`]. A fence that lands 30 us after the wait began -- the GPU
 /// work of an ordinary `glmark2` frame on a 2060 -- was therefore seen 200 us
 /// later, every frame: `glmark2-drm` (zink + NVK, 1366x768) measured
 /// 0.21 ms per frame in nearly every scene, shaders, loops and conditionals

@@ -176,6 +176,17 @@ pub fn is_due(now_ns: u64, next_ns: u64) -> bool {
     now_ns >= next_ns
 }
 
+/// The shortest span a CPU's timer is programmed for, and the least an
+/// earlier deadline has to gain for it to be programmed again: a timer fires
+/// at most this late, and a CPU takes at most 20,000 timer interrupts a
+/// second.
+///
+/// It is the timer slack Linux gives every ordinary thread
+/// (`init_task.timer_slack_ns`, 50 us), for the same reason: timers that
+/// close together share an interrupt. It was 200 us, and a sleep of 1 us
+/// came back 219 us late where Linux's came back 55.
+pub const MIN_ARM_NS: u64 = 50_000;
+
 /// How long to program a CPU's timer for, to serve a deadline at `target_ns`.
 ///
 /// `None` means leave it alone: it is already set to fire at least this soon.
@@ -231,7 +242,7 @@ pub fn arm_span(
 /// nothing — and when the tick *cannot* drain it, which is what happens once
 /// the smash detector makes a tick skip every indirect call, arming for a
 /// deadline that stays in the past re-arms at the floor on every tick
-/// forever. That is a five-kilohertz interrupt storm on a CPU that is
+/// forever. That is a twenty-kilohertz interrupt storm on a CPU that is
 /// supposed to be limping along so the fault can be reported.
 pub fn rearm_span(
     now_ns: u64,
@@ -869,8 +880,8 @@ mod tests {
     const MS: u64 = 1_000_000;
     /// The scheduler tick, 4 ms at 250 Hz.
     const TICK: u64 = 4 * MS;
-    /// The floor on how short a span may be programmed, 200 µs.
-    const FLOOR: u64 = 200_000;
+    /// The floor on how short a span may be programmed.
+    const FLOOR: u64 = MIN_ARM_NS;
     const NOW: u64 = 1_000 * MS;
 
     fn marker(bits: &Arc<AtomicU64>, bit: u64) -> Box<dyn FnOnce(Duration) + Send + Sync> {
@@ -927,13 +938,35 @@ mod tests {
 
     #[test]
     fn a_deadline_nearer_than_the_floor_is_armed_at_the_floor() {
-        // Chasing it would push this CPU's interrupt rate past five kilohertz
-        // for no gain, which is what Linux's `min_delta_ns` is for.
+        // Chasing it would push this CPU's interrupt rate past twenty
+        // kilohertz for no gain.
         assert_eq!(
             arm_span(NOW, NOW + 1_000, NOW + TICK, 0, TICK, FLOOR),
             Some(FLOOR)
         );
         assert_eq!(arm_span(NOW, NOW, NOW + TICK, 0, TICK, FLOOR), Some(FLOOR));
+    }
+
+    /// Whatever a CPU's timer was set for before, a deadline inside the tick
+    /// fires no later than an ordinary Linux thread's would: 50 us of slack.
+    #[test]
+    fn no_deadline_is_served_later_than_linuxs_timer_slack() {
+        const SLACK: u64 = 50_000;
+        for after in (1_000..TICK).step_by(7_000) {
+            let target = NOW + after;
+            for armed in (NOW + 1_000..=NOW + TICK).step_by(13_000) {
+                let fires = match arm_span(NOW, target, NOW + TICK, armed, TICK, MIN_ARM_NS) {
+                    Some(span) => NOW + span,
+                    None => armed,
+                };
+                assert!(
+                    fires <= target + SLACK,
+                    "a wait of {} us came back {} us late",
+                    after / 1_000,
+                    (fires - target) / 1_000
+                );
+            }
+        }
     }
 
     #[test]
