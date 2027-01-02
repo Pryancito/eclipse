@@ -733,6 +733,32 @@ pub fn encode_dir_item(list: &[DirEnt]) -> Vec<u8> {
 
 pub fn decode_dir_item(b: &[u8]) -> Result<Vec<DirEnt>> {
     let mut out = Vec::new();
+    each_dir_item(b, |ino, index, kind, name| {
+        out.push(DirEnt {
+            ino,
+            index,
+            kind,
+            name: name.to_vec(),
+        })
+    })?;
+    Ok(out)
+}
+
+/// The entry called `name` in a DIR_ITEM value, as its inode, index and
+/// kind: what a lookup wants, with no copy of any name. The whole value is
+/// checked, as [`decode_dir_item`] does.
+pub fn find_dir_item(b: &[u8], name: &[u8]) -> Result<Option<(u64, u64, FileKind)>> {
+    let mut found = None;
+    each_dir_item(b, |ino, index, kind, n| {
+        if found.is_none() && n == name {
+            found = Some((ino, index, kind));
+        }
+    })?;
+    Ok(found)
+}
+
+/// Each entry of a DIR_ITEM value, checked.
+fn each_dir_item(b: &[u8], mut f: impl FnMut(u64, u64, FileKind, &[u8])) -> Result<()> {
     let mut at = 0;
     while at < b.len() {
         if b.len() - at < 19 {
@@ -743,15 +769,10 @@ pub fn decode_dir_item(b: &[u8]) -> Result<Vec<DirEnt>> {
         if n == 0 || b.len() - at - 19 < n {
             return Err(Error::Corrupt("directory item name"));
         }
-        out.push(DirEnt {
-            ino: le64(b, at),
-            index: le64(b, at + 8),
-            kind,
-            name: b[at + 19..at + 19 + n].to_vec(),
-        });
+        f(le64(b, at), le64(b, at + 8), kind, &b[at + 19..at + 19 + n]);
         at += 19 + n;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// DIR_INDEX value and INODE_REF value share a layout: `(u64, u64, kind,
@@ -1284,6 +1305,16 @@ mod tests {
             },
         ];
         assert_eq!(decode_dir_item(&encode_dir_item(&list)).unwrap(), list);
+        let whole = encode_dir_item(&list);
+        for e in &list {
+            assert_eq!(
+                find_dir_item(&whole, &e.name).unwrap(),
+                Some((e.ino, e.index, e.kind))
+            );
+        }
+        assert_eq!(find_dir_item(&whole, b"not there").unwrap(), None);
+        // Checked to its end, though the name was found before it.
+        assert!(find_dir_item(&whole[..whole.len() - 1], &list[0].name).is_err());
         let enc = encode_dir_item(&list);
         assert_eq!(
             decode_dir_item(&enc[..enc.len() - 1]).err(),

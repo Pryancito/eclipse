@@ -5,6 +5,8 @@ extern crate alloc;
 pub mod dev;
 pub mod dirty;
 pub mod file;
+#[cfg(test)]
+mod heap_requests;
 pub mod path_bytes;
 pub mod util;
 pub mod vfs;

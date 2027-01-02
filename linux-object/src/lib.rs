@@ -34,6 +34,8 @@ pub mod error;
 
 // layer 1
 pub mod fs;
+#[cfg(test)]
+mod heap_requests;
 pub mod hugetlb;
 
 // layer 2

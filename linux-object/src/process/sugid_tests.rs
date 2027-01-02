@@ -139,8 +139,19 @@ fn a_setuid_exec_taints_a_process_that_was_clean() {
     inner.credentials.rgid = 1000;
     inner.credentials.set_egid(1000);
     inner.credentials.sgid = 1000;
-    inner.credentials.groups = vec![1000];
+    inner.credentials.groups = vec![1000].into();
     assert!(!inner.sugid);
     assert!(inner.apply_exec_ids_from_a_normal_mount(0o4755, ROOT_UID, 1000));
     assert!(inner.sugid);
+}
+
+/// Every open, stat and access takes a snapshot of the credentials: the
+/// supplementary groups go along shared, not copied.
+#[test]
+fn a_snapshot_of_the_credentials_asks_the_heap_for_nothing() {
+    let proc = a_process();
+    proc.set_groups(vec![4, 24, 27, 1000]);
+    let (asked, creds) = crate::heap_requests::requests(|| proc.credentials());
+    assert_eq!(asked, 0);
+    assert_eq!(creds.groups[..], [4, 24, 27, 1000]);
 }

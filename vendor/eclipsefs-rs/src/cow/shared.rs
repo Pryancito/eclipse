@@ -212,9 +212,9 @@ impl CowFs {
         let key = Key::new(dir, DIR_ITEM, name_hash(name));
         let found = self
             .st
-            .get_shared_with(root, &key, decode_dir_item)?
-            .and_then(|names| names.into_iter().find(|e| e.name == name));
-        let ino = found.ok_or(Error::NotFound)?.ino;
+            .get_shared_with(root, &key, |d| find_dir_item(d, name))?
+            .flatten();
+        let (ino, ..) = found.ok_or(Error::NotFound)?;
         Ok(Some(out_of(sv, ino)))
     }
 
@@ -326,17 +326,22 @@ impl CowFs {
         limit: usize,
     ) -> Result<Option<Vec<Ext>>> {
         let mut out = Vec::new();
-        let first = self.st.seek_le_shared(root, &Self::ext_key(ino, from))?;
-        let first = first.filter(|(k, _)| k.objectid == ino && k.ty == EXTENT_DATA);
-        let lo = Key::new(ino, EXTENT_DATA, from * BS + 1);
+        let mut packed = false;
         let hi = Key::new(ino, EXTENT_DATA, to * BS - 1);
-        let rest = self.st.range_shared(root, &lo, &hi, limit)?;
-        for (k, d) in first.into_iter().chain(rest) {
-            let (disk, blocks, prealloc) = match FileExtent::decode(&d)? {
+        let at = Self::ext_key(ino, from);
+        self.st.around_shared(root, &at, &hi, limit, |k, d| {
+            // What comes before may be anything else.
+            if packed || k.objectid != ino || k.ty != EXTENT_DATA {
+                return Ok(());
+            }
+            let (disk, blocks, prealloc) = match FileExtent::decode(d)? {
                 FileExtent::Reg { disk, blocks } => (disk, blocks, false),
                 FileExtent::Prealloc { disk, blocks } => (disk, blocks, true),
-                FileExtent::Comp(_) => return Ok(None),
-                FileExtent::Inline(_) => continue,
+                FileExtent::Comp(_) => {
+                    packed = true;
+                    return Ok(());
+                }
+                FileExtent::Inline(_) => return Ok(()),
             };
             if k.offset % BS != 0 {
                 return Err(Error::Corrupt("unaligned file extent"));
@@ -358,8 +363,9 @@ impl CowFs {
             if e.lblk + e.blocks > from && e.lblk < to {
                 out.push(e);
             }
-        }
-        Ok(Some(out))
+            Ok(())
+        })?;
+        Ok((!packed).then_some(out))
     }
 
     /// `read_blocks_with` through `&self`, a batch of extents at a time;

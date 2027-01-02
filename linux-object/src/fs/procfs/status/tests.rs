@@ -19,7 +19,7 @@ fn creds() -> Credentials {
         sgid: 2002,
         fsuid: 1003,
         fsgid: 2003,
-        groups: alloc::vec![1000, 4, 24],
+        groups: alloc::vec![1000, 4, 24].into(),
         umask: 0o022,
         caps: crate::process::Capabilities::for_uids(1000, 1001, 1002),
         user_ns: crate::process::UserNamespace::initial(),
@@ -72,7 +72,7 @@ fn the_uid_and_gid_lines_are_the_process_s_own_ids_in_proc_5_order() {
     // after the list whatever the list holds.
     let mut lines = String::new();
     let no_groups = Credentials {
-        groups: alloc::vec![],
+        groups: alloc::vec![].into(),
         ..creds()
     };
     id_lines(&mut lines, &no_groups, 64);

@@ -996,7 +996,47 @@ pub type IoVecsOut = IoVecs<Out>;
 
 /// A valid IoVecs request from user
 pub struct IoVecs<P: 'static + Policy> {
-    vec: Vec<IoVec<P>>,
+    vec: IoVecList<P>,
+}
+
+/// How many entries a list holds without the heap: a message header and its
+/// payload, or the three buffers of an X client's flush. `readv`, `writev`,
+/// `sendmsg` and `recvmsg` asked the heap for 16 bytes on every call.
+const FEW_IOVECS: usize = 4;
+
+enum IoVecList<P: 'static + Policy> {
+    Few([IoVec<P>; FEW_IOVECS], usize),
+    Many(Vec<IoVec<P>>),
+}
+
+impl<P: Policy> IoVecList<P> {
+    fn empty() -> Self {
+        let none = || IoVec {
+            ptr: UserPtr::from(0),
+            len: 0,
+        };
+        Self::Few(core::array::from_fn(|_| none()), 0)
+    }
+}
+
+impl<P: Policy> Deref for IoVecList<P> {
+    type Target = [IoVec<P>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Few(list, n) => &list[..*n],
+            Self::Many(list) => list,
+        }
+    }
+}
+
+impl<P: Policy> DerefMut for IoVecList<P> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Few(list, n) => &mut list[..*n],
+            Self::Many(list) => list,
+        }
+    }
 }
 
 impl<P: Policy> Debug for IoVecs<P> {
@@ -1022,8 +1062,21 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
         if self.0.is_null() {
             return Err(Error::InvalidPointer);
         }
-        let vec = Self::checked_count(count).and_then(|()| self.read_array(count))?;
+        let vec = Self::checked_count(count).and_then(|()| self.read_list(count))?;
         Self::validate(vec)
+    }
+
+    /// The `count` entries from here, as the program wrote them.
+    fn read_list(&self, count: usize) -> Result<IoVecList<P>> {
+        if count > FEW_IOVECS {
+            return self.read_array(count).map(IoVecList::Many);
+        }
+        let mut few = IoVecList::empty();
+        if let IoVecList::Few(list, n) = &mut few {
+            self.read_into(&mut list[..count])?;
+            *n = count;
+        }
+        Ok(few)
     }
 
     /// The same list as a 32-bit process passes it: `struct iovec` entries of
@@ -1081,7 +1134,7 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
                 len: len as usize,
             });
         }
-        Self::validate(vec)
+        Self::validate(IoVecList::Many(vec))
     }
 
     /// Linux caps the number of iovecs at `IOV_MAX` (1024); reject anything
@@ -1095,7 +1148,7 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
 
     /// The sum of the lengths must not overflow. Shared by both widths, so
     /// the 32-bit path cannot be the one that forgets.
-    fn validate(vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
+    fn validate(vec: IoVecList<P>) -> Result<IoVecs<P>> {
         let mut total_count = 0usize;
         for io_vec in vec.iter() {
             let (result, overflow) = total_count.overflowing_add(io_vec.len());
@@ -1126,12 +1179,14 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
     pub fn read_iovecs_linux(&self, count: usize) -> Result<IoVecs<P>> {
         Self::checked_count(count)?;
         if count == 0 {
-            return Ok(IoVecs { vec: Vec::new() });
+            return Ok(IoVecs {
+                vec: IoVecList::empty(),
+            });
         }
         if self.0.is_null() {
             return Err(Error::InvalidPointer);
         }
-        Self::linux_limits(self.read_array(count)?)
+        Self::linux_limits(self.read_list(count)?)
     }
 
     /// [`read_iovecs_linux`](Self::read_iovecs_linux) for a 32-bit process
@@ -1139,12 +1194,14 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
     pub fn read_iovecs32_linux(&self, count: usize) -> Result<IoVecs<P>> {
         Self::checked_count(count)?;
         if count == 0 {
-            return Ok(IoVecs { vec: Vec::new() });
+            return Ok(IoVecs {
+                vec: IoVecList::empty(),
+            });
         }
         Self::linux_limits(self.read_iovecs32(count)?.vec)
     }
 
-    fn linux_limits(mut vec: Vec<IoVec<P>>) -> Result<IoVecs<P>> {
+    fn linux_limits(mut vec: IoVecList<P>) -> Result<IoVecs<P>> {
         if vec.iter().any(|v| v.len > isize::MAX as usize) {
             return Err(Error::InvalidLength);
         }
@@ -1173,7 +1230,9 @@ impl<P: Policy> IoVecs<P> {
                 len,
             })
             .collect();
-        Self { vec }
+        Self {
+            vec: IoVecList::Many(vec),
+        }
     }
 
     pub fn total_len(&self) -> usize {
@@ -1282,13 +1341,13 @@ impl<P: Policy> Deref for IoVecs<P> {
     type Target = [IoVec<P>];
 
     fn deref(&self) -> &Self::Target {
-        self.vec.as_slice()
+        &self.vec
     }
 }
 
 impl<P: Write> DerefMut for IoVecs<P> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.vec.as_mut_slice()
+        &mut self.vec
     }
 }
 
@@ -1488,6 +1547,34 @@ mod tests {
     //! stand-in for a user buffer and the copies below run for real.
 
     use super::*;
+
+    /// A list as short as most are is kept in place; a longer one reads the
+    /// same from the heap.
+    #[test]
+    fn a_short_gather_list_stays_off_the_heap() {
+        for count in 1..=2 * FEW_IOVECS {
+            let list: Vec<IoVec<In>> = (1..=count)
+                .map(|i| IoVec {
+                    ptr: UserPtr::from(0x1000 * i),
+                    len: i,
+                })
+                .collect();
+            let at: UserInPtr<IoVec<In>> = UserInPtr::from(list.as_ptr() as usize);
+            for got in [at.read_iovecs(count), at.read_iovecs_linux(count)] {
+                let got = got.unwrap();
+                assert_eq!(
+                    matches!(got.vec, IoVecList::Few(..)),
+                    count <= FEW_IOVECS,
+                    "{count}"
+                );
+                assert_eq!(got.total_len(), count * (count + 1) / 2);
+                assert!(got
+                    .iter()
+                    .zip(&list)
+                    .all(|(a, b)| a.ptr.0 == b.ptr.0 && a.len == b.len));
+            }
+        }
+    }
 
     /// `check()` consults `KHANDLER`, which has no default outside `libos`.
     /// `init_once_by` is a `call_once`, so every test may call this -- and

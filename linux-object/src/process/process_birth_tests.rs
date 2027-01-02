@@ -36,7 +36,7 @@ fn a_fresh_process_masks_the_group_and_other_write_bits() {
 #[test]
 fn a_fresh_process_is_in_group_zero() {
     let creds = Credentials::default();
-    assert_eq!(creds.groups, alloc::vec![0]);
+    assert_eq!(creds.groups[..], [0]);
 }
 
 /// A process given an already-built root reuses THAT inode, and does not

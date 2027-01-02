@@ -139,7 +139,7 @@ fn is_at_says_what_comparing_the_path_says() {
                     ..Walked::default()
                 };
                 w.set(base);
-                w.enter(String::from(name));
+                w.enter(name);
                 for p in paths {
                     assert_eq!(w.is_at(p), w.path() == p, "{base} {name} {p}");
                 }

@@ -372,6 +372,78 @@ pub struct Epoll {
     /// as an `i32`, or `-1`. The next look starts after it and comes round:
     /// see `wait`.
     rotate_after: core::sync::atomic::AtomicI32,
+    /// The lists of the last wait, empty, for the next one.
+    spare: Mutex<Option<Lists>>,
+    /// Whether `spare` may hold any, so that a wait on an epoll that never
+    /// needed a list does not take the lock to find none.
+    has_spare: core::sync::atomic::AtomicBool,
+}
+
+/// The lists one wait works with. Every look of every wait asked the heap
+/// for each of them, five or six requests for an event loop that watches one
+/// socket; they are the same size from one wait to the next.
+#[derive(Default)]
+struct Lists {
+    /// The snapshot of the interest list.
+    watched: Vec<Watched>,
+    delivered: Vec<(FileDesc, Arc<dyn FileLike>)>,
+    edges: Vec<(FileDesc, Arc<dyn FileLike>, EdgeState, bool)>,
+    /// Only the entries whose subscription changes: a wait on fds that stay
+    /// as they were puts nothing in it.
+    levels: Vec<Scanned>,
+    subs: Vec<crate::sync::ReadinessSub>,
+}
+
+/// The longest lists kept between waits: a server's epoll of thousands of
+/// descriptors gives the memory back when its wait returns.
+const LISTS_KEPT: usize = 64;
+
+impl Lists {
+    /// Let go of everything the lists hold, keeping their memory.
+    fn clear(&mut self) {
+        self.subs.clear();
+        self.watched.clear();
+        self.delivered.clear();
+        self.edges.clear();
+        self.levels.clear();
+    }
+}
+
+/// The [`Lists`] of one wait: the epoll's spare ones unless another wait on
+/// it has them, and the spare ones again once it returns, or is dropped
+/// half way.
+struct Borrowed<'a> {
+    of: &'a Epoll,
+    lists: Lists,
+}
+
+impl<'a> Borrowed<'a> {
+    fn new(of: &'a Epoll) -> Self {
+        let lists = if of.has_spare.load(core::sync::atomic::Ordering::Relaxed) {
+            of.spare.lock().take().unwrap_or_default()
+        } else {
+            Lists::default()
+        };
+        Self { of, lists }
+    }
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        if self.lists.watched.capacity() == 0 {
+            return;
+        }
+        let mut lists = core::mem::take(&mut self.lists);
+        // Before the lock: a file whose last handle this is closes here.
+        lists.clear();
+        if lists.watched.capacity() <= LISTS_KEPT {
+            let unkept = self.of.spare.lock().replace(lists);
+            drop(unkept);
+            self.of
+                .has_spare
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 struct EpollInner {
@@ -545,6 +617,8 @@ impl Epoll {
             changes: crate::sync::EventBus::new(),
             last_full_look: core::sync::atomic::AtomicU64::new(0),
             rotate_after: core::sync::atomic::AtomicI32::new(-1),
+            spare: Mutex::new(None),
+            has_spare: core::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -775,12 +849,12 @@ impl Epoll {
     /// a subscription taken for one, and whether it was ready. Only for an
     /// entry that still watches the file the look polled, with a mask that
     /// is still level-triggered.
-    fn store_armed(&self, scanned: Vec<Scanned>) {
+    fn store_armed(&self, scanned: &mut Vec<Scanned>) {
         if scanned.is_empty() {
             return;
         }
         let mut inner = self.inner.lock();
-        for (fd, file, armed, ready) in scanned {
+        for (fd, file, armed, ready) in scanned.drain(..) {
             let current = match inner.interest_list.get(&fd) {
                 Some((event, current)) => {
                     event.events & EPOLLET == 0 && Arc::ptr_eq(current, &file)
@@ -1171,7 +1245,17 @@ impl Epoll {
                 .load(core::sync::atomic::Ordering::Relaxed);
             last != 0 && now.saturating_sub(last) < fast::FULL_LOOK_NS
         };
+        let mut borrowed = Borrowed::new(self);
+        let lists = &mut borrowed.lists;
         loop {
+            lists.clear();
+            let Lists {
+                watched: interest_list,
+                delivered,
+                edges: scanned_edges,
+                levels: scanned_levels,
+                subs,
+            } = &mut *lists;
             // Snapshot the interest list, keeping each watched file's OWN
             // `Arc<dyn FileLike>`. Two reasons this is the handle to poll,
             // rather than re-resolving the fd number through the process:
@@ -1200,13 +1284,12 @@ impl Epoll {
             // and a wait that misses it never pumps the network stack. Asked
             // of every entry, the ones a quick look passes too: a quiet
             // socket only wakes once the stack is pumped.
-            let (interest_list, watch_net, watch_interactive, watch_input) = {
+            let (watch_net, watch_interactive, watch_input) = {
                 let inner = self.inner.lock();
                 let n = inner.interest_list.len();
-                let mut list: Vec<Watched> = Vec::new();
                 // Fallible: a multi-GB download that densified the heap used
                 // to panic on the next `collect` / `grow_one` inside this wait.
-                if list.try_reserve_exact(n).is_err() {
+                if interest_list.try_reserve_exact(n).is_err() {
                     stats::returned_error();
                     return Err(LxError::ENOMEM);
                 }
@@ -1248,9 +1331,9 @@ impl Epoll {
                         ready: entry.map(|a| a.ready),
                         edge,
                     };
-                    list.push((*fd, *event, file.clone(), kept));
+                    interest_list.push((*fd, *event, file.clone(), kept));
                 }
-                (list, net, interactive, input)
+                (net, interactive, input)
             };
             // (`watch_hid`, below, is asked only once the scan found nothing
             // and the wait is about to sleep: a call that returns at once has
@@ -1275,18 +1358,13 @@ impl Epoll {
             // constructing them blew the guard-page-less coroutine stack → #DF
             // in `__from_user` at session start. Wakeups come from the 4 ms
             // IoMultiplexWait tick (and HID/NET IRQ registration there).
+            //
+            // The answer's own list, asked for once something is ready: most
+            // looks find nothing.
             let mut events = Vec::new();
-            let mut delivered = Vec::new();
-            let mut scanned_edges = Vec::new();
-            // Only the entries whose subscription changes: a wait on fds
-            // that stay as they were allocates nothing for it.
-            let mut scanned_levels = Vec::new();
-            if events
+            if delivered
                 .try_reserve(maxevents.min(interest_list.len()))
                 .is_err()
-                || delivered
-                    .try_reserve(maxevents.min(interest_list.len()))
-                    .is_err()
                 || scanned_edges.try_reserve(interest_list.len()).is_err()
             {
                 stats::returned_error();
@@ -1381,6 +1459,14 @@ impl Epoll {
                     }
                 }
                 if ready != 0 {
+                    if events.is_empty()
+                        && events
+                            .try_reserve_exact(maxevents.min(interest_list.len()))
+                            .is_err()
+                    {
+                        stats::returned_error();
+                        return Err(LxError::ENOMEM);
+                    }
                     events.push(EpollEvent {
                         events: ready,
                         data: event.data,
@@ -1398,10 +1484,10 @@ impl Epoll {
                 }
             }
 
-            self.store_edges(&scanned_edges);
+            self.store_edges(scanned_edges);
             self.store_armed(scanned_levels);
             if !events.is_empty() {
-                self.disarm_oneshot(&delivered);
+                self.disarm_oneshot(delivered);
                 stats::returned(timeout_msecs, events.len());
                 return Ok(events);
             }
@@ -1455,7 +1541,6 @@ impl Epoll {
             // An edge-triggered entry parks on its file's next publication
             // instead: a level subscription fires at once on a flag that is
             // already up, and the level of a quiet entry is up by definition.
-            let mut subs = alloc::vec::Vec::new();
             if subs.try_reserve_exact(interest_list.len() + 1).is_err() {
                 stats::returned_error();
                 return Err(LxError::ENOMEM);
@@ -1467,7 +1552,7 @@ impl Epoll {
             // `scanned_edges` was filled in `interest_list`'s (fd) order:
             // walk it with a cursor instead of searching it per entry.
             let mut scanned_cursor = scanned_edges.iter().peekable();
-            for (fd, event, file, _) in &interest_list {
+            for (fd, event, file, _) in interest_list.iter() {
                 let interest = PollEvents::from_bits_truncate(event.events as u16);
                 while scanned_cursor.peek().is_some_and(|(f, _, _, _)| f < fd) {
                     scanned_cursor.next();
@@ -1515,7 +1600,7 @@ impl Epoll {
                 stats::returned_error();
                 return Err(e);
             }
-            drop(subs);
+            subs.clear();
         }
     }
 }
