@@ -19,9 +19,12 @@ use std::path::Path;
 /// is full and then drops its oldest lines:
 ///
 /// * while it grows, the new part is the bytes past the count already
-///   written: one `tail -c`, no parsing, the path every ordinary boot takes;
-/// * once it is full (or `dmesg -c` emptied it) the count says nothing, so
-///   the new part is what follows the last line the file already holds.
+///   written: one `tail -c`, no parsing, the path every ordinary boot takes.
+///   Only when the snapshot, cut at that count, still ends with the last
+///   line the file holds: the pass on which the ring fills up (or after
+///   `dmesg -c` and a refill) can be bigger and yet start elsewhere;
+/// * otherwise the count says nothing, so the new part is what follows the
+///   last line the file already holds.
 ///   Every line carries its `[seconds.micros]` stamp, so that line is found
 ///   once; if it has already fallen out of the ring, everything is new.
 ///
@@ -51,16 +54,24 @@ chmod 0644 \"$OUT\" 2>/dev/null\n\
 while :; do\n\
 \x20 if dmesg > \"$SNAP\" 2>/dev/null; then\n\
 \x20 \x20 now_bytes=$(wc -c < \"$SNAP\")\n\
-\x20 \x20 if [ \"$now_bytes\" -gt \"$done_bytes\" ]; then\n\
-\x20 \x20 \x20 tail -c +$((done_bytes + 1)) \"$SNAP\" >> \"$OUT\"\n\
-\x20 \x20 elif [ \"$(tail -n 1 \"$SNAP\")\" != \"$(tail -n 1 \"$OUT\")\" ]; then\n\
-\x20 \x20 \x20 # Full (or cleared) ring: append what follows the last line kept.\n\
+\x20 \x20 last=$(tail -n 1 \"$OUT\")\n\
+\x20 \x20 ok=1\n\
+\x20 \x20 # Bytes past the count only while the snapshot still holds, at that\n\
+\x20 \x20 # count, the last line kept: a ring that filled up or was cleared\n\
+\x20 \x20 # since the last pass can be bigger and no longer start the same.\n\
+\x20 \x20 if [ \"$now_bytes\" -gt \"$done_bytes\" ] && [ \"$(head -c \"$done_bytes\" \"$SNAP\" | tail -n 1)\" = \"$last\" ]; then\n\
+\x20 \x20 \x20 tail -c +$((done_bytes + 1)) \"$SNAP\" >> \"$OUT\" || ok=0\n\
+\x20 \x20 elif [ \"$(tail -n 1 \"$SNAP\")\" != \"$last\" ]; then\n\
+\x20 \x20 \x20 # Append what follows the last line kept (all of it if gone).\n\
 \x20 \x20 \x20 # ENVIRON, not -v: awk would read the backslashes of a -v value.\n\
-\x20 \x20 \x20 last=$(tail -n 1 \"$OUT\")\n\
-\x20 \x20 \x20 L=\"$last\" awk 'NR==FNR{if($0==ENVIRON[\"L\"])n=FNR;next} FNR>n' \"$SNAP\" \"$SNAP\" >> \"$OUT\"\n\
+\x20 \x20 \x20 L=\"$last\" awk 'NR==FNR{if($0==ENVIRON[\"L\"])n=FNR;next} FNR>n' \"$SNAP\" \"$SNAP\" >> \"$OUT\" || ok=0\n\
 \x20 \x20 fi\n\
-\x20 \x20 done_bytes=$now_bytes\n\
-\x20 \x20 echo \"$done_bytes\" > \"$DONE\"\n\
+\x20 \x20 # A failed append (disk full) keeps the count: the next pass tries\n\
+\x20 \x20 # again, by line if part of it did land.\n\
+\x20 \x20 if [ \"$ok\" = 1 ]; then\n\
+\x20 \x20 \x20 done_bytes=$now_bytes\n\
+\x20 \x20 \x20 echo \"$done_bytes\" > \"$DONE\"\n\
+\x20 \x20 fi\n\
 \x20 fi\n\
 \x20 rm -f \"$SNAP\"\n\
 \x20 sleep 5\n\
@@ -132,6 +143,11 @@ mod tests {
         /// Boot the wrapper once: `stages[i]` becomes the ring before pass
         /// `i + 1`; the first ring is whatever `ring()` set.
         fn run(&self, stages: &[&str]) {
+            self.run_with(stages, false)
+        }
+        /// [`Self::run`], with the first append of new bytes failing the way
+        /// a full disk makes it fail (nothing written, non-zero status).
+        fn run_with(&self, stages: &[&str], first_append_fails: bool) {
             for (i, s) in stages.iter().enumerate() {
                 fs::write(self.p(&format!("stage{i}")), s).unwrap();
             }
@@ -149,6 +165,19 @@ mod tests {
                 .replace("mkdir -p", "ITER=0; mkdir -p")
                 .replace("dmesg >", &format!("cat {d}/ring >"))
                 .replace(" sleep 5", &between);
+            let driver = if first_append_fails {
+                let f = format!("{d}/failed-once");
+                driver
+                    .replace(
+                        "ITER=0;",
+                        &format!(
+                            "ITER=0; ftail() {{ if [ ! -e {f} ]; then : > {f}; return 1; fi; tail \"$@\"; }};"
+                        ),
+                    )
+                    .replace("tail -c +", "ftail -c +")
+            } else {
+                driver
+            };
             assert!(
                 driver.contains("break"),
                 "the sleep moved; the driver would loop forever"
@@ -257,6 +286,39 @@ mod tests {
         assert_eq!(
             m.out(),
             "[    1.000000] a\n[    2.000000] b\n[    3.000000] c\n[    8.000000] x\n[    9.000000] y\n"
+        );
+    }
+
+    /// The pass on which the ring fills up: the snapshot is bigger than the
+    /// count, yet its oldest lines are gone, so the bytes past the count are
+    /// not the new ones. Nothing may be skipped or cut mid-line.
+    #[test]
+    fn a_ring_that_grows_while_dropping_its_oldest_lines_loses_nothing() {
+        let m = Machine::new("grow-wrap");
+        m.ring("[    1.000000] a\n[    2.000000] b\n");
+        m.run(&["[    2.000000] b\n[    3.000000] c\n[    4.000000] d\n"]);
+        assert_eq!(
+            m.out(),
+            "[    1.000000] a\n[    2.000000] b\n[    3.000000] c\n[    4.000000] d\n"
+        );
+    }
+
+    /// An append that fails (disk full) must not move the count: the lines
+    /// it could not write go in on the next pass, not never.
+    #[test]
+    fn a_failed_append_is_retried_not_skipped() {
+        let m = Machine::new("fail");
+        m.ring("[    1.000000] a\n");
+        m.run_with(
+            &[
+                "[    1.000000] a\n[    2.000000] b\n",
+                "[    1.000000] a\n[    2.000000] b\n[    3.000000] c\n",
+            ],
+            true,
+        );
+        assert_eq!(
+            m.out(),
+            "[    1.000000] a\n[    2.000000] b\n[    3.000000] c\n"
         );
     }
 }
