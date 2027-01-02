@@ -91,7 +91,7 @@ impl LowPool {
         let mut i = 0;
         while i + count <= self.frames {
             let at = self.base + i * PAGE;
-            if (at as u64) % align != 0 {
+            if !(at as u64).is_multiple_of(align) {
                 i += 1;
                 continue;
             }
