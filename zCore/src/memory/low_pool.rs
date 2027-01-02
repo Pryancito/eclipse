@@ -181,6 +181,10 @@ pub fn wanted(top: usize) -> bool {
 /// 2 MiB-aligned base whose whole run is inside the region and under the
 /// line. For an allocator that cannot search by address (the buddy), the
 /// pool is cut out of its region before the region is handed over.
+///
+/// x86_64 keeps its pool in the frame bitmap instead (`reserve_low_pool`),
+/// so only the generic allocator and the host tests call this.
+#[cfg(any(not(target_arch = "x86_64"), test))]
 pub fn carve(start: usize, end: usize) -> Option<usize> {
     const ALIGN: usize = 2 << 20;
     let top = end.min(DMA32_LIMIT).checked_sub(POOL_BYTES)?;
