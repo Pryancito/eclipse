@@ -809,6 +809,12 @@ impl Drop for InodeCount {
 
 struct LockedINode(RwLock<RamFSINode>);
 
+/// Whether `inode` is one of a [`RamFS`], told by its type alone: nothing is
+/// asked of the inode, which may belong to any filesystem.
+pub fn is_ramfs_inode(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<LockedINode>().is_some()
+}
+
 impl LockedINode {
     fn write_as(&self, offset: usize, buf: &[u8], dense: bool) -> Result<usize> {
         let mut file = self.0.write();

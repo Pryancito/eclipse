@@ -100,15 +100,17 @@ pub fn memfd_seals(inode: &Arc<dyn INode>) -> Option<u32> {
 /// A desktop keeps hundreds of memfds alive (a `wl_shm` pool per window, a
 /// segment per Firefox IPC message), and with 256 of them a one-byte write to
 /// `/dev/null` cost 2.2 us against 51 ns with none (`benches/vfs.rs`,
-/// `pwrite_dev_null*`). `fs()` is only asked of a regular file, for the reason
-/// `cache_key` gives: a devfs inode answers it with `unimplemented!()`.
+/// `pwrite_dev_null*`). Its type first, which asks the filesystem nothing:
+/// every write asks this twice, and the attributes of a file on a disk are a
+/// lookup there. Only a file of a ramfs is asked for its `fs()`: a devfs inode
+/// answers it with `unimplemented!()`.
 fn is_memfd_inode(inode: &Arc<dyn INode>) -> bool {
-    match inode.metadata() {
-        Ok(md) if md.type_ == FileType::File => {}
-        _ => return false,
+    if !rcore_fs_ramfs::is_ramfs_inode(&**inode) {
+        return false;
     }
     let fs = inode.fs();
     Arc::as_ptr(&fs) as *const () == Arc::as_ptr(&*MEMFD_FS) as *const ()
+        && inode.metadata().is_ok_and(|md| md.type_ == FileType::File)
 }
 
 /// Add seals to a memfd, with Linux's rules: unknown bits and non-memfds are

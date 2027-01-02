@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use rcore_fs::vfs::{FileSystem, FsError, INode};
+use rcore_fs::vfs::{FileSystem, FsError, INode, Metadata};
 use spin::mutex::SpinMutex;
 use zircon_object::vm::{VmObject, PAGE_SIZE};
 
@@ -343,15 +343,18 @@ pub(super) fn copy_into(vmo: &VmObject, offset: usize, buf: &[u8]) {
 /// One made while the write runs is looked for again afterwards, as before
 /// (its pages may have been read before the write), and is only looked for
 /// when a cache was made meanwhile at all.
+///
+/// `md`: the attributes of `inode`, when the caller has just asked for them.
 pub(super) fn write_mirrored(
     inode: &Arc<dyn INode>,
     offset: usize,
     buf: &[u8],
+    md: Option<Metadata>,
     write: impl FnOnce(&[u8]) -> Result<usize, FsError>,
 ) -> Result<usize, FsError> {
     // One question to the inode for both caches: on a network filesystem it
     // is a round trip.
-    let md = inode.metadata().ok();
+    let md = md.or_else(|| inode.metadata().ok());
     let key = cache_key_from(&**inode, md.as_ref());
     let made = CACHES_MADE.load(Ordering::Acquire);
     let cached = lookup(key);

@@ -11,7 +11,7 @@
 //! write here can be one chunk of a call that already wrote some.
 
 use alloc::sync::Arc;
-use rcore_fs::vfs::{FileType, INode};
+use rcore_fs::vfs::{FileType, INode, Metadata};
 use zircon_object::task::Thread;
 
 use crate::error::{LxError, LxResult};
@@ -23,14 +23,25 @@ use crate::process::{ProcessExt, RLIMIT_FSIZE, RLIM_INFINITY};
 ///
 /// A pipe is let through before the limit is looked up, since a pipe is
 /// most of what is written and the limit is behind the process's lock.
-pub(super) fn fsize_room(inode: &Arc<dyn INode>, offset: u64, len: usize) -> LxResult<usize> {
+///
+/// `md`: the attributes of `inode`, when the caller has them.
+pub(super) fn fsize_room(
+    inode: &Arc<dyn INode>,
+    offset: u64,
+    len: usize,
+    md: Option<&Metadata>,
+) -> LxResult<usize> {
     if len == 0 || inode.downcast_ref::<crate::fs::Pipe>().is_some() {
         return Ok(len);
     }
     let Some(limit) = current_fsize_limit() else {
         return Ok(len);
     };
-    if inode.metadata()?.type_ != FileType::File {
+    let type_ = match md {
+        Some(md) => md.type_,
+        None => inode.metadata()?.type_,
+    };
+    if type_ != FileType::File {
         return Ok(len);
     }
     write_room(limit, offset, len)
@@ -162,6 +173,6 @@ mod tests {
             .root_inode()
             .create("data", FileType::File, 0o644)
             .unwrap();
-        assert_eq!(fsize_room(&inode, 1 << 40, 8192), Ok(8192));
+        assert_eq!(fsize_room(&inode, 1 << 40, 8192, None), Ok(8192));
     }
 }

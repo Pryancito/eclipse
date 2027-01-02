@@ -25,6 +25,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+use core::hash::{BuildHasherDefault, Hasher};
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use eclipsefs::{Compression, EclipseFS, Error as EfsError, FileKind};
@@ -139,7 +140,36 @@ pub(crate) struct FsLock {
 /// Split over a few locks by inode, as [`Live`] is, and dropped whole when
 /// a part fills up.
 #[derive(Default)]
-struct Stats([Mutex<BTreeMap<u64, (u64, eclipsefs::InodeStat)>>; 16]);
+struct Stats([Mutex<StatsPart>; 16]);
+
+/// By inode, in a hash table: several questions per call are answered from
+/// here, and a walk down a tree of a few hundred files was most of each.
+type StatsPart =
+    hashbrown::HashMap<u64, (u64, eclipsefs::InodeStat), BuildHasherDefault<InoHasher>>;
+
+/// Spreads inode numbers, which come one after another, over the table: a
+/// multiplication is enough for a table of at most [`STATS_PART_MAX`].
+#[derive(Default)]
+struct InoHasher(u64);
+
+impl Hasher for InoHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        // The table takes its slot from the low bits and its tag from the
+        // high ones: fold the product so that both depend on all of `n`.
+        let p = (self.0 ^ n) as u128 * 0x9E37_79B9_7F4A_7C15;
+        self.0 = (p as u64) ^ (p >> 64) as u64;
+    }
+}
 
 /// Whether [`Stats`] answers: on by default, `EFSSTATS=0` at boot reads
 /// every attribute from the tree, as before.
@@ -165,7 +195,7 @@ pub fn set_read_after_writers(on: bool) {
 const STATS_PART_MAX: usize = 512;
 
 impl Stats {
-    fn part(&self, ino: u64) -> &Mutex<BTreeMap<u64, (u64, eclipsefs::InodeStat)>> {
+    fn part(&self, ino: u64) -> &Mutex<StatsPart> {
         &self.0[(ino ^ (ino >> 4)) as usize % self.0.len()]
     }
 

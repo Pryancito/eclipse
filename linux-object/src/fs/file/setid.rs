@@ -66,7 +66,7 @@ fn kill_capability(inode: &Arc<dyn INode>, meta: &Metadata) {
 /// A btrfs mount looks them up once per inode and keeps the answer
 /// (`INode::privs_to_kill`, Linux's `S_NOSEC`).
 pub(super) fn remove_privs_on_write(inode: &Arc<dyn INode>) {
-    if inode.fs_flags().is_none() || !inode.privs_to_kill() {
+    if !inode.privs_to_kill() || inode.fs_flags().is_none() {
         return;
     }
     remove_privs(inode);
