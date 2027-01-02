@@ -199,6 +199,8 @@ pub(crate) fn wipe_stack_pool_for_test() {
     *RETIRED_STACKS.lock() = [RetiredStack::EMPTY; RETIRED_STACKS_CAP];
     RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
     RETIRED_PENDING_CPUS.store(0, Ordering::SeqCst);
+    RETIRED_SPILL.lock().clear();
+    RETIRED_SPILLED.store(0, Ordering::SeqCst);
     CPUS_IN_USER.store(0, Ordering::SeqCst);
     CPUS_HALTED_IDLE.store(0, Ordering::SeqCst);
     for slot in STACK_POOL.iter() {
@@ -1297,6 +1299,42 @@ impl RetiredStack {
 static RETIRED_STACKS: spin::Mutex<[RetiredStack; RETIRED_STACKS_CAP]> =
     spin::Mutex::new([RetiredStack::EMPTY; RETIRED_STACKS_CAP]);
 
+/// Where a retired stack waits when [`RETIRED_STACKS`] is full, instead of
+/// being leaked whole.
+///
+/// The table filled on real hardware again on 2027-01-02: a 20-CPU desktop
+/// building the kernel with 20 jobs retired 1.7 million weak-executor stacks
+/// in 83 minutes, and whenever one CPU was slow to reach a quiescent point
+/// the 1024 slots were gone in a burst. 3414 blocks were leaked that way,
+/// 2.6 MiB each: they held the vmap window full, every later stack fell back
+/// to the kernel heap as a 4 MiB buddy block, and the heap sat at its
+/// ceiling with 44000 refusals. The table had been empty again long before
+/// the capture (0 waiting): the CPU had been only late, and the blocks
+/// could all have gone back.
+///
+/// Only ever taken with [`RETIRED_STACKS`] held (table, then spill), so a
+/// sweep sees both at once and [`RETIRED_PENDING_CPUS`] stays a superset.
+/// It never grows under either lock: growing it is a heap allocation, the
+/// heap may map pages, and a TLB shootdown sent while CPUs spin on this
+/// lock with interrupts off is never answered. The new buffer is made
+/// with both locks let go ([`spill_retired_stack`]), and the old one freed
+/// the same way.
+static RETIRED_SPILL: spin::Mutex<alloc::vec::Vec<RetiredStack>> =
+    spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Blocks in [`RETIRED_SPILL`] now: moved under both locks, so exact when read
+/// with them held; a plain read is the fast exit of the sweep.
+static RETIRED_SPILLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Every block that ever waited in the spill, and the most there at once.
+static RETIRED_SPILLED_TOTAL: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static RETIRED_SPILL_PEAK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+/// The CPUs a block was waiting on when the table was found full, ORed: the
+/// ones slow to reach a quiescent point, for the next report.
+static RETIRED_FULL_WAITED_ON: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Cuantos huecos de [`RETIRED_STACKS`] estan ocupados ahora mismo.
 ///
 /// La tabla la recorria entera `observe_cpu_quiescent_locked`, 256 huecos de 40
@@ -1558,7 +1596,9 @@ fn observe_cpu_quiescent_locked(
     // Salida rapida: con la tabla vacia no hay nada que mirar. Lee
     // [`RETIRED_OCCUPIED`] -- el contador se mueve bajo este mismo cerrojo, que
     // el llamante ya tiene tomado, asi que aqui vale el numero exacto.
-    if RETIRED_OCCUPIED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+    if RETIRED_OCCUPIED.load(core::sync::atomic::Ordering::Relaxed) == 0
+        && RETIRED_SPILLED.load(core::sync::atomic::Ordering::Relaxed) == 0
+    {
         return batch;
     }
     let bit = match cpu {
@@ -1566,6 +1606,26 @@ fn observe_cpu_quiescent_locked(
         Some(_) => return batch,
         None => 0,
     };
+    // The spill first: it holds the oldest blocks, those that did not fit.
+    if RETIRED_SPILLED.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        let mut spill = RETIRED_SPILL.lock();
+        let mut i = 0;
+        while i < spill.len() {
+            spill[i].pending_cpus &= !bit;
+            if spill[i].pending_cpus != 0 {
+                i += 1;
+                continue;
+            }
+            if batch.len == RECLAIM_BATCH {
+                batch.more = true;
+                i += 1;
+                continue;
+            }
+            batch.stacks[batch.len] = spill.swap_remove(i);
+            batch.len += 1;
+            RETIRED_SPILLED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     for slot in retired.iter_mut() {
         if slot.alloc_base == 0 {
             continue;
@@ -1746,7 +1806,22 @@ fn note_cpu_quiescent_if_waited_on(cpu: usize) {
 pub(crate) fn note_cpu_quiescent(cpu: usize) {
     let mut cpu = Some(cpu);
     loop {
-        let mut batch = observe_cpu_quiescent_locked(&mut RETIRED_STACKS.lock(), cpu);
+        let mut emptied = alloc::vec::Vec::new();
+        let mut batch = {
+            let mut retired = RETIRED_STACKS.lock();
+            let batch = observe_cpu_quiescent_locked(&mut retired, cpu);
+            // An emptied spill gives its buffer back (freed below, with the
+            // locks let go); the next full table makes a new one.
+            if RETIRED_SPILLED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                if let Some(mut spill) = RETIRED_SPILL.try_lock() {
+                    if spill.is_empty() && spill.capacity() != 0 {
+                        emptied = core::mem::take(&mut *spill);
+                    }
+                }
+            }
+            batch
+        };
+        drop(emptied);
         reclaim_batch(&mut batch);
         if !batch.more {
             return;
@@ -1787,6 +1862,12 @@ pub struct StackLeakStats {
     pub retired_waiting: usize,
     /// Idle in the pool and the overflow list now.
     pub pooled: usize,
+    /// Every block that waited its grace period past the full table (in the
+    /// spill, instead of being leaked), and the most there at once.
+    pub spilled: usize,
+    pub spill_peak: usize,
+    /// The CPUs waited on whenever the table was full, ORed.
+    pub full_waited_on: u64,
 }
 
 /// Whether any coroutine stack is a block of the kernel heap right now: one
@@ -1822,7 +1903,10 @@ pub fn stack_leak_stats() -> StackLeakStats {
         soft: SOFT_LEAKED.load(Relaxed),
         soft_freed: SOFT_FREED_TO_VMAP.load(Relaxed),
         claimed_at_drop: CLAIMED_AT_DROP_LEAKED.load(Relaxed),
-        retired_waiting: RETIRED_OCCUPIED.load(Relaxed),
+        retired_waiting: RETIRED_OCCUPIED.load(Relaxed) + RETIRED_SPILLED.load(Relaxed),
+        spilled: RETIRED_SPILLED_TOTAL.load(Relaxed),
+        spill_peak: RETIRED_SPILL_PEAK.load(Relaxed),
+        full_waited_on: RETIRED_FULL_WAITED_ON.load(Relaxed),
         pooled: {
             let pool = STACK_POOL.iter().filter(|s| s.load(Relaxed) != 0).count();
             // `try_lock`: this runs from the OOM report, maybe on a CPU
@@ -1830,6 +1914,66 @@ pub fn stack_leak_stats() -> StackLeakStats {
             pool + STACK_OVERFLOW.try_lock().map_or(0, |l| l.len())
         },
     }
+}
+
+/// Park `entry` in [`RETIRED_STACKS`], or past it in [`RETIRED_SPILL`] when
+/// the table is full. `Err` with the spill's capacity when it is full too:
+/// the caller grows it, unlocked.
+fn retire_park(entry: RetiredStack) -> Result<(), usize> {
+    use core::sync::atomic::Ordering;
+    let mut retired = RETIRED_STACKS.lock();
+    for slot in retired.iter_mut() {
+        if slot.alloc_base == 0 {
+            *slot = entry;
+            RETIRED_OCCUPIED.fetch_add(1, Ordering::Relaxed);
+            RETIRED_PENDING_CPUS.fetch_or(entry.pending_cpus, Ordering::Relaxed);
+            return Ok(());
+        }
+    }
+    RETIRED_FULL_WAITED_ON.fetch_or(entry.pending_cpus, Ordering::Relaxed);
+    let mut spill = RETIRED_SPILL.lock();
+    if spill.len() < spill.capacity() {
+        // No allocation: the room is there already.
+        spill.push(entry);
+        let now = RETIRED_SPILLED.fetch_add(1, Ordering::Relaxed) + 1;
+        RETIRED_SPILLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        RETIRED_SPILL_PEAK.fetch_max(now, Ordering::Relaxed);
+        RETIRED_PENDING_CPUS.fetch_or(entry.pending_cpus, Ordering::Relaxed);
+        return Ok(());
+    }
+    // Full: the capacity a new buffer needs, made by the caller unlocked.
+    Err(spill.capacity())
+}
+
+/// [`retire_park`], growing the spill with both locks let go when it is full
+/// too. `false` when the heap would not give the room.
+fn spill_retired_stack(entry: RetiredStack) -> bool {
+    // A few rounds: another CPU may fill the room made between two.
+    for _ in 0..4 {
+        let cap = match retire_park(entry) {
+            Ok(()) => return true,
+            Err(cap) => cap,
+        };
+        let want = core::cmp::max(RETIRED_STACKS_CAP, cap.saturating_mul(2));
+        let mut fresh: alloc::vec::Vec<RetiredStack> = alloc::vec::Vec::new();
+        if fresh.try_reserve_exact(want).is_err() {
+            return false;
+        }
+        let old = {
+            let _retired = RETIRED_STACKS.lock();
+            let mut spill = RETIRED_SPILL.lock();
+            if spill.capacity() >= fresh.capacity() {
+                // Someone grew it meanwhile: ours goes back unused.
+                fresh
+            } else {
+                // Within the room reserved: no allocation under the locks.
+                fresh.extend_from_slice(&spill);
+                core::mem::replace(&mut *spill, fresh)
+            }
+        };
+        drop(old);
+    }
+    false
 }
 
 fn retire_stack_after_grace(
@@ -1864,20 +2008,15 @@ fn retire_stack_after_grace(
         return;
     }
 
-    let mut retired = RETIRED_STACKS.lock();
-    for slot in retired.iter_mut() {
-        if slot.alloc_base == 0 {
-            *slot = RetiredStack {
-                alloc_base,
-                hard_guard_bottom,
-                hard_guard_top,
-                protected,
-                pending_cpus: pending,
-            };
-            RETIRED_OCCUPIED.fetch_add(1, Ordering::Relaxed);
-            RETIRED_PENDING_CPUS.fetch_or(pending, Ordering::Relaxed);
-            return;
-        }
+    let entry = RetiredStack {
+        alloc_base,
+        hard_guard_bottom,
+        hard_guard_top,
+        protected,
+        pending_cpus: pending,
+    };
+    if spill_retired_stack(entry) {
+        return;
     }
 
     let n = RETIRED_OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1;
@@ -4131,6 +4270,8 @@ mod grace_period_tests {
             *RETIRED_STACKS.lock() = [RetiredStack::EMPTY; RETIRED_STACKS_CAP];
             RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
             RETIRED_PENDING_CPUS.store(0, Ordering::SeqCst);
+            RETIRED_SPILL.lock().clear();
+            RETIRED_SPILLED.store(0, Ordering::SeqCst);
             for slot in STACK_POOL.iter() {
                 slot.store(0, Ordering::SeqCst);
             }
@@ -4144,6 +4285,8 @@ mod grace_period_tests {
         *RETIRED_STACKS.lock() = [RetiredStack::EMPTY; RETIRED_STACKS_CAP];
         RETIRED_OCCUPIED.store(0, Ordering::SeqCst);
         RETIRED_PENDING_CPUS.store(0, Ordering::SeqCst);
+        RETIRED_SPILL.lock().clear();
+        RETIRED_SPILLED.store(0, Ordering::SeqCst);
         for slot in STACK_POOL.iter() {
             slot.store(0, Ordering::SeqCst);
         }
@@ -4751,6 +4894,51 @@ mod grace_period_tests {
         }
         assert_eq!(RETIRED_OVERFLOW.load(Ordering::SeqCst), leaked);
         assert_eq!(RETIRED_OCCUPIED.load(Ordering::SeqCst), 0);
+    }
+
+    /// A CPU slow to reach a quiescent point while more stacks retire than the
+    /// table holds: none is leaked, each waits past the table for that CPU,
+    /// and all go back once it gets there (2027-01-02: 3414 leaked whole on
+    /// a 20-CPU build, the table long empty again when looked at).
+    #[test]
+    fn a_full_table_spills_instead_of_leaking() {
+        let _f = fresh(0b0011);
+        let leaked = RETIRED_OVERFLOW.load(Ordering::SeqCst);
+        let n = 3 * RETIRED_STACKS_CAP + 5;
+        for i in 0..n {
+            retire(0x6_0000_0000 + i * ALLOC_SIZE);
+        }
+        assert_eq!(
+            RETIRED_OVERFLOW.load(Ordering::SeqCst),
+            leaked,
+            "leaked at a full table"
+        );
+        assert_eq!(RETIRED_OCCUPIED.load(Ordering::SeqCst), RETIRED_STACKS_CAP);
+        assert_eq!(
+            RETIRED_SPILLED.load(Ordering::SeqCst),
+            n - RETIRED_STACKS_CAP
+        );
+        assert_eq!(stack_leak_stats().retired_waiting, n);
+        assert_ne!(stack_leak_stats().full_waited_on & 0b10, 0);
+        // Still waiting: nothing reclaimed before CPU 1 gets there.
+        assert!(!pooled(0x6_0000_0000 + (n - 1) * ALLOC_SIZE));
+        let mut back = 0;
+        note_cpu_quiescent(1);
+        // Pool and overflow hold them all; count and empty both.
+        back += STACK_POOL
+            .iter()
+            .filter(|s| s.load(Ordering::SeqCst) != 0)
+            .count();
+        back += STACK_OVERFLOW.lock().len();
+        assert_eq!(back, n, "not every block went back");
+        assert_eq!(RETIRED_OCCUPIED.load(Ordering::SeqCst), 0);
+        assert_eq!(RETIRED_SPILLED.load(Ordering::SeqCst), 0);
+        assert_eq!(RETIRED_PENDING_CPUS.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            RETIRED_SPILL.lock().capacity(),
+            0,
+            "the emptied spill kept its buffer"
+        );
     }
 
     /// Y la salida rapida solo se toma con la tabla de verdad vacia: un bloque
