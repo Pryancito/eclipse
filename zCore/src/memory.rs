@@ -781,7 +781,21 @@ pub fn frame_alloc_below(frame_count: usize, align_log2: usize, limit: usize) ->
         }
         (0..frame_count).for_each(|i| frame_dealloc(base + (i << PAGE_BITS)));
     }
-    LOW_POOL.lock().alloc(frame_count, align_log2, limit)
+    let mut pool = LOW_POOL.lock();
+    let got = pool.alloc(frame_count, align_log2, limit);
+    if got.is_none() {
+        log::error!(
+            "frame_alloc_below FAILED: count={} align_log2={} limit={:#x} | low pool {} \
+             ({} of {} KiB taken)",
+            frame_count,
+            align_log2,
+            limit,
+            if pool.is_set() { "set" } else { "not set" },
+            pool.taken() * 4,
+            low_pool::POOL_BYTES >> 10,
+        );
+    }
+    got
 }
 
 /// Hand a block the quarantine let go of back to the buddy.
