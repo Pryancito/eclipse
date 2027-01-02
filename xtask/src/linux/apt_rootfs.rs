@@ -380,6 +380,12 @@ const BOOTSTRAP_PKGS: &[&str] = &[
     "libaudit1",
     "libpam0g",
     "libpam-modules",
+    // pam_unix's helpers (unix_chkpwd), a Pre-Depends of libpam-modules.
+    "libpam-modules-bin",
+    // /etc/pam.d/other, /usr/share/pam-configs/unix and pam-auth-update:
+    // without it an Ubuntu service file (polkit-1, sudo, su) pulls
+    // `@include common-auth` from nowhere and pam_start() aborts. See pam.rs.
+    "libpam-runtime",
     "debianutils",
     "bash",
     // 26.10 splits GNU coreutils out of the `coreutils` meta (which prefers
@@ -428,6 +434,12 @@ const MERGE_TREES: &[&str] = &[
     "usr/share",
     "etc/alsa",
     "etc/apt",
+    // PAM's service files and module config (libpam-runtime, libpam-modules,
+    // and polkit/sudo when the desktop closure brings them). Left out, the
+    // image had no /etc/pam.d at all and `pkexec` died in pam_start().
+    "etc/pam.d",
+    "etc/pam.conf",
+    "etc/security",
     "etc/dpkg",
     "var/lib/dpkg",
     "var/cache/apt",
@@ -589,6 +601,7 @@ pub(super) fn bootstrap(root: &Path, arch: &str) {
     let _ = fs::remove_dir_all(&stage);
     fix_common_alternatives(root);
     retire_applets_ubuntu_replaces(root);
+    pam::write_common(root);
     if report_bootstrap_gaps(root, &cache, &report) == 0 {
         println!("apt bootstrap: smoke OK — apt, dpkg y hello estan en la rootfs");
     }
@@ -1016,6 +1029,7 @@ pub(super) fn install_packages(root: &Path, arch: &str, packages: &[String]) {
     }
     fix_common_alternatives(root);
     retire_applets_ubuntu_replaces(root);
+    pam::write_common(root);
     let _ = fs::remove_dir_all(&stage);
     println!(
         "apt install: merged {} package tree(s) into {}",
@@ -1980,6 +1994,8 @@ pub(super) fn check_apt(root: &Path, arch: &str) -> Vec<String> {
     }
     out
 }
+
+mod pam;
 
 #[cfg(test)]
 mod suite_pin_tests;

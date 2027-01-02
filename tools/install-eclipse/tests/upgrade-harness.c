@@ -357,8 +357,26 @@ int main(void) {
         assert(strcmp(slurp(path2), nuevo) == 0);
     }
 
+    /* === 10b. /etc/pam.d: llega lo que falta, lo que hay se queda === */
+    {
+        char live7[512], root7[512];
+        snprintf(live7, sizeof(live7), "%s/live7", tmpl);
+        snprintf(root7, sizeof(root7), "%s/root7", tmpl);
+        snprintf(path, sizeof(path), "%s/etc/pam.d/common-auth", live7);
+        write_file(path, "auth required pam_unix.so\n", 0644);
+        snprintf(path, sizeof(path), "%s/etc/pam.d/polkit-1", live7);
+        write_file(path, "@include common-auth\n", 0644);
+        /* el polkit-1 que apt dejó en la raíz instalada es suyo */
+        snprintf(path2, sizeof(path2), "%s/etc/pam.d/polkit-1", root7);
+        write_file(path2, "@include common-auth\n# de apt\n", 0644);
+        assert(refresh_installed_root(live7, root7, 0) == 0);
+        snprintf(path, sizeof(path), "%s/etc/pam.d/common-auth", root7);
+        assert(strcmp(slurp(path), "auth required pam_unix.so\n") == 0);
+        assert(strcmp(slurp(path2), "@include common-auth\n# de apt\n") == 0);
+    }
+
     /* === 11. la tabla de rutas propias === */
-    assert(ECLIPSE_OWNED_COUNT == 12);
+    assert(ECLIPSE_OWNED_COUNT == 13);
     assert(ESP_LOADER_COUNT == 6);
 
     printf("TODO BIEN\n");
