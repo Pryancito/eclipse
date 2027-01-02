@@ -721,6 +721,15 @@ pub struct Thread {
     /// another process is charged the whole wait as kernel time, and so is
     /// its CPU -- which may have been asleep.
     away_ns: AtomicU64,
+    /// Where the CPU time of the poll running now was last counted up to:
+    /// the clock, and this thread's user time, then. A poll starts it; a
+    /// wait that puts the thread down counts the time up to it and the
+    /// taking up starts it again ([`Thread::charge_poll_so_far`]).
+    poll_mark_ns: AtomicU64,
+    poll_user_mark: AtomicU64,
+    /// What [`Thread::charge_poll_so_far`] counted of the poll running now,
+    /// `(user, system)` ns, for the per-program profile at its end.
+    poll_charged: [AtomicU64; 2],
     /// How often a poll of this thread has left the CPU; see
     /// [`ContextSwitches`].
     switches: ContextSwitches,
@@ -906,6 +915,9 @@ impl Thread {
             time_ns: AtomicU64::new(0),
             sys_time_ns: AtomicU64::new(0),
             away_ns: AtomicU64::new(0),
+            poll_mark_ns: AtomicU64::new(0),
+            poll_user_mark: AtomicU64::new(0),
+            poll_charged: [AtomicU64::new(0), AtomicU64::new(0)],
             switches: ContextSwitches::default(),
             minor_faults: MinorFaults::default(),
             last_cpu: AtomicU32::new(NEVER_SCHEDULED),
@@ -922,12 +934,70 @@ impl Thread {
     pub fn resume_on_this_cpu(&self, away: Duration) {
         self.away_ns
             .fetch_add(away.as_nanos() as u64, Ordering::Relaxed);
+        // What ran before the wait is counted (at the put-down already, as
+        // a rule: then this adds nothing), and its CPU time goes on from
+        // here (see `charge_poll_so_far`).
+        let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+        self.charge_poll_until(now.saturating_sub(away.as_nanos() as u64));
+        self.poll_mark(now);
         activate_process_paging(self.proc());
         // As at the start of a poll: the CPU may have halted through the
         // wait, and stretched its tick to do it. The thread goes on from
         // the middle of its poll, so nothing else would put the tick back
         // before it runs.
         kernel_hal::timer::timer_idle_exit();
+    }
+
+    /// The CPU time of the poll running now is counted from here on.
+    fn poll_mark(&self, now_ns: u64) {
+        self.poll_mark_ns.store(now_ns, Ordering::Relaxed);
+        self.poll_user_mark
+            .store(self.get_time(), Ordering::Relaxed);
+    }
+
+    /// `(user, system)` ns of the poll running now since its mark, at `now_ns`.
+    fn poll_since_mark(&self, now_ns: u64) -> (u64, u64) {
+        poll_split(
+            now_ns.saturating_sub(self.poll_mark_ns.load(Ordering::Relaxed)),
+            self.get_time()
+                .saturating_sub(self.poll_user_mark.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// Put down in the middle of a poll (`kernel_hal::thread::SyncWait`):
+    /// count the CPU time the poll has had so far, now, on this CPU.
+    ///
+    /// A poll was counted only when it ended, and one that waits for a
+    /// driver in another process goes on for as long as the thread keeps
+    /// calling it: a writer throttled by a served disk stayed in one poll
+    /// for seconds. Its CPU read idle all that while, then took all of it at
+    /// once, more system time than the clock had in that second, and
+    /// `/proc/stat`'s idle column, which never goes back, held that CPU at
+    /// 100 % for as long again. On a 20-CPU desktop whose threads wait for
+    /// the same NVMe server and are let go together, that was every CPU red
+    /// in `lunarmon` for a few seconds, with the CPUs asleep.
+    pub fn charge_poll_so_far(&self) {
+        self.charge_poll_until(kernel_hal::timer::timer_now().as_nanos() as u64);
+    }
+
+    /// Count the CPU time of the poll running now from its mark to `at_ns`,
+    /// and move the mark there. Nothing when the mark is there already.
+    fn charge_poll_until(&self, at_ns: u64) {
+        if at_ns <= self.poll_mark_ns.load(Ordering::Relaxed) {
+            return;
+        }
+        let (user, sys) = self.poll_since_mark(at_ns);
+        self.poll_mark(at_ns);
+        let cpu = kernel_hal::cpu::cpu_id() as usize;
+        if sys > 0 {
+            self.sys_time_add(sys);
+            kernel_hal::kstats::note_sys_time(cpu, sys);
+        }
+        if user > 0 {
+            kernel_hal::kstats::note_user_time(cpu, user);
+        }
+        self.poll_charged[0].fetch_add(user, Ordering::Relaxed);
+        self.poll_charged[1].fetch_add(sys, Ordering::Relaxed);
     }
 
     /// Get the process.
@@ -2482,6 +2552,14 @@ fn activate_process_paging(proc: &Process) {
 /// `last_cpu` of a thread that was never scheduled.
 const NEVER_SCHEDULED: u32 = u32::MAX;
 
+/// `(user, system)` of a stretch of one poll that took `span_ns` on the
+/// clock, `user_ns` of it in user mode (timed around `enter_uspace`, so
+/// never more than the span but for clock skew, which is not system time).
+fn poll_split(span_ns: u64, user_ns: u64) -> (u64, u64) {
+    let user = user_ns.min(span_ns);
+    (user, span_ns - user)
+}
+
 impl Future for ThreadSwitchFuture {
     type Output = ();
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -2530,8 +2608,11 @@ impl Future for ThreadSwitchFuture {
         // handling, up to the point the future actually yields — which is
         // `/proc/[pid]/stat`'s `stime`.
         let poll_start = kernel_hal::timer::timer_now();
-        let user_before = self.thread.get_time();
-        let away_before = self.thread.away_ns.load(Ordering::Relaxed);
+        // From here to the end, or to the first wait that puts the thread
+        // down (`Thread::charge_poll_so_far`), and from each taking up again.
+        self.thread.poll_mark(poll_start.as_nanos() as u64);
+        self.thread.poll_charged[0].store(0, Ordering::Relaxed);
+        self.thread.poll_charged[1].store(0, Ordering::Relaxed);
         // A yield another task's poll left on this CPU is not this one's.
         kernel_hal::thread::take_yielded();
         let ret = {
@@ -2552,17 +2633,9 @@ impl Future for ThreadSwitchFuture {
         let poll_end = kernel_hal::timer::timer_now();
         // What the thread waited put down inside this poll is not CPU time:
         // other polls ran on this CPU meanwhile and counted their own, or
-        // it slept and counted that as idle.
-        let away_ns = self
-            .thread
-            .away_ns
-            .load(Ordering::Relaxed)
-            .wrapping_sub(away_before);
-        let poll_ns = (poll_end
-            .checked_sub(poll_start)
-            .unwrap_or_default()
-            .as_nanos() as u64)
-            .saturating_sub(away_ns);
+        // it slept and counted that as idle. The mark was moved past each
+        // such wait, and what came before it is counted already.
+        let (user_ns, sys_ns) = self.thread.poll_since_mark(poll_end.as_nanos() as u64);
         self.thread.sched_note_poll_end(poll_end.as_nanos() as u64);
         // A quota turn ends with the poll that had it, whoever traps next.
         kernel_hal::thread::quota_turn_forget();
@@ -2570,8 +2643,6 @@ impl Future for ThreadSwitchFuture {
             self.thread
                 .note_context_switch(kernel_hal::thread::take_yielded());
         }
-        let user_ns = self.thread.get_time().saturating_sub(user_before);
-        let sys_ns = poll_ns.saturating_sub(user_ns);
         if sys_ns > 0 {
             // The poll that finishes the thread already took it off its
             // process's list, with its clocks: what this poll spent in the
@@ -2607,7 +2678,15 @@ impl Future for ThreadSwitchFuture {
             kernel_hal::kstats::note_user_time(cpu, user_ns);
         }
         if let Some((slot, moved)) = prog {
-            kernel_hal::kstats::prog_turn_end(cpu, slot, user_ns, sys_ns, moved);
+            let charged_user = self.thread.poll_charged[0].load(Ordering::Relaxed);
+            let charged_sys = self.thread.poll_charged[1].load(Ordering::Relaxed);
+            kernel_hal::kstats::prog_turn_end(
+                cpu,
+                slot,
+                user_ns + charged_user,
+                sys_ns + charged_sys,
+                moved,
+            );
         }
         kernel_hal::thread::set_current_thread(None);
         // Lazy-TLB: keep the process CR3 active after the poll instead of

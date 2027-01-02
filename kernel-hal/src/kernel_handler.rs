@@ -51,6 +51,13 @@ pub trait KernelHandler: Send + Sync + 'static {
     /// tests).
     fn resume_thread(&self, _thread: &Arc<dyn Any + Send + Sync>, _away: core::time::Duration) {}
 
+    /// `thread`, the CPU's current one, is put down in the middle of its
+    /// poll by a [`crate::thread::SyncWait`], until [`resume_thread`]: count
+    /// the CPU time its poll has had so far. Defaults to nothing.
+    ///
+    /// [`resume_thread`]: Self::resume_thread
+    fn put_down_thread(&self, _thread: &Arc<dyn Any + Send + Sync>) {}
+
     /// Get memory usage: (used_bytes, total_bytes)
     fn memory_usage(&self) -> (usize, usize) {
         (0, 0)

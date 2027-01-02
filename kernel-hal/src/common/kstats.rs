@@ -202,6 +202,19 @@ pub fn note_user_time(cpu: usize, ns: u64) {
     }
 }
 
+/// The CPU time of one poll that spanned `span_ns` on the clock and was
+/// parked mid-poll for `parked_ns` of it: the CPU ran other polls or halted
+/// while it was parked, and those counted themselves.
+///
+/// Charging the whole span counted that time twice. `/proc/stat`'s idle
+/// column never goes back (`cpu_times_ns`), so a kernel task that waited 1.5
+/// s for a served disk on an idle CPU gave it 1.5 s more system time than
+/// the clock had, and every reader then saw that CPU at 100 % for the
+/// sample, and for as long again on a CPU that did anything at all.
+pub fn poll_cpu_ns(span_ns: u64, parked_ns: u64) -> u64 {
+    span_ns.saturating_sub(parked_ns)
+}
+
 /// Attribute `ns` nanoseconds of kernel-mode execution to `cpu`.
 #[inline(always)]
 pub fn note_sys_time(cpu: usize, ns: u64) {
@@ -2241,6 +2254,17 @@ mod tests {
         // Out of range: zero, no panic.
         note_cpu_online(MAX_CORE_NUM, 1);
         assert_eq!(cpu_times_ns(MAX_CORE_NUM, 16 * s), (0, 0, 0));
+    }
+
+    /// A poll parked mid-poll for part of its span is charged the rest: the
+    /// CPU counted the parked part itself, running others or halted. Charged
+    /// whole, a kernel task that waited 1.5 s for a served disk gave an idle
+    /// CPU 1.5 s of system time in a 0.5 s sample (2027-01-02).
+    #[test]
+    fn a_poll_is_charged_its_span_less_the_time_it_was_parked() {
+        assert_eq!(poll_cpu_ns(1_500_000_000, 1_490_000_000), 10_000_000);
+        assert_eq!(poll_cpu_ns(1_000, 0), 1_000);
+        assert_eq!(poll_cpu_ns(1_000, 2_000), 0, "never below nothing");
     }
 
     #[test]

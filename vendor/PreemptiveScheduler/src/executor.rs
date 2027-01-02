@@ -79,6 +79,12 @@ pub struct Executor {
     /// (`runtime::sched_yield_until_kicked`), cleared by it when it is taken
     /// up again. A CPU whose parked frames all say so may halt.
     waits_kick: AtomicBool,
+    /// Nanoseconds the polls of this executor spent parked mid-poll
+    /// (`runtime::park_current`), since it was made. A poll is frozen on the
+    /// executor it started on and taken up on it again, so the difference
+    /// of two reads around one poll is the time that poll was not running:
+    /// the CPU ran others meanwhile, or halted, and counted that itself.
+    parked_ns: core::sync::atomic::AtomicU64,
 }
 
 /// An `Executor` with no stack behind it, for the tests that only read or
@@ -121,6 +127,7 @@ pub(crate) fn metadata_only_executor() -> core::mem::ManuallyDrop<Executor> {
         force_replace: AtomicBool::new(false),
         resume_claim: ResumeClaim::new(),
         waits_kick: AtomicBool::new(false),
+        parked_ns: core::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -2643,6 +2650,7 @@ impl Executor {
             force_replace: AtomicBool::new(false),
             resume_claim: ResumeClaim::new(),
             waits_kick: AtomicBool::new(false),
+            parked_ns: core::sync::atomic::AtomicU64::new(0),
         }));
 
         pin_executor.init_stack_and_context();
@@ -3724,6 +3732,16 @@ impl Executor {
     /// Whether the poll frozen here waits for a kick of its CPU.
     pub(crate) fn waits_kick(&self) -> bool {
         self.waits_kick.load(Ordering::Acquire)
+    }
+
+    /// The poll running here was parked for `ns`, and is taken up again.
+    pub(crate) fn note_parked(&self, ns: u64) {
+        self.parked_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// Nanoseconds the polls of this executor spent parked, since it was made.
+    pub(crate) fn parked_ns(&self) -> u64 {
+        self.parked_ns.load(Ordering::Relaxed)
     }
 
     pub fn id(&self) -> usize {

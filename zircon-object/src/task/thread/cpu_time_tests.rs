@@ -172,3 +172,62 @@ fn what_a_thread_waits_put_down_inside_a_poll_is_not_its_cpu_time() {
         kernel
     );
 }
+
+/// A poll's CPU time is counted when a wait puts its thread down, not when
+/// the poll ends, which for a thread waiting on a driver in another process
+/// can be seconds of waits later. Counted only at the end, a writer
+/// throttled by a served disk left its CPU reading idle for seconds and then
+/// gave it more system time than the clock had in one sample: `lunarmon`
+/// drew that CPU at 100 % with the CPU asleep (2027-01-02).
+#[test]
+fn a_poll_put_down_in_a_wait_counts_its_time_then() {
+    let proc = Process::create(&Job::root(), "put-down").unwrap();
+    let thread = Thread::create(&proc, "writer").unwrap();
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    // The poll began 50 ms ago and 10 ms of it were in user mode.
+    thread.poll_mark(now - 50_000_000);
+    thread.time_add(10_000_000);
+    thread.charge_poll_so_far();
+    let sys = thread.get_sys_time();
+    assert!(
+        (40_000_000..40_000_000 + 500_000_000).contains(&sys),
+        "the kernel time so far is counted at the wait: {} ns",
+        sys
+    );
+}
+
+/// ... and the wait itself is not: the poll goes on counting from the
+/// moment the thread is taken up again.
+#[test]
+fn the_wait_a_thread_was_put_down_for_is_not_its_cpu_time() {
+    let proc = Process::create(&Job::root(), "away").unwrap();
+    let thread = Thread::create(&proc, "waiter").unwrap();
+    thread.poll_mark(kernel_hal::timer::timer_now().as_nanos() as u64);
+    thread.charge_poll_so_far();
+    let before = thread.get_sys_time();
+    std::thread::sleep(core::time::Duration::from_millis(200));
+    thread.resume_on_this_cpu(core::time::Duration::from_millis(200));
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    let (user, sys) = thread.poll_since_mark(now);
+    assert_eq!(user, 0);
+    assert!(sys < 100_000_000, "the 200 ms away counted as {} ns", sys);
+    let added = thread.get_sys_time() - before;
+    assert!(
+        added < 50_000_000,
+        "the wait was counted at the taking up: {} ns",
+        added
+    );
+}
+
+/// User time is timed inside the span it belongs to: never more of it than
+/// the span, and the rest is kernel time.
+#[test]
+fn a_stretch_of_a_poll_splits_into_user_and_kernel_time() {
+    assert_eq!(poll_split(100, 30), (30, 70));
+    assert_eq!(poll_split(100, 0), (0, 100));
+    assert_eq!(
+        poll_split(100, 130),
+        (100, 0),
+        "clock skew is not kernel time"
+    );
+}

@@ -249,6 +249,12 @@ impl KernelHandler for ZcoreKernelHandler {
         }
     }
 
+    fn put_down_thread(&self, thread: &alloc::sync::Arc<dyn core::any::Any + Send + Sync>) {
+        if let Some(thread) = thread.downcast_ref::<Thread>() {
+            thread.charge_poll_so_far();
+        }
+    }
+
     fn handle_page_fault(&self, fault_vaddr: usize, access_flags: MMUFlags) {
         // Unmapped coroutine stack guard: overflow hit the hard guard instead of
         // smashing heap into a later null fn-ptr (`rip=0x3`). Report and halt —
